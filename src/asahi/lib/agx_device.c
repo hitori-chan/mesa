@@ -621,6 +621,20 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    uint64_t user_size = vm_create.kernel_start - user_start;
 
+   /* G15: the parameter buffer's blocks in the kernel range and the VDM's
+    * streams must be in [64 GiB, 576 GiB) (the 40-bit form). The kernel range
+    * at 512 GiB, user memory below it.
+    */
+   const uint64_t g15_kernel_start = 512ull << 30;
+
+   if (dev->params.gpu_generation >= 15) {
+      assert(kernel_size <= (64ull << 30));
+
+      vm_create.kernel_start = g15_kernel_start;
+      vm_create.kernel_end = g15_kernel_start + kernel_size;
+      user_size = g15_kernel_start - user_start;
+   }
+
    int ret = asahi_simple_ioctl(dev, DRM_IOCTL_ASAHI_VM_CREATE, &vm_create);
    if (ret) {
       fprintf(stderr, "DRM_IOCTL_ASAHI_VM_CREATE failed: %m\n");
@@ -657,13 +671,21 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    glsl_type_singleton_init_or_ref();
 
-   if (agx_gather_device_key(dev).needs_g13x_coherency == U_TRISTATE_YES) {
+   if (dev->params.gpu_generation >= 15) {
+      dev->libagx_programs = libagx_g15;
+   } else if (agx_gather_device_key(dev).needs_g13x_coherency ==
+              U_TRISTATE_YES) {
       dev->libagx_programs = libagx_g13x;
    } else {
       dev->libagx_programs = libagx_g13g;
    }
 
-   if (dev->params.gpu_generation >= 14 && dev->params.num_clusters_total > 1) {
+   if (dev->params.gpu_generation >= 15 && dev->params.num_clusters_total > 1) {
+      dev->chip = AGX_CHIP_G15X;
+   } else if (dev->params.gpu_generation >= 15) {
+      dev->chip = AGX_CHIP_G15G;
+   } else if (dev->params.gpu_generation >= 14 &&
+              dev->params.num_clusters_total > 1) {
       dev->chip = AGX_CHIP_G14X;
    } else if (dev->params.gpu_generation >= 14) {
       dev->chip = AGX_CHIP_G14G;
