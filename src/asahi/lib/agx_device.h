@@ -121,6 +121,7 @@ struct agx_device {
    struct util_vma_heap main_heap;
    struct util_vma_heap capture_heap;
    struct util_vma_heap usc_heap;
+
    uint64_t guard_size;
 
    /* To emulate sparse-resident buffers, we map buffers in both the bottom half
@@ -223,6 +224,41 @@ agx_has_soft_fault(struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_SOFT_FAULTS) &&
           !(dev->debug & AGX_DBG_NOSOFT);
+}
+
+/* G15: the 40-bit form the VDM reads its stream's pointers in (PPP updates,
+ * stream links): VA - 64 GiB
+ */
+static inline uint64_t
+agx_vdm_va(const struct agx_device *dev, uint64_t addr)
+{
+   if (dev->params.gpu_generation < 15)
+      return addr;
+
+   assert(addr >= (64ull << 30) && addr < (576ull << 30));
+   return addr - (64ull << 30);
+}
+
+static inline struct agx_ptr
+agx_vdm_ptr(const struct agx_device *dev, struct agx_ptr ptr)
+{
+   ptr.gpu = agx_vdm_va(dev, ptr.gpu);
+   return ptr;
+}
+
+/* G15: a pipeline (entry program) pointer as the CDM's launch and the VDM's
+ * vertex and fragment shader dwords hold it: VA bits [47:38] at bit 22 of the
+ * first word, VA bits [37:6] in the second
+ */
+#define AGX_G15_PIPELINE_LENGTH 8
+
+static inline void
+agx_g15_pipeline(void *out, uint64_t va)
+{
+   assert((va & 63) == 0);
+   uint32_t w[2] = {((va >> 38) & BITFIELD_MASK(10)) << 22,
+                    (uint32_t)(va >> 6)};
+   memcpy(out, w, sizeof(w));
 }
 
 static uint32_t
