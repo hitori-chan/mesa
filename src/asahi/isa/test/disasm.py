@@ -79,7 +79,7 @@ def operand(desc, length):
         return None
     elif kind in ['cf', 'ts', 'ss', 'cr']:
         assert(count == 1)
-        return f'{kind}{base}' + suffixes
+        return hint + f'{kind}{base}' + suffixes
     elif kind == 'fimm':
         return str(decode_float_immediate(base)) + suffixes
     elif kind in ['imm', 'signed']:
@@ -135,7 +135,9 @@ def disasm(raw_in):
         return length, "<unknown instr>"
 
     def show(category, x):
-        if category == 'imm':
+        if category == 'imm' and x.kind == 'hex':
+            return hex(x.bits.extract(raw) << x.shift)
+        elif category == 'imm':
             return map_value(x.bits.extract(raw), x.kind, x.bits.size())
         elif category == 'mod':
             return map_mod(x.bits.extract(raw), x)
