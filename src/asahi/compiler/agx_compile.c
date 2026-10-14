@@ -108,15 +108,50 @@ agx_vertex_id_zero_base(agx_builder *b)
                              AGX_SIZE_32);
 }
 
+/* G15 programs read a value the hardware gives them in a special register once,
+ * at the start of the shader */
+static agx_index
+agx_cached_sr(agx_context *ctx, agx_index *cache, enum agx_sr sr)
+{
+   if (agx_is_null(*cache)) {
+      agx_builder b = agx_init_builder(ctx, agx_before_function(ctx));
+      *cache = agx_get_sr(&b, 32, sr);
+   }
+
+   return *cache;
+}
+
+/* The vertex and instance IDs: G13 preloads them (r5 and r6), G15's vertex
+ * shaders read special registers (as demo15's does). A vertex shader linked
+ * after a prolog takes the prolog's exports in r5 and r6 instead, as on G13,
+ * since the prolog remaps the vertex ID for adjacency. A software vertex shader
+ * (compute) keeps the preloaded ABI. */
+static bool
+agx_ids_in_sr(const agx_builder *b)
+{
+   return b->shader->key->dev.gpu_generation >= 15 &&
+          b->shader->stage == MESA_SHADER_VERTEX && !b->shader->key->vs_prolog;
+}
+
 static agx_index
 agx_vertex_id(agx_builder *b)
 {
+   if (agx_ids_in_sr(b)) {
+      return agx_cached_sr(b->shader, &b->shader->vertex_id_sr,
+                           AGX_SR_VERTEX_ID);
+   }
+
    return agx_cached_preload(b->shader, AGX_ABI_VIN_VERTEX_ID, AGX_SIZE_32);
 }
 
 static agx_index
 agx_instance_id(agx_builder *b)
 {
+   if (agx_ids_in_sr(b)) {
+      return agx_cached_sr(b->shader, &b->shader->instance_id_sr,
+                           AGX_SR_INSTANCE_ID);
+   }
+
    return agx_cached_preload(b->shader, AGX_ABI_VIN_INSTANCE_ID, AGX_SIZE_32);
 }
 
@@ -625,13 +660,47 @@ agx_emit_load_vary(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
    agx_index sample_index = agx_zero();
    enum agx_interpolation interp = agx_interp_for_bary(bary, &sample_index);
 
+   /* A constant sample index is an immediate for G15's iter (samples 0-3) */
+   if (b->shader->key->dev.gpu_generation >= 15 &&
+       interp == AGX_INTERPOLATION_SAMPLE && nir_src_is_const(bary->src[0]))
+      sample_index = agx_immediate(nir_src_as_uint(bary->src[0]));
+
+   /* G15's iter takes a pixel location (the centre or samples 0-3) or the
+    * coordinates itrcoords computes from a 32-bit register: a sample index
+    * in its low half, or for the centroid the coverage and the sample mask
+    * input, the operands of Apple's coords.centroid (spec: draws.md,
+    * Multisampling). G15 has no readable sample mask input: the coverage
+    * stands in for it. */
+   if (b->shader->key->dev.gpu_generation >= 15 &&
+       (interp == AGX_INTERPOLATION_CENTROID ||
+        (interp == AGX_INTERPOLATION_SAMPLE &&
+         (sample_index.type != AGX_INDEX_IMMEDIATE ||
+          sample_index.value > 3)))) {
+      agx_index src = sample_index;
+      if (interp == AGX_INTERPOLATION_CENTROID) {
+         agx_index cvg = agx_get_sr_coverage(b, 16, AGX_SR_COVERAGE_MASK);
+         src = agx_vec2(b, cvg, cvg);
+      } else if (src.type == AGX_INDEX_IMMEDIATE) {
+         src = agx_mov_imm(b, 32, src.value);
+      } else if (src.size == AGX_SIZE_16) {
+         src = agx_vec2(b, src, agx_zero());
+      }
+
+      sample_index = agx_temp(b->shader, AGX_SIZE_32);
+      agx_itrcoords_to(b, sample_index, src, interp);
+      interp = AGX_INTERPOLATION_COORDS;
+   }
+
    bool perspective =
       nir_intrinsic_interp_mode(bary) != INTERP_MODE_NOPERSPECTIVE;
 
    agx_index I = cf_for_intrinsic(b, instr);
 
-   /* For perspective interpolation, we project (multiply by 1/W) */
-   if (perspective) {
+   /* For perspective interpolation, we project (multiply by 1/W). G15 has no
+    * projected iteration: agx_nir_lower_interpolation divides its iterated
+    * value by the iterated 1/W.
+    */
+   if (perspective && b->shader->key->dev.gpu_generation < 15) {
       agx_index J = agx_get_cf(b->shader, VARYING_SLOT_POS, 3);
       agx_iterproj_to(b, dest, I, J, sample_index, components, interp);
    } else {
@@ -644,11 +713,23 @@ agx_emit_load_vary(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
 static void
 agx_wait_pixel_mask(agx_builder *b, uint32_t mask)
 {
-   /* Background programs do not need to wait as they are the eldest pixels */
-   if (b->shader->key->fs.ignore_tib_dependencies) {
+   /* Background programs do not need to wait as they are the eldest pixels,
+    * but on G15 a background program's stores before the fences lost the
+    * upper half of 16-byte samples from the 121st 32x16 tile on (a 4-sample
+    * RGBA32 clear in renderbuffers_storage_multisample), as if a later tile
+    * reused tile memory an earlier one still held
+    */
+   if (b->shader->key->fs.ignore_tib_dependencies &&
+       b->shader->key->dev.gpu_generation < 15) {
       assert(b->shader->nir->info.internal);
       return;
    }
+
+   /* G15: Apple's fragment shaders wait on fence 0x200 before they access the
+    * tilebuffer (demo15's: 0x200, then 0xC), and release it with the others
+    */
+   if (b->shader->key->dev.gpu_generation >= 15 && (mask & 0xC))
+      mask |= 0x200;
 
    /* No need to wait twice on a fence */
    mask &= ~b->shader->already_pixel_waited;
@@ -656,6 +737,7 @@ agx_wait_pixel_mask(agx_builder *b, uint32_t mask)
       return;
    }
 
+   b->shader->out->pix_wait_mask |= mask;
    agx_wait_pix(b, mask);
 
    /* Only mark the fence as waited if we're not in control flow. Eventually we
@@ -952,9 +1034,81 @@ agx_tex_dim(enum glsl_sampler_dim dim, bool array)
    }
 }
 
+/*
+ * G15's end-of-tile block write (imgwblk) takes the image's descriptor by
+ * address and explicit coordinates. The coordinates are the tile's first
+ * pixel, the tile's position in the grid times its size, which the hardware
+ * gives the program as the threadgroup's position and its dispatch size, as
+ * in demo15's end-of-tile program. The descriptors' addresses are 64-bit
+ * uniforms, one per render target (the IR's index), that the entry program
+ * loads; the offset is the render target's offset in the tilebuffer.
+ *
+ * Only the non-layered 2D forms (one sample or multisampled) with implicit
+ * coordinates and a constant render target are built. What imgwblk's layer
+ * operand holds is not known: the other forms keep G13's operands, which the
+ * packer rejects.
+ */
+static bool
+agx_block_image_store_g15_supported(const nir_intrinsic_instr *instr)
+{
+   return instr->intrinsic == nir_intrinsic_image_store_block_agx &&
+          nir_src_is_const(instr->src[0]) &&
+          (nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_2D ||
+           nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_MS) &&
+          !nir_intrinsic_explicit_coord(instr);
+}
+
+static agx_instr *
+agx_emit_block_image_store_g15(agx_builder *b, nir_intrinsic_instr *instr)
+{
+   unsigned rt = nir_src_as_uint(instr->src[0]);
+   agx_index offset = agx_src_index(&instr->src[1]);
+
+   if (nir_src_is_const(instr->src[1]) &&
+       nir_src_as_uint(instr->src[1]) < BITFIELD_BIT(16))
+      offset = agx_immediate(nir_src_as_uint(instr->src[1]));
+
+   agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index y = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index w = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index h = agx_temp(b->shader, AGX_SIZE_32);
+
+   agx_mov_to(b, w,
+              agx_get_sr(b, 16, AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_X));
+   agx_mov_to(b, h,
+              agx_get_sr(b, 16, AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Y));
+   agx_imad_to(b, x, agx_get_sr(b, 32, AGX_SR_THREADGROUP_POSITION_IN_GRID_X),
+               w, agx_zero(), 0);
+   agx_imad_to(b, y, agx_get_sr(b, 32, AGX_SR_THREADGROUP_POSITION_IN_GRID_Y),
+               h, agx_zero(), 0);
+
+   bool ms = nir_intrinsic_image_dim(instr) == GLSL_SAMPLER_DIM_MS;
+   bool array = nir_intrinsic_image_array(instr);
+
+   /* A layered target's layer (the tile's) is a third coordinate, whose low
+    * half pack_imgwir takes */
+   agx_index coords;
+   if (array) {
+      agx_index layer = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, layer, agx_src_index(&instr->src[2]));
+      coords = agx_emit_collect(b, 3, (agx_index[]){x, y, layer});
+   } else {
+      coords = agx_vec2(b, x, y);
+   }
+
+   return agx_block_image_store(
+      b, agx_uniform(4 * rt, AGX_SIZE_64), agx_immediate(rt), offset, coords,
+      agx_format_for_pipe(nir_intrinsic_format(instr)),
+      agx_tex_dim(ms ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D, array), true);
+}
+
 static agx_instr *
 agx_emit_block_image_store(agx_builder *b, nir_intrinsic_instr *instr)
 {
+   if (b->shader->key->dev.gpu_generation >= 15 &&
+       agx_block_image_store_g15_supported(instr))
+      return agx_emit_block_image_store_g15(b, instr);
+
    agx_index offset = agx_src_index(&instr->src[1]);
    agx_index coords = agx_src_index(&instr->src[2]);
    enum agx_format format = agx_format_for_pipe(nir_intrinsic_format(instr));
@@ -1500,9 +1654,14 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       return agx_get_sr_to(b, dst, AGX_SR_SAMPLES_LOG2);
 
    case nir_intrinsic_load_sample_mask_in:
-      return agx_get_sr_to(b, dst, AGX_SR_INPUT_SAMPLE_MASK);
-
    case nir_intrinsic_load_sample_mask:
+      /* G15 has no readable sample mask input (draws.md, Multisampling): the
+       * coverage (sr66, which Apple's per-sample shading reads) stands in
+       * for it */
+      if (instr->intrinsic == nir_intrinsic_load_sample_mask_in &&
+          b->shader->key->dev.gpu_generation < 15)
+         return agx_get_sr_to(b, dst, AGX_SR_INPUT_SAMPLE_MASK);
+
       return agx_get_sr_coverage_to(b, dst, AGX_SR_COVERAGE_MASK);
 
    case nir_intrinsic_load_helper_invocation:
@@ -1575,7 +1734,10 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       return agx_get_sr_to(b, dst, AGX_SR_THREAD_INDEX_IN_THREADGROUP);
 
    case nir_intrinsic_load_layer_id:
-      return agx_get_sr_to(b, dst, AGX_SR_THREADGROUP_POSITION_IN_GRID_Z);
+      return agx_get_sr_to(b, dst,
+                           b->shader->key->dev.gpu_generation >= 15
+                              ? AGX_SR_LAYER_ID
+                              : AGX_SR_THREADGROUP_POSITION_IN_GRID_Z);
 
    case nir_intrinsic_barrier: {
       assert(!b->shader->is_preamble && "invalid");
@@ -3736,6 +3898,16 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
 
    NIR_PASS(_, nir, nir_lower_frag_coord_to_pixel_coord);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+
+   /* G15's tile accesses move raw data. A multisampled fragment program's
+    * stores write the covered samples only, the background program's too, as
+    * Apple's (sr66 at 2 and 4 samples): under an opaque draw whose tile words
+    * are marked the hardware hides the background in the samples the draw
+    * covers, and a background storing every sample would overwrite them. */
+   if (key->dev.gpu_generation >= 15)
+      NIR_PASS(
+         _, nir, agx_nir_lower_tile_raw,
+         nir->info.stage == MESA_SHADER_FRAGMENT ? key->fs.nr_samples : 0);
 
    /* The generic preprocessing left the reductions and scans G13 has */
    if (key->dev.gpu_generation >= 15)
