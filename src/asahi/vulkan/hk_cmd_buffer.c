@@ -12,6 +12,7 @@
 #include "agx_linker.h"
 #include "agx_tilebuffer.h"
 #include "agx_usc.h"
+#include "agx_esl.h"
 #include "hk_buffer.h"
 #include "hk_cmd_pool.h"
 #include "hk_descriptor_set.h"
@@ -193,7 +194,7 @@ hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
    if (size > HK_CMD_BO_SIZE) {
       uint32_t flags = usc ? AGX_BO_LOW_VA : 0;
       struct agx_bo *bo =
-         agx_bo_create(&dev->dev, size, flags, 0, "Large pool allocation");
+         agx_bo_create(&dev->dev, size, 0, flags, "Large pool allocation");
 
       util_dynarray_append(&cmd->large_bos, bo);
       return (struct agx_ptr){
@@ -662,6 +663,49 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 }
 
+/* G15: the entry program for a USC word list (agx_esl.h): its VA, 0 when G15
+ * cannot build it yet */
+uint64_t
+hk_upload_esl_va(struct hk_cmd_buffer *cmd, const struct agx_esl_code *code,
+                 enum agx_esl_stage stage, const uint8_t *usc)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct util_dynarray esl;
+   util_dynarray_init(&esl, NULL);
+
+   uint64_t va = 0;
+   if (agx_esl_from_usc(&esl, usc, dev->dev.shader_base, code, stage)) {
+      struct agx_ptr t = hk_pool_usc_alloc(cmd, esl.size, 64);
+      if (t.cpu) {
+         memcpy(t.cpu, esl.data, esl.size);
+         va = t.gpu;
+      }
+   }
+
+   util_dynarray_fini(&esl);
+   return va;
+}
+
+/* The same as a USC address */
+static uint32_t
+hk_upload_esl_code(struct hk_cmd_buffer *cmd, const struct agx_esl_code *code,
+                   enum agx_esl_stage stage, const uint8_t *usc)
+{
+   uint64_t va = hk_upload_esl_va(cmd, code, stage, usc);
+   return va ? agx_usc_addr(&hk_cmd_buffer_device(cmd)->dev, va) : 0;
+}
+
+static uint32_t
+hk_upload_esl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+              struct hk_linked_shader *linked, const uint8_t *usc)
+{
+   struct agx_esl_code code = agx_esl_code_for_shader(
+      s->bo ? s->bo->va->addr : 0, s->b.binary, &s->b.info, &linked->b);
+
+   return hk_upload_esl_code(cmd, &code, agx_esl_stage_for(s->b.info.stage),
+                             usc);
+}
+
 uint32_t
 hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                     struct hk_linked_shader *linked)
@@ -749,6 +793,10 @@ hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    agx_usc_uniform(&b, root_unif, 4 * (1 + s->info.set_count), root_ptr);
 
    agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+
+   if (dev->dev.params.gpu_generation >= 15)
+      return hk_upload_esl(cmd, s, linked, t.cpu);
+
    return agx_usc_addr(&dev->dev, t.gpu);
 }
 
@@ -758,7 +806,13 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                     void *data, size_t data_size)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
    struct agx_precompiled_shader *prog = agx_get_precompiled(&dev->bg_eot, idx);
+
+   if (!prog) {
+      fprintf(stderr, "G15: libagx kernel %u has no G15 build, skipped\n", idx);
+      return;
+   }
 
    struct hk_cs **target = (barrier & AGX_POSTGFX)  ? &cmd->current_cs.post_gfx
                            : (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx
@@ -772,9 +826,17 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    uint64_t uploaded_data = hk_pool_upload(cmd, data, data_size, 4);
 
    agx_usc_words_precomp(t.cpu, &prog->b, uploaded_data, data_size);
+   uint32_t usc = agx_usc_addr(&dev->dev, t.gpu);
 
-   hk_dispatch_with_usc_launch(dev, cs, prog->b.launch,
-                               agx_usc_addr(&dev->dev, t.gpu), grid,
+   /* G15 launches the kernel's entry program, built from the words */
+   if (dev->dev.params.gpu_generation >= 15) {
+      struct agx_esl_code code =
+         agx_esl_code_for_precomp(prog->ptr, dev->dev.libagx_programs[idx]);
+
+      usc = hk_upload_esl_code(cmd, &code, AGX_ESL_COMPUTE, t.cpu);
+   }
+
+   hk_dispatch_with_usc_launch(dev, cs, prog->b.launch, usc, grid,
                                prog->b.workgroup);
 }
 
@@ -816,7 +878,8 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (!T.cpu)
       return;
 
-   struct agx_ppp_update ppp = agx_new_ppp_update(T, size, &present);
+   struct agx_ppp_update ppp = agx_new_ppp_update(
+      agx_vdm_ptr(&hk_cmd_buffer_device(cmd)->dev, T), size, &present);
 
    /* clang-format off */
    agx_ppp_push(&ppp, W_CLAMP, cfg) cfg.w_clamp = 1e-10;
@@ -865,7 +928,9 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct agx_ptr T = hk_pool_alloc(cmd, size, 256);
 
    /* Jump from the old control stream to the new control stream */
-   agx_cs_jump(cs->current, T.gpu, vdm);
+   agx_cs_jump(cs->current,
+               vdm ? agx_vdm_va(&hk_cmd_buffer_device(cmd)->dev, T.gpu) : T.gpu,
+               vdm);
 
    /* Swap out the control stream */
    cs->current = T.cpu;
