@@ -635,7 +635,7 @@ agx_emit_load_vary(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
       agx_index J = agx_get_cf(b->shader, VARYING_SLOT_POS, 3);
       agx_iterproj_to(b, dest, I, J, sample_index, components, interp);
    } else {
-      agx_iter_to(b, dest, I, sample_index, components, interp);
+      agx_iter_to(b, dest, I, sample_index, components, interp, false);
    }
 
    agx_emit_cached_split(b, dest, components);
@@ -783,6 +783,39 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
 }
 
 /*
+ * G15 has no bit interleave (none among libLLVM 32023's AGX3 instructions):
+ * spread each 16-bit source over every other bit with shifts and masks.
+ */
+static nir_def *
+spread_bits_g15(nir_builder *b, nir_def *x)
+{
+   static const uint32_t masks[] = {0x00ff00ff, 0x0f0f0f0f, 0x33333333,
+                                    0x55555555};
+
+   x = nir_iand_imm(b, nir_u2u32(b, x), 0xffff);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(masks); ++i)
+      x = nir_iand_imm(b, nir_ior(b, x, nir_ishl_imm(b, x, 8 >> i)), masks[i]);
+
+   return x;
+}
+
+static bool
+lower_interleave_g15(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_interleave)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+
+   nir_def *x = spread_bits_g15(b, nir_ssa_for_alu_src(b, alu, 0));
+   nir_def *y = spread_bits_g15(b, nir_ssa_for_alu_src(b, alu, 1));
+
+   nir_def_replace(&alu->def, nir_ior(b, x, nir_ishl_imm(b, y, 1)));
+   return true;
+}
+
+/*
  * Hardware bindless texture sources are specified as a 64-bit uniform base
  * address summed with a 32-bit register index. We model in NIR with the
  * bindless_image_agx intrinsic.
@@ -809,6 +842,8 @@ agx_emit_load_preamble(agx_builder *b, agx_index dst,
 
    unsigned base = nir_intrinsic_base(instr);
    unsigned stride = agx_size_align_16(dst.size);
+   bool g15 =
+      b->shader->is_preamble && b->shader->key->dev.gpu_generation >= 15;
 
    for (unsigned i = 0; i < dim; ++i)
       srcs[i] = agx_uniform(base + i * stride, dst.size);
@@ -1178,7 +1213,7 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    agx_index tmp = agx_vec_temp(b->shader, dst.size, sparse ? 8 : 4);
 
    agx_instr *I = agx_image_load_to(b, tmp, coords, lod, bindless, texture,
-                                    agx_immediate(0), agx_null(),
+                                    agx_immediate(0), agx_null(), agx_null(),
                                     agx_tex_dim(dim, is_array), lod_mode, 0,
                                     false, sparse, nir_is_coherent(intr));
    I->mask = agx_expand_tex_to(b, &intr->def, tmp, !sparse);
@@ -1396,13 +1431,15 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_load_frag_coord_z: {
       agx_index cf = agx_get_cf(b->shader, VARYING_SLOT_POS, 2);
 
-      return agx_iter_to(b, dst, cf, agx_zero(), 1, AGX_INTERPOLATION_CENTER);
+      return agx_iter_to(b, dst, cf, agx_zero(), 1, AGX_INTERPOLATION_CENTER,
+                         false);
    }
 
    case nir_intrinsic_load_frag_coord_w: {
       agx_index cf = agx_get_cf(b->shader, VARYING_SLOT_POS, 3);
 
-      return agx_iter_to(b, dst, cf, agx_zero(), 1, AGX_INTERPOLATION_CENTER);
+      return agx_iter_to(b, dst, cf, agx_zero(), 1, AGX_INTERPOLATION_CENTER,
+                         false);
    }
 
    case nir_intrinsic_sample_mask_agx: {
@@ -1800,6 +1837,11 @@ agx_emit_imadshl_agx(agx_builder *b, nir_alu_instr *alu, agx_index dst,
        nir_alu_src_as_uint(alu->src[1]) == 1) {
 
       return agx_iadd_to(b, dst, s0, s2, shift);
+   } else if (shift && b->shader->key->dev.gpu_generation >= 15) {
+      /* G15's imadd has no shift: shift the addend with an iadd first */
+      agx_index t = agx_temp(b->shader, dst.size);
+      agx_iadd_to(b, t, agx_immediate(0), s2, shift);
+      return agx_imad_to(b, dst, s0, s1, t, 0);
    } else {
       return agx_imad_to(b, dst, s0, s1, s2, shift);
    }
@@ -2086,7 +2128,20 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    }
 
    case nir_op_fsin_agx: {
-      agx_index fixup = agx_sin_pt_1(b, s0);
+      agx_index fixup;
+
+      /* G15 has sin_pt_2 (its sinc) but no sin_pt_1: fold the quadrant q in
+       * [0, 4) into [-1, 1] as sin_pt_1 does: q, 2 - q or q - 4 */
+      if (b->shader->key->dev.gpu_generation >= 15) {
+         agx_index hi =
+            agx_fcmpsel(b, s0, agx_immediate_f(3.0),
+                        agx_fadd(b, agx_neg(s0), agx_immediate_f(2.0)),
+                        agx_fadd(b, s0, agx_immediate_f(-4.0)), AGX_FCOND_LT);
+         fixup = agx_fcmpsel(b, s0, agx_immediate_f(1.0), s0, hi, AGX_FCOND_LT);
+      } else {
+         fixup = agx_sin_pt_1(b, s0);
+      }
+
       agx_index sinc = agx_sin_pt_2(b, fixup);
       return agx_fmul_to(b, dst, sinc, fixup);
    }
@@ -2356,7 +2411,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    agx_index tmp = agx_vec_temp(b->shader, dst.size, instr->is_sparse ? 8 : 4);
    agx_instr *I = agx_texture_sample_to(
       b, tmp, coords, lod, bindless, texture, sampler, compare_offset,
-      agx_tex_dim(instr->sampler_dim, instr->is_array), lod_mode, 0,
+      agx_null(), agx_tex_dim(instr->sampler_dim, instr->is_array), lod_mode, 0,
       !agx_is_null(packed_offset), !agx_is_null(compare),
       instr->op == nir_texop_lod, agx_gather_for_nir(instr), instr->is_sparse);
 
@@ -2896,7 +2951,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
 
    NIR_PASS(progress, nir, nir_opt_uniform_subgroup, &subgroups_options);
    if (progress) {
-      NIR_PASS(_, nir, agx_nir_lower_subgroups);
+      NIR_PASS(_, nir, agx_nir_lower_subgroups, false);
    }
 
    /* The above create operations that need lowering/optimizing */
@@ -3499,14 +3554,20 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 #endif
 
    if (fp) {
-      bool errors =
-         agx2_disassemble(binary->data + offset, binary->size - offset, fp);
+      bool g15 = key->dev.gpu_generation >= 15;
+      bool errors = g15 ? agx3_disassemble(binary->data + offset,
+                                           binary->size - offset, fp)
+                        : agx2_disassemble(binary->data + offset,
+                                           binary->size - offset, fp);
 
       if (errors) {
          /* In a self-test, disassemble again to get something the user can look
           * at to figure out what went wrong.
           */
-         if (selftest) {
+         if (selftest && g15) {
+            agx3_disassemble(binary->data + offset, binary->size - offset,
+                             stderr);
+         } else if (selftest) {
             agx2_disassemble(binary->data + offset, binary->size - offset,
                              stderr);
          }
@@ -3557,7 +3618,7 @@ agx_preprocess_nir(nir_shader *nir)
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_lower_front_face,
             nir_metadata_control_flow, NULL);
-   NIR_PASS(_, nir, agx_nir_lower_subgroups);
+   NIR_PASS(_, nir, agx_nir_lower_subgroups, false);
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
 
    /* After lowering, run through the standard suite of NIR optimizations. We
@@ -3635,6 +3696,14 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
 
    NIR_PASS(_, nir, nir_lower_frag_coord_to_pixel_coord);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+
+   /* The generic preprocessing left the reductions and scans G13 has */
+   if (key->dev.gpu_generation >= 15)
+      NIR_PASS(_, nir, agx_nir_lower_subgroups, true);
+
+   if (key->dev.gpu_generation >= 15)
+      NIR_PASS(_, nir, nir_shader_alu_pass, lower_interleave_g15,
+               nir_metadata_control_flow, NULL);
 
    /* Late sysval lowering creates large loads. Load lowering creates unpacks */
    nir_lower_mem_access_bit_sizes_options lower_mem_access_options = {
