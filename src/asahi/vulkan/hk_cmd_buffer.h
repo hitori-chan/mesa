@@ -11,6 +11,7 @@
 
 #include "util/list.h"
 #include "agx_abi.h"
+#include "agx_esl.h"
 #include "agx_helpers.h"
 #include "agx_linker.h"
 #include "agx_pack.h"
@@ -716,7 +717,10 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.gfx;
 
-   if (cs && cs->stats.cmds == 0) {
+   /* The replacement is a libagx kernel, which has no G15 build yet: G15 keeps
+    * the empty pass and clears through its background program */
+   if (cs && cs->stats.cmds == 0 &&
+       hk_cmd_buffer_device(cmd)->dev.params.gpu_generation < 15) {
       hk_optimize_empty_vdm(cmd);
    } else if (cs) {
       /* Scissor and depth bias arrays are staged to dynamic arrays on the
@@ -824,6 +828,10 @@ void hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
 uint32_t hk_upload_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
                              struct hk_linked_shader *linked);
+
+uint64_t hk_upload_esl_va(struct hk_cmd_buffer *cmd,
+                          const struct agx_esl_code *code,
+                          enum agx_esl_stage stage, const uint8_t *usc);
 
 void hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
                                     struct hk_cmd_buffer *cmd);
