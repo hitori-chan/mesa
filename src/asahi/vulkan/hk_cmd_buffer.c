@@ -593,11 +593,47 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
    return root_ptr.gpu;
 }
 
+/* G15's spill table (AGX_SPILL_TABLE_G15_B bytes at dst) */
+void
+hk_spilled_rt_descs_g15(struct hk_cmd_buffer *cmd, uint8_t *dst)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const unsigned entry_B = AGX_SPILL_ENTRY_G15_B;
+
+   static_assert(HK_MAX_RTS == AGX_MAX_RENDER_TARGETS, "spill table layout");
+   memset(dst, 0, AGX_SPILL_TABLE_G15_B);
+   agx_pack_txf_sampler(
+      (struct agx_sampler_packed *)(dst + AGX_SPILL_TXF_G15 * entry_B));
+
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      struct hk_image_view *iview = render->color_att[i].iview;
+      uint8_t *pbe = dst + (2 * i + 1) * entry_B;
+      if (!iview)
+         continue;
+
+      memcpy(dst + 2 * i * entry_B, &iview->planes[0].emrt_texture,
+             sizeof(struct agx_texture_packed));
+      memcpy(pbe, &iview->planes[0].emrt_pbe, sizeof(struct agx_pbe_packed));
+      memcpy(pbe + sizeof(struct agx_pbe_packed), &iview->planes[0].emrt_g15_sw,
+             sizeof(struct agx_pbe_g15_software_packed));
+   }
+}
+
 void
 hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
                                struct hk_cmd_buffer *cmd)
 {
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   if (hk_cmd_buffer_device(cmd)->dev.params.gpu_generation >= 15) {
+      struct agx_ptr t = hk_pool_alloc(cmd, AGX_SPILL_TABLE_G15_B, 64);
+      if (!t.cpu)
+         return;
+
+      hk_spilled_rt_descs_g15(cmd, t.cpu);
+      agx_usc_uniform(b, 0, 4, hk_pool_upload(cmd, &t.gpu, 8, 8));
+      return;
+   }
 
    /* Upload texture/PBE descriptors for each render target so we can clear
     * spilled render targets.
@@ -701,6 +737,9 @@ hk_upload_esl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 {
    struct agx_esl_code code = agx_esl_code_for_shader(
       s->bo ? s->bo->va->addr : 0, s->b.binary, &s->b.info, &linked->b);
+
+   if (s->b.info.stage == MESA_SHADER_FRAGMENT)
+      code.tib = &cmd->state.gfx.render.tilebuffer;
 
    return hk_upload_esl_code(cmd, &code, agx_esl_stage_for(s->b.info.stage),
                              usc);
