@@ -3010,7 +3010,8 @@ agx_launch_internal(struct agx_batch *batch, struct agx_grid grid,
 
    uint32_t *out = (uint32_t *)batch->cdm.current;
 
-   out = agx_cdm_launch(out, dev->chip, grid, wg, launch, usc);
+   out = agx_cdm_launch(out, dev->chip, grid, wg, launch, dev->shader_base,
+                        usc);
    out = agx_cdm_barrier(out, dev->chip);
 
    batch->cdm.current = (void *)out;
