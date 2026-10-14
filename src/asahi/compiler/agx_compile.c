@@ -11,6 +11,7 @@
 #include "asahi/layout/layout.h"
 #include "asahi/lib/agx_abi.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_format_convert.h"
 #include "util/bitset.h"
 #include "util/glheader.h"
 #include "util/list.h"
@@ -835,14 +836,77 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
 
    assert(shift <= 3);
 
+   unsigned nr = instr->def.num_components;
+   bool sign_extend = nir_intrinsic_sign_extend(instr);
+
+   /* G15's device_load packs i8 data two bytes to a 16-bit register (AGX3.xml
+    * memreg), where G13's zero-extends each component to its register. Such a
+    * load is one load per component into the low half of the component's
+    * register, masked.
+    */
+   if (b->shader->key->dev.gpu_generation >= 15 && fmt == AGX_FORMAT_I8) {
+      agx_index comps[4];
+      unsigned mask = 0xff;
+
+      assert(nr <= 4);
+      for (unsigned c = 0; c < nr; ++c) {
+         agx_index idx = offset;
+         unsigned idx_shift = shift;
+
+         /* Component c is at element (offset << shift) + c */
+         if (c > 0 && offset.type == AGX_INDEX_IMMEDIATE) {
+            idx = agx_immediate((offset.value << shift) + c);
+            idx_shift = 0;
+         } else if (c > 0) {
+            /* As wide as the offset: a 16-bit sum wraps past 64 KiB */
+            idx = agx_temp(b->shader, offset.size);
+            agx_iadd_to(b, idx, agx_immediate(c), offset, shift);
+            idx_shift = 0;
+         }
+
+         agx_index tmp = agx_temp(b->shader, dest.size);
+         agx_device_load_to(b, tmp, addr, sign_extend ? idx : agx_abs(idx), fmt,
+                            0x1, idx_shift, nir_is_coherent(instr));
+         comps[c] = agx_and(b, tmp, agx_immediate(mask));
+      }
+
+      agx_emit_collect_to(b, dest, nr, comps);
+      agx_emit_cached_split(b, dest, nr);
+      return;
+   }
+
    /* Zero-extend offset if we're not sign-extending */
-   if (!nir_intrinsic_sign_extend(instr))
+   if (!sign_extend)
       offset = agx_abs(offset);
 
-   agx_device_load_to(b, dest, addr, offset, fmt,
-                      BITFIELD_MASK(instr->def.num_components), shift,
+   /* G15's i16 device_load writes 16-bit registers (AGX3.xml memreg type 0),
+    * where G13's zero-extends each component to its register. A 16-bit load
+    * into 32-bit registers loads 16-bit components and zero-extends them.
+    */
+   if (b->shader->key->dev.gpu_generation >= 15 && fmt == AGX_FORMAT_I16 &&
+       dest.size == AGX_SIZE_32) {
+      agx_index halves = agx_vec_temp(b->shader, AGX_SIZE_16, nr);
+      agx_index comps[4];
+
+      assert(nr <= 4);
+      agx_device_load_to(b, halves, addr, offset, fmt, BITFIELD_MASK(nr), shift,
+                         nir_is_coherent(instr));
+      agx_emit_split(b, comps, halves, nr);
+
+      for (unsigned c = 0; c < nr; ++c) {
+         agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
+         agx_mov_to(b, wide, comps[c]);
+         comps[c] = wide;
+      }
+
+      agx_emit_collect_to(b, dest, nr, comps);
+      agx_emit_cached_split(b, dest, nr);
+      return;
+   }
+
+   agx_device_load_to(b, dest, addr, offset, fmt, BITFIELD_MASK(nr), shift,
                       nir_is_coherent(instr));
-   agx_emit_cached_split(b, dest, instr->def.num_components);
+   agx_emit_cached_split(b, dest, nr);
 }
 
 static void
@@ -862,6 +926,126 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
    agx_device_store(b, agx_recollect_vector(b, instr->src[0]), addr, offset,
                     fmt, BITFIELD_MASK(nir_src_num_components(instr->src[0])),
                     shift, nir_is_coherent(instr));
+}
+
+/*
+ * G15's device_load moves raw 8-, 16- and 32-bit integers (a3_mem_type): a load
+ * in a format G13's converts (normalized, half float, RGB10A2, R11G11B10F,
+ * sRGB) loads the integers and converts them in ALU.
+ */
+static bool
+lower_load_format_g15(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_agx &&
+       intr->intrinsic != nir_intrinsic_load_constant_agx)
+      return false;
+
+   enum pipe_format format = nir_intrinsic_format(intr);
+   unsigned comps = intr->def.num_components;
+   unsigned raw_comps = comps, raw_bits = 32;
+   enum pipe_format raw_format = PIPE_FORMAT_R8_UINT;
+   enum ail_isa_format isa;
+
+   switch (format) {
+   case PIPE_FORMAT_R8_UNORM:
+      isa = AIL_ISA_FORMAT_U8NORM;
+      break;
+   case PIPE_FORMAT_R8_SNORM:
+      isa = AIL_ISA_FORMAT_S8NORM;
+      break;
+   case PIPE_FORMAT_R8G8B8A8_SRGB:
+      isa = AIL_ISA_FORMAT_SRGBA8;
+      break;
+   case PIPE_FORMAT_R16_UNORM:
+      isa = AIL_ISA_FORMAT_U16NORM;
+      raw_format = PIPE_FORMAT_R16_UINT;
+      break;
+   case PIPE_FORMAT_R16_SNORM:
+      isa = AIL_ISA_FORMAT_S16NORM;
+      raw_format = PIPE_FORMAT_R16_UINT;
+      break;
+   case PIPE_FORMAT_R16_FLOAT:
+      isa = AIL_ISA_FORMAT_F16;
+      raw_format = PIPE_FORMAT_R16_UINT;
+      raw_bits = 16;
+      break;
+   case PIPE_FORMAT_R10G10B10A2_UNORM:
+   case PIPE_FORMAT_R11G11B10_FLOAT:
+      isa = format == PIPE_FORMAT_R10G10B10A2_UNORM ? AIL_ISA_FORMAT_RGB10A2
+                                                    : AIL_ISA_FORMAT_RG11B10F;
+      raw_format = PIPE_FORMAT_R32_UINT;
+      raw_comps = 1;
+      break;
+   default:
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *addr = intr->src[0].ssa, *index = intr->src[1].ssa;
+   enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   unsigned shift = nir_intrinsic_base(intr);
+   bool sign_extend = nir_intrinsic_sign_extend(intr);
+   nir_def *raw;
+
+   if (intr->intrinsic == nir_intrinsic_load_agx) {
+      raw = nir_load_agx(b, raw_comps, raw_bits, addr, index, .access = access,
+                         .base = shift, .format = raw_format,
+                         .sign_extend = sign_extend);
+   } else {
+      raw = nir_load_constant_agx(
+         b, raw_comps, raw_bits, addr, index, .access = access, .base = shift,
+         .format = raw_format, .sign_extend = sign_extend);
+   }
+
+   /* The conversion of a tile load (agx_nir_lower_tile_raw) */
+   nir_def *value = isa == AIL_ISA_FORMAT_F16
+                       ? raw
+                       : agx_nir_unpack_isa_format(b, raw, isa, comps);
+
+   if (format != PIPE_FORMAT_R16_FLOAT || intr->def.bit_size != 16)
+      value = nir_f2fN(b, value, intr->def.bit_size);
+
+   nir_def_replace(&intr->def, value);
+   return true;
+}
+
+/*
+ * G15 has no derivative instruction (none in AGX3.xml): a derivative is the
+ * difference across the quad, lane bit 0 being x and bit 1 y as in Metal's
+ * quads (not verified on the hardware).
+ */
+static bool
+lower_derivatives_g15(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   bool x;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddx_fine:
+      x = true;
+      break;
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_coarse:
+   case nir_intrinsic_ddy_fine:
+      x = false;
+      break;
+   default:
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   nir_def *v = intr->src[0].ssa;
+   nir_def *other =
+      x ? nir_quad_swap_horizontal(b, v) : nir_quad_swap_vertical(b, v);
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *second = nir_i2b(b, nir_iand_imm(b, lane, x ? 1 : 2));
+
+   nir_def_replace(&intr->def, nir_bcsel(b, second, nir_fsub(b, v, other),
+                                         nir_fsub(b, other, v)));
+   return true;
 }
 
 /*
@@ -3066,10 +3250,14 @@ agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
    if (bit_size > 32)
       return false;
 
-   /* G15's stack instructions move at most 8 bytes (a3_stack_mem); data, when
-    * set, points to whether the target is G15
+   /* data, when set, points to whether the target is G15. G15 packs i8 data
+    * two bytes to a 16-bit register where the IR keeps one byte per register,
+    * so 8-bit accesses stay scalar (mem_access_size_align_cb); its stack
+    * instructions move at most 8 bytes (a3_stack_mem).
     */
    const bool *g15 = data;
+   if (g15 && *g15 && bit_size == 8)
+      return false;
    if (g15 && *g15 && num_components * bit_size > 64 &&
        (low->intrinsic == nir_intrinsic_load_scratch ||
         low->intrinsic == nir_intrinsic_store_scratch))
@@ -3354,6 +3542,9 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
                          uint32_t align_offset, bool offset_is_const,
                          enum gl_access_qualifier access, const void *cb_data)
 {
+   bool g15 = *(const uint8_t *)cb_data >= 15;
+   unsigned max_comps = 4;
+
    align = nir_combined_align(align, align_offset);
 
    assert(util_is_power_of_two_nonzero(align));
@@ -3362,11 +3553,25 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
       bit_size = 8;
    else if ((bytes & 2) || (align == 2))
       bit_size = 16;
-   else if (bit_size >= 32)
+   else if (bit_size >= 32 || g15)
       bit_size = 32;
 
+   /* G15 packs i8 data two bytes to a 16-bit register (AGX3.xml memreg),
+    * where the IR keeps one byte per register: an aligned access moves
+    * 32-bit words and an unaligned one a byte at a time.
+    */
+   if (g15 && bit_size == 8)
+      max_comps = 1;
+
+   /* G15's stack instructions move at most 8 bytes (two 32-bit components as
+    * 16-bit halves, a3_stack_mem)
+    */
+   if (g15 && (intrin == nir_intrinsic_load_scratch ||
+               intrin == nir_intrinsic_store_scratch))
+      max_comps = MIN2(max_comps, 8 / (bit_size / 8));
+
    return (nir_mem_access_size_align){
-      .num_components = MIN2(bytes / (bit_size / 8), 4),
+      .num_components = MIN2(bytes / (bit_size / 8), max_comps),
       .bit_size = bit_size,
       .align = bit_size / 8,
       .shift = nir_mem_access_shift_method_scalar,
@@ -3921,6 +4126,14 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
          _, nir, agx_nir_lower_tile_raw,
          nir->info.stage == MESA_SHADER_FRAGMENT ? key->fs.nr_samples : 0);
 
+   if (key->dev.gpu_generation >= 15)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_load_format_g15,
+               nir_metadata_control_flow, NULL);
+
+   if (key->dev.gpu_generation >= 15)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_derivatives_g15,
+               nir_metadata_control_flow, NULL);
+
    /* The generic preprocessing left the reductions and scans G13 has */
    if (key->dev.gpu_generation >= 15)
       NIR_PASS(_, nir, agx_nir_lower_subgroups, true);
@@ -3935,6 +4148,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
                nir_var_mem_task_payload | nir_var_shader_temp |
                nir_var_function_temp | nir_var_mem_global | nir_var_mem_shared,
       .callback = mem_access_size_align_cb,
+      .cb_data = &key->dev.gpu_generation,
    };
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &lower_mem_access_options);
 
