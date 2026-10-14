@@ -1100,6 +1100,9 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       shader->info.fs.interp.flat =
          ~(nir->info.linear_varyings | nir->info.perspective_varyings);
 
+      if (dev->dev.params.gpu_generation >= 15)
+         NIR_PASS(_, nir, agx_nir_lower_stencil_only_g15);
+
       /* Discards must be lowering before lowering MSAA to handle discards */
       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
       NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog,
@@ -1173,7 +1176,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    shader->info.set_count = set_count;
 
    /* XXX: rename */
-   NIR_PASS(_, nir, hk_lower_uvs_index, sw_stage, nr_vbos);
+   NIR_PASS(_, nir, hk_lower_uvs_index, sw_stage, nr_vbos,
+            dev->dev.params.gpu_generation >= 15);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_uniforms,
             nir_metadata_control_flow, &root);
 
@@ -1190,6 +1194,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       .reserved_preamble = root + (4 * (1 + set_count)),
       .dev = agx_gather_device_key(&dev->dev),
       .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT,
+      .vs_prolog = sw_stage == MESA_SHADER_VERTEX && hw,
       .has_scratch = !nir->info.internal,
       .promote_constants = true,
       .promote_textures = true,
@@ -1976,7 +1981,9 @@ hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
       agx_usc_immediates(&b, &main->b.info.rodata, main->bo->va->addr);
    }
 
-   if (s->b.uses_txf)
+   /* G15 has no sampler state registers: a fetch's sampler is a descriptor
+    * entry (hk_descriptor_set.h), and an entry program has no sampler word */
+   if (s->b.uses_txf && dev->dev.params.gpu_generation < 15)
       agx_usc_push_packed(&b, SAMPLER, dev->dev.txf_sampler);
 
    agx_usc_shared_non_fragment(&b, &main->b.info, 0);
