@@ -7,6 +7,7 @@
 
 #include <stdbool.h>
 #include "asahi/compiler/agx_compile.h"
+#include "asahi/compiler/agx_nir_texture.h"
 #include "asahi/layout/layout.h"
 #include "agx_abi.h"
 #include "agx_pack.h"
@@ -91,6 +92,173 @@ agx_translate_layout(enum ail_tiling tiling)
    }
 
    UNREACHABLE("Invalid tiling");
+}
+
+/* The format's channel a PBE stores component c from (G13's PBE and G15's
+ * alike): the last that holds it, 0 when none does */
+static inline unsigned
+agx_pbe_swizzle(const struct util_format_description *desc, unsigned c)
+{
+   assert(desc->nr_channels >= 1 && desc->nr_channels <= 4);
+
+   for (int i = desc->nr_channels - 1; i >= 0; --i) {
+      if (desc->swizzle[i] == c)
+         return i;
+   }
+
+   return 0;
+}
+
+/* G15's PBE format */
+static inline void
+agx_pbe_g15_format(struct AGX_PBE_G15 *cfg, enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+
+   cfg->channels = ail_pixel_format[format].channels;
+   cfg->type = ail_pixel_format[format].type;
+   cfg->srgb = util_format_is_srgb(format);
+   cfg->swizzle_r = agx_pbe_swizzle(desc, 0);
+   cfg->swizzle_g = agx_pbe_swizzle(desc, 1);
+   cfg->swizzle_b = agx_pbe_swizzle(desc, 2);
+   cfg->swizzle_a = agx_pbe_swizzle(desc, 3);
+
+   /* An X channel takes the alpha, which the tilebuffer store sets to 1 */
+   if (desc->nr_channels == 4 && desc->channel[3].type == UTIL_FORMAT_TYPE_VOID)
+      cfg->swizzle_a = AGX_CHANNEL_A;
+}
+
+/*
+ * G15: a buffer is a linear 2D image AGX_TEXTURE_BUFFER_WIDTH texels wide, as
+ * on G13 (not verified on G15), at its raw VA (texture.md). libagx reads
+ * G13's software words: the texture's size and offset in elements in words 4
+ * and 5 and the PBE's offset in word 4, which G15 reads only when a
+ * descriptor is extended, and an emulated RGB32 buffer's address in G13's
+ * address field (the hardware fetches such a texture only out of bounds).
+ */
+static inline void
+agx_pack_buffer_texture_g15(void *out, enum pipe_format format,
+                            const uint8_t *swizzle, uint64_t address,
+                            uint32_t size_el, uint32_t offset_el)
+{
+   const struct util_format_description *desc = util_format_description(format);
+
+   agx_pack(out, TEXTURE_G15, cfg) {
+      cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+      cfg.layout = AGX_LAYOUT_LINEAR;
+      cfg.channels = ail_pixel_format[format].channels;
+      cfg.type = ail_pixel_format[format].type;
+      cfg.swizzle_r = agx_channel_from_pipe(swizzle[0]);
+      cfg.swizzle_g = agx_channel_from_pipe(swizzle[1]);
+      cfg.swizzle_b = agx_channel_from_pipe(swizzle[2]);
+      cfg.swizzle_a = agx_channel_from_pipe(swizzle[3]);
+      cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
+      cfg.height = CLAMP(DIV_ROUND_UP(size_el, cfg.width), 1,
+                         AGX_TEXTURE_BUFFER_MAX_HEIGHT);
+      cfg.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
+      cfg.srgb_2_channel = cfg.srgb && util_format_colormask(desc) == 0x3;
+      cfg.address = address;
+      cfg.stride = (cfg.width * util_format_get_blocksize(format)) - 16;
+   }
+
+   uint32_t *w = out;
+   w[4] = size_el;
+   w[5] = offset_el;
+
+   if (ail_pixel_format[format].channels == AGX_CHANNELS_R32G32B32_EMULATED) {
+      /* The descriptor may be only 4-byte aligned (a gallium sampler view's) */
+      uint64_t q1;
+      memcpy(&q1, (uint8_t *)out + 8, sizeof(q1));
+      q1 &= ~BITFIELD64_RANGE(2, 36);
+      q1 |= ((address >> 4) & BITFIELD64_MASK(36)) << 2;
+      memcpy((uint8_t *)out + 8, &q1, sizeof(q1));
+   }
+}
+
+static inline void
+agx_pack_buffer_pbe_g15(void *out, enum pipe_format format, uint64_t address,
+                        uint32_t size_el, uint32_t offset_el)
+{
+   unsigned stride_B =
+      AGX_TEXTURE_BUFFER_WIDTH * util_format_get_blocksize(format);
+
+   agx_pack(out, PBE_G15, cfg) {
+      cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
+      cfg.layout = AGX_LAYOUT_LINEAR;
+      agx_pbe_g15_format(&cfg, format);
+      cfg.buffer = address;
+      cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
+      cfg.height = CLAMP(DIV_ROUND_UP(size_el, cfg.width), 1,
+                         AGX_TEXTURE_BUFFER_MAX_HEIGHT);
+      cfg.stride = (stride_B >> 4) - 1;
+   }
+
+   ((uint32_t *)out)[4] = offset_el;
+}
+
+/* G15: an image store or atomic reaches a multisampled image through a linear
+ * 2D view of its samples from the layer on, as on G13: G15 has no
+ * multisampled image write */
+static inline void
+agx_pbe_g15_ms_view(struct AGX_PBE_G15 *cfg, const struct ail_layout *layout,
+                    unsigned layer, unsigned level, enum pipe_format format)
+{
+   unsigned blocksize_B = util_format_get_blocksize(format);
+   unsigned size_px =
+      (layout->size_B - layout->layer_stride_B * layer) / blocksize_B;
+
+   cfg->dimension = AGX_TEXTURE_DIMENSION_2D;
+   cfg->layout = AGX_LAYOUT_LINEAR;
+   cfg->width = AGX_TEXTURE_BUFFER_WIDTH;
+   cfg->height = DIV_ROUND_UP(size_px, cfg->width);
+   cfg->stride = ((cfg->width * blocksize_B) >> 4) - 1;
+   cfg->buffer += layout->level_offsets_B[level];
+   cfg->mipmapped = false;
+}
+
+/*
+ * G15: what an image store's or atomic's texel address needs (PBE G15
+ * software), in the fourth word of the PBE's 32 B slot. A multisampled image's
+ * is its linear view's (agx_pbe_g15_ms_view); level_offset_B is the image
+ * level's offset from the PBE's address.
+ *
+ * The hardware reads that word too when the PBE is extended, with several mip
+ * levels: with its bit 7, here one of the level's offset, a store to a
+ * R10G10B10A2_UNORM image writes a value v as v * 8192 mod 1024 (1.0 as 0). So
+ * only the formats of an image atomic get the word, one 32-bit channel or a
+ * 64-bit one (bound as R32G32), whose stores it leaves alone.
+ */
+static inline void
+agx_pack_pbe_g15_software(void *out, const struct ail_layout *layout,
+                          unsigned level, uint64_t level_offset_B,
+                          unsigned nr_samples, enum pipe_format format)
+{
+   struct ail_tile tile = {1, 1};
+   if (layout->tiling != AIL_TILING_LINEAR)
+      tile = layout->tilesize_el[level];
+
+   if (nr_samples > 1) {
+      agx_pack(out, PBE_G15_SOFTWARE_MSAA, cfg) {
+         cfg.aligned_width =
+            align(u_minify(layout->width_px, level), tile.width_el);
+         cfg.tile_width = tile.width_el;
+         cfg.tile_height = tile.height_el;
+         cfg.layer_stride = layout->layer_stride_B;
+         cfg.sample_count_log2 = util_logbase2(nr_samples);
+         cfg.sample_size_log2 =
+            util_logbase2(util_format_get_blocksize(format));
+      }
+   } else if (ail_pixel_format[format].channels != AGX_CHANNELS_R32 &&
+              ail_pixel_format[format].channels != AGX_CHANNELS_R32G32) {
+      memset(out, 0, AGX_PBE_G15_SOFTWARE_LENGTH);
+   } else {
+      agx_pack(out, PBE_G15_SOFTWARE, cfg) {
+         cfg.level_offset = level_offset_B;
+         cfg.tile_width = tile.width_el;
+         cfg.tile_height = tile.height_el;
+         cfg.layer_stride = layout->layer_stride_B;
+      }
+   }
 }
 
 static inline enum agx_zls_tiling
@@ -217,9 +385,24 @@ agx_pack_line_width(float line_width)
  * Accordingly, the caller must pass some address that lives at least as long as
  * the texture descriptor itself.
  */
-static void
-agx_set_null_texture(struct agx_texture_packed *tex)
+static inline void
+agx_set_null_texture(struct agx_texture_packed *tex, bool g15)
 {
+   if (g15) {
+      agx_pack(tex, TEXTURE_G15, cfg) {
+         cfg.layout = AGX_LAYOUT_TWIDDLED;
+         cfg.channels = AGX_CHANNELS_R8;
+         cfg.type = AGX_TEXTURE_TYPE_UNORM /* don't care */;
+         cfg.swizzle_r = AGX_CHANNEL_0;
+         cfg.swizzle_g = AGX_CHANNEL_0;
+         cfg.swizzle_b = AGX_CHANNEL_0;
+         cfg.swizzle_a = AGX_CHANNEL_0;
+         cfg.address = AGX_ZERO_PAGE_ADDRESS;
+      }
+
+      return;
+   }
+
    agx_pack(tex, TEXTURE, cfg) {
       cfg.layout = AGX_LAYOUT_TWIDDLED;
       cfg.channels = AGX_CHANNELS_R8;
@@ -232,9 +415,28 @@ agx_set_null_texture(struct agx_texture_packed *tex)
    }
 }
 
+/* G15's (cmdbuf.xml's "PBE G15") writes land in the scratch page, as G13's
+ * (not verified on the hardware) */
 static void
-agx_set_null_pbe(struct agx_pbe_packed *pbe)
+agx_set_null_pbe(struct agx_pbe_packed *pbe, bool g15)
 {
+   if (g15) {
+      agx_pack(pbe, PBE_G15, cfg) {
+         cfg.width = 1;
+         cfg.height = 1;
+         cfg.layout = AGX_LAYOUT_TWIDDLED;
+         cfg.channels = AGX_CHANNELS_R8;
+         cfg.type = AGX_TEXTURE_TYPE_UNORM /* don't care */;
+         cfg.swizzle_r = AGX_CHANNEL_R;
+         cfg.swizzle_g = AGX_CHANNEL_R;
+         cfg.swizzle_b = AGX_CHANNEL_R;
+         cfg.swizzle_a = AGX_CHANNEL_R;
+         cfg.buffer = AGX_SCRATCH_PAGE_ADDRESS;
+      }
+
+      return;
+   }
+
    agx_pack(pbe, PBE, cfg) {
       cfg.width = 1;
       cfg.height = 1;

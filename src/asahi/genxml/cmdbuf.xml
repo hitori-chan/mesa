@@ -336,8 +336,10 @@
   <!--
    For software: what an image atomic's texel address needs of a G15 image
    (libagx_texel_address), in the fourth word of its PBE's 32-byte
-   slot, which the hardware reads only for multisampled and compressed images.
-   G13 keeps these in its PBE's third word, which G15 reads for mip levels.
+   slot. The hardware reads it in an extended PBE: bit 7 changes what a store
+   to R10G10B10A2_UNORM writes, so only an atomic's formats have it
+   (agx_pack_pbe_g15_software). G13 keeps these in its PBE's third word, which
+   G15 reads for mip levels.
   -->
   <struct name="PBE G15 software" size="8">
     <field name="Level offset" size="27" start="0" type="uint" modifier="shr(7)"/>
