@@ -228,7 +228,7 @@ store_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
 static nir_def *
 load_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
             uint8_t comps, uint8_t bit_size, unsigned rt,
-            enum pipe_format format)
+            enum pipe_format format, bool g15)
 {
    nir_def *image = handle_for_rt(b, bindless_base, rt, false);
    nir_def *zero = nir_imm_intN_t(b, 0, 16);
@@ -240,6 +240,22 @@ load_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
 
    /* Ensure pixels below this one have written out their results */
    nir_begin_invocation_interlock(b);
+
+   /* G15 reads an image with the txf sampler, after the render targets'
+    * entries in the same table: in the sample's place, or the LOD's for a
+    * multisampled image (lower_image_load_g15). The load stays in order with
+    * the earlier invocations' stores, which a txf does not. */
+   if (g15) {
+      nir_def *sampler = nir_bindless_sampler_agx(
+         b, nir_imm_int(b, 0),
+         nir_imm_intN_t(b, bindless_base + 2 * AGX_MAX_RENDER_TARGETS, 16),
+         .desc_set = 0);
+
+      if (dim == GLSL_SAMPLER_DIM_MS)
+         lod = sampler;
+      else
+         sample = sampler;
+   }
 
    return nir_bindless_image_load(b, comps, bit_size, image, coords, sample,
                                   lod, .image_dim = dim, .image_array = true,
@@ -314,6 +330,16 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       /* Trim to format as required by hardware */
       value = nir_trim_vector(b, intr->src[0].ssa, comps);
 
+      /* An X channel (B8G8R8X8's) holds 1: G15's PBE fills it from the
+       * alpha, and DCP 14.7 blends a scanout surface by that byte */
+      if (comps == 4 && util_format_description(logical_format)->swizzle[3] ==
+                           PIPE_SWIZZLE_1) {
+         nir_def *one = util_format_is_pure_integer(logical_format)
+                           ? nir_imm_intN_t(b, 1, value->bit_size)
+                           : nir_imm_floatN_t(b, 1.0, value->bit_size);
+         value = nir_vector_insert_imm(b, value, one, 3);
+      }
+
       if (tib->spilled[rt]) {
          store_memory(b, ctx->bindless_base, tib->nr_samples, logical_format,
                       rt, value, ctx->write_samples);
@@ -335,7 +361,8 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          *(ctx->translucent) = true;
 
          def = load_memory(b, ctx->bindless_base, tib->nr_samples,
-                           intr->num_components, bit_size, rt, logical_format);
+                           intr->num_components, bit_size, rt, logical_format,
+                           tib->g15);
       } else {
          def = load_tilebuffer(b, tib, intr->num_components, bit_size, rt,
                                format, logical_format);
@@ -365,7 +392,7 @@ agx_nir_lower_tilebuffer(nir_shader *shader, struct agx_tilebuffer_layout *tib,
    if (agx_tilebuffer_spills(tib)) {
       assert(bindless_base != NULL && "must be specified if spilling");
       ctx.bindless_base = *bindless_base;
-      *bindless_base += (AGX_MAX_RENDER_TARGETS * 2);
+      *bindless_base += (AGX_MAX_RENDER_TARGETS * 2) + (tib->g15 ? 1 : 0);
    }
 
    bool progress =
