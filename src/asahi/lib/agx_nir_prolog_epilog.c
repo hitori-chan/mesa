@@ -529,7 +529,7 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
    NIR_PASS(_, b->shader, agx_nir_lower_tilebuffer, &tib, colormasks, &rt_spill,
             write_samples, &force_translucent);
    NIR_PASS(_, b->shader, agx_nir_lower_texture);
-   NIR_PASS(_, b->shader, agx_nir_lower_multisampled_image_store);
+   NIR_PASS(_, b->shader, agx_nir_lower_multisampled_image_store, false);
 
    /* If the API shader runs once per sample, then the epilog runs once per
     * sample as well, so we need to lower our code to run for a single sample.
