@@ -729,7 +729,7 @@ agx_wait_pixel_mask(agx_builder *b, uint32_t mask)
    /* G15: Apple's fragment shaders wait on fence 0x200 before they access the
     * tilebuffer (demo15's: 0x200, then 0xC), and release it with the others
     */
-   if (b->shader->key->dev.gpu_generation >= 15 && (mask & 0xC))
+   if (b->shader->key->dev.gpu_generation >= 15 && (mask & 0xD))
       mask |= 0x200;
 
    /* No need to wait twice on a fence */
@@ -777,6 +777,102 @@ agx_emit_local_store_pixel(agx_builder *b, nir_intrinsic_instr *instr)
                       nir_intrinsic_base(instr), explicit);
 }
 
+/* G15: the sample mask is a value in cr0, applied by movmsk (AGX3.xml): the
+ * live samples in bits 3:0, the thread's is_active_thread flag in bit 4 and
+ * the target samples in bits 11:8, which Apple sets to the flag too (a helper
+ * thread targets nothing). One sample per pixel (hardware boots #326-#329):
+ * a four-sample target is not verified, the fields hold one bit per sample as
+ * far as is known. zs_emit takes the same word (draws.md, depth output).
+ * The target is limited to the covered samples: G13's all-samples target drew
+ * the samples a pixel's other triangle covers, so alpha to coverage on a
+ * two-triangle quad wrote one triangle's depth into the other's samples along
+ * their shared diagonal (dEQP-VK multisample z_export.sample_mask_*_atc,
+ * alpha_to_coverage_no_color_attachment). */
+static agx_index
+agx_coverage_word_g15(agx_builder *b, agx_index target, agx_index live)
+{
+   agx_index active = agx_get_sr_coverage(b, 32, AGX_SR_IS_ACTIVE_THREAD);
+   agx_index covered = agx_get_sr_coverage(b, 32, AGX_SR_COVERAGE_MASK);
+
+   agx_index t = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index l = agx_temp(b->shader, AGX_SIZE_32);
+   agx_mov_to(b, t, target);
+   agx_mov_to(b, l, live);
+   t = agx_and(b, t, covered);
+   l = agx_and(b, l, agx_immediate(0xf));
+
+   /* cr0 = active * (0x10 + target * 0x100) + live (iadd shifts by 4 at most) */
+   agx_index t4 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index tt = agx_temp(b->shader, AGX_SIZE_32);
+   agx_iadd_to(b, t4, agx_immediate(0), t, 4);
+   agx_iadd_to(b, tt, agx_immediate(0x10), t4, 4);
+   return agx_imad(b, active, tt, l, 0);
+}
+
+/* A partly live target is split: its dead samples are killed, then its live
+ * ones tested with every sample live. Both forms are known per sample on a
+ * multisampled target, the kill from the colour sample mask cases, the test
+ * from zs_emit (dEQP-VK renderpass2 multisample: gl_SampleMask = ~0 << i);
+ * one movmsk testing some samples of a target and killing the others is not,
+ * and the stencil twins of those depth cases take it and fail. On a known
+ * single-sampled target that movmsk is the pixel's own (boots #326-#329),
+ * and a whole pixel's discard makes every sample live or none.
+ */
+static bool
+agx_whole_live_g15(nir_scalar s)
+{
+   if (nir_scalar_is_const(s)) {
+      unsigned c = nir_scalar_as_uint(s) & 0xf;
+      return c == 0 || c == 0xf;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_bcsel:
+      return agx_whole_live_g15(nir_scalar_chase_alu_src(s, 1)) &&
+             agx_whole_live_g15(nir_scalar_chase_alu_src(s, 2));
+   case nir_op_ixor:
+      return agx_whole_live_g15(nir_scalar_chase_alu_src(s, 0)) &&
+             agx_whole_live_g15(nir_scalar_chase_alu_src(s, 1));
+   case nir_op_inot:
+   case nir_op_u2u8:
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+      return agx_whole_live_g15(nir_scalar_chase_alu_src(s, 0));
+   default:
+      return false;
+   }
+}
+
+static agx_instr *
+agx_emit_sample_mask_g15(agx_builder *b, nir_intrinsic_instr *instr)
+{
+   agx_index target = agx_src_index(&instr->src[0]);
+   agx_index live = agx_src_index(&instr->src[1]);
+
+   bool is_const = nir_src_is_const(instr->src[1]);
+   unsigned c = is_const ? nir_src_as_uint(instr->src[1]) & 0xf : 0;
+
+   if (b->shader->key->fs.nr_samples != 1 &&
+       !agx_whole_live_g15(nir_get_scalar(instr->src[1].ssa, 0))) {
+      agx_index t = agx_temp(b->shader, AGX_SIZE_16);
+      agx_mov_to(b, t, target);
+
+      agx_index dead = is_const ? agx_and(b, t, agx_immediate(~c & 0xf))
+                                : agx_andn2(b, t, live);
+      agx_sample_mask(b, agx_coverage_word_g15(b, dead, agx_immediate(0)),
+                      agx_zero());
+
+      target = agx_and(b, t, is_const ? agx_immediate(c) : live);
+      live = agx_immediate(0xf);
+   }
+
+   return agx_sample_mask(b, agx_coverage_word_g15(b, target, live),
+                          agx_zero());
+}
+
 static agx_instr *
 agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
 {
@@ -802,9 +898,39 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
     * maybe rename this flag to something more general.
     */
    b->shader->out->writes_sample_mask = true;
+   b->shader->out->writes_zs = true;
 
    agx_wait_pixel_mask(b, 0x1);
-   return agx_zs_emit(b, agx_src_index(&instr->src[0]), zs, base);
+
+   agx_index mask = agx_src_index(&instr->src[0]);
+   if (b->shader->key->dev.gpu_generation < 15)
+      return agx_zs_emit(b, mask, zs, base);
+
+   /* G15 takes movmsk's coverage word with every sample live and the
+    * instruction's samples as the target, as Apple's depth-output shader
+    * builds it (draws.md, depth output).
+    */
+
+   /* The stencil goes in bits 16:23 of the coverage word, the depth in the
+    * next register (Apple's depthf layout, draws.md). */
+   agx_index word = agx_coverage_word_g15(b, mask, agx_immediate(0xf));
+   if (write_s) {
+      agx_index s32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, s32, agx_src_index(&instr->src[2]));
+      word = agx_bfi(b, word, s32, agx_immediate(16), 8);
+   }
+
+   agx_instr *I = agx_zs_emit(b, word, zs, base);
+
+   /* Apple's shader releases fence 1 right after its zs_emit. A sample loop
+    * waits again in its next pass, so it leaves the fence to the trailer.
+    */
+   if (!b->shader->key->fs.inside_sample_loop) {
+      agx_signal_pix(b, 0x1);
+      b->shader->out->pix_signal_mask |= 0x1;
+   }
+
+   return I;
 }
 
 static void
@@ -1826,6 +1952,9 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
       if (!no_tests)
          agx_wait_pixel_mask(b, 0x1);
+
+      if (b->shader->key->dev.gpu_generation >= 15)
+         return agx_emit_sample_mask_g15(b, instr);
 
       return agx_sample_mask(b, agx_src_index(&instr->src[0]),
                              agx_src_index(&instr->src[1]));
