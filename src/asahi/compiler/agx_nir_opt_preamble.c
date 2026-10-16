@@ -304,6 +304,32 @@ avoid_instr(const nir_instr *instr, const void *data)
    return false;
 }
 
+/* G15 has no texture or sampler state registers: its texture instructions
+ * name the tables' uniform pairs and index them, so the handles stay in the
+ * shader for the backend */
+static bool
+avoid_instr_g15(const nir_instr *instr, const void *data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   return intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+          intr->intrinsic == nir_intrinsic_bindless_sampler_agx;
+}
+
+/* G15 inlines the preamble into the entry program. A gather there handed the
+ * main program wrong values (0 in the first one or two of the four uniforms it
+ * stored, the rest right; the same gather in the main program was right:
+ * dEQP-VK's border_swizzle gathers at constant coordinates), so G15 keeps
+ * texture instructions in the shader. Why is not known.
+ */
+static bool
+can_move_instr_g15(const nir_instr *instr, const void *data)
+{
+   return instr->type != nir_instr_type_tex;
+}
+
 static const nir_opt_preamble_options preamble_options = {
    .drawid_uniform = true,
    .subgroup_size_uniform = true,
@@ -348,10 +374,17 @@ lower_store_preamble(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+struct lower_preamble_state {
+   int16_t *heaps;
+   bool g15;
+};
+
 static bool
 lower_preamble(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   if (intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+   struct lower_preamble_state *state = data;
+
+   if (intr->intrinsic == nir_intrinsic_bindless_sampler_agx && !state->g15) {
       /* Rematerialize bindless_sampler_agx before store_preamble with only the
        * byte offset (first source), not the sampler index.
        */
@@ -379,7 +412,7 @@ lower_preamble(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (intr->intrinsic != nir_intrinsic_load_preamble)
       return false;
 
-   int16_t *heaps = data;
+   int16_t *heaps = state->heaps;
    b->cursor = nir_after_instr(&intr->instr);
 
    unsigned base = nir_intrinsic_base(intr);
@@ -424,10 +457,16 @@ lower_preamble(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 bool
-agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes)
+agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
 {
    bool progress = false;
-   NIR_PASS(progress, nir, nir_opt_preamble, &preamble_options, sizes);
+   nir_opt_preamble_options options = preamble_options;
+   if (g15) {
+      options.avoid_instr_cb = avoid_instr_g15;
+      options.can_move_instr_cb = can_move_instr_g15;
+   }
+
+   NIR_PASS(progress, nir, nir_opt_preamble, &options, sizes);
 
    int16_t heap[512];
    memset(heap, ~0, sizeof(heap));
@@ -438,8 +477,9 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes)
                                    nir_metadata_control_flow, heap);
    }
 
+   struct lower_preamble_state state = {heap, g15};
    NIR_PASS(progress, nir, nir_shader_intrinsics_pass, lower_preamble,
-            nir_metadata_control_flow, heap);
+            nir_metadata_control_flow, &state);
 
    return progress;
 }

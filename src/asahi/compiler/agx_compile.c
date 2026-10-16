@@ -831,6 +831,33 @@ agx_translate_bindless_handle(agx_builder *b, nir_src *handle, agx_index *base)
    return agx_src_index(&intr->src[0]);
 }
 
+/* G15: a preamble runs in the entry program, which cannot read back the
+ * uniforms it writes; it reads pushed word N from register N +
+ * AGX_G15_PUSH_REG instead, where the entry program loaded it (agx_esl.c) */
+static agx_index
+agx_g15_pushed(agx_builder *b, unsigned halfs, enum agx_size size)
+{
+   unsigned reg = 2 * AGX_G15_PUSH_REG + (halfs & ~1);
+
+   if (size == AGX_SIZE_64) {
+      agx_index words[2] = {
+         agx_cached_preload(b->shader, reg, AGX_SIZE_32),
+         agx_cached_preload(b->shader, reg + 2, AGX_SIZE_32),
+      };
+      agx_index v = agx_temp(b->shader, AGX_SIZE_64);
+      agx_emit_collect_to(b, v, 2, words);
+      return v;
+   }
+
+   agx_index word = agx_cached_preload(b->shader, reg, AGX_SIZE_32);
+   if (size == AGX_SIZE_32)
+      return word;
+
+   agx_index v = agx_temp(b->shader, AGX_SIZE_16);
+   agx_subdivide_to(b, v, word, halfs & 1);
+   return v;
+}
+
 /* Preambles write directly to uniform registers, so move from uniform to GPR */
 static agx_instr *
 agx_emit_load_preamble(agx_builder *b, agx_index dst,
@@ -845,8 +872,14 @@ agx_emit_load_preamble(agx_builder *b, agx_index dst,
    bool g15 =
       b->shader->is_preamble && b->shader->key->dev.gpu_generation >= 15;
 
-   for (unsigned i = 0; i < dim; ++i)
-      srcs[i] = agx_uniform(base + i * stride, dst.size);
+   for (unsigned i = 0; i < dim; ++i) {
+      unsigned halfs = base + i * stride;
+
+      if (g15 && halfs + 2 * stride <= 2 * AGX_G15_PUSH_WORDS)
+         srcs[i] = agx_g15_pushed(b, halfs, dst.size);
+      else
+         srcs[i] = agx_uniform(halfs, dst.size);
+   }
 
    return agx_emit_collect_to(b, dst, dim, srcs);
 }
@@ -2895,7 +2928,7 @@ set_speculate(nir_builder *b, nir_instr *instr, UNUSED void *_)
 
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
-                 uint8_t *ts_count, uint8_t *ss_count)
+                 uint8_t *ts_count, uint8_t *ss_count, bool g15)
 {
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -2951,7 +2984,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
 
    NIR_PASS(progress, nir, nir_opt_uniform_subgroup, &subgroups_options);
    if (progress) {
-      NIR_PASS(_, nir, agx_nir_lower_subgroups, false);
+      NIR_PASS(_, nir, agx_nir_lower_subgroups, g15);
    }
 
    /* The above create operations that need lowering/optimizing */
@@ -3020,7 +3053,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       if (sizes[2] == 0)
          sizes[2]++;
 
-      NIR_PASS(_, nir, agx_nir_opt_preamble, sizes);
+      NIR_PASS(_, nir, agx_nir_opt_preamble, sizes, g15);
 
       *preamble_size = sizes[0];
 
@@ -3449,7 +3482,14 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       agx_print_shader(ctx, stdout);
 
-   AGX_PASS(ctx, agx_ra);
+   agx_ra(ctx);
+   if (ctx->ra_failed) {
+      out->preamble_too_big = true;
+      ralloc_free(ctx);
+      return 0;
+   }
+
+   agx_validate(ctx, "agx_ra");
    agx_lower_64bit_postra(ctx);
 
    if (ctx->scratch_size_B > 0) {
@@ -3672,9 +3712,9 @@ lower_printf_buffer(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
    return true;
 }
 
-void
-agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
-                       struct agx_shader_part *out)
+static void
+agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
+                            struct agx_shader_part *out, bool no_preamble)
 {
    agx_compiler_debug = agx_get_compiler_debug();
    struct agx_shader_info *info = &out->info;
@@ -3751,12 +3791,12 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
             nir_metadata_control_flow, NULL);
 
    info->push_count = key->reserved_preamble;
+   bool preamble = !key->secondary && !no_preamble;
    agx_optimize_nir(
-      nir, key->dev.soft_fault, key->secondary ? NULL : &info->push_count,
-      (key->secondary || !key->promote_textures) ? NULL
-                                                 : &info->texture_state_count,
-      (key->secondary || !key->promote_textures) ? NULL
-                                                 : &info->sampler_state_count);
+      nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,
+      (!preamble || !key->promote_textures) ? NULL : &info->texture_state_count,
+      (!preamble || !key->promote_textures) ? NULL : &info->sampler_state_count,
+      key->dev.gpu_generation >= 15);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       info->varyings.fs.nr_cf = key->fs.cf_base;
@@ -3771,6 +3811,11 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
    nir_foreach_function_with_impl(func, impl, nir) {
       unsigned offset =
          agx_compile_function_nir(nir, impl, key, &binary, &out->info);
+
+      if (info->preamble_too_big) {
+         util_dynarray_fini(&binary);
+         return;
+      }
 
       if (func->is_preamble) {
          info->preamble_offset = offset;
@@ -3847,4 +3892,25 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
 
    out->binary = binary.data;
    info->binary_size = binary.size;
+}
+
+void
+agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                       struct agx_shader_part *out)
+{
+   /* G15: a preamble cannot spill (agx_ra). When one needs more registers
+    * than G15 has (a long uniform computation, as fp64 builtins), compile
+    * again without one from a copy taken before the preamble was made, and
+    * let the main program spill.
+    */
+   nir_shader *copy = NULL;
+   if (key->dev.gpu_generation >= 15 && !key->secondary)
+      copy = nir_shader_clone(NULL, nir);
+
+   agx_compile_shader_nir_impl(nir, key, out, false);
+
+   if (out->info.preamble_too_big)
+      agx_compile_shader_nir_impl(copy, key, out, true);
+
+   ralloc_free(copy);
 }
