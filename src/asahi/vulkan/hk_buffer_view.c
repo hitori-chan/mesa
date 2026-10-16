@@ -100,6 +100,15 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    assert(tail_offset_el * util_format_get_blocksize(format) == tail_offset_B &&
           "must be texel aligned");
 
+   if (device->dev.params.gpu_generation >= 15) {
+      agx_pack_buffer_texture_g15(&view->tex, format, format_swizzle, ro_base,
+                                  view->vk.elements, tail_offset_el);
+      agx_pack_buffer_pbe_g15(&view->pbe, format, rw_base, view->vk.elements,
+                              tail_offset_el);
+      *pBufferView = hk_buffer_view_to_handle(view);
+      return VK_SUCCESS;
+   }
+
    agx_pack(&view->tex, TEXTURE, cfg) {
       cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
       cfg.layout = AGX_LAYOUT_LINEAR;
@@ -132,18 +141,10 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       cfg.type = ail_pixel_format[format].type;
       cfg.srgb = util_format_is_srgb(format);
 
-      assert(desc->nr_channels >= 1 && desc->nr_channels <= 4);
-
-      for (unsigned i = 0; i < desc->nr_channels; ++i) {
-         if (desc->swizzle[i] == 0)
-            cfg.swizzle_r = i;
-         else if (desc->swizzle[i] == 1)
-            cfg.swizzle_g = i;
-         else if (desc->swizzle[i] == 2)
-            cfg.swizzle_b = i;
-         else if (desc->swizzle[i] == 3)
-            cfg.swizzle_a = i;
-      }
+      cfg.swizzle_r = agx_pbe_swizzle(desc, 0);
+      cfg.swizzle_g = agx_pbe_swizzle(desc, 1);
+      cfg.swizzle_b = agx_pbe_swizzle(desc, 2);
+      cfg.swizzle_a = agx_pbe_swizzle(desc, 3);
 
       cfg.buffer = rw_base;
       cfg.buffer_offset_sw = tail_offset_el;
