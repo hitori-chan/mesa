@@ -22,6 +22,7 @@
 #include "agx_compiler.h"
 #include "agx_debug.h"
 #include "agx_nir.h"
+#include "agx_nir_texture.h"
 #include "agx_opcodes.h"
 #include "glsl_types.h"
 #include "nir.h"
@@ -1208,19 +1209,376 @@ lower_interleave_g15(nir_builder *b, nir_alu_instr *alu, void *data)
 }
 
 /*
+ * G15: a texture's size at its view's first level, in n dimensions, decoded
+ * from its 32 B descriptor (width at bit 28, height at 42, depth at 110, the
+ * first level at 172), and the descriptor's words lower_tex_lod_g15 reads too
+ */
+struct g15_tex_size {
+   nir_def *desc, *w1, *w3, *w5, *first, *size;
+};
+
+static struct g15_tex_size
+g15_tex_size(nir_builder *b, nir_def *handle, unsigned n)
+{
+   struct g15_tex_size t;
+   nir_def *addr = nir_load_from_texture_handle_agx(b, handle);
+   t.desc = nir_load_global_constant(b, 4, 32, addr);
+   nir_def *w0 = nir_channel(b, t.desc, 0);
+   t.w1 = nir_channel(b, t.desc, 1);
+   t.w3 = nir_channel(b, t.desc, 3);
+   t.w5 = nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, addr, 20));
+
+   nir_def *wh_lo = nir_ushr_imm(b, w0, 28);
+   nir_def *width =
+      nir_ior(b, wh_lo, nir_ishl_imm(b, nir_iand_imm(b, t.w1, 0x3ff), 4));
+   nir_def *height = nir_ubitfield_extract_imm(b, t.w1, 10, 14);
+   nir_def *depth = nir_ubitfield_extract_imm(b, t.w3, 14, 14);
+   nir_def *size = nir_vec3(b, width, height, depth);
+   size = nir_iadd_imm(b, nir_trim_vector(b, size, n), 1);
+
+   t.first = nir_ubitfield_extract_imm(b, t.w5, 12, 4);
+   t.size = nir_u2f32(b, nir_umax_imm(b, nir_ushr(b, size, t.first), 1));
+   return t;
+}
+
+/*
+ * G15: a LOD clamp (a min LOD: Vulkan's MinLod operand, GL's textureClampARB)
+ * has no known form (smp.md: the min-LOD kind f140 is not run). Sample with
+ * gradients instead: the given ones, or an implicit LOD's coordinate
+ * derivatives scaled by 2^bias, and where their LOD (lower_tex_lod_g15's
+ * footprint, plus the bias) is below the clamp, isotropic gradients of LOD
+ * min. A fragment shader's 2D, 2D array and 3D samples only. Not verified on
+ * the hardware (its LOD may weigh anisotropy where the footprint does not).
+ */
+static bool
+lower_tex_min_lod_g15(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   int mi = nir_tex_instr_src_index(tex, nir_tex_src_min_lod);
+   int pi = nir_tex_instr_src_index(tex, nir_tex_src_lod_bias_min_agx);
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
+   int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   bool grad = tex->op == nir_texop_txd;
+
+   if ((grad ? mi : pi) < 0 || ci < 0 || ti < 0 ||
+       (!grad && tex->op != nir_texop_tex && tex->op != nir_texop_txb) ||
+       (!grad && b->shader->info.stage != MESA_SHADER_FRAGMENT) ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_3D))
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   unsigned n = tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 2;
+   nir_def *bias = nir_imm_float(b, 0.0), *min, *dx, *dy;
+
+   if (grad) {
+      min = nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_min_lod));
+      dx = nir_steal_tex_src(tex, nir_tex_src_ddx);
+      dy = nir_steal_tex_src(tex, nir_tex_src_ddy);
+   } else {
+      nir_def *p = nir_steal_tex_src(tex, nir_tex_src_lod_bias_min_agx);
+      bias = nir_f2f32(b, nir_unpack_32_2x16_split_x(b, p));
+      min = nir_f2f32(b, nir_unpack_32_2x16_split_y(b, p));
+
+      int ci2 = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
+      nir_def *coord = nir_trim_vector(b, tex->src[ci2].src.ssa, n);
+      dx = nir_ddx(b, coord);
+      dy = nir_ddy(b, coord);
+   }
+
+   dx = nir_f2f32(b, nir_trim_vector(b, dx, n));
+   dy = nir_f2f32(b, nir_trim_vector(b, dy, n));
+
+   int ti2 = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   nir_def *size = g15_tex_size(b, tex->src[ti2].src.ssa, n).size;
+
+   nir_def *scale = nir_fexp2(b, bias);
+   dx = nir_fmul(b, dx, scale);
+   dy = nir_fmul(b, dy, scale);
+
+   nir_def *sx = nir_fmul(b, dx, size), *sy = nir_fmul(b, dy, size);
+   nir_def *rho2 = nir_fmax(b, nir_fdot(b, sx, sx), nir_fdot(b, sy, sy));
+   nir_def *lod = nir_fmul_imm(b, nir_flog2(b, rho2), 0.5);
+   nir_def *clamped = nir_fge(b, min, lod);
+
+   /* One texel of level min along each axis in turn */
+   nir_def *texel = nir_fdiv(b, nir_fexp2(b, min), size);
+   nir_def *zero = nir_imm_float(b, 0.0);
+   nir_def *ix[3], *iy[3];
+   for (unsigned c = 0; c < n; ++c) {
+      ix[c] = c == 0 ? nir_channel(b, texel, 0) : zero;
+      iy[c] = c == 1 ? nir_channel(b, texel, 1) : zero;
+   }
+
+   dx = nir_bcsel(b, clamped, nir_vec(b, ix, n), dx);
+   dy = nir_bcsel(b, clamped, nir_vec(b, iy, n), dy);
+
+   tex->op = nir_texop_txd;
+   nir_tex_instr_add_src(tex, nir_tex_src_ddx, dx);
+   nir_tex_instr_add_src(tex, nir_tex_src_ddy, dy);
+   return true;
+}
+
+/*
+ * G15's LOD query, smp bit 85 (Apple's compiler sets it for an smp intrinsic's
+ * query flag), is not run: its result layout is not traced. Here the LOD is
+ * computed instead: log2 of the larger footprint of the coordinates'
+ * derivatives scaled by the size (g15_tex_size), plus the bias; x clamps it to
+ * the sampler's LOD range (its state's 9:0 and 19:10, q4.6) and the texture's
+ * levels (last level at bit 176 when mipmapped, bit 58). A cube's query keeps
+ * its direction (lower_cube_g15): its footprint is that of the face
+ * coordinates, the quotient rule's derivatives as nir_lower_tex's
+ * lower_gradient_cube_map takes them (dEQP-VK textureQueryLod cubes read the
+ * direction's x and y as a 2D coordinate). A null descriptor
+ * (agx_set_null_texture, at the zero page) queries 0, as G13's hardware query
+ * of it: its 1x1x1 size gave a fragment's 3D query of gl_FragCoord.xyz, whose z
+ * slopes, a small positive LOD (dEQP-VK robustness2's null_descriptor 3D
+ * fragment cases). Not verified on the hardware otherwise.
+ */
+static bool
+lower_tex_lod_g15(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->op != nir_texop_lod)
+      return false;
+
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
+   int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   int si = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   if (ci < 0 || ti < 0)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   unsigned n = tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 2;
+   nir_def *coord = nir_trim_vector(b, tex->src[ci].src.ssa, n);
+
+   struct g15_tex_size t = g15_tex_size(b, tex->src[ti].src.ssa, n);
+   nir_def *desc = t.desc, *w1 = t.w1, *w3 = t.w3, *w5 = t.w5;
+   nir_def *first = t.first, *size = t.size;
+
+   nir_def *dx, *dy;
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) {
+      nir_def *p = nir_trim_vector(b, tex->src[ci].src.ssa, 3);
+      nir_def *ddx = nir_ddx(b, p), *ddy = nir_ddy(b, p);
+      nir_def *a = nir_fabs(b, p);
+      nir_def *ax = nir_channel(b, a, 0), *ay = nir_channel(b, a, 1);
+      nir_def *az = nir_channel(b, a, 2);
+      nir_def *is_z = nir_fge(b, az, nir_fmax(b, ax, ay));
+      nir_def *is_y = nir_fge(b, ay, nir_fmax(b, ax, az));
+
+      /* The major axis last: z, else y (xzy), else x (yzx) */
+      unsigned xzy[3] = {0, 2, 1}, yzx[3] = {1, 2, 0};
+      nir_def *v[3] = {p, ddx, ddy};
+      for (unsigned i = 0; i < 3; ++i) {
+         v[i] = nir_bcsel(b, is_z, v[i],
+                          nir_bcsel(b, is_y, nir_swizzle(b, v[i], xzy, 3),
+                                    nir_swizzle(b, v[i], yzx, 3)));
+      }
+
+      /* d(Q.xy / Q.z) in the face's [-1, 1], to texels: half the size */
+      nir_def *rcp = nir_frcp(b, nir_channel(b, v[0], 2));
+      nir_def *q = nir_fmul(b, nir_trim_vector(b, v[0], 2), rcp);
+      nir_def *half = nir_fmul_imm(b, size, 0.5);
+      nir_def *d[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_def *dq = v[1 + i];
+         nir_def *dz = nir_fmul(b, q, nir_channel(b, dq, 2));
+         d[i] = nir_fmul(b, rcp, nir_fsub(b, nir_trim_vector(b, dq, 2), dz));
+         d[i] = nir_fmul(b, d[i], half);
+      }
+      dx = d[0];
+      dy = d[1];
+   } else {
+      dx = nir_fmul(b, nir_ddx(b, coord), size);
+      dy = nir_fmul(b, nir_ddy(b, coord), size);
+   }
+   nir_def *rx2 = nir_fdot(b, dx, dx), *ry2 = nir_fdot(b, dy, dy);
+   nir_def *rho2 = nir_fmax(b, rx2, ry2);
+   nir_def *lod = nir_fmul_imm(b, nir_flog2(b, rho2), 0.5);
+
+   /* The levels: last level - first level + 1 when mipmapped */
+   nir_def *mip = nir_i2b(b, nir_iand_imm(b, w1, 1 << 26));
+   nir_def *last = nir_isub(b, nir_ubitfield_extract_imm(b, w5, 16, 4), first);
+   nir_def *max_level =
+      nir_u2f32(b, nir_bcsel(b, mip, last, nir_imm_int(b, 0)));
+
+   nir_def *lo = nir_imm_float(b, 0.0), *hi = max_level, *mip_filter = NULL;
+   if (si >= 0) {
+      nir_intrinsic_instr *s = nir_src_as_intrinsic(tex->src[si].src);
+      if (s && s->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+         nir_def *entry =
+            nir_bindless_image_agx(b, nir_u2u32(b, s->src[1].ssa),
+                                   .desc_set = nir_intrinsic_desc_set(s));
+         nir_def *state = nir_load_global_constant(
+            b, 1, 32, nir_load_from_texture_handle_agx(b, entry));
+         nir_def *min_lod = nir_fmul_imm(
+            b, nir_u2f32(b, nir_iand_imm(b, state, 0x3ff)), 1.0 / 64.0);
+         nir_def *max_lod = nir_fmul_imm(
+            b, nir_u2f32(b, nir_ubitfield_extract_imm(b, state, 10, 10)),
+            1.0 / 64.0);
+         lo = min_lod;
+         hi = nir_fmin(b, max_lod, max_level);
+         mip_filter = nir_ubitfield_extract_imm(b, state, 27, 2);
+
+         /* Anisotropic, the larger footprint over N samples, log2(rho_max /
+          * N) with N = min(rho_max / rho_min, the maximum), that is
+          * log2(max(rho_min, rho_max / the maximum)). Vulkan writes the
+          * ratio's ceiling; Direct3D's hardware takes the ratio, and with
+          * the ceiling a ratio a rounding over an integer drops a level
+          * (vkd3d-proton's test_sampler_feedback_implicit_lod_aniso). The
+          * state's 22:20 hold log2 of the maximum: 0, isotropic.
+          */
+         nir_def *log2_max =
+            nir_u2f32(b, nir_ubitfield_extract_imm(b, state, 20, 3));
+         nir_def *rmin2 = nir_fmin(b, rx2, ry2);
+         nir_def *spread =
+            nir_fmul(b, rho2, nir_fexp2(b, nir_fmul_imm(b, log2_max, -2.0)));
+         lod = nir_fmul_imm(b, nir_flog2(b, nir_fmax(b, rmin2, spread)), 0.5);
+      }
+   }
+
+   int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+   if (bi >= 0)
+      lod = nir_fadd(b, lod, nir_f2f32(b, tex->src[bi].src.ssa));
+
+   nir_def *x = nir_fmin(b, nir_fmax(b, lod, lo), hi);
+   x = nir_fmax(b, nir_fmin(b, x, max_level), nir_imm_float(b, 0.0));
+
+   /* The level accessed: rounded with a nearest mip filter (ceil(x + 0.5) - 1,
+    * as Vulkan's level selection), the base level with none */
+   if (mip_filter) {
+      nir_def *nearest =
+         nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, x, 0.5)), -1.0);
+      x = nir_bcsel(b, nir_ieq_imm(b, mip_filter, 1 /* nearest */), nearest, x);
+      x = nir_bcsel(b, nir_ieq_imm(b, mip_filter, 0 /* none */),
+                    nir_imm_float(b, 0.0), x);
+   }
+
+   nir_def *res = nir_vec2(b, x, lod);
+   nir_def *null = nir_iand(
+      b, nir_ieq_imm(b, nir_channel(b, desc, 2), AGX_ZERO_PAGE_ADDRESS >> 4),
+      nir_ieq_imm(b, nir_iand_imm(b, w3, 0xfff), 0));
+   res = nir_bcsel(b, null, nir_imm_vec2(b, 0.0, 0.0), res);
+   if (tex->def.bit_size != 32)
+      res = nir_f2fN(b, res, tex->def.bit_size);
+
+   nir_def_replace(&tex->def, nir_pad_vector(b, res, tex->def.num_components));
+   return true;
+}
+
+/*
  * Hardware bindless texture sources are specified as a 64-bit uniform base
  * address summed with a 32-bit register index. We model in NIR with the
  * bindless_image_agx intrinsic.
  */
+/* The index a bindless handle's source idx names in its table, and the table's
+ * base in *base */
 static agx_index
-agx_translate_bindless_handle(agx_builder *b, nir_src *handle, agx_index *base)
+agx_translate_bindless_index(agx_builder *b, nir_src *handle, agx_index *base,
+                             unsigned idx)
 {
    nir_intrinsic_instr *intr = nir_src_as_intrinsic(*handle);
+
+   /* G15: a table base in registers (lower_wide_texture_index_g15) */
+   if (intr->intrinsic == nir_intrinsic_bindless_image_base_agx) {
+      b->shader->g15_tex_base = true;
+      *base = agx_src_index(&intr->src[1]);
+      return agx_src_index(&intr->src[0]);
+   }
+
    assert(intr->intrinsic == nir_intrinsic_bindless_image_agx ||
           intr->intrinsic == nir_intrinsic_bindless_sampler_agx);
 
    *base = agx_uniform(nir_intrinsic_desc_set(intr), AGX_SIZE_64);
-   return agx_src_index(&intr->src[0]);
+
+   /* G15 takes a constant index below 256 as an immediate (its texture
+    * instructions index the table by an 8-bit immediate in their short form);
+    * a larger one goes in a register, whose low half the instruction reads */
+   if (b->shader->key->dev.gpu_generation >= 15 &&
+       nir_src_is_const(intr->src[idx]) &&
+       nir_src_as_uint(intr->src[idx]) < 256)
+      return agx_immediate(nir_src_as_uint(intr->src[idx]));
+
+   return agx_src_index(&intr->src[idx]);
+}
+
+static agx_index
+agx_translate_bindless_handle(agx_builder *b, nir_src *handle, agx_index *base)
+{
+   return agx_translate_bindless_index(b, handle, base, 0);
+}
+
+/* G15: a sampler handle (bindless_sampler_agx) as an index into the sampler
+ * table at the "descriptor set" uniform pair */
+static agx_index
+agx_translate_sampler_g15(agx_builder *b, nir_src *handle, agx_index *base)
+{
+   return agx_translate_bindless_index(b, handle, base, 1);
+}
+
+/* G15: a texture or sampler table base in registers, or in a uniform pair the
+ * instruction cannot name (it names a pair below r32 or u32), moves to its
+ * reserved pair: the texture's at AGX_G15_TEX_BASE_REG, the sampler's after
+ * it */
+static void
+agx_lower_g15_tex_base(agx_context *ctx)
+{
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+          I->op != AGX_OPCODE_TEXTURE_LOAD && I->op != AGX_OPCODE_IMAGE_LOAD)
+         continue;
+
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      const unsigned srcs[2] = {2, 6};
+
+      for (unsigned i = 0; i < 2; ++i) {
+         agx_index base = I->src[srcs[i]];
+         if (base.type != AGX_INDEX_REGISTER &&
+             (base.type != AGX_INDEX_UNIFORM ||
+              ((base.value & 3) == 0 && base.value < 64)))
+            continue;
+
+         agx_index pair =
+            agx_register(AGX_G15_TEX_BASE_REG + 4 * i, AGX_SIZE_64);
+         agx_mov_to(&b, pair, base);
+         I->src[srcs[i]] = pair;
+      }
+   }
+}
+
+/* G15: a preload inside the reserved pairs (a vertex shader's IDs, r4 to r6
+ * from its prolog) moves out of them, after the other preloads and before
+ * anything writes a register. The pairs are written before each texture
+ * instruction that names them, past register allocation, which keeps them free.
+ */
+static void
+agx_move_preloads_off_tex_base(agx_context *ctx)
+{
+   agx_block *block = agx_start_block(ctx);
+   agx_instr *first = NULL;
+
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op != AGX_OPCODE_PRELOAD) {
+         first = I;
+         break;
+      }
+   }
+
+   agx_builder b = agx_init_builder(
+      ctx, first ? agx_before_instr(first) : agx_after_block(block));
+
+   agx_foreach_instr_in_block_safe(block, I) {
+      if (I->op != AGX_OPCODE_PRELOAD)
+         break;
+
+      unsigned reg = I->src[0].value;
+      unsigned end = reg + agx_size_align_16(I->src[0].size);
+
+      if (reg < AGX_G15_TEX_BASE_REG + 8 && end > AGX_G15_TEX_BASE_REG) {
+         agx_mov_to(&b, I->dest[0], I->src[0]);
+         agx_remove_instruction(I);
+      }
+   }
 }
 
 /* G15: a preamble runs in the entry program, which cannot read back the
@@ -1447,8 +1805,9 @@ agx_emit_block_image_store(agx_builder *b, nir_intrinsic_instr *instr)
    if (instr->intrinsic == nir_intrinsic_bindless_image_store_block_agx) {
       index = agx_translate_bindless_handle(b, &instr->src[0], &base);
 
+      /* G15 takes a constant index as an immediate */
       assert(base.size == AGX_SIZE_64);
-      assert(index.size == AGX_SIZE_32);
+      assert(index.size == AGX_SIZE_32 || index.type == AGX_INDEX_IMMEDIATE);
    } else {
       base = agx_zero();
       index = agx_src_index(&instr->src[0]);
@@ -1684,7 +2043,23 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
 
    bool is_ms = dim == GLSL_SAMPLER_DIM_MS;
    unsigned coord_comps = glsl_get_sampler_dim_coordinate_components(dim);
-   if (is_array && is_ms) {
+   if (is_ms && b->shader->key->dev.gpu_generation >= 15) {
+      /* G15's word: the sample index at bit 12, an array's layer clamped to
+       * 0x7ff below it (lower_regular_texture) */
+      agx_index sample = agx_temp(b->shader, AGX_SIZE_32);
+      agx_mov_to(b, sample, ms_index);
+
+      agx_index base = agx_immediate(0);
+      if (is_array) {
+         agx_index layer = coord[coord_comps];
+         agx_index max = agx_mov_imm(b, 32, 0x7ff);
+         base = agx_icmpsel(b, layer, max, layer, max, AGX_ICOND_ULT);
+      }
+
+      agx_index word = agx_temp(b->shader, AGX_SIZE_32);
+      agx_bfi_to(b, word, base, sample, agx_immediate(12), 4);
+      coord[coord_comps++] = word;
+   } else if (is_array && is_ms) {
       agx_index layer = agx_temp(b->shader, AGX_SIZE_16);
       agx_subdivide_to(b, layer, coord[coord_comps], 0);
 
@@ -1700,19 +2075,38 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
       coord_comps++;
    }
 
-   /* Multisampled images do not support mipmapping */
-   if (is_ms) {
+   /* Multisampled images do not support mipmapping. G15 fetches at level 0,
+    * as agx_emit_tex */
+   if (is_ms && b->shader->key->dev.gpu_generation >= 15) {
+      lod = agx_immediate(0);
+   } else if (is_ms) {
       lod_mode = AGX_LOD_MODE_AUTO_LOD;
       lod = agx_zero();
    }
 
    agx_index coords = agx_emit_collect(b, coord_comps, coord);
    agx_index tmp = agx_vec_temp(b->shader, dst.size, sparse ? 8 : 4);
+   agx_index sampler = agx_immediate(0), sampler_base = agx_null();
 
-   agx_instr *I = agx_image_load_to(b, tmp, coords, lod, bindless, texture,
-                                    agx_immediate(0), agx_null(), agx_null(),
-                                    agx_tex_dim(dim, is_array), lod_mode, 0,
-                                    false, sparse, nir_is_coherent(intr));
+   /* G15 reads an image as a fetch with the txf sampler, whose handle its
+    * drivers put in the sample index's place, or the LOD's for a
+    * multisampled image (lower_image_load_g15). An image_load, unlike a
+    * texture_load, stays in order with the image writes; at most a read-only
+    * image's load became a txf. */
+   if (b->shader->key->dev.gpu_generation >= 15) {
+      b->shader->out->uses_sampler_heap = true;
+      sampler = agx_translate_sampler_g15(
+         b, is_ms ? &intr->src[3] : &intr->src[2], &sampler_base);
+
+      /* As agx_emit_tex: after the pixel fence */
+      if (b->shader->stage == MESA_SHADER_FRAGMENT)
+         agx_wait_pixel_mask(b, 0x200);
+   }
+
+   agx_instr *I =
+      agx_image_load_to(b, tmp, coords, lod, bindless, texture, sampler,
+                        agx_null(), sampler_base, agx_tex_dim(dim, is_array),
+                        lod_mode, 0, false, sparse, nir_is_coherent(intr));
    I->mask = agx_expand_tex_to(b, &intr->def, tmp, !sparse);
 
    b->shader->out->uses_txf = true;
@@ -1774,8 +2168,9 @@ agx_emit_image_store(agx_builder *b, nir_intrinsic_instr *instr)
    if (instr->intrinsic == nir_intrinsic_bindless_image_store) {
       index = agx_translate_bindless_handle(b, &instr->src[0], &base);
 
+      /* G15 takes a constant index as an immediate */
       assert(base.size == AGX_SIZE_64);
-      assert(index.size == AGX_SIZE_32);
+      assert(index.size == AGX_SIZE_32 || index.type == AGX_INDEX_IMMEDIATE);
    } else {
       base = agx_zero();
       index = agx_src_index(&instr->src[0]);
@@ -2287,6 +2682,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       return agx_emit_export(b, nir_intrinsic_base(instr), instr->src[0]);
 
    case nir_intrinsic_bindless_image_agx:
+   case nir_intrinsic_bindless_image_base_agx:
    case nir_intrinsic_bindless_sampler_agx:
       /* These must always be chased */
       return NULL;
@@ -2783,7 +3179,8 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
              texture = agx_immediate(instr->texture_index),
              sampler = agx_immediate(instr->sampler_index),
              lod = agx_immediate(0), compare = agx_null(),
-             packed_offset = agx_null();
+             packed_offset = agx_null(), sampler_base = agx_null();
+   bool g15 = b->shader->key->dev.gpu_generation >= 15;
 
    /* Default to the txf sampler at ss0 */
    if (!nir_tex_instr_need_sampler(instr)) {
@@ -2827,9 +3224,16 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
       case nir_tex_src_sampler_handle:
          b->shader->out->uses_sampler_heap = true;
          nir_intrinsic_instr *intr = nir_src_as_intrinsic(instr->src[i].src);
-         if (intr && intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
-            /* Heap offset */
-            sampler = agx_src_index(&intr->src[1]);
+         if (intr &&
+             (intr->intrinsic == nir_intrinsic_bindless_sampler_agx ||
+              intr->intrinsic == nir_intrinsic_bindless_image_base_agx)) {
+            /* Heap offset; on G15 the index into the sampler table (its base
+             * in registers for a wide index) */
+            if (g15)
+               sampler = agx_translate_sampler_g15(b, &instr->src[i].src,
+                                                   &sampler_base);
+            else
+               sampler = agx_src_index(&intr->src[1]);
          } else {
             sampler = index;
          }
@@ -2902,6 +3306,13 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    if (lod_mode == AGX_LOD_MODE_AUTO_LOD) {
       /* Ignored logically but asserted 0 */
       lod = agx_immediate(0);
+
+      /* G15 computes an automatic LOD from derivatives in fragment shaders
+       * only; level 0 is an explicit level (Apple's compute shaders) */
+      if (g15 && (b->shader->stage != MESA_SHADER_FRAGMENT ||
+                  instr->op == nir_texop_txl || instr->op == nir_texop_txf ||
+                  instr->op == nir_texop_txf_ms))
+         lod_mode = AGX_LOD_MODE_LOD_MIN;
    }
 
    agx_index dst = agx_def_index(&instr->def);
@@ -2916,11 +3327,18 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    else if (!agx_is_null(compare))
       compare_offset = compare;
 
+   /* G15: Apple's fragment shaders wait on fence 0x200 before they sample
+    * (the ftex capture). Sampled before it, the texture instructions of
+    * neighbouring primitives read each other's coordinates (boot #313).
+    */
+   if (g15 && b->shader->stage == MESA_SHADER_FRAGMENT)
+      agx_wait_pixel_mask(b, 0x200);
+
    agx_index tmp = agx_vec_temp(b->shader, dst.size, instr->is_sparse ? 8 : 4);
    agx_instr *I = agx_texture_sample_to(
       b, tmp, coords, lod, bindless, texture, sampler, compare_offset,
-      agx_null(), agx_tex_dim(instr->sampler_dim, instr->is_array), lod_mode, 0,
-      !agx_is_null(packed_offset), !agx_is_null(compare),
+      sampler_base, agx_tex_dim(instr->sampler_dim, instr->is_array), lod_mode,
+      0, !agx_is_null(packed_offset), !agx_is_null(compare),
       instr->op == nir_texop_lod, agx_gather_for_nir(instr), instr->is_sparse);
 
    if (instr->op == nir_texop_txf || instr->op == nir_texop_txf_ms) {
@@ -3753,18 +4171,142 @@ lower_bit_size_callback(const nir_instr *instr, UNUSED void *_)
    return 0;
 }
 
+/*
+ * G15's texture instructions read a register index into the texture or sampler
+ * table as 16 bits (texture.md). An index that may reach 65536 takes the table
+ * moved by its high bits instead: the base plus (index & ~0xffff) * 32 entries'
+ * bytes, in registers, which the instructions name in place of the uniform
+ * pair.
+ */
+static bool
+lower_wide_handle_g15(nir_builder *b, nir_src *src, struct hash_table *range_ht)
+{
+   nir_intrinsic_instr *handle = nir_src_as_intrinsic(*src);
+   if (!handle)
+      return false;
+
+   /* a sampler handle's index is its second source */
+   unsigned s;
+   if (handle->intrinsic == nir_intrinsic_bindless_image_agx)
+      s = 0;
+   else if (handle->intrinsic == nir_intrinsic_bindless_sampler_agx)
+      s = 1;
+   else
+      return false;
+
+   nir_scalar index = nir_get_scalar(handle->src[s].ssa, 0);
+   if (nir_unsigned_upper_bound(b->shader, range_ht, index) < 0x10000)
+      return false;
+
+   /* a table's offsets fit 32 bits (2^27 entries) */
+   nir_def *idx = nir_u2u32(b, handle->src[s].ssa);
+   nir_def *base = nir_load_preamble(b, 1, 64, nir_intrinsic_desc_set(handle));
+   nir_def *high = nir_ishl_imm(b, nir_iand_imm(b, idx, 0xffff0000), 5);
+   base = nir_iadd(b, base, nir_u2u64(b, high));
+   nir_src_rewrite(src, nir_bindless_image_base_agx(b, idx, base));
+   return true;
+}
+
+static bool
+lower_wide_texture_index_g15(nir_builder *b, nir_instr *instr, void *data)
+{
+   b->cursor = nir_before_instr(instr);
+
+   if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      bool progress = false;
+
+      for (unsigned i = 0; i < tex->num_srcs; ++i) {
+         if (tex->src[i].src_type == nir_tex_src_texture_handle ||
+             tex->src[i].src_type == nir_tex_src_sampler_handle)
+            progress |= lower_wide_handle_g15(b, &tex->src[i].src, data);
+      }
+
+      return progress;
+   } else if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_bindless_image_load &&
+          intr->intrinsic != nir_intrinsic_bindless_image_sparse_load)
+         return false;
+
+      /* the image, and the txf sampler in the sample index's or LOD's place
+       * (agx_emit_image_load) */
+      bool progress = false;
+      unsigned nr_srcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+      for (unsigned i = 0; i < nr_srcs; ++i)
+         progress |= lower_wide_handle_g15(b, &intr->src[i], data);
+
+      return progress;
+   } else {
+      return false;
+   }
+}
+
+/* G15: a texture index masked to the 16 bits the instructions read (the
+ * drivers' sign of a table below 65536 entries) needs no mask once
+ * lower_wide_texture_index_g15 has seen it */
+static bool
+drop_texture_index_mask_g15(nir_builder *b, nir_intrinsic_instr *intr,
+                            UNUSED void *data)
+{
+   nir_src *src;
+   if (intr->intrinsic == nir_intrinsic_bindless_image_agx)
+      src = &intr->src[0];
+   else if (intr->intrinsic == nir_intrinsic_bindless_sampler_agx)
+      src = &intr->src[1];
+   else
+      return false;
+
+   nir_scalar s = nir_get_scalar(src->ssa, 0);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iand)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar mask = nir_scalar_chase_alu_src(s, i);
+      if (nir_scalar_is_const(mask) && nir_scalar_as_uint(mask) == 0xffff) {
+         b->cursor = nir_before_instr(&intr->instr);
+         nir_src_rewrite(src,
+                         nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 1 - i)));
+         return true;
+      }
+   }
+
+   return false;
+}
+
+/* The address of a texture or PBE descriptor, for libagx's descriptor crawls
+ * (buffer offsets, sizes, texel addresses). G13's handle is a byte offset;
+ * G15's counts 32 B entries, as agx_translate_bindless_handle hands it to the
+ * texture and image instructions. */
 static bool
 lower_load_from_texture_handle(nir_builder *b, nir_intrinsic_instr *intr,
                                void *data)
 {
+   const struct agx_shader_key *key = data;
+
    if (intr->intrinsic != nir_intrinsic_load_from_texture_handle_agx)
       return false;
 
    nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
 
    b->cursor = nir_instr_remove(&intr->instr);
+
+   /* G15, a table base in registers (a wide index, the ray unit's any-hits:
+    * hk_ray_user_lower_uniforms): the entry is the index's low 16 bits, as
+    * the texture instructions read it, its high bits already in the base */
+   if (handle->intrinsic == nir_intrinsic_bindless_image_base_agx) {
+      nir_def *entry = nir_iand_imm(b, handle->src[0].ssa, 0xffff);
+      nir_def_rewrite_uses(
+         &intr->def, nir_iadd(b, handle->src[1].ssa,
+                              nir_u2u64(b, nir_imul_imm(b, entry, 32))));
+      return true;
+   }
+
    nir_def *base = nir_load_preamble(b, 1, 64, nir_intrinsic_desc_set(handle));
    nir_def *offset = nir_u2u64(b, handle->src[0].ssa);
+
+   if (key->dev.gpu_generation >= 15)
+      offset = nir_imul_imm(b, offset, 32);
 
    nir_def_rewrite_uses(&intr->def, nir_iadd(b, base, offset));
    return true;
@@ -3988,6 +4530,9 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       agx_print_shader(ctx, stdout);
 
+   if (ctx->g15_tex_base)
+      agx_move_preloads_off_tex_base(ctx);
+
    agx_ra(ctx);
    if (ctx->ra_failed) {
       out->preamble_too_big = true;
@@ -3996,6 +4541,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    }
 
    agx_validate(ctx, "agx_ra");
+   if (ctx->g15_tex_base)
+      agx_lower_g15_tex_base(ctx);
    agx_lower_64bit_postra(ctx);
 
    /* G15's thread-private stack needs no adjust: the entry program's specTPR
@@ -4260,6 +4807,14 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
                nir_metadata_control_flow, NULL);
 
    if (key->dev.gpu_generation >= 15)
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_min_lod_g15,
+               nir_metadata_control_flow, NULL);
+
+   if (key->dev.gpu_generation >= 15)
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_lod_g15,
+               nir_metadata_control_flow, NULL);
+
+   if (key->dev.gpu_generation >= 15)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_derivatives_g15,
                nir_metadata_control_flow, NULL);
 
@@ -4312,7 +4867,17 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_load_from_texture_handle,
-            nir_metadata_control_flow, NULL);
+            nir_metadata_control_flow, key);
+
+   if (key->dev.gpu_generation >= 15) {
+      struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+      NIR_PASS(_, nir, nir_shader_instructions_pass,
+               lower_wide_texture_index_g15, nir_metadata_control_flow,
+               range_ht);
+      _mesa_hash_table_destroy(range_ht, NULL);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, drop_texture_index_mask_g15,
+               nir_metadata_control_flow, NULL);
+   }
 
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sink_address,
             nir_metadata_control_flow, NULL);

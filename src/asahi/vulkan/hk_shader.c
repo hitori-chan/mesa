@@ -926,7 +926,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    }
 
    NIR_PASS(_, nir, agx_nir_lower_texture);
-   NIR_PASS(_, nir, agx_nir_lower_multisampled_image_store);
+   NIR_PASS(_, nir, agx_nir_lower_multisampled_image_store,
+            dev->dev.params.gpu_generation >= 15);
 
    agx_preprocess_nir(nir);
 
