@@ -843,6 +843,10 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
     */
    NIR_PASS(_, nir, agx_nir_lower_texture_early, true /* support_lod_bias */);
 
+   /* G15 samples a cube in cube array mode (pack_texture_g15), seamless */
+   if (dev->dev.params.gpu_generation >= 15)
+      NIR_PASS(_, nir, agx_nir_lower_cube_g15);
+
    struct hk_instance *instance = hk_physical_device_instance(
       (struct hk_physical_device *)dev->vk.physical);
 
@@ -850,12 +854,14 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_image_view_min_lod);
    }
 
-   if ((features & HK_FEAT_CUSTOM_BORDER) && !HK_PERF(dev, NOBORDER)) {
+   /* G15 takes custom borders from the descriptor (hk_descriptor_set.h) */
+   if ((features & HK_FEAT_CUSTOM_BORDER) && !HK_PERF(dev, NOBORDER) &&
+       dev->dev.params.gpu_generation < 15) {
       NIR_PASS(_, nir, agx_nir_lower_custom_border);
    }
 
-   NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count,
-            set_layouts);
+   NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count, set_layouts,
+            dev->dev.params.gpu_generation >= 15);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
@@ -907,9 +913,13 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
 
    /* TODO: we can do indirect VS output */
    nir_variable_mode lower_indirect_modes = 0;
-   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       lower_indirect_modes |= nir_var_shader_out;
-   else if (nir->info.stage == MESA_SHADER_VERTEX)
+
+      /* G15's iter takes its coefficient register as an immediate only */
+      if (dev->dev.params.gpu_generation >= 15)
+         lower_indirect_modes |= nir_var_shader_in;
+   } else if (nir->info.stage == MESA_SHADER_VERTEX)
       lower_indirect_modes |= nir_var_shader_in | nir_var_shader_out;
 
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
@@ -925,7 +935,10 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                nir_metadata_control_flow, NULL);
    }
 
-   NIR_PASS(_, nir, agx_nir_lower_texture);
+   NIR_PASS(_, nir, agx_nir_lower_texture_gen,
+            dev->dev.params.gpu_generation >= 15);
+   if (dev->dev.params.gpu_generation >= 15)
+      NIR_PASS(_, nir, hk_nir_lower_image_loads_g15);
    NIR_PASS(_, nir, agx_nir_lower_multisampled_image_store,
             dev->dev.params.gpu_generation >= 15);
 
