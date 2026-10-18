@@ -70,8 +70,9 @@ has_nonzero_lod(nir_tex_instr *tex)
 }
 
 static bool
-lower_tex_crawl(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+lower_tex_crawl(nir_builder *b, nir_tex_instr *tex, void *data)
 {
+   bool g15 = *(bool *)data;
    b->cursor = nir_before_instr(&tex->instr);
    if (tex->op != nir_texop_txs && tex->op != nir_texop_query_levels)
       return false;
@@ -83,9 +84,13 @@ lower_tex_crawl(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
    nir_def *lod = nir_steal_tex_src(tex, nir_tex_src_lod);
    lod = lod ? nir_u2u16(b, lod) : nir_imm_intN_t(b, 0, 16);
 
-   nir_def *res = libagx_txs(b, ptr, lod, nir_imm_int(b, nr_comps),
-                             nir_imm_int(b, tex->sampler_dim),
-                             nir_imm_bool(b, tex->is_array));
+   nir_def *args[] = {
+      nir_imm_int(b, nr_comps),
+      nir_imm_int(b, tex->sampler_dim),
+      nir_imm_bool(b, tex->is_array),
+   };
+   nir_def *res = g15 ? libagx_txs_g15(b, ptr, lod, args[0], args[1], args[2])
+                      : libagx_txs(b, ptr, lod, args[0], args[1], args[2]);
 
    if (tex->op == nir_texop_query_levels) {
       res = nir_channel(b, res, 3);
@@ -187,13 +192,16 @@ lower_buffer_texture(nir_builder *b, nir_tex_instr *tex)
  * tex_src_backend1 for array textures by type-converting and clamping.
  */
 static bool
-lower_regular_texture(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+lower_regular_texture(nir_builder *b, nir_tex_instr *tex, void *data)
 {
+   bool g15 = *(bool *)data;
+
    b->cursor = nir_before_instr(&tex->instr);
 
    if (tex->op == nir_texop_texture_samples) {
       nir_def *ptr = texture_descriptor_ptr(b, tex);
-      nir_def_replace(&tex->def, libagx_texture_samples(b, ptr));
+      nir_def_replace(&tex->def, g15 ? libagx_texture_samples_g15(b, ptr)
+                                     : libagx_texture_samples(b, ptr));
       return true;
    } else if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod) {
       return false;
@@ -770,9 +778,11 @@ agx_nir_lower_cube_g15(nir_shader *s)
                               NULL);
 }
 
-/* g15: image atomics crawl G15's PBE (libagx_texel_address_g15) */
-bool
-agx_nir_lower_texture_gen(nir_shader *s, bool g15)
+/* g15: image atomics crawl G15's PBE (libagx_texel_address_g15);
+ * g15_queries: size, level and sample queries read G15's texture descriptor
+ */
+static bool
+lower_texture(nir_shader *s, bool g15, bool g15_queries)
 {
    bool progress = false;
 
@@ -809,17 +819,31 @@ agx_nir_lower_texture_gen(nir_shader *s, bool g15)
     * generates txs for array textures).
     */
    NIR_PASS(progress, s, nir_shader_tex_pass, lower_regular_texture,
-            nir_metadata_none, NULL);
+            nir_metadata_none, &g15_queries);
    NIR_PASS(progress, s, nir_shader_tex_pass, lower_tex_crawl,
-            nir_metadata_control_flow, NULL);
+            nir_metadata_control_flow, &g15_queries);
 
    return progress;
 }
 
 bool
+agx_nir_lower_texture_gen(nir_shader *s, bool g15)
+{
+   return lower_texture(s, g15, g15);
+}
+
+/* Honeykrisp's G15 images keep G13's atomics path; its texture descriptors
+ * are G15's */
+bool
+agx_nir_lower_texture_queries_gen(nir_shader *s, bool g15)
+{
+   return lower_texture(s, false, g15);
+}
+
+bool
 agx_nir_lower_texture(nir_shader *s)
 {
-   return agx_nir_lower_texture_gen(s, false);
+   return lower_texture(s, false, false);
 }
 
 static bool
