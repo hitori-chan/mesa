@@ -85,7 +85,7 @@ lower_tex_crawl(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 
    nir_def *res = libagx_txs(b, ptr, lod, nir_imm_int(b, nr_comps),
                              nir_imm_int(b, tex->sampler_dim),
-                             nir_imm_bool(b, tex->is_array));
+                             nir_imm_bool(b, tex->is_array), nir_imm_false(b));
 
    if (tex->op == nir_texop_query_levels) {
       res = nir_channel(b, res, 3);
@@ -193,7 +193,7 @@ lower_regular_texture(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 
    if (tex->op == nir_texop_texture_samples) {
       nir_def *ptr = texture_descriptor_ptr(b, tex);
-      nir_def_replace(&tex->def, libagx_texture_samples(b, ptr));
+      nir_def_replace(&tex->def, libagx_texture_samples(b, ptr, nir_imm_false(b)));
       return true;
    } else if (nir_tex_instr_is_query(tex) && tex->op != nir_texop_lod) {
       return false;
@@ -424,7 +424,8 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
                                nir_u2u32(b, intr->src[2].ssa), blocksize_B,
                                nir_imm_int(b, nir_intrinsic_image_dim(intr)),
                                nir_imm_bool(b, nir_intrinsic_image_array(intr)),
-                               nir_imm_bool(b, return_index));
+                               nir_imm_bool(b, return_index),
+                               nir_imm_false(b));
 }
 
 static void

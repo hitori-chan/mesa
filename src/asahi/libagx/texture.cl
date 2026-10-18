@@ -9,11 +9,58 @@
 #include "libagx_intrinsics.h"
 #include <agx_pack.h>
 
+/* The fields the queries read. G15's descriptor keeps the size fields where
+ * G13's does, the levels in the extended word (set with several levels or a
+ * first level) and the sample count at bits 56:57, where G13 keeps its
+ * levels.
+ */
+struct texture_query {
+   uint64_t address;
+   uint3 size;
+   uint depth_2d_array;
+   uint first_level, last_level;
+   uint samples;
+};
+
+static struct texture_query
+unpack_texture_query(constant struct agx_texture_packed *ptr, bool g15)
+{
+   struct texture_query q;
+
+   if (g15) {
+      agx_unpack(NULL, ptr, TEXTURE_G15, d);
+      q.address = d.address;
+      q.size = (uint3)(d.width, d.height, d.depth);
+      q.depth_2d_array = d.depth;
+      q.first_level = d.extended ? d.first_level : 0;
+      q.last_level = d.extended ? d.last_level : 0;
+      q.samples = d.samples;
+   } else {
+      agx_unpack(NULL, ptr, TEXTURE, d);
+      q.address = d.address;
+      q.size = (uint3)(d.width, d.height, d.depth);
+
+      /* Linear 2D arrays are special.
+       *
+       * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
+       * this just gets used internally for blits.
+       */
+      q.depth_2d_array =
+         d.layout == AGX_LAYOUT_LINEAR ? d.depth_linear : d.depth;
+      q.first_level = d.first_level;
+      q.last_level = d.last_level;
+      q.samples = d.samples;
+   }
+
+   return q;
+}
+
 uint4
 libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
-           unsigned nr_comps, enum glsl_sampler_dim dim, bool is_array)
+           unsigned nr_comps, enum glsl_sampler_dim dim, bool is_array,
+           bool g15)
 {
-   agx_unpack(NULL, ptr, TEXTURE, d);
+   struct texture_query d = unpack_texture_query(ptr, g15);
 
    /* From the Vulkan spec:
     *
@@ -23,23 +70,21 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
       return 0;
 
    /* Buffer textures are lowered to 2D so the original size is irrecoverable.
-    * Instead, we stash it in the software-defined section.
+    * Instead, we stash it in the software-defined section, G13's bytes 16-23
+    * on G15 too.
     */
-   if (dim == GLSL_SAMPLER_DIM_BUF)
-      return (uint4)(d.buffer_size_sw, 0, 0, 1);
+   if (dim == GLSL_SAMPLER_DIM_BUF) {
+      agx_unpack(NULL, ptr, TEXTURE, sw);
+      return (uint4)(sw.buffer_size_sw, 0, 0, 1);
+   }
 
    /* Load standard dimensions */
    uint nr_levels = d.last_level - d.first_level + 1;
-   uint4 size = (uint4)(d.width, d.height, d.depth, nr_levels);
+   uint4 size = (uint4)(d.size, nr_levels);
    lod += d.first_level;
 
-   /* Linear 2D arrays are special.
-    *
-    * TODO: Optimize this, since linear 2D arrays aren't needed for APIs and
-    * this just gets used internally for blits.
-    */
-   if (dim == GLSL_SAMPLER_DIM_2D && is_array && d.layout == AGX_LAYOUT_LINEAR)
-      size.z = d.depth_linear;
+   if (dim == GLSL_SAMPLER_DIM_2D && is_array)
+      size.z = d.depth_2d_array;
 
    /* 1D Arrays have their second component as the layer count */
    if (dim == GLSL_SAMPLER_DIM_1D && is_array)
@@ -64,9 +109,9 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
 }
 
 uint
-libagx_texture_samples(constant struct agx_texture_packed *ptr)
+libagx_texture_samples(constant struct agx_texture_packed *ptr, bool g15)
 {
-   agx_unpack(NULL, ptr, TEXTURE, d);
+   struct texture_query d = unpack_texture_query(ptr, g15);
 
    /* As above */
    if (d.address == AGX_ZERO_PAGE_ADDRESS)
@@ -147,16 +192,72 @@ libagx_twiddle_coordinates(ushort2 coord, uint16_t tile_w_px,
    return tile_row_start_px + tile_col_start_px + offset_within_tile_px;
 }
 
+/* The fields the texel address crawls read. G15's PBE holds the image's VA
+ * (the one its texture descriptor holds; a buffer's offset is in it) and the
+ * level in the extended word; the software words sit in the slot's fourth
+ * word (PBE G15 software). A multisampled image is bound as a linear 2D view
+ * of its samples, as on G13, with its own software words (PBE G15 software
+ * MSAA). Word 4, which the hardware ignores in a buffer's PBE, holds the
+ * elements Honeykrisp's view starts after its 16 B aligned address (Gallium's
+ * is 0).
+ */
+struct pbe_query {
+   uint64_t buffer;
+   uint width, level;
+   uint tile_width, tile_height, aligned_width_msaa;
+   uint sample_count_log2, sample_size_log2;
+   uint layer_stride, level_offset, buffer_offset;
+};
+
+static struct pbe_query
+unpack_pbe_query(constant const struct agx_pbe_packed *ptr, bool g15)
+{
+   struct pbe_query q;
+
+   if (g15) {
+      constant uint8_t *sw_ptr = (constant uint8_t *)ptr + 24;
+      agx_unpack(NULL, ptr, PBE_G15, d);
+      agx_unpack(NULL, sw_ptr, PBE_G15_SOFTWARE, sw);
+      agx_unpack(NULL, sw_ptr, PBE_G15_SOFTWARE_MSAA, ms);
+      q.buffer = d.buffer;
+      q.width = d.width;
+      q.level = d.extended ? d.level : 0;
+      q.tile_width = sw.tile_width;
+      q.tile_height = sw.tile_height;
+      q.aligned_width_msaa = ms.aligned_width;
+      q.sample_count_log2 = ms.sample_count_log2;
+      q.sample_size_log2 = ms.sample_size_log2;
+      q.layer_stride = sw.layer_stride;
+      q.level_offset = sw.level_offset;
+      q.buffer_offset = ((constant uint32_t *)ptr)[4];
+   } else {
+      agx_unpack(NULL, ptr, PBE, d);
+      q.buffer = d.buffer;
+      q.width = d.width;
+      q.level = d.level;
+      q.tile_width = d.tile_width_sw;
+      q.tile_height = d.tile_height_sw;
+      q.aligned_width_msaa = d.aligned_width_msaa_sw;
+      q.sample_count_log2 = d.sample_count_log2_sw;
+      q.sample_size_log2 = 0;
+      q.layer_stride = d.layer_stride_sw;
+      q.level_offset = d.level_offset_sw;
+      q.buffer_offset = d.buffer_offset_sw;
+   }
+
+   return q;
+}
+
 uint64_t
 libagx_texel_address(constant const struct agx_pbe_packed *ptr, uint4 coord,
                      uint sample_idx, uint bytes_per_sample_B,
                      enum glsl_sampler_dim dim, bool is_array,
-                     bool return_index)
+                     bool return_index, bool g15)
 {
-   agx_unpack(NULL, ptr, PBE, d);
+   struct pbe_query d = unpack_pbe_query(ptr, g15);
 
    if (dim == GLSL_SAMPLER_DIM_BUF) {
-      uint32_t x_el = d.buffer_offset_sw + coord.x;
+      uint32_t x_el = d.buffer_offset + coord.x;
       return return_index ? coord.x
                           : d.buffer + (uint64_t)(x_el * bytes_per_sample_B);
    }
@@ -173,22 +274,26 @@ libagx_texel_address(constant const struct agx_pbe_packed *ptr, uint4 coord,
    } else {
       uint aligned_width_px;
       if (dim == GLSL_SAMPLER_DIM_MS) {
-         aligned_width_px = d.aligned_width_msaa_sw;
+         aligned_width_px = d.aligned_width_msaa;
       } else {
          uint width_px = max(d.width >> d.level, 1u);
-         aligned_width_px = align(width_px, d.tile_width_sw);
+         aligned_width_px = align(width_px, d.tile_width);
       }
 
       total_px =
-         libagx_twiddle_coordinates(convert_ushort2(coord.xy), d.tile_width_sw,
-                                    d.tile_height_sw, aligned_width_px);
+         libagx_twiddle_coordinates(convert_ushort2(coord.xy), d.tile_width,
+                                    d.tile_height, aligned_width_px);
    }
 
-   uint samples_log2 = dim == GLSL_SAMPLER_DIM_MS ? d.sample_count_log2_sw : 0;
+   uint samples_log2 = dim == GLSL_SAMPLER_DIM_MS ? d.sample_count_log2 : 0;
 
+   /* G15: a formatless store passes a block size of 0 and steps a layer by
+    * the view's texel size from the software words */
    if (is_array || dim == GLSL_SAMPLER_DIM_CUBE || dim == GLSL_SAMPLER_DIM_3D) {
+      uint layer_sa = bytes_per_sample_B ? d.layer_stride / bytes_per_sample_B
+                                         : d.layer_stride >> d.sample_size_log2;
       total_px += coord[dim == GLSL_SAMPLER_DIM_1D ? 1 : 2] *
-                  ((d.layer_stride_sw / bytes_per_sample_B) >> samples_log2);
+                  (layer_sa >> samples_log2);
    }
 
    uint total_sa = (total_px << samples_log2) + sample_idx;
@@ -196,7 +301,7 @@ libagx_texel_address(constant const struct agx_pbe_packed *ptr, uint4 coord,
    if (return_index)
       return total_sa;
    else
-      return (d.buffer + (dim == GLSL_SAMPLER_DIM_MS ? 0 : d.level_offset_sw)) +
+      return (d.buffer + (dim == GLSL_SAMPLER_DIM_MS ? 0 : d.level_offset)) +
              (uint64_t)total_sa * bytes_per_sample_B;
 }
 
