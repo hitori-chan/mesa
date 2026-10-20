@@ -48,6 +48,8 @@ enum agx_dbg {
    AGX_DBG_FEEDBACK = BITFIELD_BIT(20),
    AGX_DBG_1QUEUE = BITFIELD_BIT(21),
    AGX_DBG_NOMERGE = BITFIELD_BIT(22),
+   AGX_DBG_COMPRESSZS = BITFIELD_BIT(25),
+   AGX_DBG_IX = BITFIELD_BIT(26),
 };
 
 /* How many power-of-two levels in the BO cache do we want? 2^14 minimum chosen
@@ -303,5 +305,23 @@ agx_cmd_header(bool compute, uint16_t barrier_vdm, uint16_t barrier_cdm)
                       : sizeof(struct drm_asahi_cmd_render),
       .vdm_barrier = barrier_vdm,
       .cdm_barrier = barrier_cdm,
+   };
+}
+
+/* G15 takes the background and end-of-tile programs as {binding word, entry
+ * program VA}. The binding words are demo15's (the background's
+ * 0xFFFF800000000040, the end of tile's 0); their meaning is not traced.
+ */
+static inline struct drm_asahi_cmd_render_g15
+agx_cmd_render_g15(uint64_t bg, uint64_t eot, uint64_t partial_bg,
+                   uint64_t partial_eot)
+{
+   const uint64_t bg_binding = 0xFFFF800000000040ull;
+
+   return (struct drm_asahi_cmd_render_g15){
+      .bg = {bg_binding, bg},
+      .eot = {0, eot},
+      .partial_bg = {bg_binding, partial_bg},
+      .partial_eot = {0, partial_eot},
    };
 }
