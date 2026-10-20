@@ -258,7 +258,8 @@ libagx_texel_address(constant const struct agx_pbe_packed *ptr, uint4 coord,
  * word) and the software words sit in the slot's fourth word (PBE G15
  * software). A multisampled image is bound as a linear 2D view of its samples,
  * as on G13, with its own software words (PBE G15 software MSAA); only its
- * sample index is wanted.
+ * sample index is wanted. A formatless store passes a block size of 0 and
+ * steps a layer by the view's texel size from those words.
  */
 uint64_t
 libagx_texel_address_g15(constant const struct agx_pbe_packed *ptr,
@@ -301,8 +302,11 @@ libagx_texel_address_g15(constant const struct agx_pbe_packed *ptr,
    }
 
    if (is_array || dim == GLSL_SAMPLER_DIM_CUBE || dim == GLSL_SAMPLER_DIM_3D) {
+      uint layer_sa = bytes_per_sample_B
+                         ? sw.layer_stride / bytes_per_sample_B
+                         : sw.layer_stride >> ms.sample_size_log2;
       total_px += coord[dim == GLSL_SAMPLER_DIM_1D ? 1 : 2] *
-                  ((sw.layer_stride / bytes_per_sample_B) >> samples_log2);
+                  (layer_sa >> samples_log2);
    }
 
    uint total_sa = (total_px << samples_log2) + sample_idx;
