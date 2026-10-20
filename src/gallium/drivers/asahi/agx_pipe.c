@@ -426,9 +426,14 @@ agx_compression_allowed(const struct agx_resource *pres)
       return false;
    }
 
-   /* G15's compressed descriptors are not known (texture.md) */
-   if (agx_device(pres->base.screen)->params.gpu_generation >= 15) {
-      rsrc_debug(pres, "No compression: G15\n");
+   /* G15 compresses depth and stencil as Apple does, its attachments always
+    * compressed, the render job's fields in G13's layout (draws.md);
+    * ASAHI_MESA_DEBUG=nocompresszs leaves them uncompressed.
+    */
+   if (agx_device(pres->base.screen)->params.gpu_generation >= 15 &&
+       util_format_is_depth_or_stencil(pres->base.format) &&
+       (agx_device(pres->base.screen)->debug & AGX_DBG_NOCOMPRESSZS)) {
+      rsrc_debug(pres, "No compression: G15 depth/stencil\n");
       return false;
    }
 
@@ -630,6 +635,9 @@ agx_resource_create_with_modifiers_opt_bo(struct pipe_screen *screen,
       FREE(nresource);
       return NULL;
    }
+
+   if (dev->params.gpu_generation >= 15 && nresource->layout.compressed)
+      ail_init_metadata_g15(&nresource->layout, agx_bo_map(nresource->bo));
 
    agx_resource_debug(nresource, "New: ");
    return &nresource->base;
@@ -1071,6 +1079,14 @@ agx_alloc_staging(struct pipe_screen *screen, struct agx_resource *rsc,
       break;
    }
 
+   /* G15's linear textures are 2D with one layer (agx_linear_allowed), which
+    * agx_transfer_map leaves a staging blit */
+   if (agx_device(screen)->params.gpu_generation >= 15) {
+      assert(box->depth == 1);
+      tmpl.target = PIPE_TEXTURE_2D;
+      tmpl.array_size = 1;
+   }
+
    tmpl.last_level = 0;
 
    /* Linear is incompatible with depth/stencil, so we convert */
@@ -1142,6 +1158,14 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
    /* Can't transfer out of bounds mip levels */
    if (level >= rsrc->layout.levels)
       return NULL;
+
+   /* G15's staging resources hold one layer (agx_alloc_staging), so a
+    * compressed level mapped across layers is decompressed first: free for a
+    * texture not yet written, as most uploads are */
+   if (agx_device(pctx->screen)->params.gpu_generation >= 15 &&
+       box->depth > 1 &&
+       ail_is_level_logically_compressed(&rsrc->layout, level))
+      agx_decompress(ctx, rsrc, "Layered transfer");
 
    /* For compression, we use a staging blit as we do not implement AGX
     * compression in software. In some cases, we could use this path for
@@ -1605,19 +1629,10 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
    c->partial_eot.usc = pipeline_store.usc | 4;
 
    /* G15 takes each program as the binding word and the entry program's VA,
-    * and ignores the fields above. The binding words are demo15's (the
-    * background's 0xFFFF800000000040, the end of tile's 0); their meaning is
-    * not traced.
-    */
+    * and ignores the fields above */
    if (g15) {
-      const uint64_t bg_binding = 0xFFFF800000000040ull;
-
-      *g15 = (struct drm_asahi_cmd_render_g15){
-         .bg = {bg_binding, pipeline_clear.usc},
-         .eot = {0, pipeline_store.usc},
-         .partial_bg = {bg_binding, pipeline_load.usc},
-         .partial_eot = {0, pipeline_store.usc},
-      };
+      *g15 = agx_cmd_render_g15(pipeline_clear.usc, pipeline_store.usc,
+                                pipeline_load.usc, pipeline_store.usc);
    }
 
    agx_tilebuffer_set_drm_cmd(c, tib);
@@ -2708,12 +2723,6 @@ agx_screen_create(int fd, struct renderonly *ro,
     */
    if (driQueryOptionb(config->options, "asahi_no_fp16"))
       agx_screen->dev.debug |= AGX_DBG_NO16;
-
-   /* G15's compressed images (the PBE's and texture's acceleration buffer
-    * words) are not understood yet
-    */
-   if (agx_screen->dev.params.gpu_generation >= 15)
-      agx_screen->dev.debug |= AGX_DBG_NOCOMPRESS;
 
    int ret =
       drmSyncobjCreate(agx_device(screen)->fd, 0, &agx_screen->flush_syncobj);
