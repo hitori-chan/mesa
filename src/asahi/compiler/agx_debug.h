@@ -31,6 +31,7 @@ enum agx_compiler_dbg {
    AGX_DBG_LONGALU     = BITFIELD_BIT(14),
    AGX_DBG_WAITS       = BITFIELD_BIT(15),
    AGX_DBG_SYNCTEX     = BITFIELD_BIT(16),
+   AGX_DBG_NOLATENCY   = BITFIELD_BIT(17),
    AGX_DBG_EXACTFMA    = BITFIELD_BIT(20),
 };
 /* clang-format on */
