@@ -51,6 +51,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"nopromote", AGX_DBG_NOPROMOTE, "Do not promote constants to uniforms"},
    {"nohints",   AGX_DBG_NOHINTS,   "G15: pack no register-cache hints"},
    {"longalu",   AGX_DBG_LONGALU,   "G15: pack the float arithmetic in its longest forms"},
+   {"waits",     AGX_DBG_WAITS,     "G15: keep each wait an instruction of its own"},
    {"exactfma",  AGX_DBG_EXACTFMA,  "G15: redo the exact fp32 fmas at the flush boundary in graphics shaders too"},
    DEBUG_NAMED_VALUE_END
 };
