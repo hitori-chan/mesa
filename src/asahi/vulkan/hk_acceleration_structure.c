@@ -145,14 +145,22 @@ hk_get_encode_scratch_size(
 
 /* LBVH only: PLOC's and H-PLOC's workgroups wait on each other's progress,
  * which G15 does not promise, and LBVH bounds the tree's depth (the walk's
- * stack, HK_BVH_STACK_SIZE).
+ * stack, HK_BVH_STACK_SIZE). G15's quad leaves hold two triangles that share
+ * an edge: the builder's pairing pass finds them (VK_BUILD_FLAG_HAS_QUADS).
  */
 static void
 hk_get_build_config(VkDevice device,
                     struct vk_acceleration_structure_build_state *state)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
+
    if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH;
+
+   if (hk_hwrt(dev) &&
+       vk_get_as_geometry_type(state->build_info) ==
+          VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      state->config.late_pair_compression = true;
 }
 
 static VkResult
@@ -249,6 +257,7 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
             .leaf_node_count = state->leaf_node_count,
             .geometry_type = vk_get_as_geometry_type(state->build_info),
             .level = level,
+            .build_flags = state->config.build_flags,
          };
 
          disp->CmdPushConstants(commandBuffer, layout,
