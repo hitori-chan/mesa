@@ -1,0 +1,58 @@
+/*
+ * Copyright 2026 hitori1403
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+/* A G15 structure's copy (a clone or a compaction): Honeykrisp's header to
+ * the destination's address, the tree from the source's 16 KiB boundary to
+ * the destination's, up to the source's used end, 16 bytes an invocation.
+ * The tree's offsets are relative to its start; its own address (block 1's
+ * 0x90) and the header's offset to the tree are rewritten. An instance
+ * leaf's bottom-level address is the bottom level's, which a copy keeps.
+ */
+
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "hk_bvh_g15.h"
+#define VK_USED_BUILD_FLAGS 0
+#include "vk_bvh_helpers.h"
+
+layout(push_constant) uniform CONSTS {
+   hk_copy_g15_args args;
+};
+
+void
+main()
+{
+   uint32_t i = gl_GlobalInvocationID.x;
+   VOID_REF src = hk_g15_tree(args.src);
+   VOID_REF dst = hk_g15_tree(args.dst);
+   uint64_t end = DEREF(REF(uint64_t)(OFFSET(src, HK_G15_B1_END)));
+
+   if (i == 0) {
+      hk_bvh_header h = DEREF(REF(hk_bvh_header)(args.src));
+      h.leaf_nodes_offset = uint32_t(dst - args.dst);
+      DEREF(REF(hk_bvh_header)(args.dst)) = h;
+   }
+
+   if (uint64_t(i) * 16 >= end)
+      return;
+
+   uvec4 v = DEREF(REF(uvec4)(OFFSET(src, i * 16)));
+   if (i == HK_G15_B1_VA / 16)
+      v.xy = unpackUint2x32(uint64_t(dst));
+   DEREF(REF(uvec4)(OFFSET(dst, i * 16))) = v;
+}
