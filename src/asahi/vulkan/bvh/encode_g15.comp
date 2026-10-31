@@ -1,0 +1,541 @@
+/*
+ * Copyright 2026 hitori1403
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+/* The common builder's binary tree into G15's 8-wide one (hk_bvh_g15.h),
+ * top down, one dispatch a level: an invocation takes one inner node of its
+ * level, opens the binary tree under it, the largest child by surface area
+ * first, until it has eight children or only leaves, allocates its children's
+ * blocks from a counter, writes the node and its leaf entries, and appends
+ * its inner children to the next level's tasks, whose count is the next
+ * dispatch's size. No invocation waits on another (G15 keeps no workgroup
+ * running while another on its core spins). A last pass (level
+ * HK_G15_MAX_LEVELS) writes block 1 and the headers.
+ *
+ * A child's box is quantized as Metal's builder does (spec/agx-g15c/
+ * ray-tracing.md, tools/re/riaenc.py): the origin the node's minimum rounded
+ * down to bf16, an axis's exponent the smallest that spans the node, a child's
+ * low code rounded down and its high code up; here also checked against the
+ * child's float bounds, so a box never comes out smaller than its child.
+ * Triangles, as lone quad leaves, and instances (128-byte entries, with the
+ * transforms array and the instance map); boxes give an empty structure
+ * (not done).
+ */
+
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "hk_bvh_g15.h"
+#define VK_USED_BUILD_FLAGS 0
+#include "vk_bvh_helpers.h"
+
+layout(push_constant) uniform CONSTS {
+   hk_encode_g15_args args;
+};
+
+uint32_t
+ir_leaf_size()
+{
+   switch (args.geometry_type) {
+   case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
+      return SIZEOF(vk_ir_triangle_node);
+   case VK_GEOMETRY_TYPE_AABBS_KHR:
+      return SIZEOF(vk_ir_aabb_node);
+   default:
+      return SIZEOF(vk_ir_instance_node);
+   }
+}
+
+uint32_t
+internal_offset()
+{
+   return args.leaf_node_count * ir_leaf_size();
+}
+
+bool
+is_leaf(uint32_t offset)
+{
+   return offset < internal_offset();
+}
+
+vk_aabb
+ir_aabb(uint32_t offset)
+{
+   return DEREF(REF(vk_ir_node)(OFFSET(args.intermediate_bvh, offset))).aabb;
+}
+
+float
+area(vk_aabb b)
+{
+   vec3 d = max(b.max - b.min, vec3(0.0));
+   return d.x * d.y + d.y * d.z + d.z * d.x;
+}
+
+/* The float's top 16 bits, rounded toward -infinity */
+float
+bf16_down(float x)
+{
+   uint32_t b = floatBitsToUint(x) & 0xffff0000u;
+   float lo = uintBitsToFloat(b);
+   if (lo > x)
+      lo = uintBitsToFloat(b + 0x10000u);
+   return lo;
+}
+
+float
+scale(uint32_t e)
+{
+   return exp2(float(int(e) - 127));
+}
+
+/* The smallest exponent whose grid spans origin to hi, 1 for a flat axis */
+uint32_t
+exponent(float origin, float hi)
+{
+   float span = hi - origin;
+   if (!(span > 0.0))
+      return 1;
+
+   int e = max(1, int(ceil(log2(span / 127.0))) + 127);
+   while (e < 254 && origin + 127.0 * scale(e) < hi)
+      e++;
+   while (e > 1 && origin + 127.0 * scale(e - 1) >= hi)
+      e--;
+   return e;
+}
+
+uint32_t
+lo_code(float v, float origin, float sc)
+{
+   int c = clamp(int(floor((v - origin) / sc)), 0, 127);
+   while (c > 0 && origin + float(c) * sc > v)
+      c--;
+   return c;
+}
+
+uint32_t
+hi_code(float v, float origin, float sc)
+{
+   int c = clamp(int(ceil((v - origin) / sc)), 0, 127);
+   while (c < 127 && origin + float(c) * sc < v)
+      c++;
+   return c;
+}
+
+/* A child's box in its word's bits 63-22: low x, y, z, then high x, y, z */
+uint64_t
+box_word(vk_aabb b, vec3 origin, vec3 sc)
+{
+   uint64_t w = 0;
+   w |= uint64_t(lo_code(b.min.x, origin.x, sc.x)) << 57;
+   w |= uint64_t(lo_code(b.min.y, origin.y, sc.y)) << 50;
+   w |= uint64_t(lo_code(b.min.z, origin.z, sc.z)) << 43;
+   w |= uint64_t(hi_code(b.max.x, origin.x, sc.x)) << 36;
+   w |= uint64_t(hi_code(b.max.y, origin.y, sc.y)) << 29;
+   w |= uint64_t(hi_code(b.max.z, origin.z, sc.z)) << 22;
+   return w;
+}
+
+/* A child that cannot be hit: low codes 127, high codes 0 */
+#define HK_G15_NO_BOX                                                         \
+   ((uint64_t(127) << 57) | (uint64_t(127) << 50) | (uint64_t(127) << 43))
+
+void
+store_block(uint32_t block, uint64_t w[8])
+{
+   VOID_REF dst = OFFSET(args.output_bvh, block * HK_G15_BLOCK);
+   for (uint32_t i = 0; i < 8; i++)
+      DEREF(INDEX(uint64_t, dst, i)) = w[i];
+}
+
+/* A triangle as a lone quad leaf: v3 = v2, both IDs its own (rotation 0) */
+uint32_t
+write_leaf(uint32_t block, uint32_t offset)
+{
+   VOID_REF dst = OFFSET(args.output_bvh, block * HK_G15_BLOCK);
+   vk_ir_triangle_node src =
+      DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, offset)));
+   bool opaque = (src.geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0;
+   uint32_t type = opaque ? HK_G15_LEAF_QUAD_OPAQUE : HK_G15_LEAF_QUAD;
+
+   DEREF(INDEX(uint32_t, dst, 0)) = type;
+   for (uint32_t axis = 0; axis < 3; axis++) {
+      for (uint32_t v = 0; v < 4; v++) {
+         DEREF(INDEX(float, dst, 1 + axis * 4 + v)) =
+            src.coords[min(v, 2)][axis];
+      }
+   }
+   DEREF(INDEX(uint32_t, dst, 13)) = src.geometry_id_and_flags & 0x0fffffffu;
+   DEREF(INDEX(uint32_t, dst, 14)) = src.triangle_id & 0x3fffffffu;
+   DEREF(INDEX(uint32_t, dst, 15)) = src.triangle_id & 0x3fffffffu;
+   return type;
+}
+
+bool
+instances()
+{
+   return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+}
+
+uint32_t
+leaf_count_bound()
+{
+   return max(args.leaf_node_count, 1);
+}
+
+/* An instance leaf (two blocks), its transform and its map entry. The
+ * flags are VkGeometryInstanceFlagsKHR, whose bits are Metal's instance
+ * options'.
+ */
+uint32_t
+write_instance_leaf(uint32_t block, uint32_t offset)
+{
+   VOID_REF dst = OFFSET(args.output_bvh, block * HK_G15_BLOCK);
+   vk_ir_instance_node src =
+      DEREF(REF(vk_ir_instance_node)(OFFSET(args.intermediate_bvh, offset)));
+   uint32_t n = leaf_count_bound();
+   uint32_t entry = block * HK_G15_BLOCK;
+   uint32_t xform = HK_G15_INST_TRANSFORMS(n) + src.instance_id * 48;
+
+   /* the IR's matrix holds the transform's rows */
+   mat4 otw = transpose(mat4(src.otw_matrix[0], src.otw_matrix[1],
+                             src.otw_matrix[2], vec4(0.0, 0.0, 0.0, 1.0)));
+   mat4 wto = inverse(otw);
+
+   for (uint32_t i = 0; i < 32; i++)
+      DEREF(INDEX(uint32_t, dst, i)) = 0;
+   DEREF(INDEX(uint32_t, dst, 0)) = HK_G15_LEAF_INSTANCE;
+   DEREF(INDEX(uint32_t, dst, 1)) = 1;
+   DEREF(INDEX(uint32_t, dst, 2)) = ((src.sbt_offset_and_flags & 0xffffffu) << 4) |
+                                    ((src.sbt_offset_and_flags >> 24) & 0xfu);
+   DEREF(INDEX(uint32_t, dst, 3)) = src.custom_instance_and_mask >> 24;
+   for (uint32_t c = 0; c < 4; c++) {
+      for (uint32_t r = 0; r < 3; r++) {
+         DEREF(INDEX(float, dst, 4 + c * 3 + r)) = wto[c][r];
+         DEREF(INDEX(float, OFFSET(args.output_bvh, xform), c * 3 + r)) =
+            otw[c][r];
+      }
+   }
+   DEREF(REF(vk_aabb)(OFFSET(dst, 0x40))) =
+      DEREF(REF(vk_aabb)(src.base_ptr));
+   DEREF(REF(uint64_t)(OFFSET(dst, 0x58))) = hk_g15_tree(src.base_ptr);
+   DEREF(INDEX(uint32_t, dst, 0x60 / 4)) = src.instance_id;
+   DEREF(INDEX(uint32_t, dst, 0x64 / 4)) =
+      src.custom_instance_and_mask & 0xffffffu;
+   DEREF(REF(uint64_t)(OFFSET(dst, 0x68))) = uint64_t(xform - entry);
+
+   VOID_REF map = OFFSET(args.output_bvh,
+                         HK_G15_INST_MAP(n) + src.instance_id * 16);
+   DEREF(INDEX(uint32_t, map, 0)) = entry + 4;
+   DEREF(INDEX(uint32_t, map, 1)) = 0;
+   DEREF(INDEX(uint32_t, map, 2)) = 1;
+   DEREF(INDEX(uint32_t, map, 3)) = 0;
+   return HK_G15_LEAF_INSTANCE;
+}
+
+uint32_t
+task_base(uint32_t level)
+{
+   REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
+   uint32_t base = 0;
+   for (uint32_t l = 0; l < level; l++)
+      base += DEREF(state).count[l];
+   return base;
+}
+
+void
+push_task(uint32_t level, uint32_t base, uint32_t ir_offset, uint32_t block)
+{
+   REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
+   uint32_t i = atomicAdd(DEREF(state).count[level], 1);
+   hk_g15_task t;
+   t.ir_offset = ir_offset;
+   t.block = block;
+   DEREF(INDEX(hk_g15_task, args.tasks, base + i)) = t;
+   atomicMax(DEREF(state).dispatch[level][0], i / 64 + 1);
+}
+
+/* An empty structure's root: one leaf child no ray hits */
+void
+write_empty_root()
+{
+   REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
+   uint32_t b = HK_G15_FIRST_BLOCK + atomicAdd(DEREF(state).blocks, 1);
+
+   uint64_t w[8];
+   for (uint32_t i = 0; i < 8; i++)
+      w[i] = 0;
+   w[0] = HK_G15_NO_BOX | (uint64_t(1) << 20) | uint64_t((5u << 5) | (1u << 8));
+   w[4] = uint64_t((1u << 8) | 1u);
+   w[5] = uint64_t(b >> 16);
+   w[6] = uint64_t(b & 0xffffu);
+   w[7] = uint64_t((1u << 3) | (HK_G15_LEAF_QUAD_OPAQUE << 8));
+   store_block(0, w);
+
+   for (uint32_t i = 0; i < 8; i++)
+      w[i] = 0;
+   w[0] = uint64_t(HK_G15_LEAF_QUAD_OPAQUE);
+   store_block(b, w);
+}
+
+void
+encode_node(uint32_t ir_offset, uint32_t block, uint32_t level)
+{
+   REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
+
+   /* Open the binary tree, the largest inner child first */
+   uint32_t kids[HK_G15_FANOUT];
+   uint32_t n = 0;
+   vk_ir_box_node src =
+      DEREF(REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, ir_offset)));
+   for (uint32_t c = 0; c < 2; c++) {
+      if (src.children[c] != VK_BVH_INVALID_NODE)
+         kids[n++] = ir_id_to_offset(src.children[c]);
+   }
+
+   while (n < HK_G15_FANOUT) {
+      int best = -1;
+      float best_area = -1.0;
+      for (uint32_t i = 0; i < n; i++) {
+         if (is_leaf(kids[i]))
+            continue;
+         float a = area(ir_aabb(kids[i]));
+         if (a > best_area) {
+            best = int(i);
+            best_area = a;
+         }
+      }
+      if (best < 0)
+         break;
+
+      vk_ir_box_node open =
+         DEREF(REF(vk_ir_box_node)(OFFSET(args.intermediate_bvh, kids[best])));
+      uint32_t m = 0;
+      for (uint32_t c = 0; c < 2; c++) {
+         if (open.children[c] == VK_BVH_INVALID_NODE)
+            continue;
+         uint32_t o = ir_id_to_offset(open.children[c]);
+         if (m++ == 0)
+            kids[best] = o;
+         else
+            kids[n++] = o;
+      }
+      /* an inner node with no child is dropped */
+      if (m == 0)
+         kids[best] = kids[--n];
+   }
+
+   /* The inner children first, then the leaves */
+   uint32_t sorted[HK_G15_FANOUT];
+   uint32_t inner = 0, leaves = 0;
+   for (uint32_t i = 0; i < n; i++) {
+      if (!is_leaf(kids[i]))
+         sorted[inner++] = kids[i];
+   }
+   for (uint32_t i = 0; i < n; i++) {
+      if (is_leaf(kids[i]))
+         sorted[inner + leaves++] = kids[i];
+   }
+
+   if (n == 0) {
+      write_empty_root();
+      return;
+   }
+
+   /* an instance entry takes two blocks */
+   uint32_t lb = instances() ? 2 : 1;
+   uint32_t base =
+      HK_G15_FIRST_BLOCK + atomicAdd(DEREF(state).blocks, inner + leaves * lb);
+   atomicAdd(DEREF(state).nodes, 1);
+
+   vk_aabb boxes[HK_G15_FANOUT];
+   vk_aabb all;
+   all.min = vec3(INFINITY);
+   all.max = vec3(-INFINITY);
+   for (uint32_t i = 0; i < n; i++) {
+      boxes[i] = ir_aabb(sorted[i]);
+      all.min = min(all.min, boxes[i].min);
+      all.max = max(all.max, boxes[i].max);
+   }
+
+   vec3 origin = vec3(bf16_down(all.min.x), bf16_down(all.min.y),
+                      bf16_down(all.min.z));
+   uvec3 e = uvec3(exponent(origin.x, all.max.x),
+                   exponent(origin.y, all.max.y),
+                   exponent(origin.z, all.max.z));
+   vec3 sc = vec3(scale(e.x), scale(e.y), scale(e.z));
+
+   uint64_t w[8];
+   for (uint32_t i = 0; i < 8; i++)
+      w[i] = i < n ? box_word(boxes[i], origin, sc) : 0;
+   for (uint32_t i = inner; i < n; i++)
+      w[i] |= (uint64_t(i - inner) << 16) | (uint64_t(1) << 20);
+
+   /* 64-byte leaf entries (size code 5) with F = 0, 128-byte ones (7) for
+    * instances with F = 1; P = 0
+    */
+   w[0] |= uint64_t((instances() ? (1u | (7u << 5)) : (5u << 5)) | (e.x << 8));
+   w[1] |= uint64_t(floatBitsToUint(origin.x) >> 16);
+   w[2] |= uint64_t(floatBitsToUint(origin.y) >> 16);
+   w[3] |= uint64_t(floatBitsToUint(origin.z) >> 16);
+   w[4] |= uint64_t((e.y << 8) | e.z);
+   w[5] |= uint64_t(base >> 16);
+   w[6] |= uint64_t(base & 0xffffu);
+
+   uint32_t counts = inner == 8    ? 0u
+                     : leaves == 8 ? (7u | (7u << 3))
+                                   : (inner | (leaves << 3));
+   uint32_t type = HK_G15_LEAF_NONE;
+   for (uint32_t i = inner; i < n; i++) {
+      uint32_t b = base + inner + (i - inner) * lb;
+      uint32_t t = instances() ? write_instance_leaf(b, sorted[i])
+                               : write_leaf(b, sorted[i]);
+      type = type == HK_G15_LEAF_NONE ? t : type == t ? t : HK_G15_LEAF_MIXED;
+   }
+   w[7] |= uint64_t(counts | (type << 8));
+   store_block(block, w);
+
+   /* Deeper than the levels dispatched: the subtrees are left unwritten
+    * (not seen: a level opens at least three binary levels)
+    */
+   if (inner > 0 && level + 1 < HK_G15_MAX_LEVELS) {
+      uint32_t next = task_base(level + 1);
+      for (uint32_t i = 0; i < inner; i++)
+         push_task(level + 1, next, sorted[i], base + i);
+      atomicMax(DEREF(state).depth, level + 2);
+   }
+}
+
+void
+store_u64(uint32_t offset, uint64_t v)
+{
+   DEREF(REF(uint64_t)(OFFSET(args.output_bvh, offset))) = v;
+}
+
+void
+finish()
+{
+   REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
+   uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
+   bool inst = instances();
+   uint32_t n = leaf_count_bound();
+   uint32_t hdr = inst ? HK_G15_INST_HEADER(n)
+                       : (HK_G15_FIRST_BLOCK + DEREF(state).blocks) *
+                            HK_G15_BLOCK;
+   uint32_t xforms = inst ? HK_G15_INST_TRANSFORMS(n) : hdr;
+   uint32_t map = inst ? HK_G15_INST_MAP(n) : hdr;
+
+   vk_aabb bounds;
+   bounds.min = vec3(0.0);
+   bounds.max = vec3(0.0);
+   if (internal_count > 0 && DEREF(state).nodes > 0) {
+      bounds = ir_aabb(internal_offset() +
+                       (internal_count - 1) * SIZEOF(vk_ir_box_node));
+   }
+
+   store_u64(HK_G15_B1_ID,
+             (uint64_t(HK_G15_B1_ID_QUADS_HI) << 32) |
+                (inst ? HK_G15_B1_ID_INSTANCES_LO : HK_G15_B1_ID_QUADS_LO));
+   store_u64(HK_G15_B1_END, uint64_t(hdr + HK_G15_HEADER_SIZE));
+   DEREF(REF(vk_aabb)(OFFSET(args.output_bvh, HK_G15_B1_BOUNDS))) = bounds;
+   store_u64(HK_G15_B1_TRANSFORMS, uint64_t(xforms));
+   store_u64(HK_G15_B1_HEADER, uint64_t(hdr));
+   store_u64(HK_G15_B1_REFIT, uint64_t(hdr));
+   store_u64(HK_G15_B1_INSTANCES, uint64_t(map));
+   store_u64(HK_G15_B1_OFFSET_88, uint64_t(xforms));
+   store_u64(HK_G15_B1_VA, args.output_bvh);
+   store_u64(HK_G15_B1_OFFSET_98, uint64_t(xforms));
+   store_u64(0xa0, 1);
+   store_u64(0xa8, 0);
+   store_u64(0xb0, inst ? 3 : 1);
+   store_u64(0xb8, 0);
+
+   /* Metal's header: the leaf entries, the primitives (or the instances),
+    * the inner nodes, the depth and the geometry type; the rest (the
+    * geometries) 0, which the unit does not read
+    */
+   VOID_REF h = OFFSET(args.output_bvh, hdr);
+   for (uint32_t i = 0; i < HK_G15_HEADER_SIZE / 4; i++)
+      DEREF(INDEX(uint32_t, h, i)) = 0;
+   uint32_t leaves = DEREF(args.header).active_leaf_count;
+   DEREF(INDEX(uint32_t, h, 0)) = leaves;
+   DEREF(INDEX(uint32_t, h, inst ? 3 : 1)) = leaves;
+   DEREF(INDEX(uint32_t, h, 0x40 / 4)) = inst ? 8 : 0;
+   DEREF(INDEX(uint32_t, h, 4)) = DEREF(state).nodes;
+   DEREF(INDEX(uint32_t, h, 5)) = DEREF(state).depth;
+
+   /* Honeykrisp's header: a copy places the tree at the next 16 KiB
+    * boundary of its destination, so a compacted structure keeps the pad
+    */
+   uint64_t size = HK_G15_PAD + hdr + HK_G15_HEADER_SIZE;
+   hk_bvh_header hk;
+   hk.bounds = bounds;
+   hk.compacted_size = size;
+   hk.instance_count = inst ? args.leaf_node_count : 0;
+   hk.serialization_size = SIZEOF(vk_accel_struct_serialization_header) +
+                           hk.instance_count * 8 + size;
+   hk.leaf_nodes_offset =
+      uint32_t(args.output_bvh - uint64_t(args.output_header));
+   hk.copy_dispatch_size[0] =
+      uint32_t((size + 4 * HK_COPY_WORKGROUP - 1) / (4 * HK_COPY_WORKGROUP));
+   hk.copy_dispatch_size[1] = 1;
+   hk.copy_dispatch_size[2] = 1;
+   DEREF(args.output_header) = hk;
+}
+
+void
+main()
+{
+   uint32_t i = gl_GlobalInvocationID.x;
+   REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
+
+   if (args.level == HK_G15_MAX_LEVELS) {
+      if (i == 0)
+         finish();
+      return;
+   }
+
+   if (args.level == 0) {
+      if (i != 0)
+         return;
+
+      DEREF(state).count[0] = 1;
+      DEREF(state).depth = 1;
+      for (uint32_t l = 1; l < HK_G15_MAX_LEVELS; l++) {
+         DEREF(state).dispatch[l][1] = 1;
+         DEREF(state).dispatch[l][2] = 1;
+      }
+
+      uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
+      if (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR ||
+          internal_count == 0) {
+         write_empty_root();
+         return;
+      }
+
+      encode_node(internal_offset() +
+                     (internal_count - 1) * SIZEOF(vk_ir_box_node),
+                  0, 0);
+      return;
+   }
+
+   if (i >= DEREF(state).count[args.level])
+      return;
+
+   hk_g15_task t =
+      DEREF(INDEX(hk_g15_task, args.tasks, task_base(args.level) + i));
+   encode_node(t.ir_offset, t.block, args.level);
+}
