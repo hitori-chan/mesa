@@ -16,8 +16,8 @@
  * origin; bits 21-0 of the eight the node's header (the origin, the scale
  * exponents, the child base B, the inner and leaf child counts, the leaf
  * type). A node's inner children are blocks B to B + a - 1, its leaf entries
- * the blocks after. A triangle is a lone quad leaf: its third vertex
- * repeated, both IDs its own.
+ * the blocks after. Two triangles that share an edge are a quad leaf, a
+ * lone one a quad leaf with its third vertex repeated and both IDs its own.
  */
 
 #ifndef HK_BVH_G15_H
@@ -119,7 +119,10 @@ struct hk_encode_g15_args {
     * headers
     */
    uint32_t level;
-   uint32_t pad;
+   /* the builder's VK_BUILD_FLAG_*: with HAS_QUADS each IR leaf is followed
+    * by its pair (vk_ir_triangle_node_quad)
+    */
+   uint32_t build_flags;
 };
 
 /* A copy: the structures' addresses, Honeykrisp's headers */
