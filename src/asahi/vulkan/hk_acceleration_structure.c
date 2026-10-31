@@ -152,7 +152,9 @@ hk_get_encode_scratch_size(
  * every pass, which G15 does not promise; H-PLOC's subgroups climb LBVH's
  * radix tree, the second to reach a node going on with both halves, as
  * LBVH's own build does, so none waits. Its clusters merge by surface area,
- * as PLOC's do, where LBVH splits by the boxes' centres alone.
+ * as PLOC's do, where LBVH splits by the boxes' centres alone. G15's quad
+ * leaves hold two triangles that share an edge: the builder's pairing pass
+ * finds them (VK_BUILD_FLAG_HAS_QUADS), for either builder.
  *
  * The Morton codes take 64 bits over the scene's cube for both (morton_cube):
  * with 8 bits an axis, each normalized on its own, a scene long on one axis
@@ -164,10 +166,17 @@ static void
 hk_get_build_config(VkDevice device,
                     struct vk_acceleration_structure_build_state *state)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
+
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
 
    state->config.u64_keys = true;
+
+   if (hk_hwrt(dev) &&
+       vk_get_as_geometry_type(state->build_info) ==
+          VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      state->config.late_pair_compression = true;
 }
 
 static VkResult
@@ -288,6 +297,7 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
             .leaf_node_count = state->leaf_node_count,
             .geometry_type = vk_get_as_geometry_type(state->build_info),
             .level = level,
+            .build_flags = state->config.build_flags,
          };
 
          disp->CmdPushConstants(commandBuffer, layout,
