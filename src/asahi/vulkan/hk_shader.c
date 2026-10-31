@@ -1253,6 +1253,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
             hk_buffer_addr_format(rs->uniform_buffers));
+   NIR_PASS(_, nir, hk_nir_lower_atomic64);
 
    /* Before inserting bounds checks, we want to do a fair bit of optimization.
     * lower_load_global_constant_offset_instr has special optimizations for
@@ -1860,6 +1861,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
       NIR_PASS(_, nir, poly_nir_lower_tcs, true);
    } else if (sw_stage == MESA_SHADER_TASK) {
       NIR_PASS(_, nir, poly_nir_lower_task, &obj->variants[0].info.mesh);
+      NIR_PASS(_, nir, hk_nir_lower_atomic64);
       agx_preprocess_nir(nir);
    }
 
@@ -1963,6 +1965,10 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
       NIR_PASS(_, nir, poly_nir_lower_mesh, task, multiview, &rast,
                conservative ? &rast_cons : NULL, &main_variant->info.mesh);
+
+      /* The payload's atomics are global ones now: a 64-bit one other than
+       * max or min takes the lock (G15 has no other native form) */
+      NIR_PASS(_, nir, hk_nir_lower_atomic64);
 
       agx_preprocess_nir(nir);
       agx_preprocess_nir(rast);
