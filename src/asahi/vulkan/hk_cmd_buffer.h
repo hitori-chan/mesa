@@ -1160,6 +1160,9 @@ void hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
 void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer, uint32_t x,
                                uint32_t y, uint32_t z);
 
+void hk_cmd_dispatch_indirect_addr(VkCommandBuffer commandBuffer,
+                                   uint64_t addr);
+
 void hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
 

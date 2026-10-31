@@ -230,6 +230,22 @@ hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y,
    dispatch(cmd, agx_3d(x, y, z), true);
 }
 
+/* An indirect dispatch whose group counts are at a GPU address (the G15
+ * structure encoder's levels)
+ */
+void
+hk_cmd_dispatch_indirect_addr(VkCommandBuffer commandBuffer, uint64_t addr)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (desc->push_dirty)
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+   memset(desc->root.cs.base_group, 0, sizeof(desc->root.cs.base_group));
+   desc->root.cs.group_count_addr = addr;
+   dispatch(cmd, agx_grid_indirect(addr), false);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                        VkDeviceSize offset)
