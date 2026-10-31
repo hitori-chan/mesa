@@ -17,7 +17,8 @@
  * exponents, the child base B, the inner and leaf child counts, the leaf
  * type). A node's inner children are blocks B to B + a - 1, its leaf entries
  * the blocks after. Two triangles that share an edge are a quad leaf, a
- * lone one a quad leaf with its third vertex repeated and both IDs its own.
+ * lone one a quad leaf with its third vertex repeated and both IDs its own;
+ * a box is a 48-byte entry, a node's packed from its first leaf block.
  */
 
 #ifndef HK_BVH_G15_H
@@ -64,16 +65,18 @@
 #define HK_G15_LEAF_QUAD        0x50
 #define HK_G15_LEAF_NONE        0x1f
 #define HK_G15_LEAF_MIXED       0x5f
+#define HK_G15_LEAF_BOX         0x18
 #define HK_G15_LEAF_INSTANCE    0x1a
 
 /* Block 1 (0x40 to 0xbf) */
-/* 0x0100f032 | leaves << 28 (generation 1; 2 quads, 8 instances), byte 0x47
- * 8
+/* 0x0100f032 | leaves << 28 (generation 1; 0 boxes, 2 quads, 8 instances),
+ * byte 0x47 8
  */
 #define HK_G15_B1_ID              0x40
 #define HK_G15_B1_ID_QUADS_LO     0x2100f032u
 #define HK_G15_B1_ID_QUADS_HI     0x08000000u
 #define HK_G15_B1_ID_INSTANCES_LO 0x8100f032u
+#define HK_G15_B1_ID_BOXES_LO     0x0100f032u
 #define HK_G15_B1_END             0x48 /* the header + 0xb8 */
 #define HK_G15_B1_BOUNDS          0x50
 #define HK_G15_B1_TRANSFORMS      0x68
