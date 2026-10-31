@@ -6,8 +6,8 @@
  * writes its intermediate tree, encode.comp turns it into Honeykrisp's
  * (bvh/hk_bvh_defines.h), which hk_nir_ray_tracing.c walks. With
  * ASAHI_MESA_DEBUG=hwrt, encode_g15.comp writes G15's ray-intersection format
- * instead (bvh/hk_bvh_g15.h), which nothing walks yet; their copies are not
- * done.
+ * instead (bvh/hk_bvh_g15.h), which nothing walks yet; copy_g15.comp copies
+ * them, and their serialization is not done.
  */
 
 #include "bvh/hk_bvh_defines.h"
@@ -26,6 +26,10 @@ static const uint32_t encode_spv[] = {
 
 static const uint32_t encode_g15_spv[] = {
 #include "bvh/encode_g15.spv.h"
+};
+
+static const uint32_t copy_g15_spv[] = {
+#include "bvh/copy_g15.spv.h"
 };
 
 static const uint32_t copy_spv[] = {
@@ -407,6 +411,43 @@ hk_CmdBuildAccelerationStructuresKHR(
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 }
 
+/* G15's tree moves to the destination's 16 KiB boundary (copy_g15.comp):
+ * 16 bytes an invocation, up to the destination's room for a tree
+ */
+static void
+hk_cmd_copy_g15(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *src,
+                struct vk_acceleration_structure *dst)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   VkCommandBuffer commandBuffer = hk_cmd_buffer_to_handle(cmd);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   struct hk_meta_save save;
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+
+   VkResult result = hk_get_pipeline(
+      dev, "hk-bvh-copy-g15", copy_g15_spv, sizeof(copy_g15_spv),
+      sizeof(struct hk_copy_g15_args), &pipeline, &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   const struct hk_copy_g15_args push = {
+      .src = vk_acceleration_structure_get_va(src),
+      .dst = vk_acceleration_structure_get_va(dst),
+   };
+   uint64_t room = dst->size > HK_G15_PAD ? dst->size - HK_G15_PAD : 0;
+
+   hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                         pipeline);
+   disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                          0, sizeof(push), &push);
+   hk_cmd_dispatch_unaligned(commandBuffer, MAX2(room / 16, 1), 1, 1);
+   hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+}
+
 /* copy.comp in MODE over src: the dispatch's group counts at indirect when it
  * is not 0, else an invocation a word of max_size
  */
@@ -462,6 +503,11 @@ hk_CmdCopyAccelerationStructureKHR(
    VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
    VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
    uint64_t src_va = vk_acceleration_structure_get_va(src);
+
+   if (hk_hwrt(hk_cmd_buffer_device(cmd))) {
+      hk_cmd_copy_g15(cmd, src, dst);
+      return;
+   }
 
    hk_cmd_bvh_copy(cmd, src_va, vk_acceleration_structure_get_va(dst), 0,
                    src_va + offsetof(struct hk_bvh_header, copy_dispatch_size),
