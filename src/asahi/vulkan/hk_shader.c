@@ -1253,7 +1253,6 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
 
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo,
             hk_buffer_addr_format(rs->uniform_buffers));
-   NIR_PASS(_, nir, hk_nir_lower_atomic64);
 
    /* Before inserting bounds checks, we want to do a fair bit of optimization.
     * lower_load_global_constant_offset_instr has special optimizations for
@@ -1358,10 +1357,19 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, hk_nir_lower_fully_covered);
    }
 
+   if (dev->dev.params.gpu_generation >= 15)
+      NIR_PASS(_, nir, hk_nir_lower_image_r64);
    NIR_PASS(_, nir, agx_nir_lower_texture_gen,
             dev->dev.params.gpu_generation >= 15);
    if (dev->dev.params.gpu_generation >= 15)
       NIR_PASS(_, nir, hk_nir_lower_image_loads_g15);
+   /* A geometry shader's atomics are lowered after poly_nir_lower_gs splits
+    * it: that strips every atomic whose result is unused from the main
+    * variant, and a lock's release is one (the lock stayed held, and the
+    * rasterization variant, which keeps the shader's side effects, spun on it
+    * until the GPU was stopped) */
+   if (nir->info.stage != MESA_SHADER_GEOMETRY)
+      NIR_PASS(_, nir, hk_nir_lower_atomic64);
    NIR_PASS(_, nir, agx_nir_lower_multisampled_image_store,
             dev->dev.params.gpu_generation >= 15);
 
@@ -1895,6 +1903,15 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
       poly_nir_lower_gs(nir, &count, &rast, conservative ? &rast_cons : NULL,
                         &pre_gs, &count_variant->info.gs);
+
+      /* What 64-bit atomics the split left take G15's lock now, in each
+       * variant that has them (the rasterization one keeps the shader's) */
+      NIR_PASS(_, nir, hk_nir_lower_atomic64);
+      if (count)
+         NIR_PASS(_, count, hk_nir_lower_atomic64);
+      NIR_PASS(_, rast, hk_nir_lower_atomic64);
+      if (rast_cons)
+         NIR_PASS(_, rast_cons, hk_nir_lower_atomic64);
 
       agx_preprocess_nir(count);
       agx_preprocess_nir(rast);
