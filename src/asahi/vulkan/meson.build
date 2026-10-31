@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 hk_files = files(
   'bvh/hk_bvh_defines.h',
+  'bvh/hk_bvh_g15.h',
   'hk_acceleration_structure.c',
   'hk_buffer.c',
   'hk_buffer.h',
