@@ -1,0 +1,130 @@
+/*
+ * Copyright 2026 hitori1403
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+/* G15's acceleration structures: the ray-intersection unit's BVH format,
+ * generation 1, as Metal's builder writes it. 64-byte blocks: block 0 the
+ * root node, blocks 1 and 2 the structure's fields, then the inner nodes and
+ * the leaf entries from block 3, then Metal's header (0xb8 bytes). The unit
+ * takes a structure 16 KiB aligned (Metal's builds are; one at a heap offset
+ * of 0x1000 was refused): Honeykrisp's header (hk_bvh_header, what the
+ * copies, the queries and the builder's bounds read use) stays at the
+ * structure's address and the tree starts at the next 16 KiB boundary after
+ * it (hk_g15_tree). An inner node is eight 64-bit words: bits
+ * 63-22 of word i child i's box, seven bits a bound on a grid from the node's
+ * origin; bits 21-0 of the eight the node's header (the origin, the scale
+ * exponents, the child base B, the inner and leaf child counts, the leaf
+ * type). A node's inner children are blocks B to B + a - 1, its leaf entries
+ * the blocks after. A triangle is a lone quad leaf: its third vertex
+ * repeated, both IDs its own.
+ */
+
+#ifndef HK_BVH_G15_H
+#define HK_BVH_G15_H
+
+#include "hk_bvh_defines.h"
+
+#define HK_G15_BLOCK       64
+#define HK_G15_FIRST_BLOCK 3
+#define HK_G15_FANOUT      8
+#define HK_G15_HEADER_SIZE 0xb8
+#define HK_G15_ALIGN       16384
+
+/* Where the tree of the structure at va starts, past Honeykrisp's header */
+#define hk_g15_tree(va)                                                        \
+   (((va) + 64 + HK_G15_ALIGN - 1) / HK_G15_ALIGN * HK_G15_ALIGN)
+
+/* The bytes a structure needs beyond its tree, wherever it is placed: the
+ * header and the alignment
+ */
+#define HK_G15_PAD (64 + HK_G15_ALIGN)
+
+/* Levels the encoder dispatches: one a level of the 8-wide tree, which
+ * opens at least three of the binary tree's levels a node unless the
+ * binary tree runs out of inner nodes under it.
+ */
+#define HK_G15_MAX_LEVELS 24
+
+/* An instance structure of n leaves keeps the object-to-world transforms
+ * (48 bytes an instance, by columns) and the instance map (16 bytes an
+ * instance) after the most blocks its tree can take (every leaf entry two
+ * blocks), then Metal's header
+ */
+#define HK_G15_INST_TRANSFORMS(n) ((3 * (n) + 4) * HK_G15_BLOCK)
+#define HK_G15_INST_MAP(n)        (HK_G15_INST_TRANSFORMS(n) + 48 * (n))
+#define HK_G15_INST_HEADER(n)                                                  \
+   ((HK_G15_INST_MAP(n) + 16 * (n) + HK_G15_BLOCK - 1) / HK_G15_BLOCK *        \
+    HK_G15_BLOCK)
+
+/* Leaf entry types (the entry's first byte, also the node's word 7 bits
+ * 15-8 when all its leaf entries share it)
+ */
+#define HK_G15_LEAF_QUAD_OPAQUE 0x48
+#define HK_G15_LEAF_QUAD        0x50
+#define HK_G15_LEAF_NONE        0x1f
+#define HK_G15_LEAF_MIXED       0x5f
+#define HK_G15_LEAF_INSTANCE    0x1a
+
+/* Block 1 (0x40 to 0xbf) */
+/* 0x0100f032 | leaves << 28 (generation 1; 2 quads, 8 instances), byte 0x47
+ * 8
+ */
+#define HK_G15_B1_ID              0x40
+#define HK_G15_B1_ID_QUADS_LO     0x2100f032u
+#define HK_G15_B1_ID_QUADS_HI     0x08000000u
+#define HK_G15_B1_ID_INSTANCES_LO 0x8100f032u
+#define HK_G15_B1_END             0x48 /* the header + 0xb8 */
+#define HK_G15_B1_BOUNDS          0x50
+#define HK_G15_B1_TRANSFORMS      0x68
+#define HK_G15_B1_HEADER          0x70
+#define HK_G15_B1_REFIT           0x78
+#define HK_G15_B1_INSTANCES       0x80
+#define HK_G15_B1_OFFSET_88       0x88
+#define HK_G15_B1_VA              0x90
+#define HK_G15_B1_OFFSET_98       0x98
+
+/* The encoder's state, in the build's encode scratch: the next free block,
+ * the inner nodes written, the deepest level reached, then each level's
+ * task count and indirect dispatch, then the tasks (a level's after the
+ * levels before it).
+ */
+struct hk_g15_encode_state {
+   uint32_t blocks;
+   uint32_t nodes;
+   uint32_t depth;
+   uint32_t pad;
+   uint32_t count[HK_G15_MAX_LEVELS];
+   uint32_t dispatch[HK_G15_MAX_LEVELS][3];
+};
+
+/* An inner node to write: the IR node and the block it goes to */
+struct hk_g15_task {
+   uint32_t ir_offset;
+   uint32_t block;
+};
+
+struct hk_encode_g15_args {
+   VOID_REF intermediate_bvh;
+   /* Honeykrisp's header, at the structure's address */
+   REF(hk_bvh_header) output_header;
+   /* the tree, hk_g15_tree(the structure's address) */
+   VOID_REF output_bvh;
+   REF(vk_ir_header) header;
+   VOID_REF state;
+   VOID_REF tasks;
+   uint32_t leaf_node_count;
+   uint32_t geometry_type;
+   /* the level, or HK_G15_MAX_LEVELS for the pass writing block 1 and the
+    * headers
+    */
+   uint32_t level;
+   uint32_t pad;
+};
+
+#ifdef VULKAN
+TYPE(hk_g15_encode_state, 4);
+TYPE(hk_g15_task, 4);
+#endif
+
+#endif
