@@ -3,7 +3,7 @@
 hk_bvh_include_dir = dir_source_root + '/src/asahi/vulkan/bvh'
 
 hk_bvh_spv = []
-foreach s : ['copy', 'encode']
+foreach s : ['copy', 'encode', 'encode_g15']
   hk_bvh_spv += custom_target(
     s + '.spv.h',
     input : s + '.comp',
@@ -13,6 +13,6 @@ foreach s : ['copy', 'encode']
       '--target-env', 'spirv1.5', '-x', '-o', '@OUTPUT@', '@INPUT@',
       glslang_quiet, vk_glsl_shader_preamble,
     ],
-    depend_files : [vk_bvh_includes, files('hk_bvh_defines.h')],
+    depend_files : [vk_bvh_includes, files('hk_bvh_defines.h', 'hk_bvh_g15.h')],
   )
 endforeach
