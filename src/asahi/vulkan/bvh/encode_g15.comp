@@ -46,12 +46,19 @@ layout(push_constant) uniform CONSTS {
    hk_encode_g15_args args;
 };
 
+bool
+pairs()
+{
+   return (args.build_flags & VK_BUILD_FLAG_HAS_QUADS) != 0;
+}
+
 uint32_t
 ir_leaf_size()
 {
    switch (args.geometry_type) {
    case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
-      return SIZEOF(vk_ir_triangle_node);
+      return SIZEOF(vk_ir_triangle_node) +
+             (pairs() ? SIZEOF(vk_ir_triangle_node_quad) : 0);
    case VK_GEOMETRY_TYPE_AABBS_KHR:
       return SIZEOF(vk_ir_aabb_node);
    default:
@@ -161,7 +168,12 @@ store_block(uint32_t block, uint64_t w[8])
       DEREF(INDEX(uint64_t, dst, i)) = w[i];
 }
 
-/* A triangle as a lone quad leaf: v3 = v2, both IDs its own (rotation 0) */
+/* A quad leaf: triangles T0 = (v0, v1, v2) and T1 = (v2, v1, v3), stored
+ * vertex k of a triangle with rotation r its vertex (k + r) mod 3. The
+ * pairing pass names each triangle's shared edge e, (v_e, v_e+1): T0's must
+ * be (v1, v2), so r0 = e0 + 2, and T1's (v2, v1), so r1 = e1, v3 the vertex
+ * of T1 off the edge. A lone triangle: v3 = v2, both IDs its own, rotation 0.
+ */
 uint32_t
 write_leaf(uint32_t block, uint32_t offset)
 {
@@ -171,16 +183,34 @@ write_leaf(uint32_t block, uint32_t offset)
    bool opaque = (src.geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0;
    uint32_t type = opaque ? HK_G15_LEAF_QUAD_OPAQUE : HK_G15_LEAF_QUAD;
 
-   DEREF(INDEX(uint32_t, dst, 0)) = type;
-   for (uint32_t axis = 0; axis < 3; axis++) {
-      for (uint32_t v = 0; v < 4; v++) {
-         DEREF(INDEX(float, dst, 1 + axis * 4 + v)) =
-            src.coords[min(v, 2)][axis];
+   uint32_t r0 = 0, id1 = src.triangle_id & 0x3fffffffu;
+   vec3 v[4];
+   for (uint32_t k = 0; k < 3; k++)
+      v[k] = vec3(src.coords[k][0], src.coords[k][1], src.coords[k][2]);
+   v[3] = v[2];
+
+   if (pairs()) {
+      vk_ir_triangle_node_quad q = DEREF(REF(vk_ir_triangle_node_quad)(
+         OFFSET(args.intermediate_bvh, offset + SIZEOF(vk_ir_triangle_node))));
+      if (q.triangle_id != VK_QUAD_TRIANGLE_ID_UNUSED) {
+         r0 = (((q.triangle_id >> 28) & 3u) + 2) % 3;
+         id1 = (q.triangle_id & 0x0fffffffu) | ((q.triangle_id >> 30) << 30);
+         vec3 t[3] = {v[0], v[1], v[2]};
+         for (uint32_t k = 0; k < 3; k++)
+            v[k] = t[(k + r0) % 3];
+         v[3] = vec3(q.coords[0], q.coords[1], q.coords[2]);
       }
    }
+
+   DEREF(INDEX(uint32_t, dst, 0)) = type;
+   for (uint32_t axis = 0; axis < 3; axis++) {
+      for (uint32_t k = 0; k < 4; k++)
+         DEREF(INDEX(float, dst, 1 + axis * 4 + k)) = v[k][axis];
+   }
    DEREF(INDEX(uint32_t, dst, 13)) = src.geometry_id_and_flags & 0x0fffffffu;
-   DEREF(INDEX(uint32_t, dst, 14)) = src.triangle_id & 0x3fffffffu;
-   DEREF(INDEX(uint32_t, dst, 15)) = src.triangle_id & 0x3fffffffu;
+   DEREF(INDEX(uint32_t, dst, 14)) =
+      (src.triangle_id & 0x3fffffffu) | (r0 << 30);
+   DEREF(INDEX(uint32_t, dst, 15)) = id1;
    return type;
 }
 
@@ -470,9 +500,11 @@ finish()
    VOID_REF h = OFFSET(args.output_bvh, hdr);
    for (uint32_t i = 0; i < HK_G15_HEADER_SIZE / 4; i++)
       DEREF(INDEX(uint32_t, h, i)) = 0;
+   /* with pairs, the builder's count before the pairing is the triangles' */
    uint32_t leaves = DEREF(args.header).active_leaf_count;
    DEREF(INDEX(uint32_t, h, 0)) = leaves;
-   DEREF(INDEX(uint32_t, h, inst ? 3 : 1)) = leaves;
+   DEREF(INDEX(uint32_t, h, inst ? 3 : 1)) =
+      pairs() ? DEREF(args.header).tmp_active_leaf_count : leaves;
    DEREF(INDEX(uint32_t, h, 0x40 / 4)) = inst ? 8 : 0;
    DEREF(INDEX(uint32_t, h, 4)) = DEREF(state).nodes;
    DEREF(INDEX(uint32_t, h, 5)) = DEREF(state).depth;
