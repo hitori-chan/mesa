@@ -122,6 +122,12 @@ struct hk_encode_g15_args {
    uint32_t pad;
 };
 
+/* A copy: the structures' addresses, Honeykrisp's headers */
+struct hk_copy_g15_args {
+   VOID_REF src;
+   VOID_REF dst;
+};
+
 #ifdef VULKAN
 TYPE(hk_g15_encode_state, 4);
 TYPE(hk_g15_task, 4);
