@@ -3,7 +3,7 @@
 hk_bvh_include_dir = dir_source_root + '/src/asahi/vulkan/bvh'
 
 hk_bvh_spv = []
-foreach s : ['copy', 'encode', 'encode_g15']
+foreach s : ['copy', 'copy_g15', 'encode', 'encode_g15']
   hk_bvh_spv += custom_target(
     s + '.spv.h',
     input : s + '.comp',
