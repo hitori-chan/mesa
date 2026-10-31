@@ -14,13 +14,12 @@
  * HK_G15_MAX_LEVELS) writes block 1 and the headers.
  *
  * A child's box is quantized as Metal's builder does (spec/agx-g15c/
- * ray-tracing.md, tools/re/riaenc.py): the origin the node's minimum rounded
+ * bvh.md, tools/re/riaenc.py): the origin the node's minimum rounded
  * down to bf16, an axis's exponent the smallest that spans the node, a child's
  * low code rounded down and its high code up; here also checked against the
  * child's float bounds, so a box never comes out smaller than its child.
- * Triangles, as lone quad leaves, and instances (128-byte entries, with the
- * transforms array and the instance map); boxes give an empty structure
- * (not done).
+ * Triangles, in quad leaves (64 bytes), boxes (48-byte entries, packed) and
+ * instances (128 bytes, with the transforms array and the instance map).
  */
 
 #version 460
@@ -220,6 +219,40 @@ instances()
    return args.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
 }
 
+bool
+aabbs()
+{
+   return args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR;
+}
+
+/* A leaf entry's bytes */
+uint32_t
+entry_size()
+{
+   return aabbs() ? 48 : instances() ? 128 : HK_G15_BLOCK;
+}
+
+/* A box leaf at byte at: its type, the box and the primitive ID; the
+ * geometry ID at +0x1c (inferred: 0 in Metal's builds of one geometry)
+ */
+uint32_t
+write_box_leaf(uint32_t at, uint32_t offset)
+{
+   VOID_REF dst = OFFSET(args.output_bvh, at);
+   vk_ir_aabb_node src =
+      DEREF(REF(vk_ir_aabb_node)(OFFSET(args.intermediate_bvh, offset)));
+   for (uint32_t i = 0; i < 12; i++)
+      DEREF(INDEX(uint32_t, dst, i)) = 0;
+   DEREF(INDEX(uint32_t, dst, 0)) = HK_G15_LEAF_BOX;
+   for (uint32_t k = 0; k < 3; k++) {
+      DEREF(INDEX(float, dst, 1 + k)) = src.base.aabb.min[k];
+      DEREF(INDEX(float, dst, 4 + k)) = src.base.aabb.max[k];
+   }
+   DEREF(INDEX(uint32_t, dst, 7)) = src.geometry_id_and_flags & 0x00ffffffu;
+   DEREF(INDEX(uint32_t, dst, 8)) = src.primitive_id;
+   return HK_G15_LEAF_BOX;
+}
+
 uint32_t
 leaf_count_bound()
 {
@@ -385,10 +418,11 @@ encode_node(uint32_t ir_offset, uint32_t block, uint32_t level)
       return;
    }
 
-   /* an instance entry takes two blocks */
-   uint32_t lb = instances() ? 2 : 1;
-   uint32_t base =
-      HK_G15_FIRST_BLOCK + atomicAdd(DEREF(state).blocks, inner + leaves * lb);
+   uint32_t es = entry_size();
+   uint32_t base = HK_G15_FIRST_BLOCK +
+                   atomicAdd(DEREF(state).blocks,
+                             inner + (leaves * es + HK_G15_BLOCK - 1) /
+                                        HK_G15_BLOCK);
    atomicAdd(DEREF(state).nodes, 1);
 
    vk_aabb boxes[HK_G15_FANOUT];
@@ -414,10 +448,13 @@ encode_node(uint32_t ir_offset, uint32_t block, uint32_t level)
    for (uint32_t i = inner; i < n; i++)
       w[i] |= (uint64_t(i - inner) << 16) | (uint64_t(1) << 20);
 
-   /* 64-byte leaf entries (size code 5) with F = 0, 128-byte ones (7) for
-    * instances with F = 1; P = 0
+   /* 64-byte leaf entries (size code 5) with F = 0, 48-byte ones (4) for
+    * boxes, 128-byte ones (7) for instances with F = 1; P = 0
     */
-   w[0] |= uint64_t((instances() ? (1u | (7u << 5)) : (5u << 5)) | (e.x << 8));
+   uint32_t form = instances() ? (1u | (7u << 5))
+                     : aabbs()   ? (4u << 5)
+                                 : (5u << 5);
+   w[0] |= uint64_t(form | (e.x << 8));
    w[1] |= uint64_t(floatBitsToUint(origin.x) >> 16);
    w[2] |= uint64_t(floatBitsToUint(origin.y) >> 16);
    w[3] |= uint64_t(floatBitsToUint(origin.z) >> 16);
@@ -430,9 +467,10 @@ encode_node(uint32_t ir_offset, uint32_t block, uint32_t level)
                                    : (inner | (leaves << 3));
    uint32_t type = HK_G15_LEAF_NONE;
    for (uint32_t i = inner; i < n; i++) {
-      uint32_t b = base + inner + (i - inner) * lb;
-      uint32_t t = instances() ? write_instance_leaf(b, sorted[i])
-                               : write_leaf(b, sorted[i]);
+      uint32_t at = (base + inner) * HK_G15_BLOCK + (i - inner) * es;
+      uint32_t t = instances() ? write_instance_leaf(at / HK_G15_BLOCK, sorted[i])
+                   : aabbs()   ? write_box_leaf(at, sorted[i])
+                               : write_leaf(at / HK_G15_BLOCK, sorted[i]);
       type = type == HK_G15_LEAF_NONE ? t : type == t ? t : HK_G15_LEAF_MIXED;
    }
    w[7] |= uint64_t(counts | (type << 8));
@@ -478,7 +516,9 @@ finish()
 
    store_u64(HK_G15_B1_ID,
              (uint64_t(HK_G15_B1_ID_QUADS_HI) << 32) |
-                (inst ? HK_G15_B1_ID_INSTANCES_LO : HK_G15_B1_ID_QUADS_LO));
+                (inst      ? HK_G15_B1_ID_INSTANCES_LO
+                 : aabbs() ? HK_G15_B1_ID_BOXES_LO
+                           : HK_G15_B1_ID_QUADS_LO));
    store_u64(HK_G15_B1_END, uint64_t(hdr + HK_G15_HEADER_SIZE));
    DEREF(REF(vk_aabb)(OFFSET(args.output_bvh, HK_G15_B1_BOUNDS))) = bounds;
    store_u64(HK_G15_B1_TRANSFORMS, uint64_t(xforms));
@@ -505,7 +545,7 @@ finish()
    DEREF(INDEX(uint32_t, h, 0)) = leaves;
    DEREF(INDEX(uint32_t, h, inst ? 3 : 1)) =
       pairs() ? DEREF(args.header).tmp_active_leaf_count : leaves;
-   DEREF(INDEX(uint32_t, h, 0x40 / 4)) = inst ? 8 : 0;
+   DEREF(INDEX(uint32_t, h, 0x40 / 4)) = inst ? 8 : aabbs() ? 4 : 0;
    DEREF(INDEX(uint32_t, h, 4)) = DEREF(state).nodes;
    DEREF(INDEX(uint32_t, h, 5)) = DEREF(state).depth;
 
@@ -552,8 +592,7 @@ main()
       }
 
       uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
-      if (args.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR ||
-          internal_count == 0) {
+      if (internal_count == 0) {
          write_empty_root();
          return;
       }
