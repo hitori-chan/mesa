@@ -82,6 +82,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"noix",      AGX_DBG_NOIX,     "Do not offer the interchange modifier for scanout on G15"},
    {"ix",        AGX_DBG_IX,       "Offer interchange for 10-bit RGB too (GL)"},
    {"rtdispatch", AGX_DBG_RTDISPATCH, "Run every ray-tracing pipeline through the dispatcher loop, recursion's (a test of it)"},
+   {"hwrt",      AGX_DBG_HWRT,     "Walk ray queries on G15's ray unit, over its own BVH (Vulkan)"},
    {"bodumpverbose", AGX_DBG_BODUMPVERBOSE,   "Include extra info with dumps"},
    DEBUG_NAMED_VALUE_END
 };
