@@ -32,7 +32,10 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
                          ? nir_src_bit_size(intr->src[0])
                          : intr->def.bit_size;
    enum pipe_format format =
-      util_format_get_array(UTIL_FORMAT_TYPE_UNSIGNED, bitsize, 1, false, true);
+      bitsize == 64 /* G15's 64-bit max and min */
+         ? PIPE_FORMAT_R32G32_UINT
+         : util_format_get_array(UTIL_FORMAT_TYPE_UNSIGNED, bitsize, 1, false,
+                                 true);
    unsigned format_shift = util_logbase2(util_format_get_blocksize(format));
 
    nir_src *orig_offset = nir_get_io_offset_src(intr);
