@@ -1555,7 +1555,7 @@ static void
 agx_ra_assign_local(struct ra_ctx *rctx)
 {
    BITSET_DECLARE(used_regs_gpr, AGX_NUM_REGS) = {0};
-   BITSET_DECLARE(used_regs_mem, AGX_NUM_MODELED_REGS) = {0};
+   uint32_t *used_regs_mem = BITSET_CALLOC(rctx->bound[RA_MEM]);
    uint16_t *ssa_to_reg = calloc(rctx->shader->alloc, sizeof(uint16_t));
 
    agx_block *block = rctx->block;
@@ -1753,6 +1753,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    }
 
    free(rctx->ssa_to_reg);
+   free(rctx->used_regs[RA_MEM]);
 }
 
 /*
@@ -2310,6 +2311,8 @@ agx_ra(agx_context *ctx)
       remat = true;
    }
 
+   unsigned num_spill_slots = spilling ? effective_demand : 0;
+
    if (spilling || remat) {
       assert((remat || can_spill) && "this shader cannot spill");
 
@@ -2331,6 +2334,12 @@ agx_ra(agx_context *ctx)
 
       /* The resulting program can now be assigned registers */
       assert(effective_demand <= max_possible_regs && "spiller post-condition");
+   }
+
+   if (num_spill_slots >= AGX_NUM_MODELED_REGS) {
+      fprintf(stderr, "needed %u spill slots (max demand), but can only represent %u slots",
+              num_spill_slots, AGX_NUM_MODELED_REGS);
+      UNREACHABLE("too many spill slots");
    }
 
    /* Record all phi webs. First initialize the union-find data structure with
@@ -2486,7 +2495,7 @@ agx_ra(agx_context *ctx)
          .classes = classes,
          .visited = visited,
          .bound[RA_GPR] = max_regs,
-         .bound[RA_MEM] = AGX_NUM_MODELED_REGS,
+         .bound[RA_MEM] = num_spill_slots,
          .low_only = low_only,
          .pcopy_temp = pcopy_temp_arm(ctx),
          .reserved_temp = reserved_temp,
