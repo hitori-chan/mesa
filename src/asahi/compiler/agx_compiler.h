@@ -27,7 +27,7 @@ extern "C" {
 #define AGX_NUM_UNIFORMS (512)
 
 /* Semi-arbitrary limit for spill slot allocation */
-#define AGX_NUM_MODELED_REGS_LOG2 (11)
+#define AGX_NUM_MODELED_REGS_LOG2 (16)
 #define AGX_NUM_MODELED_REGS      (1 << AGX_NUM_MODELED_REGS_LOG2)
 
 /* Limit on number of sources for non-phi instructions */
@@ -93,7 +93,7 @@ typedef struct {
     */
    unsigned reg : AGX_NUM_MODELED_REGS_LOG2;
    bool has_reg     : 1;
-   unsigned padding : 6;
+   unsigned padding : 1;
 } agx_index;
 static_assert(sizeof(agx_index) == 8, "packed");
 
