@@ -185,22 +185,6 @@ hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y,
    dispatch(cmd, agx_3d(x, y, z), true);
 }
 
-/* A dispatch whose group counts are at addr */
-void
-hk_cmd_dispatch_dgc(struct hk_cmd_buffer *cmd, uint64_t addr)
-{
-   struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
-   if (desc->push_dirty)
-      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
-
-   desc->root.cs.base_group[0] = 0;
-   desc->root.cs.base_group[1] = 0;
-   desc->root.cs.base_group[2] = 0;
-   desc->root.cs.group_count_addr = addr;
-
-   dispatch(cmd, agx_grid_indirect(addr), false);
-}
-
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                        VkDeviceSize offset)
@@ -224,6 +208,22 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
 
    desc->root.cs.group_count_addr = dispatch_addr;
    dispatch(cmd, agx_grid_indirect(dispatch_addr), false);
+}
+
+/* A dispatch of VK_EXT_device_generated_commands, its group counts at addr */
+void
+hk_cmd_dispatch_dgc(struct hk_cmd_buffer *cmd, uint64_t addr)
+{
+   struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (desc->push_dirty)
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+   desc->root.cs.base_group[0] = 0;
+   desc->root.cs.base_group[1] = 0;
+   desc->root.cs.base_group[2] = 0;
+   desc->root.cs.group_count_addr = addr;
+
+   dispatch(cmd, agx_grid_indirect(addr), false);
 }
 
 /* A ray-tracing pipeline's kernel (hk_rt_pipeline.c) reads its
