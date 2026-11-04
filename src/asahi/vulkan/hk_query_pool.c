@@ -174,6 +174,14 @@ hk_dispatch_timestamp_nop(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* What the stream behind this render reads or reports comes after its retire */
+static void
+hk_post_gfx_wait_stores(struct hk_cmd_buffer *cmd)
+{
+   if (cmd->current_cs.post_gfx)
+      cmd->current_cs.post_gfx->cr.wait_stores = true;
+}
+
 void
 hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
                bool after_gfx)
@@ -491,6 +499,7 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 
       libagx_copy_timestamp(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
                             report_addr, cs->timestamp.end.addr);
+      hk_post_gfx_wait_stores(cmd);
    } else {
       cs->timestamp.end = (struct agx_timestamp_req){
          .addr = report_addr,
@@ -579,6 +588,13 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    if (end) {
       perf_debug(cmd, "Query ending, type %u", pool->vk.query_type);
       hk_queue_write(cmd, hk_query_available_addr(pool, query), 1, graphics);
+
+      /* A render's reports land after it retires, its occlusion counts among
+       * them: an availability ordered at the retire was seen before the count
+       * it covers (dEQP-VK.query_pool.occlusion_query.get_results_*_wait_*).
+       */
+      if (graphics)
+         hk_post_gfx_wait_stores(cmd);
    }
 }
 
@@ -760,4 +776,14 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    };
 
    libagx_copy_query_struct(cmd, agx_1d(queryCount), AGX_BARRIER_ALL, info);
+
+   /* It reads what a render reported, which lands after the render retires,
+    * and a timestamp pool's compute end timestamps, which land after the
+    * compute stream retires: hk_flush_if_timestamp ended that stream.
+    */
+   if (cmd->current_cs.cs) {
+      cmd->current_cs.cs->cr.wait_stores = true;
+      cmd->current_cs.cs->cr.wait_cdm_ts |=
+         pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
+   }
 }
