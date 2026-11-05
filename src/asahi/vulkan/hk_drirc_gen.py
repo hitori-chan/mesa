@@ -34,6 +34,9 @@ def declare_options():
         B("hk_enable_vertex_pipeline_stores_atomics", False,
           "Enable vertexPipelineStoresAndAtomics",
           c_name="enable_vertex_pipeline_stores_atomics"),
+        B("hk_sampled_views_as_arrays", False,
+          "G15: sampled 1D and 2D views as arrays of one, for Direct3D 12's reinterpretation",
+          c_name="sampled_views_as_arrays"),
     ]
 
     debug_options = []
