@@ -342,9 +342,34 @@ hk_render_stages(VkPipelineStageFlags2 stages, VkPipelineStageFlags2 none)
                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 }
 
+/*
+ * Whether a destination stage mask reaches no render stage before the
+ * fragment stage, so that the next render's vertex stage waits for nothing.
+ */
 static bool
-hk_render_to_render(VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst)
+hk_fragment_side(VkPipelineStageFlags2 dst)
 {
+   return !(dst & ~(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+                    VK_PIPELINE_STAGE_2_HOST_BIT |
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+}
+
+/*
+ * FRAG (HK_PERFTEST=fragoverlap): a dependency into the fragment stage alone
+ * leaves the next render's vertex stage free, as the fragment stages run in
+ * order across the pairs, each on the previous one's retire.
+ */
+static bool
+hk_render_to_render(VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
+                    bool frag)
+{
+   if (frag && hk_fragment_side(dst))
+      return false;
+
    return hk_render_stages(src, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) &&
           hk_render_stages(dst, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 }
@@ -361,19 +386,26 @@ void
 hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info)
 {
+   bool frag = HK_PERF(hk_cmd_buffer_device(cmd), FRAGOVERLAP);
+
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      cmd->vertex_dep |= hk_render_to_render(b->srcStageMask, b->dstStageMask);
+      cmd->vertex_dep |=
+         hk_render_to_render(b->srcStageMask, b->dstStageMask, frag);
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-      cmd->vertex_dep |= hk_render_to_render(b->srcStageMask, b->dstStageMask);
+      cmd->vertex_dep |=
+         hk_render_to_render(b->srcStageMask, b->dstStageMask, frag);
    }
 
+   /* A layout change may record work of its own between the renders */
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      cmd->vertex_dep |= hk_render_to_render(b->srcStageMask, b->dstStageMask);
+      cmd->vertex_dep |= hk_render_to_render(
+         b->srcStageMask, b->dstStageMask,
+         frag && b->oldLayout == b->newLayout);
    }
 }
 
