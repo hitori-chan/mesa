@@ -264,6 +264,10 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    hk_reset_cmd_buffer(&cmd->vk, 0);
 
    perf_debug(cmd, "Begin command buffer");
+
+   /* What the command buffers before this one recorded is not known here */
+   cmd->vertex_dep = true;
+
    hk_cmd_buffer_begin_compute(cmd, pBeginInfo);
    hk_cmd_buffer_begin_graphics(cmd, pBeginInfo);
 
@@ -326,12 +330,61 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    return vk_command_buffer_get_record_result(&cmd->vk);
 }
 
+/*
+ * Whether a stage mask names work a render runs: anything but the host's and
+ * compute's (transfers included, as blits and copies may be draws). Compute's
+ * order against renders has its own barriers.
+ */
+static bool
+hk_render_stages(VkPipelineStageFlags2 stages, VkPipelineStageFlags2 none)
+{
+   return stages & ~(none | VK_PIPELINE_STAGE_2_HOST_BIT |
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+}
+
+static bool
+hk_render_to_render(VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst)
+{
+   return hk_render_stages(src, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) &&
+          hk_render_stages(dst, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+}
+
+/*
+ * G15: a dependency from render work to render work keeps the next render's
+ * vertex stage behind the previous render's fragment stage, as without
+ * DRM_ASAHI_RENDER_OVERLAP_VERTEX every render's is. The fragment stages run
+ * in order either way, but a fragment stage that reads what the one before
+ * stored then starts right at that one's retire, before its stores are
+ * visible, where the vertex stage between them otherwise gives them time.
+ */
+void
+hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
+                         const VkDependencyInfo *info)
+{
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      cmd->vertex_dep |= hk_render_to_render(b->srcStageMask, b->dstStageMask);
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      cmd->vertex_dep |= hk_render_to_render(b->srcStageMask, b->dstStageMask);
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      cmd->vertex_dep |= hk_render_to_render(b->srcStageMask, b->dstStageMask);
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   hk_cmd_buffer_dependency(cmd, pDependencyInfo);
 
    if (HK_PERF(dev, NOBARRIER))
       return;
@@ -953,6 +1006,8 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     * hk_BeginRendering/hk_EndRendering will override.
     */
    cs->cr = render->cr;
+   cs->cr.vertex_dep = cmd->vertex_dep;
+   cmd->vertex_dep = false;
    cs->cr.bg.main = render->cr.bg.partial;
    cs->cr.eot.main = render->cr.eot.partial;
    cs->cr.zls_control = render->cr.zls_control_partial;

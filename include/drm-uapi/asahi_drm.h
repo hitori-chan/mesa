@@ -809,6 +809,16 @@ enum drm_asahi_render_flags {
 	DRM_ASAHI_RENDER_BARRIER_RETIRE = (1U << 4),
 
 	/**
+	 * @DRM_ASAHI_RENDER_OVERLAP_VERTEX: The render's vertex stage depends on
+	 * no earlier render's fragment stage, so it may run while the queue's
+	 * previous render is still in its fragment stage, as the second of
+	 * two alternating vertex and fragment pairs. The fragment stages stay
+	 * in order. Ignored with @DRM_ASAHI_RENDER_WAIT_STORES. Kernels that
+	 * do not know it ignore it on G15.
+	 */
+	DRM_ASAHI_RENDER_OVERLAP_VERTEX = (1U << 6),
+
+	/**
 	 * @DRM_ASAHI_RENDER_DBIAS_IS_INT: Use integer depth bias formula.
 	 *
 	 * Graphics specifications contain two alternate formulas for depth

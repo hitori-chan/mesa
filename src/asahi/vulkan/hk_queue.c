@@ -209,9 +209,15 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    if (cs->cr.process_empty_tiles)
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
-   /* Only G15's kernel knows the flag; G13's rejects it */
+   /* Only G15's kernel knows the flags; G13's rejects them */
    if (cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15)
       c->flags |= DRM_ASAHI_RENDER_WAIT_STORES;
+
+   /* A render with no dependency on render work before it may run its vertex
+    * stage under the previous render's fragment stage */
+   if (!cs->cr.vertex_dep && !cs->cr.wait_stores &&
+       dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, NOOVERLAP))
+      c->flags |= DRM_ASAHI_RENDER_OVERLAP_VERTEX;
 
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
