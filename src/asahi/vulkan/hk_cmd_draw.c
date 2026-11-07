@@ -594,7 +594,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * easier.
     */
    render->tilebuffer = agx_build_tilebuffer_layout(
-      formats, render->color_att_count, render->tilebuffer.nr_samples, true);
+      formats, render->color_att_count, render->tilebuffer.nr_samples, true, false);
 
    const VkRenderingAttachmentLocationInfoKHR ral_info = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,
