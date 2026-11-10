@@ -655,6 +655,9 @@ typedef struct {
    unsigned loop_count;
    unsigned max_reg;
 
+   /* Max used registers, either physical registers or spill slots */
+   unsigned max_used_register_slots;
+
    /* Promoted constants. These will be appended to the binary at the end. */
    uint16_t rodata[512];
 } agx_context;
@@ -1235,13 +1238,14 @@ struct agx_copy {
 };
 
 void agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
-                              unsigned n);
+                              unsigned n, unsigned num_regs);
 
 /* As agx_emit_parallel_copies, with temp (a 32-bit aligned pair of halves no
  * copy reads or writes and that holds nothing live, or ~0 for none) free to
  * break a register cycle with */
 void agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
-                                   unsigned n, unsigned temp);
+                                   unsigned n, unsigned num_regs,
+                                   unsigned temp);
 
 void agx_compute_liveness(agx_context *ctx);
 void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);

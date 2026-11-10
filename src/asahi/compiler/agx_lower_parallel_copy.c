@@ -113,12 +113,12 @@ struct copy_ctx {
     * source. Once this drops to zero, then the physreg is unblocked and can
     * be moved to.
     */
-   unsigned physreg_use_count[AGX_NUM_MODELED_REGS];
+   unsigned *physreg_use_count;
 
    /* For each physreg, the pending copy_entry that uses it as a dest. */
-   struct agx_copy *physreg_dest[AGX_NUM_MODELED_REGS];
+   struct agx_copy **physreg_dest;
 
-   struct agx_copy entries[AGX_NUM_MODELED_REGS];
+   struct agx_copy *entries;
 };
 
 static bool
@@ -248,8 +248,8 @@ break_cycle_with_temp(agx_builder *b, struct copy_ctx *ctx, unsigned temp)
 
 static void
 agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
-                                   unsigned num_copies, bool cls,
-                                   unsigned temp)
+                                   unsigned num_copies, unsigned num_regs,
+                                   bool cls, unsigned temp)
 {
    /* First, lower away 64-bit copies to smaller chunks, since we don't have
     * 64-bit ALU so we always want to split.
@@ -265,7 +265,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       if (copy.dest_mem != cls)
          continue;
 
-      assert(copy.dest < AGX_NUM_MODELED_REGS);
+      assert(copy.dest < num_regs);
 
       /* G15: a spill slot is a whole 32-bit word (agx_ra), so a 16-bit
        * memory-memory copy moves the word: split into halves, it moved 16-bit
@@ -303,8 +303,9 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
    struct copy_ctx _ctx = {.entry_count = num_copies};
    struct copy_ctx *ctx = &_ctx;
 
-   memset(ctx->physreg_dest, 0, sizeof(ctx->physreg_dest));
-   memset(ctx->physreg_use_count, 0, sizeof(ctx->physreg_use_count));
+   ctx->physreg_dest = calloc(num_regs, sizeof(*ctx->physreg_dest));
+   ctx->physreg_use_count = calloc(num_regs, sizeof(*ctx->physreg_use_count));
+   ctx->entries = calloc(num_regs, sizeof(*ctx->entries));
 
    for (unsigned i = 0; i < ctx->entry_count; i++) {
       struct agx_copy *entry = &copies[i];
@@ -335,7 +336,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
          continue;
 
       unsigned next_dest = entry->dest + 1;
-      assert(next_dest < ARRAY_SIZE(ctx->physreg_dest) && "aligned reg");
+      assert(next_dest < num_regs && "aligned reg");
 
       struct agx_copy *next_copy = ctx->physreg_dest[next_dest];
       if (!next_copy)
@@ -505,24 +506,30 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
    }
 
    free(copies2);
+   free(ctx->physreg_dest);
+   free(ctx->physreg_use_count);
+   free(ctx->entries);
 }
 
 void
 agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
-                              unsigned num_copies, unsigned temp)
+                              unsigned num_copies, unsigned num_regs,
+                              unsigned temp)
 {
    /* Emit copies fo reach register class separately because we don't have
     * register class awareness in the parallel copy lowering data structure.
     * The free register serves the registers only: the memory copies use the
     * spiller's temporaries, after.
     */
-   agx_emit_parallel_copies_for_class(b, copies, num_copies, false, temp);
-   agx_emit_parallel_copies_for_class(b, copies, num_copies, true, ~0);
+   agx_emit_parallel_copies_for_class(b, copies, num_copies, num_regs, false,
+                                      temp);
+   agx_emit_parallel_copies_for_class(b, copies, num_copies, num_regs, true,
+                                      ~0);
 }
 
 void
 agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
-                         unsigned num_copies)
+                         unsigned num_copies, unsigned num_regs)
 {
-   agx_emit_parallel_copies_temp(b, copies, num_copies, ~0);
+   agx_emit_parallel_copies_temp(b, copies, num_copies, num_regs, ~0);
 }

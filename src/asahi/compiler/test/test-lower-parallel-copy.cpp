@@ -14,7 +14,7 @@
       agx_builder *A = agx_test_builder(mem_ctx);                              \
       agx_builder *B = agx_test_builder(mem_ctx);                              \
                                                                                \
-      agx_emit_parallel_copies(A, copies, ARRAY_SIZE(copies));                 \
+      agx_emit_parallel_copies(A, copies, ARRAY_SIZE(copies), 1024);           \
                                                                                \
       {                                                                        \
          agx_builder *b = B;                                                   \
