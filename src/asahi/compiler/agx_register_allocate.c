@@ -632,7 +632,8 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
          agx_builder b = agx_init_builder(rctx->shader, agx_before_instr(I));
          agx_emit_parallel_copies(
             &b, copies.data,
-            util_dynarray_num_elements(&copies, struct agx_copy));
+            util_dynarray_num_elements(&copies, struct agx_copy),
+            rctx->shader->max_used_register_slots);
       }
 
       util_dynarray_fini(&copies);
@@ -1284,7 +1285,8 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block)
          }
       }
 
-      agx_emit_parallel_copies(&b, copies, nr_phi);
+      agx_emit_parallel_copies(&b, copies, nr_phi,
+                               ctx->max_used_register_slots);
 
       free(copies);
    }
@@ -1320,7 +1322,7 @@ lower_exports(agx_context *ctx)
    }
 
    agx_builder b = agx_init_builder(ctx, agx_after_block_logical(block));
-   agx_emit_parallel_copies(&b, copies, nr);
+   agx_emit_parallel_copies(&b, copies, nr, ctx->max_used_register_slots);
 }
 
 void
@@ -1418,7 +1420,8 @@ agx_ra(agx_context *ctx)
       }
    }
 
-   unsigned num_spill_slots = spilling ? effective_demand : 0;
+   unsigned num_spill_slots = (spilling ? effective_demand : 0);
+   ctx->max_used_register_slots = MAX2(AGX_NUM_REGS, num_spill_slots);
 
    if (spilling || remat) {
       assert((remat || ctx->key->has_scratch) &&
@@ -1596,7 +1599,7 @@ agx_ra(agx_context *ctx)
             };
          }
 
-         agx_emit_parallel_copies(&b, copies, n);
+         agx_emit_parallel_copies(&b, copies, n, ctx->max_used_register_slots);
          agx_remove_instruction(ins);
          continue;
       } else if (ins->op == AGX_OPCODE_SPLIT) {
@@ -1630,7 +1633,7 @@ agx_ra(agx_context *ctx)
 
          /* Lower away */
          agx_builder b = agx_init_builder(ctx, agx_after_instr(ins));
-         agx_emit_parallel_copies(&b, copies, n);
+         agx_emit_parallel_copies(&b, copies, n, ctx->max_used_register_slots);
          agx_remove_instruction(ins);
          continue;
       }
