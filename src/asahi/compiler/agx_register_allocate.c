@@ -889,7 +889,8 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
                                    *(rctx->count[RA_GPR]));
          }
 
-         agx_emit_parallel_copies_temp(&b, copies.data, nr, temp);
+         agx_emit_parallel_copies_temp(
+            &b, copies.data, nr, rctx->shader->max_used_register_slots, temp);
       }
 
       util_dynarray_fini(&copies);
@@ -1852,7 +1853,8 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
          temp = pcopy_free_pair(busy, copies, nr_phi, end);
       }
 
-      agx_emit_parallel_copies_temp(&b, copies, nr_phi, temp);
+      agx_emit_parallel_copies_temp(&b, copies, nr_phi,
+                                    ctx->max_used_register_slots, temp);
 
       free(copies);
    }
@@ -1959,7 +1961,7 @@ lower_exports(agx_context *ctx)
    }
 
    agx_builder b = agx_init_builder(ctx, agx_after_block_logical(block));
-   agx_emit_parallel_copies(&b, copies, nr);
+   agx_emit_parallel_copies(&b, copies, nr, ctx->max_used_register_slots);
 }
 
 /* G15: the register file ends at AGX_G15_MAX_HALFREGS (or at AGX_G15_MAX_REG),
@@ -2311,7 +2313,8 @@ agx_ra(agx_context *ctx)
       remat = true;
    }
 
-   unsigned num_spill_slots = spilling ? effective_demand : 0;
+   unsigned num_spill_slots = (spilling ? effective_demand : 0);
+   ctx->max_used_register_slots = MAX2(AGX_NUM_REGS, num_spill_slots);
 
    if (spilling || remat) {
       assert((remat || can_spill) && "this shader cannot spill");
@@ -2566,7 +2569,8 @@ agx_ra(agx_context *ctx)
             };
          }
 
-         agx_emit_parallel_copies_temp(&b, copies, n, reserved_temp);
+         agx_emit_parallel_copies_temp(
+            &b, copies, n, ctx->max_used_register_slots, reserved_temp);
          agx_remove_instruction(ins);
          continue;
       } else if (ins->op == AGX_OPCODE_SPLIT) {
@@ -2600,7 +2604,8 @@ agx_ra(agx_context *ctx)
 
          /* Lower away */
          agx_builder b = agx_init_builder(ctx, agx_after_instr(ins));
-         agx_emit_parallel_copies_temp(&b, copies, n, reserved_temp);
+         agx_emit_parallel_copies_temp(
+            &b, copies, n, ctx->max_used_register_slots, reserved_temp);
          agx_remove_instruction(ins);
          continue;
       }
