@@ -3236,10 +3236,14 @@ hk_emit_mesh_hw_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       /* The payload in KiB, a split draw's its slice's base; [tr]
        * HK_MESHHW_W9 forces one on a draw without a task shader */
-      task ? DIV_ROUND_UP(oi->payload_B, 1024) & 0x7f
-      : hk_mesh_hw_split(cmd, grid)
-         ? 1
-         : (getenv("HK_MESHHW_W9") ? atoi(getenv("HK_MESHHW_W9")) & 0x7f : 0),
+      (task ? DIV_ROUND_UP(oi->payload_B, 1024) & 0x7f
+       : hk_mesh_hw_split(cmd, grid)
+          ? 1
+          : (getenv("HK_MESHHW_W9") ? atoi(getenv("HK_MESHHW_W9")) & 0x7f : 0)) |
+         /* [tr] HK_MESHHW_W9FLAG: bit 16, Metal's for an object program
+          * whose grid-only run may write the placeholder grid
+          * (mesh-gridonly-flag.md) */
+         (getenv("HK_MESHHW_W9FLAG") ? 1u << 16 : 0),
 
       (max_prims - 1) | (((max_prims - 1) >> 4) << 16),
 
