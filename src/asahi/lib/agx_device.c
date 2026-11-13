@@ -82,6 +82,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"noix",      AGX_DBG_NOIX,     "Do not offer the interchange modifier for scanout on G15"},
    {"ix",        AGX_DBG_IX,       "Offer interchange for 10-bit RGB too (GL)"},
    {"rtpipeline", AGX_DBG_RTPIPELINE, "Offer ray-tracing pipelines too, tier 1 (Vulkan; callableshaderstress fails)"},
+   {"meshhw",    AGX_DBG_MESHHW,   "Run mesh draws in G15's mesh hardware where it covers them (Vulkan; not run yet)"},
    {"bodumpverbose", AGX_DBG_BODUMPVERBOSE,   "Include extra info with dumps"},
    DEBUG_NAMED_VALUE_END
 };

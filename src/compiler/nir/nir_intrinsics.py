@@ -2730,6 +2730,25 @@ intrinsic("doorbell_agx", src_comp=[1])
 # src[] = { amount (16-bit) }.
 intrinsic("yield_agx", src_comp=[1])
 
+# G15's mesh shading in hardware (spec/agx-g15c/mesh.md). The mesh stage's
+# epilogue allocates the vertex buffer for its primitives and vertices, then
+# moves its indices and vertex slots there from threadgroup memory, lane i the
+# dword at the pair's address + 4i to its element + i. The object stage writes
+# the mesh grid, thread t its component t, and its payload at a pointer the
+# hardware gives each object threadgroup.
+# src[] = { primitive count (16-bit), vertex count (16-bit) }.
+intrinsic("allocate_uvb_agx", src_comp=[1, 1])
+# src[] = { slot | first element << 16, threadgroup address << 32 (64-bit) }.
+# BASE = the kind: 0 the indices, 2 a vertex slot.
+intrinsic("store_uvb_agx", src_comp=[1], indices=[BASE])
+# src[] = { the mesh grid's component of the thread's index (32-bit) }.
+intrinsic("store_mesh_child_count_agx", src_comp=[1])
+# The payload's address, bits 31:0 and 47:32 (sr96, sr97).
+system_value("mesh_payload_lo_agx", 1, bit_sizes=[32])
+system_value("mesh_payload_hi_agx", 1, bit_sizes=[16])
+# sr101, 1 in an object stage that is to write its grid only (not known why).
+system_value("object_grid_only_agx", 1, bit_sizes=[16])
+
 # src[] = { index, stack_address }.
 intrinsic("stack_map_agx", src_comp=[1, 1])
 

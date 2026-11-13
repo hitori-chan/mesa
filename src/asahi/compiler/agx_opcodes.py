@@ -154,6 +154,11 @@ SR = enum("sr", {
    # the tile's layer, which Apple's end-of-tile program reads for its
    # layered block writes (G13 reads threadgroup_position_in_grid.z)
    258: 'layer_id',
+   # the mesh stages' payload address, bits 31:0 and 47:32 (sr96, sr97), and
+   # the object stage's sr101 (mesh.md)
+   259: 'mesh_payload_lo',
+   260: 'mesh_payload_hi',
+   261: 'object_grid_only',
 })
 
 ATOMIC_OPC = enum("atomic_opc", {
@@ -476,6 +481,17 @@ op("doorbell", (0x60020 | 0x28 << 32, 6, _), dests = 0,
 
 # G15's yield: the SIMD group gives its issue slot away for a while (agx_pack3)
 op("yield", _, dests = 0, srcs = 1, can_eliminate = False, can_reorder = False)
+
+# G15's mesh shading (agx_pack3): the vertex buffer's allocation for the
+# primitive and vertex counts (16-bit), a move of 32 lanes of threadgroup
+# memory into it (the source the 64-bit pair, the immediate its kind), and
+# the object stage's child count (the mesh grid's component of the thread)
+op("allocate_uvb", _, dests = 0, srcs = 2, can_eliminate = False,
+   can_reorder = False, schedule_class = "barrier")
+op("uvb_store", _, dests = 0, srcs = 1, imms = [IMM], can_eliminate = False,
+   can_reorder = False, schedule_class = "barrier")
+op("st_child_count", _, dests = 0, srcs = 1, can_eliminate = False,
+   can_reorder = False, schedule_class = "barrier")
 
 op("stack_unmap", (0x00075, 8, _), dests = 1, srcs = 0, can_eliminate = False, can_reorder = False, imms = [IMM])
 op("stack_map",   (0x10075, 8, _), dests = 0, srcs = 1, can_eliminate = False, can_reorder = False, imms = [IMM])

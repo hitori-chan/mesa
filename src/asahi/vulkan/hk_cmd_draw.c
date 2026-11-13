@@ -1692,8 +1692,8 @@ hk_upload_mesh_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    };
 
    if (task) {
-      params.payload_stride =
-         align(hk_only_variant(task)->info.mesh.payload_size, 16);
+      params.payload_stride = align(
+         task->variants[HK_TASK_VARIANT_MAIN].info.mesh.payload_size, 16);
    }
 
    if (!agx_is_indirect(grid)) {
@@ -1713,7 +1713,7 @@ hk_upload_mesh_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
 
       uint32_t wg[3];
-      hk_mesh_workgroup(task ? hk_only_variant(task) : mesh, wg);
+      hk_mesh_workgroup(task ? &task->variants[HK_TASK_VARIANT_MAIN] : mesh, wg);
 
       poly_mesh_params_set_grid(&params, count, wg, alloc, task != NULL,
                                 hk_mesh_draw_vertices(&mesh->info.mesh));
@@ -1722,7 +1722,8 @@ hk_upload_mesh_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
        * allocated here too, up to HK_MESH_RECORDS_MAX_B, instead of from the
        * 128 MiB GPU heap. The bound is not the count: memory may go unused.
        */
-      uint32_t launch = task ? hk_only_variant(task)->info.mesh.max_launch : 0;
+      uint32_t launch =
+         task ? task->variants[HK_TASK_VARIANT_MAIN].info.mesh.max_launch : 0;
 
       if (task && alloc && launch != UINT32_MAX) {
          uint64_t records = total * launch * mesh->info.mesh.record_stride;
@@ -1730,6 +1731,25 @@ hk_upload_mesh_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          if (records && records <= HK_MESH_RECORDS_MAX_B)
             params.outputs = hk_pool_alloc(cmd, records, 16).gpu;
       }
+   }
+
+   return hk_pool_upload(cmd, &params, sizeof(params), 8);
+}
+
+/* A hardware mesh draw's parameters (hk_nir_lower_mesh_hw.c): the first
+ * stage's grid, a direct draw's uploaded, an indirect one's in its buffer */
+static uint64_t
+hk_upload_mesh_hw_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
+                         struct agx_grid grid)
+{
+   struct hk_mesh_hw_params params = {
+      .draw_id = draw_id,
+   };
+
+   if (agx_is_indirect(grid)) {
+      params.grid = grid.ptr;
+   } else {
+      params.grid = hk_pool_upload(cmd, grid.count, sizeof(grid.count), 4);
    }
 
    return hk_pool_upload(cmd, &params, sizeof(params), 8);
@@ -3133,6 +3153,108 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
    }
 }
 
+/* Metal's barrier before an encoder's first mesh draw (mesh.md: whether the
+ * hardware needs it is not known) */
+#define HK_MESH_HW_BARRIER 0x21000100
+
+/* The mesh state update (mesh.md), 14 words */
+#define HK_MESH_HW_STATE 0x40000D2C
+
+/*
+ * G15: a mesh draw's state in the mesh hardware (hk_nir_lower_mesh_hw.c), as
+ * Metal's (encodeAndEmitMeshRenderState, mesh.md): every draw, ahead of the
+ * PPP updates, which are a vertex shader's draw's with the mesh program as
+ * the hardware vertex shader. The dispatch follows (hk_draw_mesh_hw).
+ */
+static uint8_t *
+hk_emit_mesh_hw_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                      uint8_t *out)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
+   struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
+   struct hk_shader *ms = &mesh->variants[HK_MESH_VARIANT_HW];
+   struct hk_shader *os = task ? &task->variants[HK_TASK_VARIANT_HW]
+                               : &mesh->variants[HK_MESH_VARIANT_HW_OBJECT];
+   const struct hk_mesh_hw_info *mi = &ms->info.mesh_hw;
+   const struct hk_mesh_hw_info *oi = &os->info.mesh_hw;
+
+   hk_reserve_scratch(cmd, cs, ms);
+   hk_reserve_scratch(cmd, cs, os);
+
+   /* The object program's payload stores are memory stores (the mesh
+    * program's own count as the hardware vertex shader's) */
+   cs->cr.vertex_stores |= os->b.info.writes_memory;
+
+   uint64_t mesh_va =
+      dev->dev.shader_base + hk_upload_usc_words(cmd, ms, ms->only_linked);
+   uint64_t object_va =
+      dev->dev.shader_base + hk_upload_usc_words(cmd, os, os->only_linked);
+
+   unsigned slots = ms->info.uvs.size;
+   unsigned max_prims = mi->max_primitives;
+
+   uint32_t w[14] = {
+      HK_MESH_HW_STATE,
+
+      /* The per-vertex slots (the PPP's output size), then the slots + 1, as
+       * in each capture (Metal: plus the per-primitive slots and one more
+       * with a flag of the compiler's reply, not decoded) */
+      slots | ((slots + 1) << 8),
+
+      /* Metal: 0x10, 0x30 with its context's byte +0x7FB0 clear. Here bit 5
+       * is taken for rasterizer discard and bits 1:0 for the provoking
+       * vertex, as in the vertex shader's VDM_STATE_VERTEX_UNKNOWN (guesses:
+       * Metal's captures have neither) */
+      0x10 | (hk_rast_discard(cmd) ? 0x20 : 0) |
+         translate_vdm_vertex(gfx->provoking),
+
+      /* The view count - 1 (inferred; multiview draws as compute) */
+      0,
+
+      /* Per-thread scratch (inferred; G15 runs no spilling program yet) */
+      0,
+
+      /* Words 5-8: the object and mesh entry programs (below) */
+      0, 0, 0, 0,
+
+      /* The payload in KiB */
+      task ? DIV_ROUND_UP(oi->payload_B, 1024) & 0x7f : 0,
+
+      (max_prims - 1) | (((max_prims - 1) >> 4) << 16),
+
+      mi->workgroup_size[0] | (mi->workgroup_size[1] << 11) |
+         (mi->workgroup_size[2] << 22),
+
+      /* No per-primitive data */
+      0,
+
+      /* The vertex output in 16 B units, + 1 */
+      DIV_ROUND_UP(mi->max_vertices * slots * 4, 16) + 1,
+   };
+
+   agx_pack(&w[5], VDM_STATE_VERTEX_SHADER_WORD_1_G15, cfg) {
+      cfg.pipeline_hi = agx_g15_pipeline_hi(object_va);
+      cfg.pipeline_lo = agx_g15_pipeline_lo(object_va);
+   }
+
+   agx_pack(&w[7], VDM_STATE_VERTEX_SHADER_WORD_1_G15, cfg) {
+      cfg.pipeline_hi = agx_g15_pipeline_hi(mesh_va);
+      cfg.pipeline_lo = agx_g15_pipeline_lo(mesh_va);
+   }
+
+   if (!cs->mesh_hw_barrier) {
+      uint32_t barrier = HK_MESH_HW_BARRIER;
+      memcpy(out, &barrier, 4);
+      out += 4;
+      cs->mesh_hw_barrier = true;
+   }
+
+   memcpy(out, w, sizeof(w));
+   return out + sizeof(w);
+}
+
 static void
 hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                        uint32_t draw_id, struct agx_draw draw)
@@ -3631,7 +3753,11 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       gfx->descriptors.root_dirty = true;
    }
 
-   if (mesh) {
+   if (mesh && gfx->mesh_hw) {
+      gfx->descriptors.root.draw.mesh_params =
+         hk_upload_mesh_hw_params(cmd, draw_id, draw.b);
+      gfx->descriptors.root_dirty = true;
+   } else if (mesh) {
       gfx->descriptors.root.draw.mesh_params =
          hk_upload_mesh_params(cmd, draw_id, draw.b);
 
@@ -3668,9 +3794,13 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    /* Hardware dynamic state must be deferred until after the root and fast
     * linking, since it will use the root address and the linked shaders.
     */
-   if ((gfx->dirty & (HK_DIRTY_PROVOKING | HK_DIRTY_VARYINGS)) ||
-       IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) || linked_vs_dirty || vgt_dirty ||
-       gfx->descriptors.root_dirty || gfx->draw_id_ptr || gfx->draw_params) {
+   if (mesh && gfx->mesh_hw) {
+      /* A hardware mesh draw's own state, every draw */
+      out = hk_emit_mesh_hw_state(cmd, cs, out);
+   } else if ((gfx->dirty & (HK_DIRTY_PROVOKING | HK_DIRTY_VARYINGS)) ||
+              IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) || linked_vs_dirty ||
+              vgt_dirty || gfx->descriptors.root_dirty || gfx->draw_id_ptr ||
+              gfx->draw_params) {
 
       /* TODO: Do less often? */
       hk_reserve_scratch(cmd, cs, hw_vs);
@@ -3797,6 +3927,36 @@ hk_rast_conservative(struct hk_cmd_buffer *cmd)
           u_reduced_prim(prim) == MESA_PRIM_TRIANGLES && !hk_rast_discard(cmd);
 }
 
+/*
+ * Whether a mesh draw runs in G15's mesh hardware (hk_nir_lower_mesh_hw.c):
+ * its variants compiled (ASAHI_MESA_DEBUG=meshhw, a shader the path covers),
+ * and none of what it does not cover: conservative rasterization (the compute
+ * path's rasterization shader widens the triangles) and multiview (the view
+ * count is presumably the state's third word, not verified).
+ */
+static bool
+hk_mesh_hw_usable(struct hk_cmd_buffer *cmd, bool conservative)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
+   struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
+
+   /* A shader binary from a run with the flag keeps its variants */
+   if (!(dev->dev.debug & AGX_DBG_MESHHW) ||
+       !mesh->variants[HK_MESH_VARIANT_HW].code_size)
+      return false;
+
+   /* The object program: the task shader's, else the mesh shader's
+    * passthrough, which only a mesh shader without a task shader has */
+   bool passthrough = mesh->variants[HK_MESH_VARIANT_HW_OBJECT].code_size;
+   if (task ? passthrough || !task->variants[HK_TASK_VARIANT_HW].code_size
+            : !passthrough)
+      return false;
+
+   return !conservative && !gfx->render.view_mask;
+}
+
 static void
 hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
@@ -3821,9 +3981,12 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
          conservative = false;
       }
 
+      bool hw = hk_mesh_hw_usable(cmd, conservative);
+
       /* The variant is per draw: relink when it changes */
-      if (gfx->conservative != conservative) {
+      if (gfx->conservative != conservative || gfx->mesh_hw != hw) {
          gfx->conservative = conservative;
+         gfx->mesh_hw = hw;
          gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_MESH);
       }
 
@@ -4676,9 +4839,58 @@ hk_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                           countBufferOffset, maxDrawCount, stride, true);
 }
 
+/* The mesh dispatch (mesh.md): G13's index list header with bit 28, and bit
+ * 25 for the indirect form */
+#define HK_MESH_HW_DISPATCH          0x70000000
+#define HK_MESH_HW_DISPATCH_INDIRECT 0x72000000
+
+/*
+ * G15: a mesh draw in the mesh hardware, after its state
+ * (hk_emit_mesh_hw_state): the 7-word dispatch (HWGeometryPipelineContext::
+ * drawMeshThreadgroups, mesh.md).
+ */
+static void
+hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                struct agx_grid grid)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
+   uint32_t *out = cs->current;
+
+   /* The object grid in threads and the object threadgroup. Without a task
+    * shader, the passthrough's 3 threads, direct even for an indirect draw
+    * (the passthrough reads the buffer); with one indirect, the buffer's VA
+    * (bits 63:32, then 31:0) in place of the grid, the form not captured
+    * (drawMeshThreadgroupsWithIndirectBufferCommon, AGXMetalG15X_M1
+    * 0x212b6f1ec) */
+   const uint16_t *tg =
+      task ? task->variants[HK_TASK_VARIANT_HW].info.mesh_hw.workgroup_size
+           : (uint16_t[3]){3, 1, 1};
+   bool indirect = task && agx_is_indirect(grid);
+
+   *(out++) = (indirect ? HK_MESH_HW_DISPATCH_INDIRECT : HK_MESH_HW_DISPATCH) |
+              (gfx->topology << 8);
+
+   if (indirect) {
+      *(out++) = grid.ptr >> 32;
+      *(out++) = grid.ptr & ~3u;
+   } else {
+      for (unsigned i = 0; i < 3; ++i)
+         *(out++) = (task ? grid.count[i] : 1) * tg[i];
+   }
+
+   for (unsigned i = 0; i < 3; ++i)
+      *(out++) = tg[i];
+
+   cs->current = out;
+   cs->stats.calls++;
+   cs->stats.cmds++;
+}
+
 /*
  * Mesh draws run the task and mesh stages as compute before the render pass,
- * then rasterize the mesh workgroups' outputs (poly_nir_lower_mesh.c).
+ * then rasterize the mesh workgroups' outputs (poly_nir_lower_mesh.c), or on
+ * G15 in the mesh hardware (hk_draw_mesh_hw).
  */
 void
 hk_draw_mesh(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_grid grid)
@@ -4699,13 +4911,19 @@ hk_draw_mesh(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_grid grid)
       if (!cs)
          return;
 
+      if (gfx->mesh_hw) {
+         hk_draw_mesh_hw(cmd, cs, grid);
+         continue;
+      }
+
       struct hk_cs *ccs =
          hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
       if (!ccs)
          return;
 
       struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
-      struct hk_shader *ts = task ? hk_only_variant(task) : NULL;
+      struct hk_shader *ts =
+         task ? &task->variants[HK_TASK_VARIANT_MAIN] : NULL;
       struct hk_shader *main =
          &gfx->shaders[MESA_SHADER_MESH]->variants[HK_MESH_VARIANT_MAIN];
 

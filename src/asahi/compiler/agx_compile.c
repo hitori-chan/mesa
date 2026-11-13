@@ -2973,6 +2973,29 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_yield_agx:
       return agx_yield(b, agx_src_index(&instr->src[0]));
 
+   case nir_intrinsic_allocate_uvb_agx:
+      assert(b->shader->key->dev.gpu_generation >= 15);
+      return agx_allocate_uvb(b, agx_src_index(&instr->src[0]),
+                              agx_src_index(&instr->src[1]));
+
+   case nir_intrinsic_store_uvb_agx:
+      assert(b->shader->key->dev.gpu_generation >= 15);
+      return agx_uvb_store(b, agx_src_index(&instr->src[0]),
+                           nir_intrinsic_base(instr));
+
+   case nir_intrinsic_store_mesh_child_count_agx:
+      assert(b->shader->key->dev.gpu_generation >= 15);
+      return agx_st_child_count(b, agx_src_index(&instr->src[0]));
+
+   case nir_intrinsic_load_mesh_payload_lo_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_MESH_PAYLOAD_LO);
+
+   case nir_intrinsic_load_mesh_payload_hi_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_MESH_PAYLOAD_HI);
+
+   case nir_intrinsic_load_object_grid_only_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_OBJECT_GRID_ONLY);
+
    case nir_intrinsic_doorbell_agx: {
       return agx_doorbell(b, nir_src_as_uint(instr->src[0]));
    }

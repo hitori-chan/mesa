@@ -62,6 +62,49 @@ hk_tess_info_merge(struct hk_tess_info a, struct hk_tess_info b)
    return out;
 }
 
+/*
+ * G15's mesh stages in hardware (hk_nir_lower_mesh_hw.c, spec/agx-g15c/mesh.md):
+ * a mesh draw is one VDM state update and one dispatch, the object (task) and
+ * mesh programs compute-form programs the VDM runs. Off unless
+ * ASAHI_MESA_DEBUG=meshhw; a draw it does not cover runs as compute.
+ */
+struct hk_mesh_hw_info {
+   /* Mesh: the declared maxima and the primitive (an enum mesa_prim) */
+   uint16_t max_vertices;
+   uint16_t max_primitives;
+   uint8_t prim;
+
+   /* Mesh: the program reads the grid's size */
+   bool reads_grid;
+
+   /* Task: the payload in bytes, HK_MESH_HW_PAYLOAD_GRID_B included */
+   uint16_t payload_B;
+
+   uint16_t workgroup_size[3];
+   uint16_t _pad;
+};
+static_assert(sizeof(struct hk_mesh_hw_info) == 16, "packed");
+
+/* What root.draw.mesh_params points to in a hardware mesh draw */
+struct hk_mesh_hw_params {
+   /* {x, y, z}: the first stage's workgroup count, the draw's own or its
+    * indirect buffer (VkDrawMeshTasksIndirectCommandEXT) */
+   uint64_t grid;
+   uint32_t draw_id;
+   uint32_t _pad;
+};
+
+/* The payload starts with the mesh grid the task workgroup launched, for the
+ * mesh stage's num_workgroups. Metal's payload is at most 16 KiB. */
+#define HK_MESH_HW_PAYLOAD_GRID_B 16
+#define HK_MESH_HW_MAX_PAYLOAD_B  16384
+
+/* Metal's limits on G15 (constructRenderPipeline, mesh.md), and the
+ * threadgroup memory a program may have */
+#define HK_MESH_HW_MAX_VERTICES   256
+#define HK_MESH_HW_MAX_PRIMITIVES 512
+#define HK_MESH_HW_MAX_SHARED_B   32768
+
 struct hk_shader_info {
    union {
       struct {
@@ -104,6 +147,9 @@ struct hk_shader_info {
 
       /* Task and mesh shaders */
       struct poly_mesh_info mesh;
+
+      /* Their hardware variants */
+      struct hk_mesh_hw_info mesh_hw;
 
       /* Used to initialize the union for other stages */
       uint8_t _pad[32];
@@ -221,7 +267,22 @@ enum hk_mesh_variant {
    /* Main compute shader */
    HK_MESH_VARIANT_MAIN,
 
+   /* G15: the hardware mesh program, and the passthrough object program for
+    * a mesh shader without a task shader (hk_nir_lower_mesh_hw.c) */
+   HK_MESH_VARIANT_HW,
+   HK_MESH_VARIANT_HW_OBJECT,
+
    HK_MESH_VARIANTS,
+};
+
+enum hk_task_variant {
+   /* Compute shader */
+   HK_TASK_VARIANT_MAIN,
+
+   /* G15: the hardware object program */
+   HK_TASK_VARIANT_HW,
+
+   HK_TASK_VARIANTS,
 };
 
 /* clang-format off */
@@ -247,6 +308,9 @@ hk_num_variants(mesa_shader_stage stage)
 
    case MESA_SHADER_MESH:
       return HK_MESH_VARIANTS;
+
+   case MESA_SHADER_TASK:
+      return HK_TASK_VARIANTS;
 
    default:
       return 1;
@@ -290,7 +354,11 @@ hk_variant_name(struct hk_api_shader *obj, struct hk_shader *variant)
       return i == HK_MESH_VARIANT_RAST ? "Rasterization"
              : i == HK_MESH_VARIANT_RAST_CONSERVATIVE
                 ? "Conservative rasterization"
-                : "Main";
+             : i == HK_MESH_VARIANT_HW        ? "Hardware"
+             : i == HK_MESH_VARIANT_HW_OBJECT ? "Hardware passthrough object"
+                                              : "Main";
+   } else if (obj->vk.stage == MESA_SHADER_TASK) {
+      return i == HK_TASK_VARIANT_HW ? "Hardware" : "Main";
    } else {
       assert(i < 2);
       return i == HK_VS_VARIANT_SW ? "Software" : "Hardware";
@@ -396,6 +464,13 @@ bool hk_nir_lower_descriptors(
 bool hk_nir_lower_image_loads_g15(nir_shader *nir);
 
 bool hk_nir_lower_atomic64(nir_shader *nir);
+
+bool hk_nir_lower_mesh_hw(nir_shader *nir, bool task,
+                          struct hk_mesh_hw_info *info,
+                          struct agx_unlinked_uvs_layout *uvs);
+bool hk_nir_lower_task_hw(nir_shader *nir, struct hk_mesh_hw_info *info);
+nir_shader *
+hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options);
 bool hk_nir_lower_shared_atomic64(nir_shader *nir);
 bool hk_nir_lower_image_r64(nir_shader *nir);
 
