@@ -94,6 +94,23 @@ payload_base(nir_builder *b)
    return nir_pack_64_2x32_split(b, lo, hi);
 }
 
+/* [tr] HK_TR_PAYNULL: a payload read through a null address returns
+ * 0x7fffffff in every component, so vkmeshgrid's records tell a null
+ * payload pointer (base past the tasks, ID past the grid) from a slot that
+ * holds zeros */
+static nir_def *
+tr_paynull(nir_builder *b, nir_def *payload, nir_def *v)
+{
+   if (!getenv("HK_TR_PAYNULL"))
+      return v;
+
+   unsigned n = v->num_components;
+   nir_def *null = nir_replicate(b, nir_ieq_imm(b, payload, 0), n);
+   nir_def *mark =
+      nir_replicate(b, nir_imm_intN_t(b, 0x7fffffff, v->bit_size), n);
+   return nir_bcsel(b, null, mark, v);
+}
+
 static nir_def *
 payload_address(nir_builder *b, nir_def *payload, nir_intrinsic_instr *intr)
 {
@@ -445,6 +462,7 @@ lower_mesh(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          payload_address(b, payload_base(b), intr),
          .align_mul = nir_intrinsic_align_mul(intr),
          .align_offset = nir_intrinsic_align_offset(intr));
+      repl = tr_paynull(b, payload_base(b), repl);
 
       nir_def_replace(&intr->def, repl);
       return true;
@@ -772,8 +790,9 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
       {
          nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_MESH_ACQUIRE);
          nir_store_var(&b, s.base,
-                       nir_load_global(&b, 3, 32, payload_base(&b),
-                                       .align_mul = 16),
+                       tr_paynull(&b, payload_base(&b),
+                                  nir_load_global(&b, 3, 32, payload_base(&b),
+                                                  .align_mul = 16)),
                        0x7);
       }
       nir_pop_if(&b, NULL);
