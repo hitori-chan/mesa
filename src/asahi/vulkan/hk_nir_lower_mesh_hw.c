@@ -794,6 +794,25 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
                                   nir_load_global(&b, 3, 32, payload_base(&b),
                                                   .align_mul = 16)),
                        0x7);
+
+      /* [tr] HK_TR_SLICE: the first mesh group of a row slice at y 0 or
+       * 1023 (its ID with the base added): its payload and what it read */
+      if (getenv("HK_TR_SLICE")) {
+         nir_def *wg = nir_load_workgroup_id(&b);
+         nir_def *wy = nir_channel(&b, wg, 1);
+         nir_def *sel = nir_iand(&b, nir_ieq_imm(&b, nir_channel(&b, wg, 0), 0),
+                                 nir_ieq_imm(&b, nir_channel(&b, wg, 2), 0));
+         sel = nir_iand(&b, sel, nir_ior(&b, nir_ieq_imm(&b, wy, 0),
+                                         nir_ieq_imm(&b, wy, 1023)));
+         sel = nir_iand(&b, sel, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0));
+         nir_push_if(&b, sel);
+         nir_def *w = nir_load_global(&b, 4, 32, payload_base(&b), .align_mul = 16);
+         nir_printf_fmt(&b, 64, "slicewg y %u pay %x read %u %u %u %u\n", wy,
+                        nir_unpack_64_2x32_split_x(&b, payload_base(&b)),
+                        nir_channel(&b, w, 0), nir_channel(&b, w, 1),
+                        nir_channel(&b, w, 2), nir_channel(&b, w, 3));
+         nir_pop_if(&b, NULL);
+      }
       }
       nir_pop_if(&b, NULL);
    }
@@ -1092,6 +1111,13 @@ mesh_slice(nir_builder *b, nir_def *g, nir_def *k, nir_def **base,
    nir_def *planes = nir_ule_imm(b, xy, HK_MESH_HW_MAX_CHILDREN);
    nir_def *zc = nir_udiv(b, nir_imm_int(b, HK_MESH_HW_MAX_CHILDREN),
                           nir_umax(b, xy, one));
+   /* [tr] HK_MESHHW_BALANCE: slices of equal size, the last not smaller */
+   if (getenv("HK_MESHHW_BALANCE")) {
+      nir_def *ns = nir_udiv(b, nir_iadd(b, z, nir_iadd_imm(b, zc, -1)),
+                             nir_umax(b, zc, one));
+      zc = nir_udiv(b, nir_iadd(b, z, nir_iadd_imm(b, ns, -1)),
+                    nir_umax(b, ns, one));
+   }
    nir_def *z0 = nir_imul(b, k, zc);
    nir_def *zn = nir_umin(b, zc, nir_usub_sat(b, z, z0));
 
@@ -1100,6 +1126,8 @@ mesh_slice(nir_builder *b, nir_def *g, nir_def *k, nir_def **base,
                           nir_umax(b, x, one));
    nir_def *spp = nir_umax(b, nir_udiv(b, nir_iadd(b, y, nir_iadd_imm(b, yc, -1)),
                                        yc), one);
+   if (getenv("HK_MESHHW_BALANCE"))
+      yc = nir_udiv(b, nir_iadd(b, y, nir_iadd_imm(b, spp, -1)), spp);
    nir_def *zr = nir_udiv(b, k, spp);
    nir_def *y0 = nir_imul(b, nir_umod(b, k, spp), yc);
    nir_def *yn = nir_bcsel(b, nir_ult(b, zr, z),
@@ -1157,6 +1185,18 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
     * the grid alone. A store there kept the other object threadgroups of
     * the draw from launching (meshgrid6). */
    nir_def *grid_only = nir_ieq_imm(&b, nir_load_object_grid_only_agx(&b), 1);
+
+   /* [tr] HK_TR_SLICE: each run of each passthrough, its payload's address */
+   if (getenv("HK_TR_SLICE")) {
+      nir_push_if(&b, nir_ieq_imm(&b, t, 0));
+      nir_printf_fmt(&b, 64, "slice k %u gridonly %u pay %x base %u %u %u count %u %u %u\n", k,
+                     nir_b2i32(&b, grid_only),
+                     nir_unpack_64_2x32_split_x(&b, payload_base(&b)),
+                     nir_channel(&b, base, 0), nir_channel(&b, base, 1),
+                     nir_channel(&b, base, 2), nir_channel(&b, count, 0),
+                     nir_channel(&b, count, 1), nir_channel(&b, count, 2));
+      nir_pop_if(&b, NULL);
+   }
    nir_def *store = nir_ine_imm(&b, LOAD_PARAM(&b, split, 1, 32), 0);
    store = nir_iand(&b, store, nir_inot(&b, grid_only));
    nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, t, 0), store));
