@@ -1149,6 +1149,10 @@ static void
 mesh_slice(nir_builder *b, nir_def *g, nir_def *k, nir_def **base,
            nir_def **count)
 {
+   /* [tr] HK_MESHHW_SLICECAP: a slice's children at most (so that no slice
+    * needs more than one full run) */
+   const char *cap_env = getenv("HK_MESHHW_SLICECAP");
+   const unsigned cap = cap_env ? strtoul(cap_env, NULL, 0) : HK_MESH_HW_MAX_CHILDREN;
    nir_def *x = nir_channel(b, g, 0);
    nir_def *y = nir_channel(b, g, 1);
    nir_def *z = nir_channel(b, g, 2);
@@ -1161,8 +1165,8 @@ mesh_slice(nir_builder *b, nir_def *g, nir_def *k, nir_def **base,
                                           POLY_MAX_MESH_WORKGROUPS));
 
    /* Planes: zc of them a slice */
-   nir_def *planes = nir_ule_imm(b, xy, HK_MESH_HW_MAX_CHILDREN);
-   nir_def *zc = nir_udiv(b, nir_imm_int(b, HK_MESH_HW_MAX_CHILDREN),
+   nir_def *planes = nir_ule_imm(b, xy, cap);
+   nir_def *zc = nir_udiv(b, nir_imm_int(b, cap),
                           nir_umax(b, xy, one));
    /* [tr] HK_MESHHW_BALANCE: slices of equal size, the last not smaller */
    if (getenv("HK_MESHHW_BALANCE")) {
@@ -1175,7 +1179,7 @@ mesh_slice(nir_builder *b, nir_def *g, nir_def *k, nir_def **base,
    nir_def *zn = nir_umin(b, zc, nir_usub_sat(b, z, z0));
 
    /* Rows: yc of them a slice, spp slices a plane */
-   nir_def *yc = nir_udiv(b, nir_imm_int(b, HK_MESH_HW_MAX_CHILDREN),
+   nir_def *yc = nir_udiv(b, nir_imm_int(b, cap),
                           nir_umax(b, x, one));
    nir_def *spp = nir_umax(b, nir_udiv(b, nir_iadd(b, y, nir_iadd_imm(b, yc, -1)),
                                        yc), one);
@@ -1265,6 +1269,10 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
                                  nir_channel(&b, base, 1),
                                  nir_channel(&b, base, 2), nir_imm_int(&b, 1))
                       : nir_pad_vec4(&b, base);
+      /* [tr] HK_MESHHW_NONCE: the fourth word 0x100 + the slice, so a read of
+       * zeros tells an unwritten slot from one another slice wrote */
+      if (getenv("HK_MESHHW_NONCE"))
+         v = nir_vector_insert_imm(&b, v, nir_iadd_imm(&b, k, 0x100), 3);
       nir_def *at = nir_iadd_imm(&b, payload_base(&b),
                                  getenv("HK_MESHHW_BASE16") ? 16 : 0);
       if (getenv("HK_MESHHW_ATOMICSTORE")) {
