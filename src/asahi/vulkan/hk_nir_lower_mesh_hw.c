@@ -25,7 +25,8 @@
  *
  * The mesh program keeps its outputs in threadgroup memory, after the
  * shader's own: the u8 indices, then each UVS slot as an array of
- * max_vertices dwords, the slots in the order of the vertex shader's UVS
+ * max_vertices dwords rounded up to 16 B, as each uvst's address is (see
+ * pad_threadgroup), the slots in the order of the vertex shader's UVS
  * (agx_nir_lower_uvs: position, the varyings, the point size, the clip
  * distances). Its epilogue, Apple's agc.mesh.write_uvb, runs on SIMD group 0
  * after a barrier: it clamps the indices, puts the position through G15's
@@ -126,6 +127,9 @@ struct mesh_hw_state {
    uint8_t components[VARYING_SLOT_MAX];
    unsigned vpp;
    unsigned idx_base, vtx_base;
+
+   /* A slot's array in vertices: max_vertices, 16 B aligned */
+   unsigned vtx_stride;
    bool task, points, single_vary, psiz_written, unsupported;
    nir_variable *vertex_count, *primitive_count;
 };
@@ -264,7 +268,7 @@ vertex_address(nir_builder *b, struct mesh_hw_state *s, nir_def *index,
                nir_def *vertex)
 {
    nir_def *el = nir_iadd(
-      b, nir_imul_imm(b, nir_u2u32(b, index), s->info->max_vertices),
+      b, nir_imul_imm(b, nir_u2u32(b, index), s->vtx_stride),
       nir_u2u32(b, vertex));
 
    return nir_iadd_imm(b, nir_imul_imm(b, el, 4), s->vtx_base);
@@ -273,7 +277,7 @@ vertex_address(nir_builder *b, struct mesh_hw_state *s, nir_def *index,
 static unsigned
 static_vertex_address(struct mesh_hw_state *s, unsigned slot, unsigned vertex)
 {
-   return s->vtx_base + 4 * (slot * s->info->max_vertices + vertex);
+   return s->vtx_base + 4 * (slot * s->vtx_stride + vertex);
 }
 
 static void
@@ -467,11 +471,13 @@ lower_padded_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 /*
  * A threadgroup under a SIMD group's 32 threads runs as one of 32: its
  * epilogue then moves the vertices 32 a uvst, the form Apple's compiler
- * emits at 256 vertices (mesh.md). With fewer lanes than vertices, a chunk
- * of one lane past the first moved nothing that drew: a line or a triangle
- * from one thread drew nothing, a point did. The shader's invocations keep
- * their IDs and the others skip its body, so they reach only the epilogue.
- * Not with quad derivatives, whose IDs the hardware lays out.
+ * emits at 256 vertices (mesh.md), each uvst's threadgroup address 128 B
+ * after the last. A uvst from an address not 16 B aligned draws nothing
+ * (inferred: a line or a triangle stored a vertex a uvst from one thread,
+ * or from slots 12 B apart, drew nothing; a point, one uvst, drew). The
+ * shader's invocations keep their IDs and the others skip its body, so they
+ * reach only the epilogue. Not with quad derivatives, whose IDs the hardware
+ * lays out.
  */
 static bool
 pad_threadgroup(nir_shader *nir, struct hk_mesh_hw_info *info)
@@ -680,7 +686,8 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
 
    s.idx_base = align(nir->info.shared_size, 16);
    s.vtx_base = s.idx_base + align(info->max_primitives * s.vpp, 16);
-   unsigned shared_B = s.vtx_base + uvs->size * info->max_vertices * 4;
+   s.vtx_stride = align(info->max_vertices, 4);
+   unsigned shared_B = s.vtx_base + uvs->size * s.vtx_stride * 4;
 
    if (uvs->size > 128 || shared_B > HK_MESH_HW_MAX_SHARED_B)
       return false;
