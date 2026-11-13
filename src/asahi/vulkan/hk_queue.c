@@ -217,6 +217,11 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    if (cs->cr.mesh_payload)
       c->flags |= DRM_ASAHI_RENDER_MESH_PAYLOAD;
 
+   /* [tr] HK_TR_NOGROW: the kernel's bit 30, a mesh pass renders in parts
+    * where it would wait for the parameter buffer to grow */
+   if (cs->cr.mesh_payload && getenv("HK_TR_NOGROW"))
+      c->flags |= 1u << 30;
+
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
       c->vertex_helper.data = dev->scratch.vs.buf->va->addr;
