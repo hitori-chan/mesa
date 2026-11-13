@@ -797,12 +797,51 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
       {
          if (!topbar)
             nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_MESH_ACQUIRE);
-         nir_store_var(&b, s.base,
-                       tr_paynull(&b, payload_base(&b),
-                                  nir_load_global(&b, 3, 32,
-                                                  nir_iadd_imm(&b, payload_base(&b), base_off),
-                                                  .align_mul = 16)),
-                       0x7);
+         /* [tr] HK_MESHHW_SPIN: wait (by atomic reads, up to 2^20) for
+          * the object's w = 1, and say how long; HK_MESHHW_COHLOAD: the base
+          * by atomic reads */
+         nir_def *pb = nir_iadd_imm(&b, payload_base(&b), base_off);
+         if (getenv("HK_MESHHW_SPIN")) {
+            nir_variable *i = nir_local_variable_create(impl, glsl_uint_type(), "spin");
+            nir_store_var(&b, i, nir_imm_int(&b, 0), 1);
+            nir_def *w;
+            nir_push_loop(&b);
+            {
+               w = nir_global_atomic(&b, 32, nir_iadd_imm(&b, pb, 12),
+                                     nir_imm_int(&b, 0),
+                                     .atomic_op = nir_atomic_op_iadd);
+               nir_def *n = nir_load_var(&b, i);
+               nir_break_if(&b, nir_ior(&b, nir_ieq_imm(&b, w, 1),
+                                        nir_uge_imm(&b, n, 1 << 20)));
+               nir_store_var(&b, i, nir_iadd_imm(&b, n, 1), 1);
+            }
+            nir_pop_loop(&b, NULL);
+            nir_def *n = nir_load_var(&b, i);
+            nir_def *wg = nir_load_workgroup_id(&b);
+            nir_push_if(&b, nir_iand(&b, nir_ine_imm(&b, n, 0),
+                                     nir_iand(&b, nir_ieq_imm(&b, nir_iand_imm(&b, nir_channel(&b, wg, 0), 63), 0),
+                                              nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0))));
+            nir_printf_fmt(&b, 64, "spin %u pay %x wg %u %u %u nwg %u %u %u\n", n,
+                           nir_unpack_64_2x32_split_x(&b, payload_base(&b)),
+                           nir_channel(&b, wg, 0), nir_channel(&b, wg, 1), nir_channel(&b, wg, 2),
+                           nir_channel(&b, nir_load_num_workgroups(&b), 0),
+                           nir_channel(&b, nir_load_num_workgroups(&b), 1),
+                           nir_channel(&b, nir_load_num_workgroups(&b), 2));
+            nir_pop_if(&b, NULL);
+         }
+
+         nir_def *bv;
+         if (getenv("HK_MESHHW_COHLOAD") || getenv("HK_MESHHW_SPIN")) {
+            nir_def *c[3];
+            for (unsigned j = 0; j < 3; ++j)
+               c[j] = nir_global_atomic(&b, 32, nir_iadd_imm(&b, pb, 4 * j),
+                                        nir_imm_int(&b, 0),
+                                        .atomic_op = nir_atomic_op_iadd);
+            bv = nir_vec(&b, c, 3);
+         } else {
+            bv = nir_load_global(&b, 3, 32, pb, .align_mul = 16);
+         }
+         nir_store_var(&b, s.base, tr_paynull(&b, payload_base(&b), bv), 0x7);
 
       /* [tr] HK_TR_SLICE: the mesh groups at x 0, z 0 and every 16th row
        * (their IDs with the base added): the payload and what they read */
@@ -1020,10 +1059,16 @@ emit_launch(nir_builder *b, struct task_hw_state *s)
 
    nir_push_if(b, nir_ult_imm(b, t, 3));
    {
+      /* [tr] HK_MESHHW_GRIDDUMMY: the grid-only run writes Apple's dummy
+       * grid (32, 1, 1), the full run the real one: which one launches */
+      nir_def *g = grid;
+      if (getenv("HK_MESHHW_GRIDDUMMY"))
+         g = nir_bcsel(b, grid_only, nir_imm_ivec3(b, 32, 1, 1), grid);
+
       nir_def *c = nir_bcsel(
-         b, nir_ieq_imm(b, t, 0), nir_channel(b, grid, 0),
-         nir_bcsel(b, nir_ieq_imm(b, t, 1), nir_channel(b, grid, 1),
-                   nir_channel(b, grid, 2)));
+         b, nir_ieq_imm(b, t, 0), nir_channel(b, g, 0),
+         nir_bcsel(b, nir_ieq_imm(b, t, 1), nir_channel(b, g, 1),
+                   nir_channel(b, g, 2)));
 
       nir_store_mesh_child_count_agx(b, c);
    }
@@ -1197,8 +1242,9 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
    /* [tr] HK_TR_SLICE: each run of each passthrough, its payload's address */
    if (getenv("HK_TR_SLICE")) {
       nir_push_if(&b, nir_ieq_imm(&b, t, 0));
-      nir_printf_fmt(&b, 64, "slice k %u gridonly %u pay %x base %u %u %u count %u %u %u\n", k,
+      nir_printf_fmt(&b, 64, "slice k %u gridonly %u first %u pay %x base %u %u %u count %u %u %u\n", k,
                      nir_b2i32(&b, grid_only),
+                     nir_u2u32(&b, nir_load_object_first_full_agx(&b)),
                      nir_unpack_64_2x32_split_x(&b, payload_base(&b)),
                      nir_channel(&b, base, 0), nir_channel(&b, base, 1),
                      nir_channel(&b, base, 2), nir_channel(&b, count, 0),
@@ -1212,10 +1258,23 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
       store = nir_iand(&b, store, nir_ine_imm(&b, nir_channel(&b, count, 0), 0));
    nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, t, 0), store));
    {
-      nir_store_global(&b, nir_pad_vec4(&b, base),
-                       nir_iadd_imm(&b, payload_base(&b),
-                                    getenv("HK_MESHHW_BASE16") ? 16 : 0),
-                       .align_mul = 16);
+      /* [tr] HK_MESHHW_SPIN: w = 1 marks the base written;
+       * HK_MESHHW_ATOMICSTORE: the words by atomic exchange */
+      nir_def *v = getenv("HK_MESHHW_SPIN")
+                      ? nir_vec4(&b, nir_channel(&b, base, 0),
+                                 nir_channel(&b, base, 1),
+                                 nir_channel(&b, base, 2), nir_imm_int(&b, 1))
+                      : nir_pad_vec4(&b, base);
+      nir_def *at = nir_iadd_imm(&b, payload_base(&b),
+                                 getenv("HK_MESHHW_BASE16") ? 16 : 0);
+      if (getenv("HK_MESHHW_ATOMICSTORE")) {
+         for (unsigned c = 0; c < 4; ++c)
+            nir_global_atomic(&b, 32, nir_iadd_imm(&b, at, 4 * c),
+                              nir_channel(&b, v, c),
+                              .atomic_op = nir_atomic_op_xchg);
+      } else {
+         nir_store_global(&b, v, at, .align_mul = 16);
+      }
    }
    nir_pop_if(&b, NULL);
 
