@@ -481,7 +481,7 @@ emit_epilogue(nir_builder *b, struct mesh_hw_state *s)
             nir_def *out = nir_imm_int(b, 0);
 
             for (unsigned k = 0; k < 4; ++k) {
-               nir_def *index = nir_ubfe_imm(b, w, 8 * k, 8);
+               nir_def *index = nir_ubitfield_extract_imm(b, w, 8 * k, 8);
                nir_def *corner = nir_iadd_imm(b, nir_imul_imm(b, d, 4), k);
 
                index = nir_bcsel(b, nir_ult(b, corner, nidx),
