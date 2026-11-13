@@ -189,6 +189,10 @@ struct hk_render_registers {
     * vertex stage waits until those stores are visible */
    bool wait_stores;
 
+   /* G15: a task shader in the pass runs in the mesh hardware, which keeps
+    * its payloads in the kernel's buffer (DRM_ASAHI_RENDER_MESH_PAYLOAD) */
+   bool mesh_payload;
+
    /* G15: a vertex stage in the pass stored to memory, which lands after the
     * pass has retired */
    bool vertex_stores;
@@ -537,6 +541,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->timestamp = b->timestamp;
 
    a->cr.wait_stores |= b->cr.wait_stores;
+   a->cr.mesh_payload |= b->cr.mesh_payload;
    a->cr.wait_cdm_ts |= b->cr.wait_cdm_ts;
    a->post_gfx &= b->post_gfx;
 

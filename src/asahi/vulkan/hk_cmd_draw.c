@@ -3932,7 +3932,9 @@ hk_rast_conservative(struct hk_cmd_buffer *cmd)
  * its variants compiled (ASAHI_MESA_DEBUG=meshhw, a shader the path covers),
  * and none of what it does not cover: conservative rasterization (the compute
  * path's rasterization shader widens the triangles) and multiview (the view
- * count is presumably the state's third word, not verified).
+ * count is presumably the state's third word, not verified). A task shader
+ * needs the kernel's payload buffer (DRM_ASAHI_FEATURE_MESH_PAYLOAD): without
+ * it the object stage hangs the GPU.
  */
 static bool
 hk_mesh_hw_usable(struct hk_cmd_buffer *cmd, bool conservative)
@@ -3952,6 +3954,9 @@ hk_mesh_hw_usable(struct hk_cmd_buffer *cmd, bool conservative)
    bool passthrough = mesh->variants[HK_MESH_VARIANT_HW_OBJECT].code_size;
    if (task ? passthrough || !task->variants[HK_TASK_VARIANT_HW].code_size
             : !passthrough)
+      return false;
+
+   if (task && !(dev->dev.params.features & DRM_ASAHI_FEATURE_MESH_PAYLOAD))
       return false;
 
    return !conservative && !gfx->render.view_mask;
@@ -4867,6 +4872,10 @@ hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       task ? task->variants[HK_TASK_VARIANT_HW].info.mesh_hw.workgroup_size
            : (uint16_t[3]){3, 1, 1};
    bool indirect = task && agx_is_indirect(grid);
+
+   /* The object stage's payloads go to the queue's buffer */
+   if (task)
+      cs->cr.mesh_payload = true;
 
    *(out++) = (indirect ? HK_MESH_HW_DISPATCH_INDIRECT : HK_MESH_HW_DISPATCH) |
               (gfx->topology << 8);

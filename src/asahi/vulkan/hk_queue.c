@@ -213,6 +213,10 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    if (cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15)
       c->flags |= DRM_ASAHI_RENDER_WAIT_STORES;
 
+   /* Set only where the kernel has the feature (hk_mesh_hw_usable) */
+   if (cs->cr.mesh_payload)
+      c->flags |= DRM_ASAHI_RENDER_MESH_PAYLOAD;
+
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
       c->vertex_helper.data = dev->scratch.vs.buf->va->addr;
