@@ -2748,6 +2748,10 @@ system_value("mesh_payload_lo_agx", 1, bit_sizes=[32])
 system_value("mesh_payload_hi_agx", 1, bit_sizes=[16])
 # sr101, 1 in an object stage that is to write its grid only (not known why).
 system_value("object_grid_only_agx", 1, bit_sizes=[16])
+# sr103, 1 in an object stage's first full run only (Apple's LLVM
+# llvm.agx3.object.shader.first.dOS.pass; later full runs rebuild the grid and
+# payload).
+system_value("object_first_full_agx", 1, bit_sizes=[16])
 # G15's barrier with Apple's flags as they are (AGX3.xml's barrier), where no
 # NIR barrier gives them: the object stage's handoff of its payload and grid
 # to the mesh stage, and the mesh stage's acquire of its payload.

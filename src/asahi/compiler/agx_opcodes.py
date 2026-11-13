@@ -159,6 +159,7 @@ SR = enum("sr", {
    259: 'mesh_payload_lo',
    260: 'mesh_payload_hi',
    261: 'object_grid_only',
+   262: 'object_first_full',
 })
 
 ATOMIC_OPC = enum("atomic_opc", {

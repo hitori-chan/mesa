@@ -615,6 +615,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_mesh_payload_hi_agx:
    /* The task workgroup's grid, the same for all of it */
    case nir_intrinsic_load_object_grid_only_agx:
+   case nir_intrinsic_load_object_first_full_agx:
       assert(mesa_shader_stage_uses_workgroup(stage) || stage == MESA_SHADER_TESS_CTRL);
       if (stage == MESA_SHADER_COMPUTE)
          is_divergent |= (options & nir_divergence_multiple_workgroup_per_compute_subgroup);

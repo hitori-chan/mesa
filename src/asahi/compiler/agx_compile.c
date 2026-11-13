@@ -2999,6 +2999,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_load_object_grid_only_agx:
       return agx_get_sr_to(b, dst, AGX_SR_OBJECT_GRID_ONLY);
+   case nir_intrinsic_load_object_first_full_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_OBJECT_FIRST_FULL);
 
    case nir_intrinsic_doorbell_agx: {
       return agx_doorbell(b, nir_src_as_uint(instr->src[0]));

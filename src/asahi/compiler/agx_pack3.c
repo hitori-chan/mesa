@@ -699,6 +699,8 @@ a3_sr(const struct a3 *a, enum agx_sr sr)
       return 97;
    case AGX_SR_OBJECT_GRID_ONLY:
       return 101;
+   case AGX_SR_OBJECT_FIRST_FULL:
+      return 103;
    default:
       a3_fail(a, "special register not mapped");
    }
