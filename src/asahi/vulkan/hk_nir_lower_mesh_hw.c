@@ -1095,9 +1095,8 @@ mesh_slice(nir_builder *b, nir_def *g, nir_def *k, nir_def **base,
                       nir_imm_zero(b, 3, 32));
 }
 
-/* Without a task shader, Metal's passthrough object program, as a SIMD group
- * (HK_MESH_HW_PASSTHROUGH_THREADS): thread t < 3 writes the grid's component
- * t (mesh.md). A split draw runs it as
+/* Without a task shader, Metal's passthrough object program: three threads,
+ * thread t writes the grid's component t (mesh.md). A split draw runs it as
  * HK_MESH_HW_SPLIT_MAX object threadgroups, each writing its slice's base to
  * its payload, then the slice (mesh_slice); the barriers are Apple's for a
  * payload (emit_launch). */
@@ -1110,12 +1109,7 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
 
    s->info.io_lowered = true;
    s->info.internal = true;
-   /* [tr] HK_MESHHW_PASS3: Metal's 3 threads, for the A/B; HK_MESHHW_SPLITY:
-    * 3 threads, the slices along y */
-   bool splity = getenv("HK_MESHHW_SPLITY");
-   s->info.workgroup_size[0] = getenv("HK_MESHHW_PASS3") || splity
-                                  ? 3
-                                  : HK_MESH_HW_PASSTHROUGH_THREADS;
+   s->info.workgroup_size[0] = 3;
    s->info.workgroup_size[1] = 1;
    s->info.workgroup_size[2] = 1;
 
@@ -1123,7 +1117,7 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
    nir_def *grid = LOAD_PARAM(&b, grid, 1, 64);
 
    nir_def *g = nir_load_global(&b, 3, 32, grid, .align_mul = 4);
-   nir_def *k = nir_channel(&b, nir_load_workgroup_id(&b), splity ? 1 : 0);
+   nir_def *k = nir_channel(&b, nir_load_workgroup_id(&b), 0);
    nir_def *base, *count;
    mesh_slice(&b, g, k, &base, &count);
 
@@ -1140,7 +1134,9 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
       nir_pop_if(&b, NULL);
    }
 
-   /* A grid-only run (sr101) has no payload: it writes the grid alone */
+   /* A grid-only run (sr101) has no payload (its address reads 0): it writes
+    * the grid alone. A store there kept the other object threadgroups of
+    * the draw from launching (meshgrid6). */
    nir_def *grid_only = nir_ieq_imm(&b, nir_load_object_grid_only_agx(&b), 1);
    nir_def *store = nir_ine_imm(&b, LOAD_PARAM(&b, split, 1, 32), 0);
    store = nir_iand(&b, store, nir_inot(&b, grid_only));
