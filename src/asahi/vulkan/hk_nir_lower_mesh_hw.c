@@ -10,6 +10,7 @@
 #include "poly/geometry.h"
 #include "util/bitscan.h"
 #include "util/macros.h"
+#include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "agx_compile.h"
 #include "agx_uvs.h"
@@ -1086,6 +1087,75 @@ halts_to_returns(nir_function_impl *impl)
    }
 }
 
+/* [tr] HK_MESHHW_ONCE: a device side effect of the user's object program,
+ * which Apple's compiler runs in the first full run alone (mesh-gridonly.md:
+ * sr101's run has none, sr103 is 1 on the first full run) */
+static bool
+task_device_side_effect(nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* [tr] HK_MESHHW_ONCE: each device side effect behind sr103, unless one's
+ * result is used (then, as Apple's v110, every full run keeps them all) */
+static bool
+task_side_effects_once(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   struct util_dynarray list;
+   util_dynarray_init(&list, NULL);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (!task_device_side_effect(intr))
+            continue;
+         if (nir_intrinsic_infos[intr->intrinsic].has_dest &&
+             !nir_def_is_unused(&intr->def)) {
+            util_dynarray_fini(&list);
+            return false;
+         }
+         util_dynarray_append(&list, intr);
+      }
+   }
+
+   nir_builder b = nir_builder_create(impl);
+   util_dynarray_foreach(&list, nir_intrinsic_instr *, it) {
+      nir_intrinsic_instr *intr = *it;
+      b.cursor = nir_before_instr(&intr->instr);
+      nir_def *first = nir_ieq_imm(&b, nir_load_object_first_full_agx(&b), 1);
+      nir_instr_remove(&intr->instr);
+      nir_push_if(&b, first);
+      nir_builder_instr_insert(&b, &intr->instr);
+      nir_pop_if(&b, NULL);
+   }
+
+   bool progress = util_dynarray_num_elements(&list, nir_intrinsic_instr *);
+   util_dynarray_fini(&list);
+   return nir_progress(progress, impl, nir_metadata_none);
+}
+
 bool
 hk_nir_lower_task_hw(nir_shader *nir, struct hk_mesh_hw_info *info)
 {
@@ -1118,6 +1188,9 @@ hk_nir_lower_task_hw(nir_shader *nir, struct hk_mesh_hw_info *info)
    nir_store_var(&b, s.launch, nir_imm_zero(&b, 3, 32), 0x7);
 
    nir_shader_intrinsics_pass(nir, lower_task, nir_metadata_none, &s);
+
+   if (getenv("HK_MESHHW_ONCE"))
+      task_side_effects_once(nir);
 
    /* Every invocation reaches the launch */
    halts_to_returns(impl);
