@@ -4905,9 +4905,25 @@ hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       *(out++) = grid.ptr >> 32;
       *(out++) = grid.ptr & ~3u;
    } else {
+      /* [tr] HK_MESHHW_NSLICE: a direct split draw dispatches its non-empty
+       * slices only (mesh_slice's count) */
+      unsigned nslice = HK_MESH_HW_SPLIT_MAX;
+      if (split && !agx_is_indirect(grid) && getenv("HK_MESHHW_NSLICE")) {
+         uint32_t x = grid.count[0], y = grid.count[1], z = grid.count[2];
+         uint64_t xy = (uint64_t)x * y;
+         if (xy <= HK_MESH_HW_MAX_CHILDREN) {
+            uint32_t zc = HK_MESH_HW_MAX_CHILDREN / MAX2(xy, 1);
+            nslice = DIV_ROUND_UP(z, zc);
+         } else {
+            uint32_t yc = HK_MESH_HW_MAX_CHILDREN / MAX2(x, 1);
+            nslice = z * MAX2(DIV_ROUND_UP(y, yc), 1);
+         }
+         nslice = CLAMP(nslice, 1, HK_MESH_HW_SPLIT_MAX);
+      }
+
       for (unsigned i = 0; i < 3; ++i) {
          unsigned n = task ? grid.count[i]
-                      : (i == 0 && split) ? HK_MESH_HW_SPLIT_MAX
+                      : (i == 0 && split) ? nslice
                                           : 1;
          *(out++) = n * tg[i];
       }

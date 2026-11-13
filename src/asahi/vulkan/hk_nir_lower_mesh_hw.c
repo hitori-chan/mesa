@@ -1199,6 +1199,9 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
    }
    nir_def *store = nir_ine_imm(&b, LOAD_PARAM(&b, split, 1, 32), 0);
    store = nir_iand(&b, store, nir_inot(&b, grid_only));
+   /* [tr] HK_MESHHW_NOEMPTYSTORE: an empty slice stores no base */
+   if (getenv("HK_MESHHW_NOEMPTYSTORE"))
+      store = nir_iand(&b, store, nir_ine_imm(&b, nir_channel(&b, count, 0), 0));
    nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, t, 0), store));
    {
       nir_store_global(&b, nir_pad_vec4(&b, base), payload_base(&b),
