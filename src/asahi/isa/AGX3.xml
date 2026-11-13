@@ -2459,6 +2459,11 @@
       <exact bit="8:11">0010</exact>
       <immediate name="imm" bit="0:7"/>
     </case>
+    <case>
+      <!-- no slot: the object program's child count (mesh.md; Apple's
+           st_var with the slot bits clear) -->
+      <exact bit="0:11">000000000000</exact>
+    </case>
   </encoding>
 
   <!--
