@@ -786,11 +786,16 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
       nir_def *grid = nir_load_num_workgroups(&b);
       nir_def *wg = nir_load_workgroup_id(&b);
       nir_push_if(&b, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0));
-      nir_printf_fmt(&b, 64, "meshwg task %u wg %u %u %u grid %u %u %u\n",
+      nir_def *pay = task ? payload_base(&b) : nir_imm_int64(&b, 0);
+      nir_def *first = task ? nir_load_global(&b, 1, 32, nir_iadd_imm(&b, pay, HK_MESH_HW_PAYLOAD_GRID_B),
+                                              .align_mul = 16)
+                            : nir_imm_int(&b, 0);
+      nir_printf_fmt(&b, 64, "meshwg task %u wg %u %u %u grid %u %u %u pay %x first %u\n",
                      nir_imm_int(&b, task), nir_channel(&b, wg, 0),
                      nir_channel(&b, wg, 1), nir_channel(&b, wg, 2),
                      nir_channel(&b, grid, 0), nir_channel(&b, grid, 1),
-                     nir_channel(&b, grid, 2));
+                     nir_channel(&b, grid, 2), nir_unpack_64_2x32_split_x(&b, pay),
+                     first);
       nir_pop_if(&b, NULL);
    }
 
@@ -947,11 +952,12 @@ emit_launch(nir_builder *b, struct task_hw_state *s)
       nir_push_if(b, nir_ieq_imm(b, t, 0));
       nir_def *hdr = nir_load_global(b, 3, 32, payload, .align_mul = 16);
       nir_def *wg = nir_load_workgroup_id(b);
-      nir_printf_fmt(b, 64, "launch wg %u gridonly %u grid %u %u %u header %u %u %u\n",
+      nir_printf_fmt(b, 64, "launch wg %u gridonly %u grid %u %u %u header %u %u %u pay %x\n",
                      nir_channel(b, wg, 0), nir_b2i32(b, grid_only),
                      nir_channel(b, grid, 0), nir_channel(b, grid, 1),
                      nir_channel(b, grid, 2), nir_channel(b, hdr, 0),
-                     nir_channel(b, hdr, 1), nir_channel(b, hdr, 2));
+                     nir_channel(b, hdr, 1), nir_channel(b, hdr, 2),
+                     nir_unpack_64_2x32_split_x(b, payload));
       nir_pop_if(b, NULL);
    }
 
