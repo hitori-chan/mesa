@@ -85,7 +85,8 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 
       /* Check for barriers */
       if (I->op == AGX_OPCODE_THREADGROUP_BARRIER ||
-          I->op == AGX_OPCODE_MEMORY_BARRIER) {
+          I->op == AGX_OPCODE_MEMORY_BARRIER ||
+          I->op == AGX_OPCODE_BARRIER_G15) {
 
          for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
             if (slots[slot].nr_pending)

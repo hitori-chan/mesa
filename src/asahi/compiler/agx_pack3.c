@@ -2595,6 +2595,9 @@ a3_barrier(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    case AGX_OPCODE_FLUSH_MEMORY_TO_TEXTURE:
       flags = 0x694;
       break;
+   case AGX_OPCODE_BARRIER_G15:
+      flags = I->imm;
+      break;
    case AGX_OPCODE_MEMORY_BARRIER_2:
    case AGX_OPCODE_MEMORY_BARRIER_3:
    case AGX_OPCODE_UNKNOWN_BARRIER_2:
@@ -4146,6 +4149,7 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
    case AGX_OPCODE_IMAGE_BARRIER_3:
    case AGX_OPCODE_IMAGE_BARRIER_4:
    case AGX_OPCODE_FLUSH_MEMORY_TO_TEXTURE:
+   case AGX_OPCODE_BARRIER_G15:
       a3_barrier(&a, I, emission);
       return;
 

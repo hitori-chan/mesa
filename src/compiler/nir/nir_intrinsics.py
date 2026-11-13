@@ -2748,6 +2748,10 @@ system_value("mesh_payload_lo_agx", 1, bit_sizes=[32])
 system_value("mesh_payload_hi_agx", 1, bit_sizes=[16])
 # sr101, 1 in an object stage that is to write its grid only (not known why).
 system_value("object_grid_only_agx", 1, bit_sizes=[16])
+# G15's barrier with Apple's flags as they are (AGX3.xml's barrier), where no
+# NIR barrier gives them: the object stage's handoff of its payload and grid
+# to the mesh stage, and the mesh stage's acquire of its payload.
+intrinsic("barrier_g15_agx", indices=[FLAGS])
 
 # src[] = { index, stack_address }.
 intrinsic("stack_map_agx", src_comp=[1, 1])

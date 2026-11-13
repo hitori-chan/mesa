@@ -493,6 +493,10 @@ op("uvb_store", _, dests = 0, srcs = 1, imms = [IMM], can_eliminate = False,
 op("st_child_count", _, dests = 0, srcs = 1, can_eliminate = False,
    can_reorder = False, schedule_class = "barrier")
 
+# G15's barrier with its flags given (barrier_g15_agx)
+op("barrier_g15", _, dests = 0, srcs = 0, imms = [IMM], can_eliminate = False,
+   can_reorder = False, schedule_class = "barrier")
+
 op("stack_unmap", (0x00075, 8, _), dests = 1, srcs = 0, can_eliminate = False, can_reorder = False, imms = [IMM])
 op("stack_map",   (0x10075, 8, _), dests = 0, srcs = 1, can_eliminate = False, can_reorder = False, imms = [IMM])
 

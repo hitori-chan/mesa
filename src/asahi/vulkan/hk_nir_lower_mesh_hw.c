@@ -57,6 +57,17 @@ load_param(nir_builder *b, unsigned offset, unsigned components,
                                    nir_iadd_imm(b, p, offset), .align_mul = 4);
 }
 
+/* Apple's barriers for the payload's handoff, as its compiler sets them
+ * (mesh.md's captured object and mesh programs; AGX3.xml's barrier flags):
+ * the object program's execution barrier after its body, with threadgroup
+ * memory and bit 11 (0x961); its device-memory release, bit 11 again,
+ * before the child counts (0xA44); the mesh program's device-memory acquire
+ * before its payload loads (0x2C4). Bit 11 is a scope or a cache control
+ * (not known which); ours had neither. */
+#define HK_MESH_HW_BARRIER_OBJECT_END     0x961
+#define HK_MESH_HW_BARRIER_OBJECT_RELEASE 0xa44
+#define HK_MESH_HW_BARRIER_MESH_ACQUIRE   0x2c4
+
 #define LOAD_PARAM(b, field, components, bit_size)                             \
    load_param(b, offsetof(struct hk_mesh_hw_params, field), components,        \
               bit_size)
@@ -701,13 +712,9 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
    nir_store_var(&b, s.vertex_count, nir_imm_int(&b, 0), 1);
    nir_store_var(&b, s.primitive_count, nir_imm_int(&b, 0), 1);
 
-   /* Apple's mesh stage reads its payload after an acquire (the barrier form
-    * 0x2C4, mesh.md) */
-   if (task) {
-      nir_barrier(&b, .memory_scope = SCOPE_WORKGROUP,
-                  .memory_semantics = NIR_MEMORY_ACQUIRE,
-                  .memory_modes = nir_var_mem_global);
-   }
+   /* Apple's mesh stage reads its payload after an acquire */
+   if (task)
+      nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_MESH_ACQUIRE);
 
    nir_shader_intrinsics_pass(nir, lower_mesh, nir_metadata_none, &s);
    pad_threadgroup(nir, info);
@@ -854,12 +861,10 @@ emit_launch(nir_builder *b, struct task_hw_state *s)
    }
    nir_pop_if(b, NULL);
 
-   /* Apple's agc.object.write_childcount: a barrier, then thread t writes
-    * component t */
-   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
-               .memory_scope = SCOPE_WORKGROUP,
-               .memory_semantics = NIR_MEMORY_ACQ_REL,
-               .memory_modes = nir_var_mem_global | nir_var_mem_shared);
+   /* Apple's: every thread done, then agc.object.write_childcount: the
+    * payload released, then thread t writes component t */
+   nir_barrier_g15_agx(b, .flags = HK_MESH_HW_BARRIER_OBJECT_END);
+   nir_barrier_g15_agx(b, .flags = HK_MESH_HW_BARRIER_OBJECT_RELEASE);
 
    nir_push_if(b, nir_ult_imm(b, t, 3));
    {

@@ -2978,6 +2978,10 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       return agx_allocate_uvb(b, agx_src_index(&instr->src[0]),
                               agx_src_index(&instr->src[1]));
 
+   case nir_intrinsic_barrier_g15_agx:
+      assert(b->shader->key->dev.gpu_generation >= 15);
+      return agx_barrier_g15(b, nir_intrinsic_flags(instr));
+
    case nir_intrinsic_store_uvb_agx:
       assert(b->shader->key->dev.gpu_generation >= 15);
       return agx_uvb_store(b, agx_src_index(&instr->src[0]),
