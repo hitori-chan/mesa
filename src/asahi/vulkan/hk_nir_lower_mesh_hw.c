@@ -786,24 +786,32 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
       s.base = nir_local_variable_create(impl, glsl_uvec_type(3), "base");
       nir_store_var(&b, s.base, nir_imm_zero(&b, 3, 32), 0x7);
 
+      /* [tr] HK_MESHHW_TOPBAR: the acquire outside the branch, as the task
+       * path has it; HK_MESHHW_BASE16: the base past a 16-byte head */
+      bool topbar = getenv("HK_MESHHW_TOPBAR");
+      unsigned base_off = getenv("HK_MESHHW_BASE16") ? 16 : 0;
+      if (topbar)
+         nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_MESH_ACQUIRE);
+
       nir_push_if(&b, nir_ine_imm(&b, LOAD_PARAM(&b, split, 1, 32), 0));
       {
-         nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_MESH_ACQUIRE);
+         if (!topbar)
+            nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_MESH_ACQUIRE);
          nir_store_var(&b, s.base,
                        tr_paynull(&b, payload_base(&b),
-                                  nir_load_global(&b, 3, 32, payload_base(&b),
+                                  nir_load_global(&b, 3, 32,
+                                                  nir_iadd_imm(&b, payload_base(&b), base_off),
                                                   .align_mul = 16)),
                        0x7);
 
-      /* [tr] HK_TR_SLICE: the first mesh group of a row slice at y 0 or
-       * 1023 (its ID with the base added): its payload and what it read */
+      /* [tr] HK_TR_SLICE: the mesh groups at x 0, z 0 and every 16th row
+       * (their IDs with the base added): the payload and what they read */
       if (getenv("HK_TR_SLICE")) {
          nir_def *wg = nir_load_workgroup_id(&b);
          nir_def *wy = nir_channel(&b, wg, 1);
          nir_def *sel = nir_iand(&b, nir_ieq_imm(&b, nir_channel(&b, wg, 0), 0),
                                  nir_ieq_imm(&b, nir_channel(&b, wg, 2), 0));
-         sel = nir_iand(&b, sel, nir_ior(&b, nir_ieq_imm(&b, wy, 0),
-                                         nir_ieq_imm(&b, wy, 1023)));
+         sel = nir_iand(&b, sel, nir_ieq_imm(&b, nir_iand_imm(&b, wy, 15), 0));
          sel = nir_iand(&b, sel, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0));
          nir_push_if(&b, sel);
          nir_def *w = nir_load_global(&b, 4, 32, payload_base(&b), .align_mul = 16);
@@ -1204,7 +1212,9 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
       store = nir_iand(&b, store, nir_ine_imm(&b, nir_channel(&b, count, 0), 0));
    nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, t, 0), store));
    {
-      nir_store_global(&b, nir_pad_vec4(&b, base), payload_base(&b),
+      nir_store_global(&b, nir_pad_vec4(&b, base),
+                       nir_iadd_imm(&b, payload_base(&b),
+                                    getenv("HK_MESHHW_BASE16") ? 16 : 0),
                        .align_mul = 16);
    }
    nir_pop_if(&b, NULL);
