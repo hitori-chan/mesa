@@ -728,6 +728,9 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
 
 struct task_hw_state {
    nir_def *payload, *grid_only;
+
+   /* The counts a launch set, written at the end (emit_launch) */
+   nir_variable *launch;
 };
 
 /* Apple's object program writes its payload only where sr101 is not 1, and
@@ -794,48 +797,12 @@ lower_task(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def_replace(&intr->def, payload_access(b, s, intr));
       return true;
 
-   case nir_intrinsic_launch_mesh_workgroups: {
-      /* The counts are invocation 0's (OpEmitMeshTasksEXT), the others' may
-       * differ. A launch past the limits is undefined: launch nothing, as the
-       * compute path does. */
-      nir_def *grid = nir_read_invocation(b, intr->src[0].ssa, nir_imm_int(b, 0));
-      nir_def *xy = nir_imul(b, nir_channel(b, grid, 0), nir_channel(b, grid, 1));
-      nir_def *size = nir_imul_2x32_64(b, xy, nir_channel(b, grid, 2));
-
-      nir_def *valid = nir_ball(b, nir_ule_imm(b, grid, 65535));
-      valid = nir_iand(b, valid, nir_ule_imm(b, size, POLY_MAX_MESH_WORKGROUPS));
-      grid = nir_bcsel(b, valid, grid, nir_imm_zero(b, 3, 32));
-
-      nir_def *t = nir_load_local_invocation_index(b);
-
-      /* The grid for the mesh stage's num_workgroups */
-      nir_push_if(b, nir_iand(b, nir_ieq_imm(b, t, 0), nir_inot(b, s->grid_only)));
-      {
-         nir_store_global(b, grid, s->payload, .align_mul = 16);
-      }
-      nir_pop_if(b, NULL);
-
-      /* Apple's agc.object.write_childcount: a barrier, then thread t writes
-       * component t */
-      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
-                  .memory_scope = SCOPE_WORKGROUP,
-                  .memory_semantics = NIR_MEMORY_ACQ_REL,
-                  .memory_modes = nir_var_mem_global | nir_var_mem_shared);
-
-      nir_push_if(b, nir_ult_imm(b, t, 3));
-      {
-         nir_def *c = nir_bcsel(
-            b, nir_ieq_imm(b, t, 0), nir_channel(b, grid, 0),
-            nir_bcsel(b, nir_ieq_imm(b, t, 1), nir_channel(b, grid, 1),
-                      nir_channel(b, grid, 2)));
-
-         nir_store_mesh_child_count_agx(b, c);
-      }
-      nir_pop_if(b, NULL);
-
+   case nir_intrinsic_launch_mesh_workgroups:
+      /* Its halt ends the invocation; the launch itself is written once
+       * every invocation is done (emit_launch) */
+      nir_store_var(b, s->launch, intr->src[0].ssa, 0x7);
       nir_instr_remove(&intr->instr);
       return true;
-   }
 
    case nir_intrinsic_barrier: {
       /* The payload lives in memory the hardware allocates */
@@ -856,18 +823,81 @@ lower_task(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
+/* The launch, after every invocation is done (a padded threadgroup's
+ * other lanes included): the barrier, then thread t writes the grid's
+ * component t. The payload's address is taken again here: the body may sit
+ * in the padding's branch. */
+static void
+emit_launch(nir_builder *b, struct task_hw_state *s)
+{
+   nir_def *payload = payload_base(b);
+   nir_def *grid_only = nir_ieq_imm(b, nir_load_object_grid_only_agx(b), 1);
+
+   /* The counts are invocation 0's (OpEmitMeshTasksEXT), the others' may
+    * differ. A launch past the limits is undefined: launch nothing, as the
+    * compute path does. */
+   nir_def *grid = nir_read_invocation(b, nir_load_var(b, s->launch),
+                                       nir_imm_int(b, 0));
+   nir_def *xy = nir_imul(b, nir_channel(b, grid, 0), nir_channel(b, grid, 1));
+   nir_def *size = nir_imul_2x32_64(b, xy, nir_channel(b, grid, 2));
+
+   nir_def *valid = nir_ball(b, nir_ule_imm(b, grid, 65535));
+   valid = nir_iand(b, valid, nir_ule_imm(b, size, POLY_MAX_MESH_WORKGROUPS));
+   grid = nir_bcsel(b, valid, grid, nir_imm_zero(b, 3, 32));
+
+   nir_def *t = nir_load_local_invocation_index(b);
+
+   /* The grid for the mesh stage's num_workgroups */
+   nir_push_if(b, nir_iand(b, nir_ieq_imm(b, t, 0), nir_inot(b, grid_only)));
+   {
+      nir_store_global(b, grid, payload, .align_mul = 16);
+   }
+   nir_pop_if(b, NULL);
+
+   /* Apple's agc.object.write_childcount: a barrier, then thread t writes
+    * component t */
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_global | nir_var_mem_shared);
+
+   nir_push_if(b, nir_ult_imm(b, t, 3));
+   {
+      nir_def *c = nir_bcsel(
+         b, nir_ieq_imm(b, t, 0), nir_channel(b, grid, 0),
+         nir_bcsel(b, nir_ieq_imm(b, t, 1), nir_channel(b, grid, 1),
+                   nir_channel(b, grid, 2)));
+
+      nir_store_mesh_child_count_agx(b, c);
+   }
+   nir_pop_if(b, NULL);
+}
+
+static void
+halts_to_returns(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_instr *last = nir_block_last_instr(block);
+      if (last && last->type == nir_instr_type_jump &&
+          nir_instr_as_jump(last)->type == nir_jump_halt)
+         nir_instr_as_jump(last)->type = nir_jump_return;
+   }
+}
+
 bool
 hk_nir_lower_task_hw(nir_shader *nir, struct hk_mesh_hw_info *info)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    unsigned payload_B = HK_MESH_HW_PAYLOAD_GRID_B + nir->info.task_payload_size;
 
-   /* Thread t writes the grid's component t: an object threadgroup of fewer
-    * than 3 threads has no way known to write them all (Apple's of 1 or 2 not
-    * captured) */
+   /* Threads 0 to 2 write the grid's components: a threadgroup under 3
+    * threads runs as 32 (pad_threadgroup), not with quad derivatives */
    const uint16_t *wg = nir->info.workgroup_size;
+   bool pad = wg[0] * wg[1] * wg[2] < 3;
    if (payload_B > HK_MESH_HW_MAX_PAYLOAD_B ||
-       nir->info.workgroup_size_variable || wg[0] * wg[1] * wg[2] < 3)
+       nir->info.workgroup_size_variable ||
+       (pad && (nir->info.derivative_group != DERIVATIVE_GROUP_NONE ||
+                getenv("HK_MESHHW_NOPAD"))))
       return false;
 
    *info = (struct hk_mesh_hw_info){
@@ -881,9 +911,21 @@ hk_nir_lower_task_hw(nir_shader *nir, struct hk_mesh_hw_info *info)
    struct task_hw_state s = {
       .payload = payload_base(&b),
       .grid_only = nir_ieq_imm(&b, nir_load_object_grid_only_agx(&b), 1),
+      .launch = nir_local_variable_create(impl, glsl_uvec_type(3), "launch"),
    };
+   nir_store_var(&b, s.launch, nir_imm_zero(&b, 3, 32), 0x7);
 
    nir_shader_intrinsics_pass(nir, lower_task, nir_metadata_none, &s);
+
+   /* Every invocation reaches the launch */
+   halts_to_returns(impl);
+   NIR_PASS(_, nir, nir_lower_returns);
+
+   if (pad)
+      pad_threadgroup(nir, info);
+
+   b.cursor = nir_after_impl(impl);
+   emit_launch(&b, &s);
 
    /* A compute-form program */
    nir->info.stage = MESA_SHADER_COMPUTE;
