@@ -4882,7 +4882,7 @@ hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint32_t *out = cs->current;
 
    /* The object grid in threads and the object threadgroup. Without a task
-    * shader, the passthrough's 3 threads, once or for a split draw
+    * shader, the passthrough's SIMD group, once or for a split draw
     * HK_MESH_HW_SPLIT_MAX times, direct even for an indirect draw (the
     * passthrough reads the buffer); with one indirect, the buffer's VA
     * (bits 63:32, then 31:0) in place of the grid, the form not captured
@@ -4890,7 +4890,10 @@ hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * 0x212b6f1ec) */
    const uint16_t *tg =
       task ? task->variants[HK_TASK_VARIANT_HW].info.mesh_hw.workgroup_size
-           : (uint16_t[3]){3, 1, 1};
+           : (uint16_t[3]){getenv("HK_MESHHW_PASS3") || getenv("HK_MESHHW_SPLITY")
+                              ? 3
+                              : HK_MESH_HW_PASSTHROUGH_THREADS,
+                           1, 1};
    bool indirect = task && agx_is_indirect(grid);
    bool split = hk_mesh_hw_split(cmd, grid);
 
@@ -4907,7 +4910,8 @@ hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    } else {
       for (unsigned i = 0; i < 3; ++i) {
          unsigned n = task ? grid.count[i]
-                      : (i == 0 && split) ? HK_MESH_HW_SPLIT_MAX
+                      : (i == (getenv("HK_MESHHW_SPLITY") ? 1 : 0) && split)
+                         ? HK_MESH_HW_SPLIT_MAX
                                           : 1;
          *(out++) = n * tg[i];
       }

@@ -106,6 +106,11 @@ struct hk_mesh_hw_params {
 #define HK_MESH_HW_MAX_CHILDREN ((1u << 20) - 1)
 #define HK_MESH_HW_SPLIT_MAX    8
 
+/* The passthrough object program's threadgroup: a SIMD group, threads 0 to
+ * 2 writing the grid. Metal's has 3 threads, but it is only ever one; a grid
+ * of eight 3-thread object threadgroups ran one (meshgrid6, 2026-11-13). */
+#define HK_MESH_HW_PASSTHROUGH_THREADS 32
+
 /* The payload starts with the mesh grid the task workgroup launched, for the
  * mesh stage's num_workgroups. Metal's payload is at most 16 KiB. */
 #define HK_MESH_HW_PAYLOAD_GRID_B 16
