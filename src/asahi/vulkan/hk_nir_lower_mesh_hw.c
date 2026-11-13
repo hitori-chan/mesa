@@ -434,6 +434,75 @@ lower_mesh(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
+/* A padded threadgroup's IDs (pad_threadgroup): the shader's own, from the
+ * index the hardware gives in the 32 x 1 x 1 it runs */
+static bool
+lower_padded_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const uint16_t *wg = data;
+   nir_def *repl;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_local_invocation_id: {
+      nir_def *i = nir_u2u32(b, nir_load_local_invocation_index(b));
+
+      repl = nir_vec3(b, nir_umod_imm(b, i, wg[0]),
+                      nir_umod_imm(b, nir_udiv_imm(b, i, wg[0]), wg[1]),
+                      nir_udiv_imm(b, i, wg[0] * wg[1]));
+      break;
+   }
+   case nir_intrinsic_load_workgroup_size:
+      repl = nir_imm_ivec3(b, wg[0], wg[1], wg[2]);
+      break;
+   default:
+      return false;
+   }
+
+   nir_def_replace(&intr->def, nir_u2uN(b, repl, intr->def.bit_size));
+   return true;
+}
+
+/*
+ * A threadgroup under a SIMD group's 32 threads runs as one of 32: its
+ * epilogue then moves the vertices 32 a uvst, the form Apple's compiler
+ * emits at 256 vertices (mesh.md). With fewer lanes than vertices, a chunk
+ * of one lane past the first moved nothing that drew: a line or a triangle
+ * from one thread drew nothing, a point did. The shader's invocations keep
+ * their IDs and the others skip its body, so they reach only the epilogue.
+ * Not with quad derivatives, whose IDs the hardware lays out.
+ */
+static bool
+pad_threadgroup(nir_shader *nir, struct hk_mesh_hw_info *info)
+{
+   const uint16_t *wg = info->workgroup_size;
+   unsigned threads = wg[0] * wg[1] * wg[2];
+
+   if (threads >= 32 || nir->info.derivative_group != DERIVATIVE_GROUP_NONE)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_shader_intrinsics_pass(nir, lower_padded_id, nir_metadata_control_flow,
+                              (void *)wg);
+
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_push_if(&b, nir_ult_imm(&b, nir_load_local_invocation_index(&b), threads));
+   nir_cf_reinsert(&body, b.cursor);
+   nir_pop_if(&b, NULL);
+
+   info->workgroup_size[0] = 32;
+   info->workgroup_size[1] = 1;
+   info->workgroup_size[2] = 1;
+   nir->info.workgroup_size[0] = 32;
+   nir->info.workgroup_size[1] = 1;
+   nir->info.workgroup_size[2] = 1;
+   return true;
+}
+
 /* Apple's agc.mesh.write_uvb (mesh.md), on SIMD group 0 */
 static void
 emit_epilogue(nir_builder *b, struct mesh_hw_state *s)
@@ -448,10 +517,15 @@ emit_epilogue(nir_builder *b, struct mesh_hw_state *s)
 
    nir_push_if(b, nir_ieq_imm(b, nir_load_subgroup_id(b), 0));
    {
-      nir_def *verts = nir_umin(b, nir_load_var(b, s->vertex_count),
-                                nir_imm_int(b, info->max_vertices));
-      nir_def *prims = nir_umin(b, nir_load_var(b, s->primitive_count),
-                                nir_imm_int(b, info->max_primitives));
+      /* The counts are the first invocation's (OpSetMeshOutputsEXT), which
+       * a padded threadgroup's other lanes never set */
+      nir_def *zero = nir_imm_int(b, 0);
+      nir_def *verts = nir_umin(
+         b, nir_read_invocation(b, nir_load_var(b, s->vertex_count), zero),
+         nir_imm_int(b, info->max_vertices));
+      nir_def *prims = nir_umin(
+         b, nir_read_invocation(b, nir_load_var(b, s->primitive_count), zero),
+         nir_imm_int(b, info->max_primitives));
       prims = nir_bcsel(b, nir_ieq_imm(b, verts, 0), nir_imm_int(b, 0), prims);
 
       nir_def *nidx = nir_imul_imm(b, prims, s->vpp);
@@ -629,6 +703,7 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
    }
 
    nir_shader_intrinsics_pass(nir, lower_mesh, nir_metadata_none, &s);
+   pad_threadgroup(nir, info);
 
    b.cursor = nir_after_impl(impl);
    emit_epilogue(&b, &s);
