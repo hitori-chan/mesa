@@ -41,7 +41,10 @@
  * gives each object threadgroup (sr96:sr97), after the mesh grid it launches
  * (HK_MESH_HW_PAYLOAD_GRID_B), then writes the grid itself: thread t its
  * component t (a uvsw with no slot), after a barrier. Without a task shader
- * a passthrough object program of three threads writes the draw's grid.
+ * a passthrough object program of three threads writes the draw's grid; a
+ * draw past HK_MESH_HW_MAX_CHILDREN runs it as several object threadgroups,
+ * each launching a slice whose base the mesh program adds to its workgroup
+ * ID (hk_build_mesh_hw_passthrough).
  *
  * Not covered, so drawn as compute: per-primitive outputs (user ones, the
  * primitive ID, layer, viewport, culling: Apple's go through memory the
@@ -101,19 +104,29 @@ payload_address(nir_builder *b, nir_def *payload, nir_intrinsic_instr *intr)
    return nir_iadd(b, payload, nir_u2u64(b, offset));
 }
 
+/* The workgroup ID, plus a mesh-only draw's slice base (base, or none) */
 static nir_def *
-global_invocation_id(nir_builder *b)
+workgroup_id(nir_builder *b, nir_variable *base)
+{
+   nir_def *id = nir_load_workgroup_id(b);
+
+   return base ? nir_iadd(b, id, nir_load_var(b, base)) : id;
+}
+
+static nir_def *
+global_invocation_id(nir_builder *b, nir_variable *base)
 {
    const uint16_t *wg = b->shader->info.workgroup_size;
 
    return nir_iadd(
-      b, nir_imul(b, nir_load_workgroup_id(b), nir_imm_ivec3(b, wg[0], wg[1], wg[2])),
+      b, nir_imul(b, workgroup_id(b, base), nir_imm_ivec3(b, wg[0], wg[1], wg[2])),
       nir_load_local_invocation_id(b));
 }
 
 /* The shared lowering of the system values both stages read */
 static bool
-lower_sysval(nir_builder *b, nir_intrinsic_instr *intr, nir_def *grid)
+lower_sysval(nir_builder *b, nir_intrinsic_instr *intr, nir_def *grid,
+             nir_variable *base)
 {
    nir_def *repl;
 
@@ -125,7 +138,7 @@ lower_sysval(nir_builder *b, nir_intrinsic_instr *intr, nir_def *grid)
       repl = LOAD_PARAM(b, draw_id, 1, 32);
       break;
    case nir_intrinsic_load_global_invocation_id:
-      repl = global_invocation_id(b);
+      repl = global_invocation_id(b, base);
       break;
    default:
       return false;
@@ -146,6 +159,9 @@ struct mesh_hw_state {
    unsigned vtx_stride;
    bool task, points, single_vary, psiz_written, unsupported;
    nir_variable *vertex_count, *primitive_count;
+
+   /* Without a task shader, the slice's base (hk_build_mesh_hw_passthrough) */
+   nir_variable *base;
 };
 
 /* Gather the per-vertex outputs' components, as agx_nir_lower_uvs, and what
@@ -445,10 +461,19 @@ lower_mesh(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          return true;
       }
 
-      return lower_sysval(b, intr, load_grid(b));
+      return lower_sysval(b, intr, load_grid(b), s->base);
+
+   case nir_intrinsic_load_workgroup_id:
+      if (!s->base)
+         return false;
+
+      /* The new load sits before this one: the pass does not see it */
+      nir_def_replace(&intr->def, nir_u2uN(b, workgroup_id(b, s->base),
+                                           intr->def.bit_size));
+      return true;
 
    default:
-      return lower_sysval(b, intr, NULL);
+      return lower_sysval(b, intr, NULL, s->base);
    }
 }
 
@@ -738,6 +763,22 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
       nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_MESH_ACQUIRE);
    }
 
+   /* A split mesh-only draw's slice base, at the head of the payload */
+   if (!task) {
+      s.base = nir_local_variable_create(impl, glsl_uvec_type(3), "base");
+      nir_store_var(&b, s.base, nir_imm_zero(&b, 3, 32), 0x7);
+
+      nir_push_if(&b, nir_ine_imm(&b, LOAD_PARAM(&b, split, 1, 32), 0));
+      {
+         nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_MESH_ACQUIRE);
+         nir_store_var(&b, s.base,
+                       nir_load_global(&b, 3, 32, payload_base(&b),
+                                       .align_mul = 16),
+                       0x7);
+      }
+      nir_pop_if(&b, NULL);
+   }
+
    /* [tr] HK_TR_MESHWG: each mesh threadgroup launched, its grid (the
     * failures that expect a draw and get none)
     */
@@ -860,10 +901,10 @@ lower_task(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    case nir_intrinsic_load_num_workgroups:
-      return lower_sysval(b, intr, load_grid(b));
+      return lower_sysval(b, intr, load_grid(b), NULL);
 
    default:
-      return lower_sysval(b, intr, NULL);
+      return lower_sysval(b, intr, NULL, NULL);
    }
 }
 
@@ -998,8 +1039,61 @@ hk_nir_lower_task_hw(nir_shader *nir, struct hk_mesh_hw_info *info)
    return nir_progress(true, impl, nir_metadata_none);
 }
 
+/*
+ * A split draw's slice k of the grid g (hk_build_mesh_hw_passthrough): whole
+ * planes of g's x by y when a plane fits in HK_MESH_HW_MAX_CHILDREN, else
+ * rows of one plane. Of Vulkan's 2^22 groups at most, 8 slices hold either
+ * form: planes of over half the limit number at most 7, and rows of a plane
+ * over the limit fill each slice past 2^20 - 2^16 but the last of up to 4
+ * planes. A slice past the grid is empty, as is the whole of a grid past the
+ * limits (undefined: launch nothing, as the compute path).
+ */
+static void
+mesh_slice(nir_builder *b, nir_def *g, nir_def *k, nir_def **base,
+           nir_def **count)
+{
+   nir_def *x = nir_channel(b, g, 0);
+   nir_def *y = nir_channel(b, g, 1);
+   nir_def *z = nir_channel(b, g, 2);
+   nir_def *xy = nir_imul(b, x, y);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *one = nir_imm_int(b, 1);
+
+   nir_def *valid = nir_ball(b, nir_ule_imm(b, g, 65535));
+   valid = nir_iand(b, valid, nir_ule_imm(b, nir_imul_2x32_64(b, xy, z),
+                                          POLY_MAX_MESH_WORKGROUPS));
+
+   /* Planes: zc of them a slice */
+   nir_def *planes = nir_ule_imm(b, xy, HK_MESH_HW_MAX_CHILDREN);
+   nir_def *zc = nir_udiv(b, nir_imm_int(b, HK_MESH_HW_MAX_CHILDREN),
+                          nir_umax(b, xy, one));
+   nir_def *z0 = nir_imul(b, k, zc);
+   nir_def *zn = nir_umin(b, zc, nir_usub_sat(b, z, z0));
+
+   /* Rows: yc of them a slice, spp slices a plane */
+   nir_def *yc = nir_udiv(b, nir_imm_int(b, HK_MESH_HW_MAX_CHILDREN),
+                          nir_umax(b, x, one));
+   nir_def *spp = nir_umax(b, nir_udiv(b, nir_iadd(b, y, nir_iadd_imm(b, yc, -1)),
+                                       yc), one);
+   nir_def *zr = nir_udiv(b, k, spp);
+   nir_def *y0 = nir_imul(b, nir_umod(b, k, spp), yc);
+   nir_def *yn = nir_bcsel(b, nir_ult(b, zr, z),
+                           nir_umin(b, yc, nir_usub_sat(b, y, y0)), zero);
+
+   nir_def *n = nir_bcsel(b, planes, zn, yn);
+   *base = nir_bcsel(b, planes, nir_vec3(b, zero, zero, z0),
+                     nir_vec3(b, zero, y0, zr));
+   *count = nir_bcsel(b, nir_iand(b, valid, nir_ine_imm(b, n, 0)),
+                      nir_bcsel(b, planes, nir_vec3(b, x, y, zn),
+                                nir_vec3(b, x, yn, one)),
+                      nir_imm_zero(b, 3, 32));
+}
+
 /* Without a task shader, Metal's passthrough object program: three threads,
- * thread t writes the grid's component t (mesh.md) */
+ * thread t writes the grid's component t (mesh.md). A split draw runs it as
+ * HK_MESH_HW_SPLIT_MAX object threadgroups, each writing its slice's base to
+ * its payload, then the slice (mesh_slice); the barriers are Apple's for a
+ * payload (emit_launch). */
 nir_shader *
 hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
 {
@@ -1016,20 +1110,38 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
    nir_def *t = nir_load_local_invocation_index(&b);
    nir_def *grid = LOAD_PARAM(&b, grid, 1, 64);
 
-   /* [tr] HK_TR_MESHWG: the grid each passthrough read */
+   nir_def *g = nir_load_global(&b, 3, 32, grid, .align_mul = 4);
+   nir_def *k = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+   nir_def *base, *count;
+   mesh_slice(&b, g, k, &base, &count);
+
+   /* [tr] HK_TR_MESHWG: the grid each passthrough read, and its slice */
    if (getenv("HK_TR_MESHWG")) {
       nir_push_if(&b, nir_ieq_imm(&b, t, 0));
-      nir_def *g = nir_load_global(&b, 3, 32, grid, .align_mul = 4);
-      nir_printf_fmt(&b, 64, "meshpass grid %u %u %u\n", nir_channel(&b, g, 0),
-                     nir_channel(&b, g, 1), nir_channel(&b, g, 2));
+      nir_printf_fmt(&b, 64,
+                     "meshpass grid %u %u %u k %u base %u %u %u count %u %u %u\n",
+                     nir_channel(&b, g, 0), nir_channel(&b, g, 1),
+                     nir_channel(&b, g, 2), k, nir_channel(&b, base, 0),
+                     nir_channel(&b, base, 1), nir_channel(&b, base, 2),
+                     nir_channel(&b, count, 0), nir_channel(&b, count, 1),
+                     nir_channel(&b, count, 2));
       nir_pop_if(&b, NULL);
    }
 
+   nir_push_if(&b, nir_iand(&b, nir_ieq_imm(&b, t, 0),
+                            nir_ine_imm(&b, LOAD_PARAM(&b, split, 1, 32), 0)));
+   {
+      nir_store_global(&b, nir_pad_vec4(&b, base), payload_base(&b),
+                       .align_mul = 16);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_OBJECT_END);
+   nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_OBJECT_RELEASE);
+
    nir_push_if(&b, nir_ult_imm(&b, t, 3));
    {
-      nir_def *addr = nir_iadd(&b, grid, nir_u2u64(&b, nir_imul_imm(&b, t, 4)));
-      nir_store_mesh_child_count_agx(
-         &b, nir_load_global(&b, 1, 32, addr, .align_mul = 4));
+      nir_store_mesh_child_count_agx(&b, nir_vector_extract(&b, count, t));
    }
    nir_pop_if(&b, NULL);
 

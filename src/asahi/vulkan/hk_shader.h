@@ -91,8 +91,20 @@ struct hk_mesh_hw_params {
     * indirect buffer (VkDrawMeshTasksIndirectCommandEXT) */
    uint64_t grid;
    uint32_t draw_id;
-   uint32_t _pad;
+
+   /* Without a task shader: the passthrough runs as HK_MESH_HW_SPLIT_MAX
+    * object threadgroups, each launching a slice with its base in its
+    * payload */
+   uint32_t split;
 };
+
+/* The mesh threadgroups an object threadgroup may launch: from one that
+ * launches 2^20, none runs (meshgrid, 2026-11-13: 65535 x 16 drew, 1024 x
+ * 1024 nothing), and Metal's maxTotalThreadgroupsPerMeshGrid is 2^20 by
+ * default. A mesh-only draw past it is split in slices of whole rows or
+ * planes; Vulkan's 2^22 groups fit in 8 (hk_nir_lower_mesh_hw.c). */
+#define HK_MESH_HW_MAX_CHILDREN ((1u << 20) - 1)
+#define HK_MESH_HW_SPLIT_MAX    8
 
 /* The payload starts with the mesh grid the task workgroup launched, for the
  * mesh stage's num_workgroups. Metal's payload is at most 16 KiB. */

@@ -1736,6 +1736,20 @@ hk_upload_mesh_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    return hk_pool_upload(cmd, &params, sizeof(params), 8);
 }
 
+/* Whether a hardware mesh draw without a task shader is split
+ * (hk_mesh_hw_params::split): an indirect one, or a direct one past what an
+ * object threadgroup launches */
+static bool
+hk_mesh_hw_split(struct hk_cmd_buffer *cmd, struct agx_grid grid)
+{
+   if (cmd->state.gfx.shaders[MESA_SHADER_TASK])
+      return false;
+
+   return agx_is_indirect(grid) ||
+          (uint64_t)grid.count[0] * grid.count[1] * grid.count[2] >
+             HK_MESH_HW_MAX_CHILDREN;
+}
+
 /* A hardware mesh draw's parameters (hk_nir_lower_mesh_hw.c): the first
  * stage's grid, a direct draw's uploaded, an indirect one's in its buffer */
 static uint64_t
@@ -1744,6 +1758,7 @@ hk_upload_mesh_hw_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
 {
    struct hk_mesh_hw_params params = {
       .draw_id = draw_id,
+      .split = hk_mesh_hw_split(cmd, grid),
    };
 
    if (agx_is_indirect(grid)) {
@@ -3168,7 +3183,7 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
  */
 static uint8_t *
 hk_emit_mesh_hw_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                      uint8_t *out)
+                      struct agx_grid grid, uint8_t *out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -3219,10 +3234,12 @@ hk_emit_mesh_hw_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       /* Words 5-8: the object and mesh entry programs (below) */
       0, 0, 0, 0,
 
-      /* The payload in KiB; [tr] HK_MESHHW_W9 forces one on a draw without a
-       * task shader */
+      /* The payload in KiB, a split draw's its slice's base; [tr]
+       * HK_MESHHW_W9 forces one on a draw without a task shader */
       task ? DIV_ROUND_UP(oi->payload_B, 1024) & 0x7f
-           : (getenv("HK_MESHHW_W9") ? atoi(getenv("HK_MESHHW_W9")) & 0x7f : 0),
+      : hk_mesh_hw_split(cmd, grid)
+         ? 1
+         : (getenv("HK_MESHHW_W9") ? atoi(getenv("HK_MESHHW_W9")) & 0x7f : 0),
 
       (max_prims - 1) | (((max_prims - 1) >> 4) << 16),
 
@@ -3798,7 +3815,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     */
    if (mesh && gfx->mesh_hw) {
       /* A hardware mesh draw's own state, every draw */
-      out = hk_emit_mesh_hw_state(cmd, cs, out);
+      out = hk_emit_mesh_hw_state(cmd, cs, draw.b, out);
    } else if ((gfx->dirty & (HK_DIRTY_PROVOKING | HK_DIRTY_VARYINGS)) ||
               IS_DIRTY(RS_RASTERIZER_DISCARD_ENABLE) || linked_vs_dirty ||
               vgt_dirty || gfx->descriptors.root_dirty || gfx->draw_id_ptr ||
@@ -4865,8 +4882,9 @@ hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint32_t *out = cs->current;
 
    /* The object grid in threads and the object threadgroup. Without a task
-    * shader, the passthrough's 3 threads, direct even for an indirect draw
-    * (the passthrough reads the buffer); with one indirect, the buffer's VA
+    * shader, the passthrough's 3 threads, once or for a split draw
+    * HK_MESH_HW_SPLIT_MAX times, direct even for an indirect draw (the
+    * passthrough reads the buffer); with one indirect, the buffer's VA
     * (bits 63:32, then 31:0) in place of the grid, the form not captured
     * (drawMeshThreadgroupsWithIndirectBufferCommon, AGXMetalG15X_M1
     * 0x212b6f1ec) */
@@ -4874,9 +4892,10 @@ hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       task ? task->variants[HK_TASK_VARIANT_HW].info.mesh_hw.workgroup_size
            : (uint16_t[3]){3, 1, 1};
    bool indirect = task && agx_is_indirect(grid);
+   bool split = hk_mesh_hw_split(cmd, grid);
 
    /* The object stage's payloads go to the queue's buffer */
-   if (task || getenv("HK_MESHHW_W9"))
+   if (task || split || getenv("HK_MESHHW_W9"))
       cs->cr.mesh_payload = true;
 
    *(out++) = (indirect ? HK_MESH_HW_DISPATCH_INDIRECT : HK_MESH_HW_DISPATCH) |
@@ -4886,8 +4905,12 @@ hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       *(out++) = grid.ptr >> 32;
       *(out++) = grid.ptr & ~3u;
    } else {
-      for (unsigned i = 0; i < 3; ++i)
-         *(out++) = (task ? grid.count[i] : 1) * tg[i];
+      for (unsigned i = 0; i < 3; ++i) {
+         unsigned n = task ? grid.count[i]
+                      : (i == 0 && split) ? HK_MESH_HW_SPLIT_MAX
+                                          : 1;
+         *(out++) = n * tg[i];
+      }
    }
 
    for (unsigned i = 0; i < 3; ++i)
