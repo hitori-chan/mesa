@@ -795,9 +795,10 @@ lower_task(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
 
    case nir_intrinsic_launch_mesh_workgroups: {
-      /* Uniform. A launch past the limits is undefined: launch nothing, as
-       * the compute path does. */
-      nir_def *grid = intr->src[0].ssa;
+      /* The counts are invocation 0's (OpEmitMeshTasksEXT), the others' may
+       * differ. A launch past the limits is undefined: launch nothing, as the
+       * compute path does. */
+      nir_def *grid = nir_read_invocation(b, intr->src[0].ssa, nir_imm_int(b, 0));
       nir_def *xy = nir_imul(b, nir_channel(b, grid, 0), nir_channel(b, grid, 1));
       nir_def *size = nir_imul_2x32_64(b, xy, nir_channel(b, grid, 2));
 
