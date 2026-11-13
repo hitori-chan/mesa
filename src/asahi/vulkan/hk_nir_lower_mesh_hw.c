@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: GPL-2.0-only
  */
 
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "compiler/nir/nir_builder.h"
 #include "poly/geometry.h"
 #include "util/bitscan.h"
@@ -496,7 +499,9 @@ pad_threadgroup(nir_shader *nir, struct hk_mesh_hw_info *info)
    const uint16_t *wg = info->workgroup_size;
    unsigned threads = wg[0] * wg[1] * wg[2];
 
-   if (threads >= 32 || nir->info.derivative_group != DERIVATIVE_GROUP_NONE)
+   /* [tr] HK_MESHHW_NOPAD: no padding, for the A/B */
+   if (threads >= 32 || nir->info.derivative_group != DERIVATIVE_GROUP_NONE ||
+       getenv("HK_MESHHW_NOPAD"))
       return false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -690,6 +695,15 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
       return false;
 
    nir_shader_intrinsics_pass(nir, gather, nir_metadata_all, &s);
+
+   /* [tr] HK_TR_MESHNIR: the shader the hardware path is given, and the
+    * verdict of gather */
+   if (getenv("HK_TR_MESHNIR")) {
+      fprintf(stderr, "meshnir: task %u unsupported %u per_primitive_outputs %#" PRIx64 "\n",
+              task, s.unsupported, (uint64_t)nir->info.per_primitive_outputs);
+      nir_print_shader(nir, stderr);
+   }
+
    if (s.unsupported)
       return false;
 
@@ -697,7 +711,9 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
 
    s.idx_base = align(nir->info.shared_size, 16);
    s.vtx_base = s.idx_base + align(info->max_primitives * s.vpp, 16);
-   s.vtx_stride = align(info->max_vertices, 4);
+   /* [tr] HK_MESHHW_NOALIGN: the slots max_vertices apart, for the A/B */
+   s.vtx_stride = getenv("HK_MESHHW_NOALIGN") ? info->max_vertices
+                                              : align(info->max_vertices, 4);
    unsigned shared_B = s.vtx_base + uvs->size * s.vtx_stride * 4;
 
    if (uvs->size > 128 || shared_B > HK_MESH_HW_MAX_SHARED_B)
@@ -712,9 +728,30 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
    nir_store_var(&b, s.vertex_count, nir_imm_int(&b, 0), 1);
    nir_store_var(&b, s.primitive_count, nir_imm_int(&b, 0), 1);
 
-   /* Apple's mesh stage reads its payload after an acquire */
-   if (task)
+   /* Apple's mesh stage reads its payload after an acquire; [tr]
+    * HK_MESHHW_OLDBAR: build 9's NIR acquire, for the A/B */
+   if (task && getenv("HK_MESHHW_OLDBAR")) {
+      nir_barrier(&b, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQUIRE,
+                  .memory_modes = nir_var_mem_global);
+   } else if (task) {
       nir_barrier_g15_agx(&b, .flags = HK_MESH_HW_BARRIER_MESH_ACQUIRE);
+   }
+
+   /* [tr] HK_TR_MESHWG: each mesh threadgroup launched, its grid (the
+    * failures that expect a draw and get none)
+    */
+   if (getenv("HK_TR_MESHWG")) {
+      nir_def *grid = nir_load_num_workgroups(&b);
+      nir_def *wg = nir_load_workgroup_id(&b);
+      nir_push_if(&b, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0));
+      nir_printf_fmt(&b, 64, "meshwg task %u wg %u %u %u grid %u %u %u\n",
+                     nir_imm_int(&b, task), nir_channel(&b, wg, 0),
+                     nir_channel(&b, wg, 1), nir_channel(&b, wg, 2),
+                     nir_channel(&b, grid, 0), nir_channel(&b, grid, 1),
+                     nir_channel(&b, grid, 2));
+      nir_pop_if(&b, NULL);
+   }
 
    nir_shader_intrinsics_pass(nir, lower_mesh, nir_metadata_none, &s);
    pad_threadgroup(nir, info);
@@ -863,8 +900,30 @@ emit_launch(nir_builder *b, struct task_hw_state *s)
 
    /* Apple's: every thread done, then agc.object.write_childcount: the
     * payload released, then thread t writes component t */
-   nir_barrier_g15_agx(b, .flags = HK_MESH_HW_BARRIER_OBJECT_END);
-   nir_barrier_g15_agx(b, .flags = HK_MESH_HW_BARRIER_OBJECT_RELEASE);
+   /* [tr] HK_TR_GRIDONLY: each launch's run (sr101), its grid and the
+    * payload's header as it finds it, in the order they run */
+   if (getenv("HK_TR_GRIDONLY")) {
+      nir_push_if(b, nir_ieq_imm(b, t, 0));
+      nir_def *hdr = nir_load_global(b, 3, 32, payload, .align_mul = 16);
+      nir_def *wg = nir_load_workgroup_id(b);
+      nir_printf_fmt(b, 64, "launch wg %u gridonly %u grid %u %u %u header %u %u %u\n",
+                     nir_channel(b, wg, 0), nir_b2i32(b, grid_only),
+                     nir_channel(b, grid, 0), nir_channel(b, grid, 1),
+                     nir_channel(b, grid, 2), nir_channel(b, hdr, 0),
+                     nir_channel(b, hdr, 1), nir_channel(b, hdr, 2));
+      nir_pop_if(b, NULL);
+   }
+
+   /* [tr] HK_MESHHW_OLDBAR: build 9's barrier, for the A/B */
+   if (getenv("HK_MESHHW_OLDBAR")) {
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_global | nir_var_mem_shared);
+   } else {
+      nir_barrier_g15_agx(b, .flags = HK_MESH_HW_BARRIER_OBJECT_END);
+      nir_barrier_g15_agx(b, .flags = HK_MESH_HW_BARRIER_OBJECT_RELEASE);
+   }
 
    nir_push_if(b, nir_ult_imm(b, t, 3));
    {
@@ -956,6 +1015,15 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
 
    nir_def *t = nir_load_local_invocation_index(&b);
    nir_def *grid = LOAD_PARAM(&b, grid, 1, 64);
+
+   /* [tr] HK_TR_MESHWG: the grid each passthrough read */
+   if (getenv("HK_TR_MESHWG")) {
+      nir_push_if(&b, nir_ieq_imm(&b, t, 0));
+      nir_def *g = nir_load_global(&b, 3, 32, grid, .align_mul = 4);
+      nir_printf_fmt(&b, 64, "meshpass grid %u %u %u\n", nir_channel(&b, g, 0),
+                     nir_channel(&b, g, 1), nir_channel(&b, g, 2));
+      nir_pop_if(&b, NULL);
+   }
 
    nir_push_if(&b, nir_ult_imm(&b, t, 3));
    {

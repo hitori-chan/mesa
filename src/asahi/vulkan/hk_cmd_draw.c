@@ -3219,8 +3219,10 @@ hk_emit_mesh_hw_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       /* Words 5-8: the object and mesh entry programs (below) */
       0, 0, 0, 0,
 
-      /* The payload in KiB */
-      task ? DIV_ROUND_UP(oi->payload_B, 1024) & 0x7f : 0,
+      /* The payload in KiB; [tr] HK_MESHHW_W9 forces one on a draw without a
+       * task shader */
+      task ? DIV_ROUND_UP(oi->payload_B, 1024) & 0x7f
+           : (getenv("HK_MESHHW_W9") ? atoi(getenv("HK_MESHHW_W9")) & 0x7f : 0),
 
       (max_prims - 1) | (((max_prims - 1) >> 4) << 16),
 
@@ -4874,7 +4876,7 @@ hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    bool indirect = task && agx_is_indirect(grid);
 
    /* The object stage's payloads go to the queue's buffer */
-   if (task)
+   if (task || getenv("HK_MESHHW_W9"))
       cs->cr.mesh_payload = true;
 
    *(out++) = (indirect ? HK_MESH_HW_DISPATCH_INDIRECT : HK_MESH_HW_DISPATCH) |
