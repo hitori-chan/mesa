@@ -1183,6 +1183,10 @@ copy_hit_attribs(nir_shader *s)
 
    nir_fixup_deref_modes(s);
    nir_progress(true, impl, nir_metadata_control_flow);
+   /* The copy is of the whole variable, a struct: split to its vectors
+    * first, as nir_lower_var_copies takes them
+    */
+   NIR_PASS(_, s, nir_split_var_copies);
    NIR_PASS(_, s, nir_lower_var_copies);
 }
 
