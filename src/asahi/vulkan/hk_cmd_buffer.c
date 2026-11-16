@@ -267,6 +267,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
    /* What the command buffers before this one recorded is not known here */
    cmd->vertex_dep = true;
+   cmd->avail_mem = cmd->avail_img = 0;
 
    hk_cmd_buffer_begin_compute(cmd, pBeginInfo);
    hk_cmd_buffer_begin_graphics(cmd, pBeginInfo);
@@ -359,6 +360,35 @@ hk_fragment_side(VkPipelineStageFlags2 dst)
 }
 
 /*
+ * Whether a source stage mask names no stage a render runs from its fragment
+ * stage on: the next render's vertex stage follows those either way, as the
+ * vertex stages run in order.
+ */
+static bool
+hk_vertex_side(VkPipelineStageFlags2 src)
+{
+   return !(src & ~(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+                    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                    VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                    VK_PIPELINE_STAGE_2_HOST_BIT |
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+}
+
+/* The accesses that read only; any other is taken as a write */
+#define HK_READ_ACCESSES                                                       \
+   (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |       \
+    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |     \
+    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |      \
+    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |                                    \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |                            \
+    VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_HOST_READ_BIT |                \
+    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |        \
+    VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+
+/*
  * FRAG (HK_PERFTEST=fragoverlap): a dependency into the fragment stage alone
  * leaves the next render's vertex stage free, as the fragment stages run in
  * order across the pairs, each on the previous one's retire. A layout change
@@ -376,6 +406,63 @@ hk_render_to_render(VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
 }
 
 /*
+ * FRAG: follow the writes that barriers leaving the next render's vertex
+ * stage free made available, through the barriers chained to them (whose
+ * source stages meet their destination stages). Returns whether this one
+ * chains to writes as memory (2) or as an image's (1), or to neither (0).
+ */
+static unsigned
+hk_chain(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
+         VkPipelineStageFlags2 dst)
+{
+   unsigned chained = 0;
+
+   if (src & cmd->avail_img) {
+      cmd->avail_img |= dst;
+      chained = 1;
+   }
+   if (src & cmd->avail_mem) {
+      cmd->avail_mem |= dst;
+      chained = 2;
+   }
+   return chained;
+}
+
+/*
+ * FRAG: a memory or buffer barrier from render work to render work. Without
+ * a write on its source side (nor one chained to it) it orders the next
+ * writes after the previous reads only: from the vertex side, whose stages
+ * run in order, that holds anyway; from the fragment side the next render's
+ * vertex stage must wait only if it stores (or accesses images, for writes
+ * chained from an image's). A write keeps the next vertex stage waiting.
+ */
+static void
+hk_memory_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
+                     VkPipelineStageFlags2 dst, VkAccessFlags2 src_access,
+                     bool frag)
+{
+   if (!frag) {
+      if (hk_render_to_render(src, dst, false))
+         cmd->vertex_dep = true;
+      return;
+   }
+
+   unsigned chained = hk_chain(cmd, src, dst);
+   bool writes = src_access & ~HK_READ_ACCESSES;
+
+   if (!hk_render_to_render(src, dst, true)) {
+      if (writes && hk_render_stages(src, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
+         cmd->avail_mem |= dst;
+      return;
+   }
+
+   if (writes || chained == 2)
+      cmd->vertex_dep = true;
+   else if (chained || !hk_vertex_side(src))
+      cmd->vertex_dep_exec = true;
+}
+
+/*
  * G15: a dependency from render work to render work keeps the next render's
  * vertex stage behind the previous render's fragment stage, as without
  * DRM_ASAHI_RENDER_OVERLAP_VERTEX every render's is. The fragment stages run
@@ -389,29 +476,16 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
 {
    bool frag = HK_PERF(hk_cmd_buffer_device(cmd), FRAGOVERLAP);
 
-   /* FRAG: a memory or buffer barrier with no access on either side orders
-    * execution only: the next render's vertex stage must wait only if it
-    * stores, as what it reads the render before cannot have changed */
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      if (!hk_render_to_render(b->srcStageMask, b->dstStageMask, frag))
-         continue;
-
-      if (frag && !b->srcAccessMask && !b->dstAccessMask)
-         cmd->vertex_dep_exec = true;
-      else
-         cmd->vertex_dep = true;
+      hk_memory_dependency(cmd, b->srcStageMask, b->dstStageMask,
+                           b->srcAccessMask, frag);
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-      if (!hk_render_to_render(b->srcStageMask, b->dstStageMask, frag))
-         continue;
-
-      if (frag && !b->srcAccessMask && !b->dstAccessMask)
-         cmd->vertex_dep_exec = true;
-      else
-         cmd->vertex_dep = true;
+      hk_memory_dependency(cmd, b->srcStageMask, b->dstStageMask,
+                           b->srcAccessMask, frag);
    }
 
    /* FRAG: an image barrier concerns that image alone, which the next
@@ -419,13 +493,27 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
     * instruction; without FRAG a layout change keeps the old rule */
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      if (!hk_render_to_render(b->srcStageMask, b->dstStageMask, frag))
-         continue;
 
-      if (frag)
-         cmd->vertex_dep_image = true;
-      else
+      if (!frag) {
+         if (hk_render_to_render(b->srcStageMask, b->dstStageMask, false))
+            cmd->vertex_dep = true;
+         continue;
+      }
+
+      unsigned chained = hk_chain(cmd, b->srcStageMask, b->dstStageMask);
+
+      if (!hk_render_to_render(b->srcStageMask, b->dstStageMask, true)) {
+         if ((b->srcAccessMask & ~HK_READ_ACCESSES) &&
+             hk_render_stages(b->srcStageMask,
+                              VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
+            cmd->avail_img |= b->dstStageMask;
+         continue;
+      }
+
+      if (chained == 2)
          cmd->vertex_dep = true;
+      else
+         cmd->vertex_dep_image = true;
    }
 }
 
@@ -1061,6 +1149,9 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.vertex_dep = cmd->vertex_dep;
    cs->cr.vertex_dep_image = cmd->vertex_dep_image;
    cs->cr.vertex_dep_exec = cmd->vertex_dep_exec;
+   /* A vertex stage that waits follows every render before it */
+   if (cmd->vertex_dep)
+      cmd->avail_mem = cmd->avail_img = 0;
    cmd->vertex_dep = cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
    cs->cr.bg.main = render->cr.bg.partial;
    cs->cr.eot.main = render->cr.eot.partial;

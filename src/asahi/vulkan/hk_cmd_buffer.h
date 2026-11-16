@@ -208,10 +208,10 @@ struct hk_render_registers {
    bool vertex_dep;
 
    /* G15, FRAGOVERLAP: barriers that reach the pass's vertex stage only
-    * through images (vertex_dep_image) or only as execution dependencies
-    * (vertex_dep_exec): they keep it from overlapping only if its vertex side
-    * accesses images (vertex_images), or stores (vertex_stores, vertex_images)
-    */
+    * through images (vertex_dep_image) or only to order its writes after
+    * the previous pass's reads (vertex_dep_exec): they keep it from
+    * overlapping only if its vertex side accesses images (vertex_images) or
+    * stores (vertex_stores) */
    bool vertex_dep_image, vertex_dep_exec;
 
    /* G15: a draw's vertex side samples, reads or writes an image, or runs
@@ -607,6 +607,12 @@ struct hk_cmd_buffer {
    /* The next render's vertex_dep, vertex_dep_image and vertex_dep_exec
     * (struct hk_render_registers) */
    bool vertex_dep, vertex_dep_image, vertex_dep_exec;
+
+   /* FRAG: the stages that writes from render work reach through barriers
+    * that left the next render's vertex stage free, as memory (avail_mem)
+    * or as an image's (avail_img), since the last render whose vertex stage
+    * waited: a barrier from these stages may carry those writes on */
+   VkPipelineStageFlags2 avail_mem, avail_img;
 
    struct {
       struct hk_uploader main, usc;
