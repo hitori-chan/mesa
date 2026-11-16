@@ -214,8 +214,15 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
       c->flags |= DRM_ASAHI_RENDER_WAIT_STORES;
 
    /* A render with no dependency on render work before it may run its vertex
-    * stage under the previous render's fragment stage */
-   if (!cs->cr.vertex_dep && !cs->cr.wait_stores &&
+    * stage under the previous render's fragment stage: one through images
+    * counts only if its vertex side accesses images, one of execution only
+    * if its vertex side stores (hk_cmd_buffer_dependency) */
+   bool vertex_dep =
+      cs->cr.vertex_dep ||
+      (cs->cr.vertex_dep_image && (cs->cr.vertex_images || cs->cr.vertex_stores)) ||
+      (cs->cr.vertex_dep_exec && (cs->cr.vertex_images || cs->cr.vertex_stores));
+
+   if (!vertex_dep && !cs->cr.wait_stores &&
        dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, NOOVERLAP))
       c->flags |= DRM_ASAHI_RENDER_OVERLAP_VERTEX;
 

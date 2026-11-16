@@ -207,6 +207,18 @@ struct hk_render_registers {
     * under the previous pass's fragment stage */
    bool vertex_dep;
 
+   /* G15, FRAGOVERLAP: barriers that reach the pass's vertex stage only
+    * through images (vertex_dep_image) or only as execution dependencies
+    * (vertex_dep_exec): they keep it from overlapping only if its vertex side
+    * accesses images (vertex_images), or stores (vertex_stores, vertex_images)
+    */
+   bool vertex_dep_image, vertex_dep_exec;
+
+   /* G15: a draw's vertex side samples, reads or writes an image, or runs
+    * stages before the hardware vertex shader (tessellation, geometry, mesh),
+    * whose accesses are not followed */
+   bool vertex_images;
+
    struct {
       uint32_t dimensions;
       uint64_t buffer, meta;
@@ -592,8 +604,9 @@ struct hk_cmd_buffer {
    /* Recording a resolve pass (of a render pass or vkCmdResolveImage) */
    bool resolving;
 
-   /* The next render's vertex_dep (struct hk_render_registers) */
-   bool vertex_dep;
+   /* The next render's vertex_dep, vertex_dep_image and vertex_dep_exec
+    * (struct hk_render_registers) */
+   bool vertex_dep, vertex_dep_image, vertex_dep_exec;
 
    struct {
       struct hk_uploader main, usc;

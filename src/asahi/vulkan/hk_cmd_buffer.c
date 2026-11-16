@@ -361,7 +361,8 @@ hk_fragment_side(VkPipelineStageFlags2 dst)
 /*
  * FRAG (HK_PERFTEST=fragoverlap): a dependency into the fragment stage alone
  * leaves the next render's vertex stage free, as the fragment stages run in
- * order across the pairs, each on the previous one's retire.
+ * order across the pairs, each on the previous one's retire. A layout change
+ * records no work here (hk_CmdPipelineBarrier2), so it does not count.
  */
 static bool
 hk_render_to_render(VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
@@ -388,24 +389,43 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
 {
    bool frag = HK_PERF(hk_cmd_buffer_device(cmd), FRAGOVERLAP);
 
+   /* FRAG: a memory or buffer barrier with no access on either side orders
+    * execution only: the next render's vertex stage must wait only if it
+    * stores, as what it reads the render before cannot have changed */
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      cmd->vertex_dep |=
-         hk_render_to_render(b->srcStageMask, b->dstStageMask, frag);
+      if (!hk_render_to_render(b->srcStageMask, b->dstStageMask, frag))
+         continue;
+
+      if (frag && !b->srcAccessMask && !b->dstAccessMask)
+         cmd->vertex_dep_exec = true;
+      else
+         cmd->vertex_dep = true;
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-      cmd->vertex_dep |=
-         hk_render_to_render(b->srcStageMask, b->dstStageMask, frag);
+      if (!hk_render_to_render(b->srcStageMask, b->dstStageMask, frag))
+         continue;
+
+      if (frag && !b->srcAccessMask && !b->dstAccessMask)
+         cmd->vertex_dep_exec = true;
+      else
+         cmd->vertex_dep = true;
    }
 
-   /* A layout change may record work of its own between the renders */
+   /* FRAG: an image barrier concerns that image alone, which the next
+    * render's vertex side reaches only through an image or texture
+    * instruction; without FRAG a layout change keeps the old rule */
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      cmd->vertex_dep |= hk_render_to_render(
-         b->srcStageMask, b->dstStageMask,
-         frag && b->oldLayout == b->newLayout);
+      if (!hk_render_to_render(b->srcStageMask, b->dstStageMask, frag))
+         continue;
+
+      if (frag)
+         cmd->vertex_dep_image = true;
+      else
+         cmd->vertex_dep = true;
    }
 }
 
@@ -1039,7 +1059,9 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     */
    cs->cr = render->cr;
    cs->cr.vertex_dep = cmd->vertex_dep;
-   cmd->vertex_dep = false;
+   cs->cr.vertex_dep_image = cmd->vertex_dep_image;
+   cs->cr.vertex_dep_exec = cmd->vertex_dep_exec;
+   cmd->vertex_dep = cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
    cs->cr.bg.main = render->cr.bg.partial;
    cs->cr.eot.main = render->cr.eot.partial;
    cs->cr.zls_control = render->cr.zls_control_partial;
