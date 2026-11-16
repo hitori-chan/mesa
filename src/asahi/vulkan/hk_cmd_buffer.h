@@ -214,6 +214,8 @@ struct hk_render_registers {
     * stores (vertex_stores) */
    bool vertex_dep_image, vertex_dep_exec;
 
+   bool tr_vdep_first; /* [tr] HK_TR_VDEP: vertex_dep from hk_BeginCommandBuffer */
+
    /* G15: a draw's vertex side samples, reads or writes an image, or runs
     * stages before the hardware vertex shader (tessellation, geometry, mesh),
     * whose accesses are not followed */
@@ -607,6 +609,7 @@ struct hk_cmd_buffer {
    /* The next render's vertex_dep, vertex_dep_image and vertex_dep_exec
     * (struct hk_render_registers) */
    bool vertex_dep, vertex_dep_image, vertex_dep_exec;
+   bool tr_vdep_begin; /* [tr] vertex_dep from hk_BeginCommandBuffer */
 
    /* FRAG: the stages that writes from render work reach through barriers
     * that left the next render's vertex stage free, as memory (avail_mem)
@@ -739,6 +742,7 @@ hk_pool_usc_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
 }
 
 void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_tr_vdep_render(unsigned why); /* [tr] HK_TR_VDEP */
 void hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *info);
 uint32_t hk_default_sample_positions(unsigned nr_samples);

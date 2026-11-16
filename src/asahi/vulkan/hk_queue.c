@@ -225,6 +225,14 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    if (!vertex_dep && !cs->cr.wait_stores &&
        dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, NOOVERLAP))
       c->flags |= DRM_ASAHI_RENDER_OVERLAP_VERTEX;
+   hk_tr_vdep_render(cs->cr.wait_stores               ? 3
+                     : cs->cr.tr_vdep_first           ? 1
+                     : cs->cr.vertex_dep              ? 2
+                     : !vertex_dep                    ? 0
+                     : cs->cr.vertex_dep_image &&
+                           (cs->cr.vertex_images ||
+                            cs->cr.vertex_stores)     ? 4
+                                                      : 5);
 
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
