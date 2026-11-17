@@ -221,10 +221,11 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
     * for the renders after it until a render waits, as the kernel may run a
     * vertex stage several renders ahead.
     */
+   bool head = cs->cr.vertex_dep_head;
    bool pending = cs->cr.vertex_dep_image || cs->cr.vertex_dep_exec ||
-                  queue->vertex_dep_pending;
+                  queue->vertex_dep_pending || (head && queue->head_soft);
    bool overlap =
-      !cs->cr.vertex_dep && !(cs->cr.vertex_dep_head && queue->vertex_dep_tail) &&
+      !cs->cr.vertex_dep && !(head && queue->head_dep) &&
       !(pending && (cs->cr.vertex_images || cs->cr.vertex_stores)) &&
       !cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15 &&
       !HK_PERF(dev, NOOVERLAP);
@@ -232,6 +233,8 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    if (overlap)
       c->flags |= DRM_ASAHI_RENDER_OVERLAP_VERTEX;
    queue->vertex_dep_pending = overlap && pending;
+   if (head)
+      queue->head_waited = !overlap;
 
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
@@ -867,9 +870,13 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       struct hk_cmd_buffer *cmdbuf =
          (struct hk_cmd_buffer *)submit->command_buffers[i];
 
-      /* Its first render's vertex_dep_head takes the tail before it */
-      bool tail = cmdbuf->vertex_dep_tail ||
-                  (cmdbuf->vertex_dep_head && queue->vertex_dep_tail);
+      /* Its first render takes the tail before it: a dependency, and one
+       * where a barrier recorded before a render waited carries on writes
+       * that the command buffers before made available */
+      bool chained = queue->avail & cmdbuf->head_src;
+      queue->head_dep = queue->tail_dep || chained;
+      queue->head_soft = queue->tail_soft;
+      queue->head_waited = false;
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
          /* Barrier on previous command */
@@ -968,7 +975,19 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          }
       }
 
-      queue->vertex_dep_tail = tail;
+      if (!cmdbuf->vertex_dep_head) {
+         /* A render that waited follows every render before it */
+         bool waited = queue->head_waited || !cmdbuf->head_live;
+
+         queue->avail = (waited ? 0 : queue->avail) | cmdbuf->tail_avail;
+         queue->tail_dep = cmdbuf->tail_dep;
+         queue->tail_soft = cmdbuf->tail_soft;
+      } else {
+         /* No render: what it leaves adds to the tail before it */
+         queue->avail |= cmdbuf->tail_avail;
+         queue->tail_dep |= chained || cmdbuf->tail_dep;
+         queue->tail_soft |= cmdbuf->tail_soft;
+      }
    }
 
    if (dev->dev.debug & AGX_DBG_TRACE) {
