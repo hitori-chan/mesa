@@ -235,6 +235,14 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    queue->vertex_dep_pending = overlap && pending;
    if (head)
       queue->head_waited = !overlap;
+   hk_tr_vdep_render(overlap                              ? 0
+                     : cs->cr.vertex_dep                  ? 3
+                     : head && queue->tr_head_chained     ? 2
+                     : head && queue->head_dep            ? 1
+                     : cs->cr.wait_stores                 ? 5
+                     : pending && (cs->cr.vertex_images ||
+                                   cs->cr.vertex_stores) ? 4
+                                                          : 6);
 
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
@@ -875,6 +883,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
        * that the command buffers before made available */
       bool chained = queue->avail & cmdbuf->head_src;
       queue->head_dep = queue->tail_dep || chained;
+      queue->tr_head_chained = chained && !queue->tail_dep;
+      if (chained)
+         hk_tr_vdep_note(4, queue->avail, cmdbuf->head_src, 0, 0);
       queue->head_soft = queue->tail_soft;
       queue->head_waited = false;
 

@@ -761,6 +761,9 @@ hk_pool_usc_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
 }
 
 void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_tr_vdep_render(unsigned why); /* [tr] HK_TR_VDEP */
+void hk_tr_vdep_note(uint32_t kind, uint64_t src, uint64_t dst, uint64_t srca,
+                     uint64_t dsta);
 void hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *info);
 uint32_t hk_default_sample_positions(unsigned nr_samples);

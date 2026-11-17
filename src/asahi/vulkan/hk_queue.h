@@ -49,6 +49,7 @@ struct hk_queue {
     * render (head_dep, head_soft) and whether that render waited (head_waited)
     */
    bool tail_dep, tail_soft, head_dep, head_soft, head_waited;
+   bool tr_head_chained; /* [tr] HK_TR_VDEP */
    VkPipelineStageFlags2 avail;
 
    /* G15: compute work no later render has waited for, a report behind a

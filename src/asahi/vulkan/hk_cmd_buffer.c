@@ -6,6 +6,11 @@
  */
 #include "hk_cmd_buffer.h"
 
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_device.h"
@@ -32,6 +37,7 @@
 #include "vk_synchronization.h"
 
 #include "util/list.h"
+#include "util/simple_mtx.h"
 #include "util/macros.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
@@ -416,6 +422,105 @@ hk_render_to_render(VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
 }
 
 /*
+ * [tr] HK_TR_VDEP=PATH: the renders by why their vertex stage overlaps or
+ * not, the barriers that set vertex_dep (1 memory, 2 buffer, 3 image) and the
+ * chains a command buffer's head barriers make from the queue's available
+ * writes (4: src the queue's avail, dst the head's source stages), written to
+ * PATH.PID every 2000 renders.
+ */
+struct tr_vdep_key {
+   uint32_t kind;
+   uint64_t src, dst, srca, dsta;
+};
+
+static struct {
+   struct tr_vdep_key k;
+   uint64_t n;
+} tr_vdep_tab[64];
+/* overlap, head after a dependency, head after a chain, a barrier, pending
+ * with images or stores, wait_stores, other */
+static uint64_t tr_vdep_r[7];
+static simple_mtx_t tr_vdep_mtx = SIMPLE_MTX_INITIALIZER;
+static int tr_vdep_on = -1;
+static const char *tr_vdep_path;
+
+static bool
+tr_vdep(void)
+{
+   if (tr_vdep_on < 0) {
+      tr_vdep_path = getenv("HK_TR_VDEP");
+      tr_vdep_on = tr_vdep_path != NULL;
+   }
+   return tr_vdep_on;
+}
+
+void
+hk_tr_vdep_note(uint32_t kind, uint64_t src, uint64_t dst, uint64_t srca,
+                uint64_t dsta)
+{
+   struct tr_vdep_key k;
+   unsigned i;
+
+   if (!tr_vdep())
+      return;
+
+   memset(&k, 0, sizeof(k));
+   k.kind = kind;
+   k.src = src;
+   k.dst = dst;
+   k.srca = srca;
+   k.dsta = dsta;
+
+   simple_mtx_lock(&tr_vdep_mtx);
+   for (i = 0; i < ARRAY_SIZE(tr_vdep_tab) - 1 && tr_vdep_tab[i].n; ++i) {
+      if (!memcmp(&tr_vdep_tab[i].k, &k, sizeof(k)))
+         break;
+   }
+   if (!tr_vdep_tab[i].n)
+      tr_vdep_tab[i].k = k;
+   tr_vdep_tab[i].n++;
+   simple_mtx_unlock(&tr_vdep_mtx);
+}
+
+void
+hk_tr_vdep_render(unsigned why)
+{
+   if (!tr_vdep())
+      return;
+
+   simple_mtx_lock(&tr_vdep_mtx);
+   tr_vdep_r[why < 7 ? why : 6]++;
+   uint64_t all = 0;
+   for (unsigned i = 0; i < 7; ++i)
+      all += tr_vdep_r[i];
+   if (all % 2000 == 0) {
+      char p[256];
+      snprintf(p, sizeof(p), "%s.%d", tr_vdep_path, (int)getpid());
+      FILE *f = fopen(p, "w");
+      if (f) {
+         fprintf(f,
+                 "renders %" PRIu64 ": overlap %" PRIu64 " head_dep %" PRIu64
+                 " head_chain %" PRIu64 " barrier %" PRIu64
+                 " pending %" PRIu64 " wait_stores %" PRIu64
+                 " other %" PRIu64 "\n",
+                 all, tr_vdep_r[0], tr_vdep_r[1], tr_vdep_r[2], tr_vdep_r[3],
+                 tr_vdep_r[4], tr_vdep_r[5], tr_vdep_r[6]);
+         for (unsigned i = 0; i < ARRAY_SIZE(tr_vdep_tab) && tr_vdep_tab[i].n;
+              ++i) {
+            const struct tr_vdep_key *k = &tr_vdep_tab[i].k;
+            fprintf(f,
+                    "%8" PRIu64 " kind %u src 0x%" PRIx64 " dst 0x%" PRIx64
+                    " srca 0x%" PRIx64 " dsta 0x%" PRIx64 "\n",
+                    tr_vdep_tab[i].n, k->kind, k->src, k->dst, k->srca,
+                    k->dsta);
+         }
+         fclose(f);
+      }
+   }
+   simple_mtx_unlock(&tr_vdep_mtx);
+}
+
+/*
  * FRAG: follow the writes that barriers leaving the next render's vertex
  * stage free made available, through the barriers chained to them (whose
  * source stages meet their destination stages). Returns whether this one
@@ -499,14 +604,26 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
 
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      bool tr_dep = cmd->vertex_dep;
+      cmd->vertex_dep = false;
       hk_memory_dependency(cmd, b->srcStageMask, b->dstStageMask,
                            b->srcAccessMask, frag);
+      if (cmd->vertex_dep)
+         hk_tr_vdep_note(1, b->srcStageMask, b->dstStageMask,
+                         b->srcAccessMask, b->dstAccessMask);
+      cmd->vertex_dep |= tr_dep;
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      bool tr_dep = cmd->vertex_dep;
+      cmd->vertex_dep = false;
       hk_memory_dependency(cmd, b->srcStageMask, b->dstStageMask,
                            b->srcAccessMask, frag);
+      if (cmd->vertex_dep)
+         hk_tr_vdep_note(2, b->srcStageMask, b->dstStageMask,
+                         b->srcAccessMask, b->dstAccessMask);
+      cmd->vertex_dep |= tr_dep;
    }
 
    /* FRAG: an image barrier concerns that image alone, which the next
@@ -531,9 +648,11 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
          continue;
       }
 
-      if (chained == 2)
+      if (chained == 2) {
          cmd->vertex_dep = true;
-      else
+         hk_tr_vdep_note(3, b->srcStageMask, b->dstStageMask,
+                         b->srcAccessMask, b->dstAccessMask);
+      } else
          cmd->vertex_dep_image = true;
    }
 }
