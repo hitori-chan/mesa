@@ -213,8 +213,9 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    if (cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15)
       c->flags |= DRM_ASAHI_RENDER_WAIT_STORES;
 
-   /* A render with no dependency on render work before it may run its vertex
-    * stage under the earlier renders' fragment stages: one through images or
+   /* A render with no dependency on render work before it (a command buffer's
+    * first counts the barriers the ones before it ended with) may run its
+    * vertex stage under the earlier renders' fragment stages: one through images or
     * of execution only counts only if its vertex side accesses images or
     * stores (hk_cmd_buffer_dependency). One that did not count stays pending
     * for the renders after it until a render waits, as the kernel may run a
@@ -223,7 +224,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    bool pending = cs->cr.vertex_dep_image || cs->cr.vertex_dep_exec ||
                   queue->vertex_dep_pending;
    bool overlap =
-      !cs->cr.vertex_dep &&
+      !cs->cr.vertex_dep && !(cs->cr.vertex_dep_head && queue->vertex_dep_tail) &&
       !(pending && (cs->cr.vertex_images || cs->cr.vertex_stores)) &&
       !cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15 &&
       !HK_PERF(dev, NOOVERLAP);
@@ -866,6 +867,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       struct hk_cmd_buffer *cmdbuf =
          (struct hk_cmd_buffer *)submit->command_buffers[i];
 
+      /* Its first render's vertex_dep_head takes the tail before it */
+      bool tail = cmdbuf->vertex_dep_tail ||
+                  (cmdbuf->vertex_dep_head && queue->vertex_dep_tail);
+
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
          /* Barrier on previous command */
          struct drm_asahi_cmd_header header =
@@ -962,6 +967,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             nr_vdm++;
          }
       }
+
+      queue->vertex_dep_tail = tail;
    }
 
    if (dev->dev.debug & AGX_DBG_TRACE) {

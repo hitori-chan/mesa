@@ -41,6 +41,11 @@ struct hk_queue {
     */
    bool vertex_dep_pending;
 
+   /* G15: the command buffers submitted since the last render left a
+    * dependency for the next one, which is a command buffer's first
+    * (hk_cmd_buffer's vertex_dep_tail) */
+   bool vertex_dep_tail;
+
    /* G15: compute work no later render has waited for, a report behind a
     * render not counted */
    bool compute_pending;

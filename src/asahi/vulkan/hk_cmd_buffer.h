@@ -202,10 +202,15 @@ struct hk_render_registers {
     * before it, which the firmware writes after that stream has retired */
    bool wait_cdm_ts;
 
-   /* G15: a barrier from render work to render work came before the pass (or
-    * it is the command buffer's first), so its vertex stage does not run
-    * under the previous pass's fragment stage */
+   /* G15: a barrier from render work to render work came before the pass in
+    * its command buffer, so its vertex stage does not run under the previous
+    * pass's fragment stage */
    bool vertex_dep;
+
+   /* G15: the pass is its command buffer's first, so the barriers at the end
+    * of the command buffers before it also count (hk_queue's
+    * vertex_dep_tail) */
+   bool vertex_dep_head;
 
    /* G15, FRAGOVERLAP: barriers that reach the pass's vertex stage only
     * through images (vertex_dep_image) or only to order its writes after
@@ -607,6 +612,12 @@ struct hk_cmd_buffer {
    /* The next render's vertex_dep, vertex_dep_image and vertex_dep_exec
     * (struct hk_render_registers) */
    bool vertex_dep, vertex_dep_image, vertex_dep_exec;
+
+   /* G15: no render recorded yet (the next is the command buffer's first,
+    * vertex_dep_head), and at the end, what the barriers after the last
+    * render leave for the next command buffer's first (hk_queue's
+    * vertex_dep_tail) */
+   bool vertex_dep_head, vertex_dep_tail;
 
    /* FRAG: the stages that writes from render work reach through barriers
     * that left the next render's vertex stage free, as memory (avail_mem)
