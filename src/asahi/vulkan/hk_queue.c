@@ -25,7 +25,11 @@
 #include "hk_image.h"
 #include "hk_physical_device.h"
 
+#include <inttypes.h>
+#include <stdio.h>
+#include <time.h>
 #include <xf86drm.h>
+#include "util/format/u_format.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/u_dynarray.h"
@@ -857,6 +861,31 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       .timeline_value = ++queue->drm.timeline_value,
    };
 
+   /* [tr] HK_TR_PASSLOG=FILE: a line a control stream at each submission, in
+    * submission order: the submission's number and CLOCK_MONOTONIC ns, the
+    * stream's index and type (R a render, C compute), a render's size, samples,
+    * colour formats with the attachments it loads (L) and stores (S), its
+    * depth/stencil load-store control word, and its draws (cmds) and calls.
+    * One file a process; the kernel's asahi/jobs times the same jobs in order.
+    */
+   static FILE *tr_passlog;
+   static bool tr_passlog_init;
+   static uint64_t tr_submit;
+   if (unlikely(!tr_passlog_init)) {
+      tr_passlog_init = true;
+      const char *path = getenv("HK_TR_PASSLOG");
+      if (path)
+         tr_passlog = fopen(path, "w");
+   }
+   unsigned tr_idx = 0;
+   if (unlikely(tr_passlog)) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      fflush(tr_passlog); /* the submission before, whole */
+      fprintf(tr_passlog, "# submit %" PRIu64 " %" PRIu64 "\n", tr_submit++,
+              (uint64_t)((uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec));
+   }
+
    /* Now setup the command structs */
    struct util_dynarray payload = UTIL_DYNARRAY_INIT;
 
@@ -867,6 +896,29 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          (struct hk_cmd_buffer *)submit->command_buffers[i];
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         /* [tr] HK_TR_PASSLOG */
+         if (unlikely(tr_passlog)) {
+            fprintf(tr_passlog, "%" PRIu64 " %u %c", tr_submit - 1, tr_idx++,
+                    cs->type == HK_CS_VDM ? 'R' : 'C');
+            if (cs->type == HK_CS_VDM) {
+               uint32_t zls;
+               memcpy(&zls, &cs->cr.zls_control, sizeof(zls));
+               fprintf(tr_passlog, " %ux%u s%u", cs->cr.width, cs->cr.height,
+                       cs->tib.nr_samples);
+               for (unsigned r = 0; r < AGX_MAX_RENDER_TARGETS; ++r) {
+                  if (cs->tib.logical_format[r] == PIPE_FORMAT_NONE)
+                     continue;
+                  fprintf(tr_passlog, " %s%s%s",
+                          util_format_short_name(cs->tib.logical_format[r]),
+                          (cs->cr.tr_cload & BITFIELD_BIT(r)) ? ":L" : ":",
+                          (cs->cr.tr_cstore & BITFIELD_BIT(r)) ? "S" : "");
+               }
+               fprintf(tr_passlog, " zls=%x", zls);
+            }
+            fprintf(tr_passlog, " cmds=%u calls=%u\n", cs->stats.cmds,
+                    cs->stats.calls);
+         }
+
          /* Barrier on previous command */
          struct drm_asahi_cmd_header header =
             agx_cmd_header(cs->type == HK_CS_CDM, nr_vdm, nr_cdm);
