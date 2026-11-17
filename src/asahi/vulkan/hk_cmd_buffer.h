@@ -190,6 +190,9 @@ struct hk_render_registers {
    bool process_empty_tiles;
    enum u_tristate dbias_is_int;
 
+   /* [tr] HK_TR_PASSLOG: the colour attachments the pass loads and stores */
+   uint16_t tr_cload, tr_cstore;
+
    /* G15: the pass reads what the pass before stored (a resolve pass): its
     * vertex stage waits until those stores are visible */
    bool wait_stores;
