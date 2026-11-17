@@ -59,6 +59,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"crquad0",   AGX_DBG_CRQUAD0,   "G15: give a 1D or 2D texture with a LOD word cr0, not the next free quad of crs"},
    {"biascr",    AGX_DBG_BIASCR,    "G15: pack a uniform bias into cr3 at every sample, not into F28's uniform in the preamble"},
    {"afterdiv",  AGX_DBG_AFTERDIV,  "Count the block after a top-level if or loop as divergent, so it marks no last use"},
+   {"nolodbias", AGX_DBG_NOLODBIAS, "[tr] Honeykrisp: sample at the hardware's LOD, the samplers' mipLodBias ignored"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

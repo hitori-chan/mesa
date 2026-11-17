@@ -14,6 +14,7 @@
 #include "vk_format.h"
 #include "vk_sampler.h"
 
+#include "agx_debug.h"
 #include "asahi/genxml/agx_pack.h"
 
 static inline uint32_t
@@ -225,6 +226,9 @@ hk_CreateSampler(VkDevice device,
 
    /* LOD bias passed in the descriptor set */
    sampler->lod_bias_fp16 = _mesa_float_to_half(info->mipLodBias);
+   if ((agx_get_compiler_debug() & AGX_DBG_NOLODBIAS) && info->mipLodBias != 0.0f)
+      fprintf(stderr, "[tr] nolodbias: a sampler's mipLodBias %f ignored\n",
+              info->mipLodBias);
 
    result =
       hk_sampler_heap_add(dev, samp, &sampler->planes[sampler->plane_count].hw);

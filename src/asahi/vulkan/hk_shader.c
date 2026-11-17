@@ -1004,7 +1004,9 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    /* We must do early lowering before hk_nir_lower_descriptors, since this will
     * create lod_bias instructions.
     */
-   NIR_PASS(_, nir, agx_nir_lower_texture_early, true /* support_lod_bias */);
+   /* [tr] nolodbias: a screening of the sample form, the bias not lowered */
+   NIR_PASS(_, nir, agx_nir_lower_texture_early,
+            !(agx_get_compiler_debug() & AGX_DBG_NOLODBIAS));
 
    /* G15 samples a cube in cube array mode (pack_texture_g15), seamless */
    if (dev->dev.params.gpu_generation >= 15)
