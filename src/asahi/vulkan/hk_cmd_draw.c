@@ -823,6 +823,19 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
                                         incomplete_render_area);
+
+   /* [tr] HK_TR_PASSLOG */
+   render->cr.tr_cload = render->cr.tr_cstore = 0;
+   for (unsigned i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
+      const VkRenderingAttachmentInfo *a =
+         &pRenderingInfo->pColorAttachments[i];
+      if (a->imageView == VK_NULL_HANDLE)
+         continue;
+      if (a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || incomplete_render_area)
+         render->cr.tr_cload |= BITFIELD_BIT(i);
+      if (is_attachment_stored(a))
+         render->cr.tr_cstore |= BITFIELD_BIT(i);
+   }
    render->cr.eot.main =
       hk_build_bg_eot(cmd, pRenderingInfo, true, false, incomplete_render_area);
 
