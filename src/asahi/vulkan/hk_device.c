@@ -49,6 +49,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"noslc",     HK_PERF_NOSLC,    "G15: no SLC ranges for a render pass's attachments"},
    {"hostbarrier", HK_PERF_HOSTBARRIER, "G15: barriers across kinds wait for the firmware's post-process"},
    {"allext",    HK_PERF_ALLEXT,   "virtio: every swapchain image on every submit"},
+   {"nooverlap", HK_PERF_NOOVERLAP, "G15: no render's vertex stage under the previous render's fragment stage"},
    {"zsstore",   HK_PERF_ZSSTORE,  "Load and store depth and stencil as the pass begins, written or not"},
    {"swtess",    HK_PERF_SWTESS,   "G15: tessellate in compute shaders, not the hardware tessellator"},
    {"hwtess32",  HK_PERF_HWTESS32, "G15: the hardware tessellator with FP32 factors"},
