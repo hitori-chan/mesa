@@ -513,6 +513,10 @@ struct hk_cs {
    /* Statistics */
    struct {
       uint32_t calls, cmds, flushes, merged;
+      /* [tr] HK_TR_PASSLOG: draws by the linked fragment shader's pass type,
+       * and those blending or masking a colour attachment
+       */
+      uint32_t tr_pt[4], tr_blend, tr_mask;
    } stats;
 
    /* Timestamp writes. Currently just compute end / fragment end. We could
@@ -576,6 +580,10 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;
    a->stats.flushes += b->stats.flushes;
+   for (unsigned i = 0; i < 4; ++i)
+      a->stats.tr_pt[i] += b->stats.tr_pt[i];
+   a->stats.tr_blend += b->stats.tr_blend;
+   a->stats.tr_mask += b->stats.tr_mask;
    a->stats.merged++;
 }
 
