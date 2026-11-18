@@ -123,6 +123,7 @@ enum hk_perftest {
    HK_PERF_NOEOTRESOLVE = BITFIELD_BIT(6),
    HK_PERF_NOSLC = BITFIELD_BIT(7),
    HK_PERF_ALLEXT = BITFIELD_BIT(9),
+   HK_PERF_ZSSTORE = BITFIELD_BIT(11),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
