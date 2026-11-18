@@ -2570,6 +2570,13 @@ hk_g15_stencil_always(struct hk_cmd_buffer *cmd)
    bool z_write =
       has_z && dyn->ds.depth.test_enable && dyn->ds.depth.write_enable;
 
+   /* [tr] AGX_TR_APPLE=nostencil: only without a depth attachment */
+   static int tr_nostencil = -1;
+   if (tr_nostencil < 0)
+      tr_nostencil = agx_tr_apple("nostencil");
+   if (tr_nostencil && has_z)
+      return false;
+
    return hk_cmd_buffer_device(cmd)->dev.params.gpu_generation >= 15 &&
           !hk_stencil_test_enabled(cmd) && !z_write;
 }
@@ -3136,8 +3143,13 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          }
       }
 
+      /* [tr] AGX_TR_APPLE=w3: Metal's 1 for mipmapped sampling, on every draw */
+      static int tr_w3 = -1;
+      if (tr_w3 < 0)
+         tr_w3 = agx_tr_apple("w3");
+
       agx_ppp_push(&ppp, FRAGMENT_SHADER_WORD_3, cfg) {
-         cfg.unknown = zs_out;
+         cfg.unknown = zs_out || tr_w3;
       }
    }
 

@@ -324,7 +324,8 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       /* G15: Apple's discard and depth output disable triangle merging (their
        * fragment control 2, 0x44000200: draws.md)
        */
-      if (g15 && writes_sample_mask)
+      if (g15 && writes_sample_mask &&
+          !(reads_tib && agx_tr_apple("merge"))) /* [tr] */
          disable_tri_merging = true;
 
       agx_pack(&linked->fragment_control, FRAGMENT_CONTROL, cfg) {

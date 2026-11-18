@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <stdlib.h>
+#include <string.h>
 #include "util/macros.h"
 #include "agx_bo.h"
 #include "agx_compile.h"
@@ -12,6 +14,24 @@
 #include "agx_nir_lower_vbo.h"
 #include "agx_pack.h"
 #include "nir_lower_blend.h"
+
+/* [tr] AGX_TR_APPLE, a comma list of Metal's state to copy: word (the written
+ * mask of opaque and translucent draws), wordpt (of translucent punch-through
+ * draws), nostencil, w3, merge.
+ */
+static inline bool
+agx_tr_apple(const char *arm)
+{
+   const char *e = getenv("AGX_TR_APPLE");
+   size_t n = strlen(arm);
+
+   for (const char *p = e; p && (p = strstr(p, arm)); p += n) {
+      if ((p == e || p[-1] == ',') && (p[n] == ',' || p[n] == '\0'))
+         return true;
+   }
+
+   return false;
+}
 
 struct agx_linked_shader {
    /* Mapped executable memory */
