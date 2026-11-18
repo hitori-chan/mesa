@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/u_debug.h"
 #include <stdint.h>
 #include "compiler/glsl_types.h"
 #include "util/format/u_format.h"
@@ -337,7 +338,9 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          write_mask &= ctx->colormasks[rt];
 
       /* Not written at all: no store, and on G15 no translucency (above) */
-      if (write_mask == 0 && unwritten_keeps_opaque(ctx, rt))
+      /* [tr] AGX_TR_MASK0=0: such stores translucent again, for the A/B */
+      if (write_mask == 0 && unwritten_keeps_opaque(ctx, rt) &&
+          debug_get_bool_option("AGX_TR_MASK0", true))
          return true;
 
       /* Masked stores require a translucent pass type */
