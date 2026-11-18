@@ -3234,6 +3234,25 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
    }
 }
 
+/* [tr] HK_TR_SPLIT=N and HK_TR_SPLIT_RT, read once */
+static int
+hk_tr_split_n(void)
+{
+   static int n = INT_MIN;
+   if (n == INT_MIN)
+      n = debug_get_num_option("HK_TR_SPLIT", 0);
+   return n;
+}
+
+static unsigned
+hk_tr_split_rt(void)
+{
+   static int rt = -1;
+   if (rt < 0)
+      rt = debug_get_num_option("HK_TR_SPLIT_RT", 5);
+   return rt;
+}
+
 /* [tr] HK_TR_FULLMASK, read once */
 static bool
 hk_tr_fullmask(void)
@@ -4076,6 +4095,28 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (!cs)
       return NULL;
 
+   /* [tr] HK_TR_SPLIT=N: a render of HK_TR_SPLIT_RT (5) colour targets or
+    * more ends its control stream every N draws, or with N = -1 at each
+    * change of fragment shader. The next stream loads what this one stored
+    * (the partial background and end-of-tile programs), so the picture
+    * stays; the pass log then times each group, each paying a stream's
+    * floor and the targets' load and store.
+    */
+   if (unlikely(hk_tr_split_n()) &&
+       gfx->render.color_att_count >= hk_tr_split_rt()) {
+      int n = hk_tr_split_n();
+      const void *fs = gfx->shaders[MESA_SHADER_FRAGMENT];
+      if (cs->stats.calls > 0 &&
+          ((n > 0 && cs->stats.calls >= (uint32_t)n) ||
+           (n < 0 && fs != cs->tr_split_fs))) {
+         hk_cmd_buffer_end_graphics(cmd);
+         cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+         if (!cs)
+            return NULL;
+      }
+      cs->tr_split_fs = fs;
+   }
+
    gfx->render.zs_access |= hk_zs_access(cmd);
 
    /* Annoyingly,
@@ -4363,6 +4404,13 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
       }
       cs->stats.tr_blend += tr_blend;
       cs->stats.tr_mask += tr_mask;
+      if (cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]) {
+         uint32_t ms =
+            hk_only_variant(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT])
+               ->b.info.main_size;
+         cs->stats.tr_fsmax = MAX2(cs->stats.tr_fsmax, ms);
+         cs->stats.tr_fssum += ms;
+      }
 
       /* [tr] HK_TR_DRAWLOG=FILE: a line a draw in a render of five or more
        * colour targets, 2000 of them after HK_TR_DRAWLOG_SKIP (200000): the

@@ -899,10 +899,11 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             fprintf(tr_passlog, " cmds=%u calls=%u", cs->stats.cmds,
                     cs->stats.calls);
             if (cs->type == HK_CS_VDM)
-               fprintf(tr_passlog, " pt=%u/%u/%u/%u blend=%u mask=%u",
+               fprintf(tr_passlog, " pt=%u/%u/%u/%u blend=%u mask=%u fs=%u/%u",
                        cs->stats.tr_pt[0], cs->stats.tr_pt[1],
                        cs->stats.tr_pt[2], cs->stats.tr_pt[3],
-                       cs->stats.tr_blend, cs->stats.tr_mask);
+                       cs->stats.tr_blend, cs->stats.tr_mask,
+                       cs->stats.tr_fsmax, cs->stats.tr_fssum);
             fputc('\n', tr_passlog);
          }
 

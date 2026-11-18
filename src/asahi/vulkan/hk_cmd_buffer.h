@@ -500,7 +500,14 @@ struct hk_cs {
        * and those blending or masking a colour attachment
        */
       uint32_t tr_pt[4], tr_blend, tr_mask;
+      /* [tr] HK_TR_PASSLOG: the largest and the summed main-part size of
+       * the draws' fragment shaders
+       */
+      uint32_t tr_fsmax, tr_fssum;
    } stats;
+
+   /* [tr] HK_TR_SPLIT: the fragment shader of the stream's last draw */
+   const void *tr_split_fs;
 
    /* Timestamp writes. Currently just compute end / fragment end. We could
     * flesh this out later if we want finer info. (We will, but it's not
@@ -567,6 +574,8 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
       a->stats.tr_pt[i] += b->stats.tr_pt[i];
    a->stats.tr_blend += b->stats.tr_blend;
    a->stats.tr_mask += b->stats.tr_mask;
+   a->stats.tr_fsmax = MAX2(a->stats.tr_fsmax, b->stats.tr_fsmax);
+   a->stats.tr_fssum += b->stats.tr_fssum;
    a->stats.merged++;
 }
 
