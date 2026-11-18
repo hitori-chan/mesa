@@ -32,6 +32,7 @@
 #include "util/format/u_format.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 
@@ -871,11 +872,58 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    static FILE *tr_passlog;
    static bool tr_passlog_init;
    static uint64_t tr_submit;
+   /* [tr] HK_TR_PASSTS=1, with the pass log: each render's own TA and 3D start
+    * and end, from the firmware. A render's pass-log line gains ts=SLOT, and
+    * FILE.ts a line per finished slot: SLOT ta_start ta_end 3d_start 3d_end, ns.
+    */
+   enum { TR_TS_SLOTS = 1 << 16 };
+   static struct agx_bo *tr_ts_bo;
+   static uint64_t *tr_ts_map;
+   static uint32_t tr_ts_handle, tr_ts_w, tr_ts_r;
+   static FILE *tr_tslog;
    if (unlikely(!tr_passlog_init)) {
       tr_passlog_init = true;
       const char *path = getenv("HK_TR_PASSLOG");
       if (path)
          tr_passlog = fopen(path, "w");
+      if (tr_passlog && debug_get_bool_option("HK_TR_PASSTS", false)) {
+         char name[4096];
+         snprintf(name, sizeof(name), "%s.ts", path);
+         tr_tslog = fopen(name, "w");
+         tr_ts_bo = agx_bo_create(&dev->dev, TR_TS_SLOTS * 4 * sizeof(uint64_t),
+                                  0, AGX_BO_WRITEBACK | AGX_BO_SHARED,
+                                  "[tr] pass timestamps");
+         if (tr_ts_bo &&
+             agx_bind_timestamps(&dev->dev, tr_ts_bo, &tr_ts_handle))
+            tr_ts_bo = NULL;
+         if (tr_ts_bo)
+            tr_ts_map = agx_bo_map(tr_ts_bo);
+         if (tr_tslog)
+            fprintf(tr_tslog, "# %s\n",
+                    tr_ts_bo ? "slot ta_start ta_end 3d_start 3d_end, ns"
+                             : "no timestamp buffer");
+         if (!tr_tslog)
+            tr_ts_bo = NULL;
+      }
+   }
+   /* The slots finished so far, in order. One that never finishes is passed
+    * over once half the ring is behind it.
+    */
+   if (unlikely(tr_ts_bo)) {
+      while (tr_ts_r != tr_ts_w) {
+         const uint64_t *t = tr_ts_map + (tr_ts_r % TR_TS_SLOTS) * 4;
+         if (t[3]) {
+            fprintf(tr_tslog, "%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                    tr_ts_r, agx_gpu_timestamp_to_ns(&dev->dev, t[0]),
+                    agx_gpu_timestamp_to_ns(&dev->dev, t[1]),
+                    agx_gpu_timestamp_to_ns(&dev->dev, t[2]),
+                    agx_gpu_timestamp_to_ns(&dev->dev, t[3]));
+         } else if (tr_ts_w - tr_ts_r < TR_TS_SLOTS / 2) {
+            break;
+         }
+         tr_ts_r++;
+      }
+      fflush(tr_tslog);
    }
    unsigned tr_idx = 0;
    if (unlikely(tr_passlog)) {
@@ -896,6 +944,13 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          (struct hk_cmd_buffer *)submit->command_buffers[i];
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         /* [tr] HK_TR_PASSTS: not a render the application timestamps itself,
+          * nor one the ring has no free slot for.
+          */
+         bool tr_ts = unlikely(tr_ts_bo) && cs->type == HK_CS_VDM &&
+                      !cs->timestamp.end.handle &&
+                      tr_ts_w - tr_ts_r < TR_TS_SLOTS;
+
          /* [tr] HK_TR_PASSLOG */
          if (unlikely(tr_passlog)) {
             fprintf(tr_passlog, "%" PRIu64 " %u %c", tr_submit - 1, tr_idx++,
@@ -922,6 +977,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                        cs->stats.tr_pt[0], cs->stats.tr_pt[1],
                        cs->stats.tr_pt[2], cs->stats.tr_pt[3],
                        cs->stats.tr_blend, cs->stats.tr_mask);
+            if (tr_ts)
+               fprintf(tr_passlog, " ts=%u", tr_ts_w);
             fputc('\n', tr_passlog);
          }
 
@@ -1003,6 +1060,19 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
             struct drm_asahi_cmd_render cmd;
             asahi_fill_vdm_command(dev, queue, cs, &cmd);
+
+            if (tr_ts) {
+               uint32_t off = (tr_ts_w++ % TR_TS_SLOTS) * 4 * sizeof(uint64_t);
+               memset((uint8_t *)tr_ts_map + off, 0, 4 * sizeof(uint64_t));
+               cmd.ts_vtx.start.handle = tr_ts_handle;
+               cmd.ts_vtx.start.offset = off;
+               cmd.ts_vtx.end.handle = tr_ts_handle;
+               cmd.ts_vtx.end.offset = off + 8;
+               cmd.ts_frag.start.handle = tr_ts_handle;
+               cmd.ts_frag.start.offset = off + 16;
+               cmd.ts_frag.end.handle = tr_ts_handle;
+               cmd.ts_frag.end.offset = off + 24;
+            }
 
             if (g15_barrier_retire(dev))
                cmd.flags |= DRM_ASAHI_RENDER_BARRIER_RETIRE;
