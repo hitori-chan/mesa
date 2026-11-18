@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "agx_tr_apple.h"
 #include <stdint.h>
 #include "compiler/glsl_types.h"
 #include "util/format/u_format.h"
@@ -305,7 +306,10 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                 "colour masking requires translucency");
 
          assert(agx_tilebuffer_supports_mask(tib, rt));
-         *(ctx->translucent) = true;
+         if (!agx_tr_opaque_mask(tib->logical_format,
+                                 ARRAY_SIZE(tib->logical_format),
+                                 tib->nr_samples, write_mask))
+            *(ctx->translucent) = true;
       }
 
       if (ctx->write_samples) {
@@ -415,7 +419,9 @@ agx_nir_lower_tilebuffer(nir_shader *shader, struct agx_tilebuffer_layout *tib,
       bool exists = tib->logical_format[i] != PIPE_FORMAT_NONE;
       bool written = ctx.outputs_written & BITFIELD_BIT(i);
 
-      if (translucent)
+      if (translucent && !agx_tr_opaque_ok(tib->logical_format,
+                                           ARRAY_SIZE(tib->logical_format),
+                                           tib->nr_samples))
          *translucent |= (exists && !written);
    }
 

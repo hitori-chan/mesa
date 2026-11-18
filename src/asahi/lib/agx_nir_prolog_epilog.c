@@ -14,6 +14,7 @@
 #include "agx_nir_lower_vbo.h"
 #include "agx_pack.h"
 #include "agx_tilebuffer.h"
+#include "agx_tr_apple.h"
 #include "libagx.h"
 #include "nir.h"
 #include "nir_builder.h"
@@ -659,10 +660,78 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
  * tenth), as if a draw covering part of a pixel dropped the samples it leaves
  * (not traced).
  */
+/* [tr] Metal's written mask (agxsGetShaderPassInfo, AGXMetalG15X_M1_272
+ * 0x24bfaeff8): a bit a component, in target order, 4-component targets
+ * merging green and blue once the components pass 17, the top bit repeated up
+ * to bit 16. The deeper compactions and the fold of a longer mask are not
+ * modelled: 0. Components are the logical format's: the game's masks are RGB
+ * and RGBA, which a BGRA order does not change.
+ */
+static uint32_t
+tr_apple_word(const struct agx_fs_epilog_key *key)
+{
+   unsigned left = 0, n3 = 0, n4 = 0, mode = 0;
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->rt_formats); ++rt) {
+      if (key->rt_formats[rt] == PIPE_FORMAT_NONE)
+         continue;
+
+      unsigned c = util_format_get_nr_components(key->rt_formats[rt]);
+      left += c;
+      n3 += c == 3;
+      n4 += c == 4;
+   }
+
+   if (left > 17) {
+      mode = 1;
+      left -= n4;
+   }
+
+   if (left > 17) {
+      mode = 2;
+      left -= n3;
+   }
+
+   if (left > 17)
+      return 0;
+
+   uint32_t out = 0;
+   unsigned pos = 0;
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->rt_formats); ++rt) {
+      if (key->rt_formats[rt] == PIPE_FORMAT_NONE)
+         continue;
+
+      unsigned c = util_format_get_nr_components(key->rt_formats[rt]);
+      unsigned w = 0;
+      int loc = key->remap[rt];
+
+      if (loc >= 0 && (key->link.loc_written & BITFIELD_BIT(loc)))
+         w = key->blend.rt[rt].colormask & BITFIELD_MASK(c);
+
+      if ((mode == 1 && c == 4) || (mode == 2 && c >= 3)) {
+         w = ((w >> 1) & 6) | (w & 3);
+         c--;
+      }
+
+      out |= w << pos;
+      pos += c;
+   }
+
+   if (pos && pos < 17 && (out & BITFIELD_BIT(pos - 1)))
+      out |= BITFIELD_MASK(17) & ~BITFIELD_MASK(pos);
+
+   return out;
+}
+
 uint32_t
 agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
                           const struct agx_linked_shader *linked)
 {
+   if (agx_tr_opaque_ok(key->rt_formats, ARRAY_SIZE(key->rt_formats),
+                        key->nr_samples) && !linked->no_op)
+      return agx_tr_apple("word0") ? 0 : tr_apple_word(key);
+
    if (linked->no_op || linked->writes_memory || key->nr_samples > 1 ||
        key->blend.logicop_enable || key->blend.alpha_to_coverage)
       return 0;
