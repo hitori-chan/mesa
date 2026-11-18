@@ -5,6 +5,9 @@
  * SPDX-License-Identifier: MIT
  */
 #include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "agx_abi.h"
 #include "agx_bg_eot.h"
 #include "agx_bo.h"
@@ -4254,6 +4257,68 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
       }
       cs->stats.tr_blend += tr_blend;
       cs->stats.tr_mask += tr_mask;
+
+      /* [tr] HK_TR_DRAWLOG=FILE: a line a draw in a render of five or more
+       * colour targets, 2000 of them after HK_TR_DRAWLOG_SKIP (200000): the
+       * fragment shader's main size, the linked pass type, what makes it
+       * punch-through (the main part's sample-mask write, early tests, memory
+       * writes, the epilog's depth or stencil, the VS's cull distances, the
+       * API sample mask, alpha-to-coverage), and each target's colour mask
+       * (a nibble each, target 0 lowest) and blend enables.
+       */
+      static FILE *tr_drawlog;
+      static bool tr_drawlog_init;
+      static uint64_t tr_drawlog_n, tr_drawlog_skip;
+      if (unlikely(!tr_drawlog_init)) {
+         tr_drawlog_init = true;
+         const char *path = getenv("HK_TR_DRAWLOG");
+         const char *skip = getenv("HK_TR_DRAWLOG_SKIP");
+         tr_drawlog_skip = skip ? strtoull(skip, NULL, 0) : 200000;
+         if (path)
+            tr_drawlog = fopen(path, "w");
+      }
+      if (unlikely(tr_drawlog) &&
+          cmd->state.gfx.render.color_att_count >= 5) {
+         uint64_t k = tr_drawlog_n++;
+         struct hk_shader *tr_main =
+            cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]
+               ? hk_only_variant(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT])
+               : NULL;
+         struct hk_shader *tr_vs = hk_bound_hw_vs(&cmd->state.gfx);
+         if (k >= tr_drawlog_skip && k < tr_drawlog_skip + 2000 && tr_main) {
+            uint32_t masks = 0, blends = 0;
+            for (uint32_t i = 0; i < cmd->state.gfx.render.color_att_count &&
+                                 i < 8;
+                 ++i) {
+               if (cmd->state.gfx.render.color_att[i].vk_format ==
+                   VK_FORMAT_UNDEFINED)
+                  continue;
+               bool on = dyn->cb.color_write_enables & BITFIELD_BIT(i);
+               masks |= (on ? (dyn->cb.attachments[i].write_mask & 0xf) : 0)
+                        << (4 * i);
+               blends |= (uint32_t)dyn->cb.attachments[i].blend_enable << i;
+            }
+            unsigned pt = 9;
+            if (tr_fs) {
+               agx_unpack(NULL, &tr_fs->b.fragment_control, FRAGMENT_CONTROL,
+                          tr_fc2);
+               pt = tr_fc2.pass_type;
+            }
+            fprintf(tr_drawlog,
+                    "%" PRIu64 " rts=%u main=%u pt=%u wsm=%d early=%d mem=%d "
+                    "zs=%d%d cull=%u smask=%x/%u a2c=%d masks=%08x blends=%02x\n",
+                    k, cmd->state.gfx.render.color_att_count,
+                    tr_main->b.info.main_size, pt,
+                    tr_main->b.info.writes_sample_mask,
+                    tr_main->info.fs.early_fragment_tests,
+                    tr_main->info.fs.writes_memory,
+                    tr_main->info.fs.epilog_key.write_z,
+                    tr_main->info.fs.epilog_key.write_s,
+                    tr_vs ? tr_vs->info.cull_distance_array_size : 0,
+                    dyn->ms.sample_mask, dyn->ms.rasterization_samples,
+                    dyn->ms.alpha_to_coverage_enable, masks, blends);
+         }
+      }
 
       if (geom || tess) {
          ccs =
