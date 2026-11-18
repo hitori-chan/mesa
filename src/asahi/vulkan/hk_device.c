@@ -49,6 +49,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"noslc",     HK_PERF_NOSLC,    "G15: no SLC ranges for a render pass's attachments"},
    {"hostbarrier", HK_PERF_HOSTBARRIER, "G15: barriers across kinds wait for the firmware's post-process"},
    {"allext",    HK_PERF_ALLEXT,   "virtio: every swapchain image on every submit"},
+   {"zsstore",   HK_PERF_ZSSTORE,  "Load and store depth and stencil as the pass begins, written or not"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
