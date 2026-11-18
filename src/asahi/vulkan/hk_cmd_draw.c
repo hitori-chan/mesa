@@ -44,6 +44,7 @@
 #include "util/format/u_formats.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 #include "util/u_prim.h"
 #include "vulkan/vulkan_core.h"
 #include "layout.h"
@@ -3149,6 +3150,18 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
    }
 }
 
+/* [tr] HK_TR_FULLMASK, read once */
+static bool
+hk_tr_fullmask(void)
+{
+   static int on = -1;
+
+   if (on < 0)
+      on = debug_get_bool_option("HK_TR_FULLMASK", false);
+
+   return on;
+}
+
 static void
 hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                        uint32_t draw_id, struct agx_draw draw)
@@ -3449,6 +3462,13 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
          bool write_enable = dyn->cb.color_write_enables & BITFIELD_BIT(i);
          unsigned write_mask = write_enable ? cb->write_mask : 0;
+
+         /* [tr] HK_TR_FULLMASK=1: every channel of every target written,
+          * whatever the masks, for their share of a pass's cost (the picture
+          * is wrong).
+          */
+         if (hk_tr_fullmask())
+            write_mask = 0xf;
 
          /* nir_lower_blend always blends, so use a default blend state when
           * blending is disabled at an API level.
