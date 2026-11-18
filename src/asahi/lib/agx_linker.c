@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "util/ralloc.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "agx_abi.h"
 #include "agx_compile.h"
@@ -81,6 +82,21 @@ static const uint8_t sample_loop_footer[] = {
 #define SAMPLE_LOOP_FOOTER_COUNT_SHIFT (4)
 /* clang-format on */
 
+/* [tr] AGX_TR_FENCE1, read once */
+static bool
+tr_fence1(void)
+{
+   static int on = -1;
+
+   if (on < 0) {
+      on = debug_get_bool_option("AGX_TR_FENCE1", false);
+      if (on)
+         fprintf(stderr, "[tr] AGX_TR_FENCE1 on\n");
+   }
+
+   return on;
+}
+
 void
 agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
               bool fragment, struct agx_shader_part *main,
@@ -135,6 +151,22 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    }
 
    assert(size > 0 && "must stop");
+
+   /* [tr] AGX_TR_FENCE1=1: the main part's movmsk was the program's last when
+    * the epilog has none: fence 1 is released as the epilog starts, not at the
+    * program's end (Apple releases it right after the movmsk, depth-msaa.md)
+    */
+   struct util_dynarray fence1;
+   util_dynarray_init(&fence1, NULL);
+   if (g15 && tr_fence1() &&
+       !nr_samples_shaded && main && epilog &&
+       (main->info.pix_wait_mask & 0x1) &&
+       !(main->info.pix_signal_mask & 0x1) &&
+       !(epilog->info.pix_wait_mask & 0x1)) {
+      agx3_emit_signal_pix(&fence1, 0x1);
+      linked->pix_signal_mask |= 0x1;
+      size += fence1.size;
+   }
 
    /* G15: the program releases the fences it waited on at its end, before
     * the last part's stop (agx3_emit_stop's 4 bytes), but those a part
@@ -191,6 +223,12 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       if (!part)
          continue;
 
+      /* [tr] AGX_TR_FENCE1 */
+      if (part == epilog && fence1.size) {
+         memcpy(linked_map + offset, fence1.data, fence1.size);
+         offset += fence1.size;
+      }
+
       size_t sz = part->info.main_size;
       memcpy(linked_map + offset, part->binary + part->info.main_offset, sz);
       offset += sz;
@@ -246,6 +284,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    }
 
    assert(offset == size);
+   util_dynarray_fini(&fence1);
    util_dynarray_fini(&trailer);
    util_dynarray_fini(&loop_header);
    util_dynarray_fini(&loop_footer);

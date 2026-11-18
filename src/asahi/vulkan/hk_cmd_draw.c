@@ -3342,12 +3342,27 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       desc->root_dirty = true;
    }
 
+   /* [tr] HK_TR_EPI, a comma list, each arm for its share of a pass's cost (the
+    * picture is wrong): full writes every channel, noa2c turns alpha to
+    * coverage off, noblend blending.
+    */
+   static int tr_epi = -1;
+   if (unlikely(tr_epi < 0)) {
+      const char *e = getenv("HK_TR_EPI");
+      tr_epi = (e && strstr(e, "full") ? 1 : 0) |
+               (e && strstr(e, "noa2c") ? 2 : 0) |
+               (e && strstr(e, "noblend") ? 4 : 0);
+      if (tr_epi)
+         fprintf(stderr, "[tr] HK_TR_EPI=%s\n", e);
+   }
+   bool tr_a2c = dyn->ms.alpha_to_coverage_enable && !(tr_epi & 2);
+
    /* The main shader must not run tests if the epilog will. */
    bool nontrivial_force_early =
       fs && (fs->b.info.early_fragment_tests &&
              (fs->b.info.writes_sample_mask || fs->info.fs.writes_memory));
 
-   bool epilog_discards = dyn->ms.alpha_to_coverage_enable ||
+   bool epilog_discards = tr_a2c ||
                           (fs && (fs->info.fs.epilog_key.write_z ||
                                   fs->info.fs.epilog_key.write_s));
    epilog_discards &= !nontrivial_force_early;
@@ -3531,7 +3546,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       key.epilog = (struct agx_fs_epilog_key){
          .link = fs->info.fs.epilog_key,
          .nr_samples = MAX2(dyn->ms.rasterization_samples, 1),
-         .blend.alpha_to_coverage = dyn->ms.alpha_to_coverage_enable,
+         .blend.alpha_to_coverage = tr_a2c,
          .blend.alpha_to_one = dyn->ms.alpha_to_one_enable,
          .blend.logicop_enable = dyn->cb.logic_op_enable,
          .blend.logicop_func = vk_logic_op_to_pipe(dyn->cb.logic_op),
@@ -3573,10 +3588,14 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if (hk_tr_fullmask())
             write_mask = 0xf;
 
+         /* [tr] HK_TR_EPI=full */
+         if (tr_epi & 1)
+            write_mask = 0xf;
+
          /* nir_lower_blend always blends, so use a default blend state when
           * blending is disabled at an API level.
           */
-         if (!dyn->cb.attachments[i].blend_enable) {
+         if (!dyn->cb.attachments[i].blend_enable || (tr_epi & 4)) {
             key.epilog.blend.rt[i] = (struct agx_blend_rt_key){
                .colormask = write_mask,
                .mode = agx_pack_blend_standard(

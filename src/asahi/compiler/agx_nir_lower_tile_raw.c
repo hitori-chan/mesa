@@ -2,10 +2,12 @@
  * SPDX-License-Identifier: GPL-2.0-only
  */
 
+#include <stdio.h>
 #include "asahi/layout/layout.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_format_convert.h"
+#include "util/u_debug.h"
 #include "agx_nir.h"
 
 /*
@@ -146,6 +148,49 @@ store_byte_channels(nir_builder *b, nir_intrinsic_instr *intr, nir_def *bytes,
    }
 }
 
+/* [tr] AGX_TR_MASKPACK=1: a masked unorm8 store converts with the backend's
+ * pack_unorm, as a whole store does, in place of float_to_unorm in NIR.
+ */
+static bool
+tr_maskpack(void)
+{
+   static int on = -1;
+
+   if (on < 0) {
+      on = debug_get_bool_option("AGX_TR_MASKPACK", false);
+      if (on)
+         fprintf(stderr, "[tr] AGX_TR_MASKPACK on\n");
+   }
+
+   return on;
+}
+
+/* [tr] By 16-bit halves: a half written whole is one pack and a 16-bit store,
+ * the one channel of a half written in part a pack beside a zero and an 8-bit
+ * store (agx_emit_local_store_pixel).
+ */
+static void
+store_unorm8_halves(nir_builder *b, nir_intrinsic_instr *intr, nir_def *value,
+                    unsigned mask, unsigned base)
+{
+   for (unsigned h = 0; h < 2; h++) {
+      unsigned first = 2 * h;
+      unsigned bits = (mask >> first) & 0x3;
+
+      if (bits == 0x3) {
+         store_raw(b, intr, nir_channels(b, value, 0x3 << first), base + first,
+                   0x3, AIL_ISA_FORMAT_U8NORM);
+      } else if (bits) {
+         unsigned c = first + (bits == 0x2);
+         nir_def *pair[2] = {nir_channel(b, value, c),
+                             nir_imm_floatN_t(b, 0.0, value->bit_size)};
+
+         store_raw(b, intr, nir_vec(b, pair, 2), base + c, 0x1,
+                   AIL_ISA_FORMAT_U8NORM);
+      }
+   }
+}
+
 static nir_def *
 unpack_bytes(nir_builder *b, nir_def *word, unsigned n)
 {
@@ -195,6 +240,15 @@ lower_store(nir_builder *b, nir_intrinsic_instr *intr)
       /* Packed by the backend's pack_unorm, two channels an instruction */
       if ((mask == 0x3 || mask == 0xf) && n >= util_last_bit(mask))
          return false;
+
+      /* [tr] The one channel store_unorm8_halves leaves to the backend */
+      if (tr_maskpack() && mask == 0x1 && n == 2)
+         return false;
+
+      if (tr_maskpack() && n >= util_last_bit(mask)) {
+         store_unorm8_halves(b, intr, value, mask, base);
+         return true;
+      }
 
       store_byte_channels(b, intr,
                           nir_format_float_to_unorm(b, to_f32(b, value), bits8),

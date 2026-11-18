@@ -4,10 +4,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdio.h>
 #include "gallium/include/pipe/p_defines.h"
 #include "poly/cl/libpoly.h"
 #include "poly/nir/poly_nir.h"
 #include "util/format/u_formats.h"
+#include "util/u_debug.h"
 #include "agx_abi.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
@@ -638,6 +640,17 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
     * running our own tests, unless the fragment shader forced early tests.
     */
    NIR_PASS(_, b->shader, lower_tests_zs, !key->link.already_ran_zs);
+
+   /* [tr] AGX_TR_EPI_TRANSL=1: every draw's pass translucent, whatever it
+    * stores: with HK_TR_EPI=full, the whole store's code at today's pass types
+    */
+   static int tr_transl = -1;
+   if (tr_transl < 0) {
+      tr_transl = debug_get_bool_option("AGX_TR_EPI_TRANSL", false);
+      if (tr_transl)
+         fprintf(stderr, "[tr] AGX_TR_EPI_TRANSL on\n");
+   }
+   force_translucent |= tr_transl;
 
    b->shader->info.io_lowered = true;
    b->shader->info.fs.uses_fbfetch_output |= force_translucent;
