@@ -262,6 +262,43 @@ load_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
                                   .format = format, .access = ACCESS_IN_BOUNDS);
 }
 
+/*
+ * G15: whether a target the draw leaves unwritten keeps its pass opaque. Its
+ * tile buffer words go unmarked in the words the draw writes (occlusion query
+ * 2), so the hardware keeps earlier work in them. Apple's compiler makes a pass
+ * translucent only for a word read or written in part (agxsGetShaderPassInfo):
+ * a word this target shares with a target the draw writes would be written in
+ * part.
+ */
+static bool
+unwritten_keeps_opaque(struct ctx *ctx, unsigned rt)
+{
+   struct agx_tilebuffer_layout *tib = ctx->tib;
+
+   if (!tib->g15 || !ctx->colormasks || tib->spilled[rt])
+      return false;
+
+   unsigned offset = agx_tilebuffer_offset_B(tib, rt);
+   unsigned size =
+      util_format_get_blocksize(agx_tilebuffer_physical_format(tib, rt));
+   unsigned first = offset / 4, last = (offset + size - 1) / 4;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(tib->logical_format); ++i) {
+      if (i == rt || tib->logical_format[i] == PIPE_FORMAT_NONE ||
+          tib->spilled[i] || !ctx->colormasks[i])
+         continue;
+
+      unsigned o = agx_tilebuffer_offset_B(tib, i);
+      unsigned s =
+         util_format_get_blocksize(agx_tilebuffer_physical_format(tib, i));
+
+      if (o / 4 <= last && first <= (o + s - 1) / 4)
+         return false;
+   }
+
+   return true;
+}
+
 static bool
 pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -298,6 +335,10 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       /* Only write colours masked by the blend state */
       if (ctx->colormasks)
          write_mask &= ctx->colormasks[rt];
+
+      /* Not written at all: no store, and on G15 no translucency (above) */
+      if (write_mask == 0 && unwritten_keeps_opaque(ctx, rt))
+         return true;
 
       /* Masked stores require a translucent pass type */
       if (write_mask != BITFIELD_MASK(comps)) {
