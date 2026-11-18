@@ -4598,6 +4598,27 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
 
       cs->stats.calls++;
 
+      /* [tr] HK_TR_PASSLOG */
+      struct hk_linked_shader *tr_fs =
+         cmd->state.gfx.linked[MESA_SHADER_FRAGMENT];
+      if (tr_fs) {
+         agx_unpack(NULL, &tr_fs->b.fragment_control, FRAGMENT_CONTROL, tr_fc);
+         cs->stats.tr_pt[tr_fc.pass_type & 3]++;
+      }
+      bool tr_blend = false, tr_mask = false;
+      for (uint32_t i = 0; i < cmd->state.gfx.render.color_att_count; ++i) {
+         if (cmd->state.gfx.render.color_att[i].vk_format ==
+             VK_FORMAT_UNDEFINED)
+            continue;
+         const struct vk_color_blend_attachment_state *cb =
+            &dyn->cb.attachments[i];
+         bool on = dyn->cb.color_write_enables & BITFIELD_BIT(i);
+         tr_blend |= on && cb->blend_enable;
+         tr_mask |= !on || (cb->write_mask & 0xf) != 0xf;
+      }
+      cs->stats.tr_blend += tr_blend;
+      cs->stats.tr_mask += tr_mask;
+
       if (geom || tess) {
          ccs =
             hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
