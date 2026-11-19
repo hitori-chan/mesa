@@ -6,6 +6,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_format_convert.h"
+#include <stdlib.h>
 #include "agx_nir.h"
 
 /*
@@ -146,6 +147,42 @@ store_byte_channels(nir_builder *b, nir_intrinsic_instr *intr, nir_def *bytes,
    }
 }
 
+/* A masked unorm8 store by 16-bit halves, converted as a whole store is: a half
+ * written whole is one pack_unorm and a 16-bit store, the one channel of a half
+ * written in part a pack_unorm beside a zero and an 8-bit store
+ * (agx_emit_local_store_pixel).
+ */
+static void
+store_unorm8_halves(nir_builder *b, nir_intrinsic_instr *intr, nir_def *value,
+                    unsigned mask, unsigned base)
+{
+   for (unsigned h = 0; h < 2; h++) {
+      unsigned first = 2 * h;
+      unsigned bits = (mask >> first) & 0x3;
+
+      if (bits == 0x3) {
+         store_raw(b, intr, nir_channels(b, value, 0x3 << first), base + first,
+                   0x3, AIL_ISA_FORMAT_U8NORM);
+      } else if (bits) {
+         unsigned c = first + (bits == 0x2);
+         nir_def *pair[2] = {nir_channel(b, value, c),
+                             nir_imm_floatN_t(b, 0.0, value->bit_size)};
+
+         store_raw(b, intr, nir_vec(b, pair, 2), base + c, 0x1,
+                   AIL_ISA_FORMAT_U8NORM);
+      }
+   }
+}
+
+/* [tr] AGX_TR_MASKONE=0: a masked unorm8 store by halves, two accesses, as
+ * before m3/maskone */
+static bool
+tr_maskone_off(void)
+{
+   const char *e = getenv("AGX_TR_MASKONE");
+   return e && e[0] == '0';
+}
+
 static nir_def *
 unpack_bytes(nir_builder *b, nir_def *word, unsigned n)
 {
@@ -192,6 +229,15 @@ lower_store(nir_builder *b, nir_intrinsic_instr *intr)
       return true;
 
    case AIL_ISA_FORMAT_U8NORM:
+      /* [tr] the old split, AGX_TR_MASKONE=0 */
+      if (tr_maskone_off() && mask != 0x3 && mask != 0xf &&
+          n >= util_last_bit(mask)) {
+         if (mask == 0x1 && n == 2)
+            return false;
+         store_unorm8_halves(b, intr, value, mask, base);
+         return true;
+      }
+
       /* Packed by the backend's pack_unorm, two channels an instruction, and
        * stored whole or as masked bytes in one access */
       if (n >= util_last_bit(mask))
