@@ -2,6 +2,7 @@
  * Copyright 2023 Alyssa Rosenzweig
  * SPDX-License-Identifier: MIT
  */
+#include <stdlib.h>
 #include "agx_builder.h"
 #include "agx_compiler.h"
 
@@ -153,6 +154,10 @@ agx_g15_register_only(agx_context *ctx, agx_instr *I, unsigned s)
 static bool
 agx_g15_tex_index(agx_context *ctx, agx_instr *I, unsigned s)
 {
+   /* [tr] the A/B's other arm */
+   if (getenv("AGX_TR_NOTEXIDX"))
+      return false;
+
    /* a preamble writes uniforms: not there */
    return ctx->key->dev.gpu_generation >= 15 && !ctx->is_preamble &&
           (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
