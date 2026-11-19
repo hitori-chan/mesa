@@ -24,6 +24,10 @@ void
 agx_opt_split_collect(agx_context *ctx)
 {
    /* each value's last use, and the one block of its uses (MULTI past one) */
+   /* [tr] the A/B's other arm */
+   if (getenv("AGX_TR_NOSPLIT"))
+      return;
+
    unsigned n = ctx->alloc;
    agx_instr **last = calloc(n, sizeof(*last));
    agx_block **where = calloc(n, sizeof(*where));
