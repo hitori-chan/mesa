@@ -6,6 +6,8 @@
 #include "agx_builder.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
+#include "util/u_debug.h"
+#include "asahi/lib/agx_abi.h"
 
 #define AGX_MAX_PENDING (8)
 
@@ -50,16 +52,54 @@ agx_insert_waits_trivial(agx_context *ctx, agx_block *block)
  *
  * XXX: Do any instructions read their sources asynchronously?
  */
+/* [tr] AGX_TR_EPIWAIT=1, G15: a fragment main part leaves its loads into
+ * the exported registers pending, and the FS epilog waits for them at their
+ * first reader or writer instead, after its own tile read has issued (Apple's
+ * order: the tile_load between the sample and the sample's first reader) */
+bool
+agx_tr_epiwait(agx_context *ctx, bool epilog)
+{
+   static int on = -1;
+   if (on < 0) {
+      on = debug_get_bool_option("AGX_TR_EPIWAIT", false);
+      if (on)
+         fprintf(stderr, "[tr] AGX_TR_EPIWAIT=1\n");
+   }
+   if (!on || ctx->key->dev.gpu_generation < 15 ||
+       ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble)
+      return false;
+   bool is_epilog = ctx->key->secondary && ctx->nir->info.name &&
+                    !strcmp(ctx->nir->info.name, "FS epilog");
+   return epilog ? is_epilog : !ctx->key->secondary;
+}
+
 static void
 agx_insert_waits_local(agx_context *ctx, agx_block *block)
 {
    struct slot slots[2] = {0};
+   bool defer_exports = agx_tr_epiwait(ctx, false);
+   bool seeded = block == agx_start_block(ctx) && agx_tr_epiwait(ctx, true);
+
+   if (seeded) {
+      for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+         BITSET_SET_RANGE(slots[slot].writes, AGX_ABI_FOUT_SAMPLE_MASK,
+                          AGX_ABI_FOUT_COLOUR(8) - 1);
+         slots[slot].nr_pending = 1;
+      }
+   }
 
    agx_foreach_instr_in_block_safe(block, I) {
       uint8_t wait_mask = 0;
 
+      /* A preload only names its register */
+      if (seeded && I->op == AGX_OPCODE_PRELOAD)
+         continue;
+
       /* Check for read-after-write */
       agx_foreach_src(I, s) {
+         if (defer_exports && I->op == AGX_OPCODE_EXPORT)
+            continue;
+
          if (I->src[s].type != AGX_INDEX_REGISTER)
             continue;
 
@@ -129,6 +169,28 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          }
 
          slots[I->scoreboard].nr_pending++;
+      }
+   }
+
+   /* [tr] AGX_TR_EPIWAIT: the main part's exit block leaves pending only the
+    * loads that write exported registers alone, whose readers in the epilog
+    * wait for them (the epilog presumes every export register pending)
+    */
+   if (defer_exports && block == agx_exit_block(ctx)) {
+      BITSET_DECLARE(exported, AGX_NUM_REGS) = {0};
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_EXPORT)
+            BITSET_SET_COUNT(exported, I->imm, agx_index_size_16(I->src[0]));
+      }
+
+      agx_builder b = agx_init_builder(ctx, agx_after_block_logical(block));
+      for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+         bool outside = false;
+         for (unsigned r = 0; r < AGX_NUM_REGS; ++r)
+            outside |= BITSET_TEST(slots[slot].writes, r) &&
+                       !BITSET_TEST(exported, r);
+         if (slots[slot].nr_pending && outside)
+            agx_wait(&b, slot);
       }
    }
 

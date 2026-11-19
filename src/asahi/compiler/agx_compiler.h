@@ -1079,6 +1079,7 @@ void agx_reindex_ssa(agx_context *ctx);
 void agx_ra(agx_context *ctx);
 void agx_lower_64bit_postra(agx_context *ctx);
 void agx_insert_waits(agx_context *ctx);
+bool agx_tr_epiwait(agx_context *ctx, bool epilog);
 void agx_opt_empty_else(agx_context *ctx);
 void agx_opt_register_cache(agx_context *ctx);
 void agx_opt_break_if(agx_context *ctx);

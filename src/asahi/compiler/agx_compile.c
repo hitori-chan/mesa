@@ -85,7 +85,12 @@ agx_pad_binary(struct util_dynarray *dyn, uint32_t align)
 uint64_t
 agx_get_compiler_debug(void)
 {
-   return debug_get_option_agx_compiler_debug();
+   /* [tr] AGX_TR_EPIWAIT changes main parts and epilogs: in the shader
+    * cache's key as a flag of its own (bit 29: hk_shader.c shifts it to 61,
+    * below its driconf bits) */
+   return debug_get_option_agx_compiler_debug() |
+          (debug_get_bool_option("AGX_TR_EPIWAIT", false) ? BITFIELD_BIT(29)
+                                                           : 0);
 }
 
 static agx_index

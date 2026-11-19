@@ -2851,10 +2851,15 @@ agx3_assign_crs(agx_context *ctx)
    agx_foreach_block(ctx, block)
       order[block->index] = n++;
 
+   /* [tr] AGX_TR_EPIWAIT: the main part's samples may still read their crs
+    * when an FS epilog starts */
+   bool epi_seed = agx_tr_epiwait(ctx, true);
+
    agx_foreach_block(ctx, block) {
       uint64_t pending[A3_GROUPS] = {0};
       for (unsigned g = 0; g < A3_GROUPS; g++) {
-         pending[g] = prev ? pending_out[prev->index][g] : 0;
+         pending[g] = prev ? pending_out[prev->index][g]
+                      : (epi_seed && g >= A3_SLOT_G) ? ~0ull : 0;
          agx_foreach_predecessor(block, pred) {
             if (order[(*pred)->index] >= order[block->index])
                pending[g] = ~0ull;
