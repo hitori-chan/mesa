@@ -2691,8 +2691,26 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       if (!no_tests)
          agx_wait_pixel_mask(b, 0x1);
 
-      if (b->shader->key->dev.gpu_generation >= 15)
-         return agx_emit_sample_mask_g15(b, instr);
+      if (b->shader->key->dev.gpu_generation >= 15) {
+         agx_instr *I = agx_emit_sample_mask_g15(b, instr);
+
+         /* [tr] AGX_TR_FENCE1=1: an epilog's movmsk is the program's last, and
+          * Apple releases fence 1 right after it (depth-msaa.md)
+          */
+         const char *name = b->shader->nir->info.name;
+         if (debug_get_bool_option("AGX_TR_FENCE1", false) && !no_tests &&
+             name && !strcmp(name, "FS epilog") &&
+             b->shader->total_nesting == 0 &&
+             !b->shader->key->fs.inside_sample_loop &&
+             !(b->shader->nir->info.outputs_written &
+               (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                BITFIELD64_BIT(FRAG_RESULT_STENCIL)))) {
+            agx_signal_pix(b, 0x1);
+            b->shader->out->pix_signal_mask |= 0x1;
+         }
+
+         return I;
+      }
 
       return agx_sample_mask(b, agx_src_index(&instr->src[0]),
                              agx_src_index(&instr->src[1]));
