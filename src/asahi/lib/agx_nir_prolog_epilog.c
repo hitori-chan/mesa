@@ -1075,7 +1075,10 @@ agx_nir_lower_fs_output_to_epilog(nir_shader *s,
 {
    struct lower_epilog_ctx ctx = {.info = out};
 
-   gather_known_outputs(s, out);
+   /* [tr] AGX_TR_P1=1: the epilog learns the known outputs */
+   const char *tr_p1 = getenv("AGX_TR_P1");
+   if (tr_p1 && tr_p1[0] == '1')
+      gather_known_outputs(s, out);
 
    nir_shader_intrinsics_pass(s, lower_output_to_epilog,
                               nir_metadata_control_flow, &ctx);
