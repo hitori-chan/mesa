@@ -24,6 +24,7 @@ struct ctx {
    bool any_memory_stores;
    uint8_t outputs_written;
    nir_def *write_samples;
+   bool masked_opaque;
 };
 
 static void
@@ -299,8 +300,10 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (ctx->colormasks)
          write_mask &= ctx->colormasks[rt];
 
-      /* Masked stores require a translucent pass type */
-      if (write_mask != BITFIELD_MASK(comps)) {
+      /* Masked stores require a translucent pass type, unless the caller
+       * marks what the draw writes in the written mask
+       */
+      if (write_mask != BITFIELD_MASK(comps) && !ctx->masked_opaque) {
          assert(ctx->translucent != NULL &&
                 "colour masking requires translucency");
 
@@ -377,7 +380,8 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 bool
 agx_nir_lower_tilebuffer(nir_shader *shader, struct agx_tilebuffer_layout *tib,
                          uint8_t *colormasks, unsigned *bindless_base,
-                         nir_def *write_samples, bool *translucent)
+                         nir_def *write_samples, bool *translucent,
+                         bool masked_opaque)
 {
    assert(shader->info.stage == MESA_SHADER_FRAGMENT);
 
@@ -386,6 +390,7 @@ agx_nir_lower_tilebuffer(nir_shader *shader, struct agx_tilebuffer_layout *tib,
       .colormasks = colormasks,
       .translucent = translucent,
       .write_samples = write_samples,
+      .masked_opaque = masked_opaque,
    };
 
    /* Allocate 1 texture + 1 PBE descriptor for each spilled descriptor */
@@ -407,15 +412,13 @@ agx_nir_lower_tilebuffer(nir_shader *shader, struct agx_tilebuffer_layout *tib,
 
    /* If there are any render targets bound to the framebuffer that aren't
     * statically written by the fragment shader, that acts as an implicit mask
-    * and requires translucency.
-    *
-    * XXX: Could be optimized.
+    * and requires translucency, unless the written mask leaves them out.
     */
    for (unsigned i = 0; i < ARRAY_SIZE(tib->logical_format); ++i) {
       bool exists = tib->logical_format[i] != PIPE_FORMAT_NONE;
       bool written = ctx.outputs_written & BITFIELD_BIT(i);
 
-      if (translucent)
+      if (translucent && !masked_opaque)
          *translucent |= (exists && !written);
    }
 

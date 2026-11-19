@@ -441,6 +441,116 @@ copy_colour(nir_builder *b, const struct agx_fs_epilog_key *key,
                     .src_type = nir_type_float | size);
 }
 
+/*
+ * G15, Vulkan: whether this epilog takes Apple's pass rule. Its written mask
+ * is only known to match the hardware for one sample and for B8G8R8A8 and
+ * R8G8B8A8 targets (the formats Apple's capture used), none spilled.
+ */
+static bool
+agx_fs_epilog_apple_pass(const struct agx_fs_epilog_key *key,
+                         const struct agx_tilebuffer_layout *tib)
+{
+   if (!key->written_mask || !key->g15 || key->nr_samples > 1)
+      return false;
+
+   bool any = false;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->rt_formats); ++rt) {
+      enum pipe_format format = key->rt_formats[rt];
+      if (format == PIPE_FORMAT_NONE)
+         continue;
+
+      if ((format != PIPE_FORMAT_B8G8R8A8_UNORM &&
+           format != PIPE_FORMAT_R8G8B8A8_UNORM) ||
+          tib->spilled[rt])
+         return false;
+
+      any = true;
+   }
+
+   return any;
+}
+
+/*
+ * G15: Apple's written mask (agxsGetShaderPassInfo, AGXMetalG15X_M1_272
+ * 0x24bfaeff8). One bit a colour component of the bound targets, in target
+ * order, R first. Past 17 components the components merge into units: at
+ * level 1 a 4-component target's G and B, at level 2 a 3-component one's too,
+ * at level 3 R, G and B of every target of 2 or more components. A unit is
+ * marked when the draw writes any of it, and a draw that writes part of a
+ * unit is translucent (*partial). The top bit is repeated up to bit 16.
+ * Level 4 is not reached by 8 targets of 4 components or fewer.
+ */
+static uint32_t
+agx_fs_epilog_written_units(const struct agx_fs_epilog_key *key, bool *partial)
+{
+   const unsigned room = 17;
+   unsigned comps[8], written[8], n = 0;
+   unsigned total = 0, count[5] = {0};
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->rt_formats); ++rt) {
+      enum pipe_format format = key->rt_formats[rt];
+      if (format == PIPE_FORMAT_NONE)
+         continue;
+
+      unsigned c = util_format_get_nr_components(format);
+      int loc = key->remap[rt];
+      bool stored = loc >= 0 && (key->link.loc_written & BITFIELD_BIT(loc));
+
+      comps[n] = c;
+      written[n] = stored ? (key->blend.rt[rt].colormask & BITFIELD_MASK(c)) : 0;
+      total += c;
+      count[c]++;
+      n++;
+   }
+
+   unsigned level = 0, left = total;
+   if (left > room) {
+      level = 1;
+      left -= count[4];
+   }
+   if (left > room) {
+      level = 2;
+      left -= count[3];
+   }
+   if (left > room) {
+      level = 3;
+      left -= count[2] + count[3] + count[4];
+   }
+   assert(left <= room && "level 4 is not reached");
+
+   uint32_t out = 0;
+   unsigned pos = 0;
+   bool split = false;
+
+   for (unsigned i = 0; i < n; ++i) {
+      unsigned c = comps[i], w = written[i];
+
+      if ((level == 1 && c == 4) || (level == 2 && c >= 3)) {
+         /* {R}, {G, B}, {A} */
+         split |= ((w >> 1) ^ (w >> 2)) & 1;
+         w = ((w >> 1) & 6) | (w & 3);
+         c--;
+      } else if (level == 3 && c >= 2) {
+         /* {R, G, B}, {A}: a 2-component target's G counts twice */
+         unsigned rgb = (w & 7) | (c == 2 ? (w << 1) & 4 : 0);
+         split |= rgb != 0 && rgb != 7;
+         w = (((w >> 3) & 1) << 1) | (rgb != 0);
+         c = c == 4 ? 2 : 1;
+      }
+
+      out |= w << pos;
+      pos += c;
+   }
+
+   if (pos && pos < room && (out & BITFIELD_BIT(pos - 1)))
+      out |= BITFIELD_MASK(room) & ~BITFIELD_MASK(pos);
+
+   if (partial)
+      *partial = split;
+
+   return out;
+}
+
 void
 agx_nir_fs_epilog(nir_builder *b, const void *key_)
 {
@@ -565,6 +675,17 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
       }
    }
 
+   /* G15, Vulkan: Apple's pass rule. A masked store or an unwritten target
+    * leaves the draw opaque (or punch-through), its written mask leaving out
+    * what it does not write, unless the write splits a unit of the mask.
+    */
+   bool apple_pass = agx_fs_epilog_apple_pass(key, &tib);
+   if (apple_pass) {
+      bool partial;
+      agx_fs_epilog_written_units(key, &partial);
+      force_translucent |= partial;
+   }
+
    /* Alpha-to-coverage must be lowered before alpha-to-one */
    if (key->blend.alpha_to_coverage)
       NIR_PASS(_, b->shader, nir_lower_alpha_to_coverage, false,
@@ -595,7 +716,7 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
 
    unsigned rt_spill = key->link.rt_spill_base;
    NIR_PASS(_, b->shader, agx_nir_lower_tilebuffer, &tib, colormasks, &rt_spill,
-            write_samples, &force_translucent);
+            write_samples, &force_translucent, apple_pass);
    NIR_PASS(_, b->shader, agx_nir_lower_texture_gen, key->g15);
    NIR_PASS(_, b->shader, agx_nir_lower_multisampled_image_store, key->g15);
 
@@ -645,35 +766,46 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
 }
 
 /*
- * G15: the tile buffer words (32-bit, of one sample) that a fragment program
- * linked with this epilog overwrites in full, as Apple's occlusion query 2
- * word gives them (agxsGetShaderPassInfo): bit w for word w, the top word's
- * bit repeated up to bit 16. Under an opaque draw the hardware drops earlier
- * work only for the words it marks, the background's load among them; 0 marks
- * none. A word is written when each render target byte in it belongs to a
- * target the epilog stores in full: its location written, every component in
- * the colour mask, blending off, not spilled. A program that reads the tile
- * buffer, discards, writes memory or runs a logic op or alpha-to-coverage
- * marks none, and so does one at 2 or 4 samples: there a marked word fails
- * dEQP-VK's sample location, raster sample and sampled image cases (78 of a
- * tenth), as if a draw covering part of a pixel dropped the samples it leaves
- * (not traced).
+ * G15: the written mask (occlusion query 2's word) of a fragment program
+ * linked with this epilog. Under Apple's pass rule it is Apple's, emitted for
+ * every pass type: under an opaque or punch-through draw the hardware drops
+ * earlier work, the background's load among it, only for the units the draw
+ * marks, and an earlier draw must mark what it wrote for a later partial draw
+ * to keep it (inferred, opqprobe).
+ *
+ * Otherwise only an opaque draw marks anything: bit w for tile buffer word w
+ * it overwrites in full, the top word's bit repeated up to bit 16, which such
+ * a draw (every bound target written) turns into all 17 bits. A word is
+ * written when each render target byte in it belongs to a target the epilog
+ * stores in full: its location written, every component in the colour mask,
+ * blending off, not spilled. A program that reads the tile buffer, discards,
+ * writes memory or runs a logic op or alpha-to-coverage marks none. At 2 or 4
+ * samples nothing is marked: there a marked word fails dEQP-VK's sample
+ * location, raster sample and sampled image cases (78 of a tenth), as if a
+ * draw covering part of a pixel dropped the samples it leaves (not traced).
  */
 uint32_t
 agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
                           const struct agx_linked_shader *linked)
 {
-   if (linked->no_op || linked->writes_memory || key->nr_samples > 1 ||
-       key->blend.logicop_enable || key->blend.alpha_to_coverage)
+   if (linked->no_op || key->nr_samples > 1)
+      return 0;
+
+   struct agx_tilebuffer_layout tib =
+      agx_build_tilebuffer_layout(key->rt_formats, ARRAY_SIZE(key->rt_formats),
+                                  key->nr_samples, true, key->g15);
+
+   if (agx_fs_epilog_apple_pass(key, &tib))
+      return agx_fs_epilog_written_units(key, NULL);
+
+   if (linked->writes_memory || key->blend.logicop_enable ||
+       key->blend.alpha_to_coverage)
       return 0;
 
    agx_unpack(NULL, &linked->fragment_control, FRAGMENT_CONTROL, fc);
    if (fc.pass_type != AGX_PASS_TYPE_OPAQUE)
       return 0;
 
-   struct agx_tilebuffer_layout tib =
-      agx_build_tilebuffer_layout(key->rt_formats, ARRAY_SIZE(key->rt_formats),
-                                  key->nr_samples, true, key->g15);
    unsigned words = DIV_ROUND_UP(tib.sample_size_B, 4);
    if (words > 17)
       return 0;

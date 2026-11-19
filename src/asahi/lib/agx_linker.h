@@ -363,7 +363,14 @@ struct agx_fs_epilog_key {
    /* G15: texture handles count 32 B entries, spilled render targets are
     * read by a fetch (agx_tilebuffer_layout::g15) */
    bool g15;
+
+   /* G15: the driver emits the written mask (agx_fs_epilog_tib_written) for
+    * every draw, so a draw that writes part of a pixel may take Apple's pass
+    * type rather than a translucent one (agx_fs_epilog_apple_pass)
+    */
+   bool written_mask;
 };
+static_assert(sizeof(struct agx_fs_epilog_key) == 84, "no padding");
 
 void agx_nir_vs_prolog(struct nir_builder *b, const void *key_);
 void agx_nir_fs_epilog(struct nir_builder *b, const void *key_);

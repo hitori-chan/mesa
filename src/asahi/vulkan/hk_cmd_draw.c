@@ -3507,6 +3507,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       key.epilog.link.already_ran_zs |= nontrivial_force_early;
       key.epilog.g15 = dev->dev.params.gpu_generation >= 15;
+      key.epilog.written_mask = key.epilog.g15;
 
       struct hk_rendering_state *render = &cmd->state.gfx.render;
       for (uint32_t i = 0; i < render->color_att_count; i++) {
