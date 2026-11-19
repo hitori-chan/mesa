@@ -3067,10 +3067,11 @@ a3_pix(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    if (I->op == AGX_OPCODE_WAIT_PIX) {
       if (mask & 0x200)
          a3_pixwait(a, I, 0x200, true, false, emission);
-      if (mask & 0xC)
-         a3_pixwait(a, I, mask & 0xC, false, true, emission);
-      if (mask & ~0x20C)
-         a3_pixwait(a, I, mask & ~0x20C, false, false, emission);
+      /* f1 on every target's pair, as Apple's wait_pix 48, f1 and 192, f1 */
+      if (mask & 0xFC)
+         a3_pixwait(a, I, mask & 0xFC, false, true, emission);
+      if (mask & ~0x2FC)
+         a3_pixwait(a, I, mask & ~0x2FC, false, false, emission);
       return;
    }
 

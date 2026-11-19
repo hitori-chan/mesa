@@ -822,6 +822,82 @@ agx_g15_projects_off_centre(nir_shader *nir)
    return false;
 }
 
+/* [tr] AGX_TR_FENCEPT: 1 a fence pair for each target's tile accesses, as
+ * Apple's frag-sync gives them, released at the end; 2 each pair released
+ * right after its target's last tile store too
+ */
+static unsigned
+agx_tr_fencept(void)
+{
+   static int v = -1;
+
+   if (v < 0) {
+      const char *s = getenv("AGX_TR_FENCEPT");
+      v = s ? atoi(s) : 0;
+      if (v)
+         fprintf(stderr, "[tr] AGX_TR_FENCEPT=%d\n", v);
+   }
+
+   return v;
+}
+
+/* Apple's pairs by tile offset: 0 bits 2/3, 2-8 bits 4/5, 12-16 bits 6/7 */
+static unsigned
+agx_tib_pair(unsigned offset_B)
+{
+   return offset_B == 0 ? 0 : offset_B < 12 ? 1 : 2;
+}
+
+/* A tile access's fences: the load's bit of its pair, a store both */
+static unsigned
+agx_tib_fences(agx_builder *b, unsigned offset_B, bool store)
+{
+   unsigned m = store ? 0xC : 0x8;
+
+   if (b->shader->key->dev.gpu_generation >= 15 && agx_tr_fencept() &&
+       b->shader->stage == MESA_SHADER_FRAGMENT &&
+       !b->shader->key->fs.ignore_tib_dependencies)
+      m <<= 2 * agx_tib_pair(offset_B);
+
+   return m;
+}
+
+/* [tr] AGX_TR_FENCEPT=2: a pair released right after its last tile access
+ * when that is a store in the program's last block, as Apple's frag-sync
+ * releases it; a pair whose last access is a load stays to the end
+ */
+static void
+agx_tr_release_pairs(agx_context *ctx)
+{
+   if (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
+       ctx->key->dev.gpu_generation < 15 || agx_tr_fencept() != 2 ||
+       ctx->key->fs.ignore_tib_dependencies || ctx->key->fs.inside_sample_loop)
+      return;
+
+   agx_instr *last[3] = {NULL};
+   agx_block *end = agx_end_block(ctx);
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op != AGX_OPCODE_ST_TILE && I->op != AGX_OPCODE_LD_TILE)
+            continue;
+
+         unsigned k = agx_tib_pair(I->pixel_offset);
+         last[k] = (I->op == AGX_OPCODE_ST_TILE && block == end) ? I : NULL;
+      }
+   }
+
+   for (unsigned k = 0; k < 3; ++k) {
+      if (!last[k])
+         continue;
+
+      unsigned m = 0xC << (2 * k);
+      agx_builder b = agx_init_builder(ctx, agx_after_instr(last[k]));
+      agx_signal_pix(&b, m);
+      ctx->out->pix_signal_mask |= m;
+   }
+}
+
 static void
 agx_wait_pixel_mask(agx_builder *b, uint32_t mask)
 {
@@ -840,7 +916,7 @@ agx_wait_pixel_mask(agx_builder *b, uint32_t mask)
    /* G15: Apple's fragment shaders wait on fence 0x200 before they access the
     * tilebuffer (demo15's: 0x200, then 0xC), and release it with the others
     */
-   if (b->shader->key->dev.gpu_generation >= 15 && (mask & 0xD))
+   if (b->shader->key->dev.gpu_generation >= 15 && (mask & 0xFD))
       mask |= 0x200;
 
    /* No need to wait twice on a fence */
@@ -867,7 +943,8 @@ agx_emit_local_store_pixel(agx_builder *b, nir_intrinsic_instr *instr)
 
    /* TODO: Reverse-engineer interactions with MRT */
    if (b->shader->stage == MESA_SHADER_FRAGMENT) {
-      agx_wait_pixel_mask(b, 0xC);
+      agx_wait_pixel_mask(b,
+                          agx_tib_fences(b, nir_intrinsic_base(instr), true));
    }
 
    agx_index coords = explicit ? agx_src_index(&instr->src[2]) : agx_null();
@@ -1115,7 +1192,7 @@ static void
 agx_emit_local_load_pixel(agx_builder *b, agx_index dest,
                           nir_intrinsic_instr *instr)
 {
-   agx_wait_pixel_mask(b, 0x8);
+   agx_wait_pixel_mask(b, agx_tib_fences(b, nir_intrinsic_base(instr), false));
 
    unsigned nr_comps = instr->def.num_components;
    enum agx_format format = agx_format_for_pipe(nir_intrinsic_format(instr));
@@ -2899,7 +2976,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    }
 
    case nir_intrinsic_begin_invocation_interlock: {
-      agx_wait_pixel_mask(b, 0xC);
+      agx_wait_pixel_mask(b, agx_tr_fencept() ? 0xFC : 0xC);
       return NULL;
    }
 
@@ -5099,6 +5176,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
        !impl->function->is_preamble && !ctx->key->secondary)
       agx_set_st_vary_final(ctx);
 
+   agx_tr_release_pairs(ctx);
    agx_insert_waits(ctx);
    agx_opt_empty_else(ctx);
    agx_opt_break_if(ctx);
