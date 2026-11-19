@@ -2557,6 +2557,11 @@ hk_g15_stencil_always(struct hk_cmd_buffer *cmd)
    bool z_write =
       has_z && dyn->ds.depth.test_enable && dyn->ds.depth.write_enable;
 
+   /* [tr] HK_TR_E5: Apple's stencil bits only from the bound state (no
+    * always-pass test when a depth attachment is bound) */
+   if (has_z && getenv("HK_TR_E5"))
+      return false;
+
    return hk_cmd_buffer_device(cmd)->dev.params.gpu_generation >= 15 &&
           !hk_stencil_test_enabled(cmd) && !z_write;
 }
@@ -3124,7 +3129,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       }
 
       agx_ppp_push(&ppp, FRAGMENT_SHADER_WORD_3, cfg) {
-         cfg.unknown = zs_out;
+         /* [tr] HK_TR_E6: word 3 set on every draw, as Apple's with
+          * mipmapped sampling (draws.md) */
+         cfg.unknown = zs_out || getenv("HK_TR_E6") != NULL;
       }
    }
 
