@@ -3520,7 +3520,11 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       key.epilog.link.already_ran_zs |= nontrivial_force_early;
       key.epilog.g15 = dev->dev.params.gpu_generation >= 15;
-      key.epilog.written_mask = key.epilog.g15;
+      /* [tr] HK_TR_PT=0: Mesa's pass types and written words, for an A/B */
+      static int tr_pt = -1;
+      if (tr_pt < 0)
+         tr_pt = debug_get_bool_option("HK_TR_PT", true);
+      key.epilog.written_mask = key.epilog.g15 && tr_pt;
 
       struct hk_rendering_state *render = &cmd->state.gfx.render;
       for (uint32_t i = 0; i < render->color_att_count; i++) {
