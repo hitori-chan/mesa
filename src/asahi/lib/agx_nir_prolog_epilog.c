@@ -688,6 +688,88 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
  * tenth), as if a draw covering part of a pixel dropped the samples it leaves
  * (not traced).
  */
+/*
+ * G15: Apple's written mask (agxsGetShaderPassInfo, AGXMetalG15X_M1_272
+ * 0x24bfaeff8). One bit a colour component of the bound targets, in target
+ * order, R first. Past 17 components the components merge into units: at
+ * level 1 a 4-component target's G and B, at level 2 a 3-component one's too,
+ * at level 3 R, G and B of every target of 2 or more components. A unit is
+ * marked when the draw writes any of it, and a draw that writes part of a
+ * unit is translucent (*partial). The top bit is repeated up to bit 16.
+ * Level 4 is not reached by 8 targets of 4 components or fewer.
+ */
+static uint32_t
+agx_fs_epilog_written_units(const struct agx_fs_epilog_key *key, bool *partial)
+{
+   const unsigned room = 17;
+   unsigned comps[8], written[8], n = 0;
+   unsigned total = 0, count[5] = {0};
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->rt_formats); ++rt) {
+      enum pipe_format format = key->rt_formats[rt];
+      if (format == PIPE_FORMAT_NONE)
+         continue;
+
+      unsigned c = util_format_get_nr_components(format);
+      int loc = key->remap[rt];
+      bool stored = loc >= 0 && (key->link.loc_written & BITFIELD_BIT(loc));
+
+      comps[n] = c;
+      written[n] = stored ? (key->blend.rt[rt].colormask & BITFIELD_MASK(c)) : 0;
+      total += c;
+      count[c]++;
+      n++;
+   }
+
+   unsigned level = 0, left = total;
+   if (left > room) {
+      level = 1;
+      left -= count[4];
+   }
+   if (left > room) {
+      level = 2;
+      left -= count[3];
+   }
+   if (left > room) {
+      level = 3;
+      left -= count[2] + count[3] + count[4];
+   }
+   assert(left <= room && "level 4 is not reached");
+
+   uint32_t out = 0;
+   unsigned pos = 0;
+   bool split = false;
+
+   for (unsigned i = 0; i < n; ++i) {
+      unsigned c = comps[i], w = written[i];
+
+      if ((level == 1 && c == 4) || (level == 2 && c >= 3)) {
+         /* {R}, {G, B}, {A} */
+         split |= ((w >> 1) ^ (w >> 2)) & 1;
+         w = ((w >> 1) & 6) | (w & 3);
+         c--;
+      } else if (level == 3 && c >= 2) {
+         /* {R, G, B}, {A}: a 2-component target's G counts twice */
+         unsigned rgb = (w & 7) | (c == 2 ? (w << 1) & 4 : 0);
+         split |= rgb != 0 && rgb != 7;
+         w = (((w >> 3) & 1) << 1) | (rgb != 0);
+         c = c == 4 ? 2 : 1;
+      }
+
+      out |= w << pos;
+      pos += c;
+   }
+
+   if (pos && pos < room && (out & BITFIELD_BIT(pos - 1)))
+      out |= BITFIELD_MASK(room) & ~BITFIELD_MASK(pos);
+
+   if (partial)
+      *partial = split;
+
+   return out;
+}
+
+
 uint32_t
 agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
                           const struct agx_linked_shader *linked)
@@ -697,8 +779,14 @@ agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
       return 0;
 
    agx_unpack(NULL, &linked->fragment_control, FRAGMENT_CONTROL, fc);
-   if (fc.pass_type != AGX_PASS_TYPE_OPAQUE)
+   if (fc.pass_type != AGX_PASS_TYPE_OPAQUE) {
+      /* [tr] AGX_TR_E3: Apple's written mask on the other pass types too
+       * (0x1FFFF for a blended full mask, metal-blend-re-1118.md) */
+      if (key->g15 && getenv("AGX_TR_E3"))
+         return agx_fs_epilog_written_units(key, NULL);
+
       return 0;
+   }
 
    struct agx_tilebuffer_layout tib =
       agx_build_tilebuffer_layout(key->rt_formats, ARRAY_SIZE(key->rt_formats),
