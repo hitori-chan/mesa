@@ -131,17 +131,20 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
 
 void hk_tr_drawlog_line(const char *line); /* [tr] */
 
-/* [tr] HK_TR_DRAWLOG: an image clear of an image 2048 pixels wide or more */
+/* [tr] HK_TR_DRAWLOG: every image clear, with its image's extent, layers,
+ * levels and whether its first plane is compressed */
 static void
 tr_clear_image(const char *what, struct hk_image *image, const uint32_t *v,
                const VkImageSubresourceRange *r)
 {
-   if (image->vk.extent.width < 2048)
-      return;
    char line[256];
-   snprintf(line, sizeof(line), "%s %ux%u f=%d:%08x a%x lv=%u,%u ly=%u,%u v=%x,%x,%x,%x",
+   snprintf(line, sizeof(line),
+            "%s %ux%ux%u L%u M%u f=%d:%08x cmp=%d a%x lv=%u,%u ly=%u,%u v=%x,%x,%x,%x",
             what, image->vk.extent.width, image->vk.extent.height,
-            image->vk.format, (uint32_t)image->planes[0].addr, r->aspectMask,
+            image->vk.extent.depth, image->vk.array_layers,
+            image->vk.mip_levels, image->vk.format,
+            (uint32_t)image->planes[0].addr,
+            image->planes[0].layout.compressed, r->aspectMask,
             r->baseMipLevel, r->levelCount, r->baseArrayLayer, r->layerCount,
             v[0], v[1], v[2], v[3]);
    hk_tr_drawlog_line(line);
