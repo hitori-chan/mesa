@@ -25,8 +25,13 @@
 #include "hk_image.h"
 #include "hk_physical_device.h"
 
+#include <inttypes.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <xf86drm.h>
 #include "util/list.h"
+#include "util/u_atomic.h"
 #include "util/macros.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
@@ -782,6 +787,69 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
    return VK_SUCCESS;
 }
 
+/* [tr] HK_TR_CAP: one submission written as the drm-shim's ASAHI_SHIM_DUMP
+ * writes one (cmdbuf.bin, the payload; each live BO of the device at its VA as
+ * <va>.bin), "App memory" over appmax bytes left out; bos.txt lists every live
+ * BO (VA, size, label, written or skipped), done the counts.
+ */
+static void
+hk_tr_cap_dump(struct hk_device *dev, struct util_dynarray *payload,
+               const char *dir, unsigned n, uint64_t appmax)
+{
+   char path[600];
+   snprintf(path, sizeof(path), "%s/submit-%u", dir, n);
+   mkdir(dir, 0755);
+   mkdir(path, 0755);
+   size_t len = strlen(path);
+   char *p = path + len;
+   size_t room = sizeof(path) - len;
+   uint64_t total = 0;
+   unsigned nbo = 0, skipped = 0;
+
+   FILE *f;
+   snprintf(p, room, "/cmdbuf.bin");
+   if ((f = fopen(path, "wb"))) {
+      fwrite(payload->data, 1, payload->size, f);
+      fclose(f);
+   }
+
+   /* bos.txt: every live BO, VA, size, label, whether written */
+   snprintf(p, room, "/bos.txt");
+   FILE *list = fopen(path, "w");
+
+   for (uint32_t h = 0; h < dev->dev.max_handle; h++) {
+      struct agx_bo *bo = agx_lookup_bo(&dev->dev, h);
+      if (!bo->size || !bo->va || p_atomic_read(&bo->refcnt) == 0)
+         continue;
+      bool skip =
+         bo->label && !strcmp(bo->label, "App memory") && bo->size > appmax;
+      void *map = skip ? NULL : agx_bo_map(bo);
+      if (list) {
+         fprintf(list, "%" PRIx64 " 0x%zx %s %s\n", bo->va->addr, bo->size,
+                 bo->label ? bo->label : "-", map ? "written" : "skipped");
+      }
+      if (!map) {
+         skipped++;
+         continue;
+      }
+      snprintf(p, room, "/%016" PRIx64 ".bin", bo->va->addr);
+      if ((f = fopen(path, "wb"))) {
+         fwrite(map, 1, bo->size, f);
+         fclose(f);
+         total += bo->size;
+         nbo++;
+      }
+   }
+   if (list)
+      fclose(list);
+
+   snprintf(p, room, "/done");
+   if ((f = fopen(path, "w"))) {
+      fprintf(f, "bos %u bytes %" PRIu64 " skipped %u\n", nbo, total, skipped);
+      fclose(f);
+   }
+}
+
 static VkResult
 queue_submit(struct hk_device *dev, struct hk_queue *queue,
              struct vk_queue_submit *submit)
@@ -857,6 +925,35 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       .timeline_value = ++queue->drm.timeline_value,
    };
 
+   /* [tr] HK_TR_CAP=DIR: once DIR/snap exists, the next submission holding a
+    * render of HK_TR_CAP_SIZE (WxH, 3024x1890) with HK_TR_CAP_DRAWS draws or
+    * more (300) is written to DIR/submit-N (hk_tr_cap_dump; HK_TR_CAP_APPMAX,
+    * 16 MiB), and DIR/snap removed. For a pass's state words against Metal's
+    * (work/scratch/e4-cap/gbufcap.py linux).
+    */
+   static const char *tr_cap_dir;
+   static unsigned tr_cap_w = 3024, tr_cap_h = 1890, tr_cap_draws = 300;
+   static unsigned tr_cap_n;
+   static uint64_t tr_cap_appmax = 16 << 20;
+   static bool tr_cap_init;
+   if (unlikely(!tr_cap_init)) {
+      tr_cap_init = true;
+      tr_cap_dir = getenv("HK_TR_CAP");
+      const char *e = getenv("HK_TR_CAP_SIZE");
+      if (e)
+         sscanf(e, "%ux%u", &tr_cap_w, &tr_cap_h);
+      if ((e = getenv("HK_TR_CAP_DRAWS")))
+         tr_cap_draws = strtoul(e, NULL, 0);
+      if ((e = getenv("HK_TR_CAP_APPMAX")))
+         tr_cap_appmax = strtoull(e, NULL, 0);
+   }
+   char tr_cap_snap[512];
+   bool tr_cap_armed = false, tr_cap_hit = false;
+   if (unlikely(tr_cap_dir)) {
+      snprintf(tr_cap_snap, sizeof(tr_cap_snap), "%s/snap", tr_cap_dir);
+      tr_cap_armed = access(tr_cap_snap, F_OK) == 0;
+   }
+
    /* Now setup the command structs */
    struct util_dynarray payload = UTIL_DYNARRAY_INIT;
 
@@ -873,6 +970,12 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
          bool g15_render =
             dev->dev.params.gpu_generation >= 15 && cs->type == HK_CS_VDM;
+
+         /* [tr] HK_TR_CAP */
+         if (unlikely(tr_cap_armed) && cs->type == HK_CS_VDM &&
+             cs->cr.width == tr_cap_w && cs->cr.height == tr_cap_h &&
+             cs->stats.cmds >= tr_cap_draws)
+            tr_cap_hit = true;
          if (g15_render)
             header.size += sizeof(struct drm_asahi_cmd_render_g15);
 
@@ -962,6 +1065,12 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             nr_vdm++;
          }
       }
+   }
+
+   /* [tr] HK_TR_CAP */
+   if (unlikely(tr_cap_hit)) {
+      hk_tr_cap_dump(dev, &payload, tr_cap_dir, tr_cap_n++, tr_cap_appmax);
+      unlink(tr_cap_snap);
    }
 
    if (dev->dev.debug & AGX_DBG_TRACE) {
