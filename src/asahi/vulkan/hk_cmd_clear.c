@@ -8,6 +8,7 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
+#include <stdio.h>
 #include "hk_cmd_buffer.h"
 #include "layout.h"
 
@@ -128,6 +129,24 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
    }
 }
 
+void hk_tr_drawlog_line(const char *line); /* [tr] */
+
+/* [tr] HK_TR_DRAWLOG: an image clear of an image 2048 pixels wide or more */
+static void
+tr_clear_image(const char *what, struct hk_image *image, const uint32_t *v,
+               const VkImageSubresourceRange *r)
+{
+   if (image->vk.extent.width < 2048)
+      return;
+   char line[256];
+   snprintf(line, sizeof(line), "%s %ux%u f=%d:%08x a%x lv=%u,%u ly=%u,%u v=%x,%x,%x,%x",
+            what, image->vk.extent.width, image->vk.extent.height,
+            image->vk.format, (uint32_t)image->planes[0].addr, r->aspectMask,
+            r->baseMipLevel, r->levelCount, r->baseArrayLayer, r->layerCount,
+            v[0], v[1], v[2], v[3]);
+   hk_tr_drawlog_line(line);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
                       VkImageLayout imageLayout,
@@ -138,6 +157,7 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
    VK_FROM_HANDLE(hk_image, image, _image);
 
    for (uint32_t r = 0; r < rangeCount; r++) {
+      tr_clear_image("clrcol", image, pColor->uint32, &pRanges[r]);
       hk_clear_image(cmd, image, PIPE_FORMAT_NONE, pColor->uint32, &pRanges[r],
                      true /* whole 3D */);
    }
@@ -155,6 +175,7 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
 
    for (uint32_t r = 0; r < rangeCount; r++) {
       uint32_t colour[4] = {fui(pDepthStencil->depth), pDepthStencil->stencil};
+      tr_clear_image("clrds", image, colour, &pRanges[r]);
       hk_clear_image(cmd, image, PIPE_FORMAT_NONE, colour, &pRanges[r],
                      true /* whole 3D */);
    }

@@ -11,6 +11,7 @@
 #include "vulkan/vulkan_core.h"
 #include "agx_pack.h"
 #include "hk_buffer.h"
+#include <stdio.h>
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
@@ -1607,6 +1608,8 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                hk_pool_upload(cmd, pData, range, 4), range);
 }
 
+void hk_tr_drawlog_line(const char *line); /* [tr] */
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
                        const VkClearAttachment *pAttachments,
@@ -1614,6 +1617,31 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   /* [tr] HK_TR_DRAWLOG: the aspects, values and rects */
+   if (cmd->state.gfx.render.area.extent.width >= 2048) {
+      char line[1024];
+      int n = snprintf(line, sizeof(line), "clratt area=%u,%u",
+                       cmd->state.gfx.render.area.extent.width,
+                       cmd->state.gfx.render.area.extent.height);
+      for (uint32_t i = 0; i < attachmentCount && n < 700; ++i) {
+         const VkClearAttachment *a = &pAttachments[i];
+         n += snprintf(line + n, sizeof(line) - n, " a%x:%u:%x,%x,%x,%x",
+                       a->aspectMask, a->colorAttachment,
+                       a->clearValue.color.uint32[0],
+                       a->clearValue.color.uint32[1],
+                       a->clearValue.color.uint32[2],
+                       a->clearValue.color.uint32[3]);
+      }
+      n += snprintf(line + n, sizeof(line) - n, " rects=%u", rectCount);
+      for (uint32_t i = 0; i < rectCount && i < 6 && n < 900; ++i)
+         n += snprintf(line + n, sizeof(line) - n, " %d,%d,%u,%u/%u,%u",
+                       pRects[i].rect.offset.x, pRects[i].rect.offset.y,
+                       pRects[i].rect.extent.width,
+                       pRects[i].rect.extent.height, pRects[i].baseArrayLayer,
+                       pRects[i].layerCount);
+      hk_tr_drawlog_line(line);
+   }
 
    struct vk_meta_rendering_info render_info;
    hk_meta_init_render(cmd, &render_info);

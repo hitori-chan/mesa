@@ -711,6 +711,8 @@ hk_add_slc_range(struct hk_render_registers *cr, uint64_t va,
    };
 }
 
+static void tr_drawlog_begin(const VkRenderingInfo *ri);
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -718,6 +720,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
 
+   tr_drawlog_begin(pRenderingInfo); /* [tr] */
    memset(render, 0, sizeof(*render));
 
    render->flags = pRenderingInfo->flags;
@@ -4303,9 +4306,8 @@ static uint32_t tr_drawlog_seen[4096];
 static unsigned tr_drawlog_n;
 static uint64_t tr_drawlog_draws;
 
-static void
-tr_drawlog_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                struct agx_draw draw)
+static bool
+tr_drawlog_on(void)
 {
    if (unlikely(!tr_drawlog_init)) {
       tr_drawlog_init = true;
@@ -4313,7 +4315,109 @@ tr_drawlog_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (p)
          tr_drawlog = fopen(p, "w");
    }
-   if (likely(!tr_drawlog))
+   return tr_drawlog != NULL;
+}
+
+/* [tr] one line, the first time its text is seen, with the draw count so far:
+ * draws, pass begins and clears share the log */
+void hk_tr_drawlog_line(const char *line);
+void
+hk_tr_drawlog_line(const char *line)
+{
+   if (likely(!tr_drawlog_on()))
+      return;
+
+   uint32_t h = 2166136261u;
+   for (const char *c = line; *c; ++c)
+      h = (h ^ (uint8_t)*c) * 16777619u;
+   for (unsigned i = 0; i < tr_drawlog_n; ++i) {
+      if (tr_drawlog_seen[i] == h)
+         return;
+   }
+   if (tr_drawlog_n < ARRAY_SIZE(tr_drawlog_seen))
+      tr_drawlog_seen[tr_drawlog_n++] = h;
+
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   fprintf(tr_drawlog, "%" PRIu64 " %ld.%03ld %s\n", tr_drawlog_draws,
+           (long)ts.tv_sec, ts.tv_nsec / 1000000, line);
+   fflush(tr_drawlog);
+}
+
+static const char *
+tr_ld(VkAttachmentLoadOp op)
+{
+   return op == VK_ATTACHMENT_LOAD_OP_LOAD    ? "L"
+          : op == VK_ATTACHMENT_LOAD_OP_CLEAR ? "C"
+          : op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ? "D"
+                                                  : "N";
+}
+
+static const char *
+tr_st(VkAttachmentStoreOp op)
+{
+   return op == VK_ATTACHMENT_STORE_OP_STORE       ? "S"
+          : op == VK_ATTACHMENT_STORE_OP_DONT_CARE ? "D"
+                                                   : "N";
+}
+
+static uint32_t
+tr_iview_addr(VkImageView v)
+{
+   VK_FROM_HANDLE(hk_image_view, iview, v);
+   if (!iview)
+      return 0;
+   struct hk_image *img = container_of(iview->vk.image, struct hk_image, vk);
+   return (uint32_t)img->planes[0].addr;
+}
+
+/* [tr] HK_TR_DRAWLOG: a pass on a render 2048 pixels wide or more: its area,
+ * each attachment's format, load and store ops, clear value and image */
+static void
+tr_drawlog_begin(const VkRenderingInfo *ri)
+{
+   if (likely(!tr_drawlog_on()) || ri->renderArea.extent.width < 2048)
+      return;
+
+   char line[1024];
+   int n = snprintf(line, sizeof(line), "begin area=%d,%d,%u,%u L=%u fl=%x",
+                    ri->renderArea.offset.x, ri->renderArea.offset.y,
+                    ri->renderArea.extent.width, ri->renderArea.extent.height,
+                    ri->layerCount, ri->flags);
+   for (uint32_t i = 0; i < ri->colorAttachmentCount; ++i) {
+      const VkRenderingAttachmentInfo *a = &ri->pColorAttachments[i];
+      if (!a->imageView)
+         continue;
+      n += snprintf(line + n, sizeof(line) - n, " c%u=%s%s:%08x", i,
+                    tr_ld(a->loadOp), tr_st(a->storeOp),
+                    tr_iview_addr(a->imageView));
+      if (a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         n += snprintf(line + n, sizeof(line) - n, ":%x,%x,%x,%x",
+                       a->clearValue.color.uint32[0],
+                       a->clearValue.color.uint32[1],
+                       a->clearValue.color.uint32[2],
+                       a->clearValue.color.uint32[3]);
+   }
+   const VkRenderingAttachmentInfo *z = ri->pDepthAttachment;
+   if (z && z->imageView)
+      n += snprintf(line + n, sizeof(line) - n, " z=%s%s:%08x:%g",
+                    tr_ld(z->loadOp), tr_st(z->storeOp),
+                    tr_iview_addr(z->imageView),
+                    z->clearValue.depthStencil.depth);
+   const VkRenderingAttachmentInfo *st = ri->pStencilAttachment;
+   if (st && st->imageView)
+      n += snprintf(line + n, sizeof(line) - n, " s=%s%s:%08x:%x",
+                    tr_ld(st->loadOp), tr_st(st->storeOp),
+                    tr_iview_addr(st->imageView),
+                    st->clearValue.depthStencil.stencil);
+   hk_tr_drawlog_line(line);
+}
+
+static void
+tr_drawlog_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                struct agx_draw draw)
+{
+   if (likely(!tr_drawlog_on()))
       return;
 
    tr_drawlog_draws++;
@@ -4387,21 +4491,7 @@ tr_drawlog_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    n += snprintf(line + n, sizeof(line) - n, " fs=%u/%u pt=%u", instrs,
                  fs ? fs->b.info.stats.code_size : 0, pt);
 
-   uint32_t h = 2166136261u;
-   for (const char *c = line; *c; ++c)
-      h = (h ^ (uint8_t)*c) * 16777619u;
-   for (unsigned i = 0; i < tr_drawlog_n; ++i) {
-      if (tr_drawlog_seen[i] == h)
-         return;
-   }
-   if (tr_drawlog_n < ARRAY_SIZE(tr_drawlog_seen))
-      tr_drawlog_seen[tr_drawlog_n++] = h;
-
-   struct timespec ts;
-   clock_gettime(CLOCK_MONOTONIC, &ts);
-   fprintf(tr_drawlog, "%" PRIu64 " %ld.%03ld %s\n", tr_drawlog_draws,
-           (long)ts.tv_sec, ts.tv_nsec / 1000000, line);
-   fflush(tr_drawlog);
+   hk_tr_drawlog_line(line);
 }
 
 void
