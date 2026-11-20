@@ -1039,6 +1039,14 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                        cs->stats.tr_fs[k].threads, cs->stats.tr_fs[k].draws);
             if (cs->stats.tr_fs_other)
                fprintf(tr_passlog, ",other*%u", cs->stats.tr_fs_other);
+            /* [tr] the libagx kernels: index*launches; post: a post_gfx stream */
+            for (unsigned k = 0; k < cs->stats.tr_k_used; ++k)
+               fprintf(tr_passlog, "%s%u*%u", k ? "," : " k=",
+                       cs->stats.tr_k[k].idx, cs->stats.tr_k[k].n);
+            if (cs->stats.tr_k_other)
+               fprintf(tr_passlog, ",other*%u", cs->stats.tr_k_other);
+            if (cs->post_gfx)
+               fprintf(tr_passlog, " post");
             if (tr_ts)
                fprintf(tr_passlog, " ts=%u", tr_ts_w);
             fputc('\n', tr_passlog);

@@ -1332,6 +1332,24 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (!cs)
       return;
 
+   /* [tr] HK_TR_PASSLOG: the kernel by its libagx index */
+   {
+      unsigned k;
+      for (k = 0; k < cs->stats.tr_k_used; ++k) {
+         if (cs->stats.tr_k[k].idx == idx)
+            break;
+      }
+      if (k < cs->stats.tr_k_used) {
+         cs->stats.tr_k[k].n++;
+      } else if (k < ARRAY_SIZE(cs->stats.tr_k)) {
+         cs->stats.tr_k[k].idx = idx;
+         cs->stats.tr_k[k].n = 1;
+         cs->stats.tr_k_used++;
+      } else {
+         cs->stats.tr_k_other++;
+      }
+   }
+
    uint64_t uploaded_data = hk_pool_upload(cmd, data, data_size, 4);
    uint32_t usc;
 
