@@ -20,6 +20,86 @@
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 
+#include <stdio.h>
+#include <time.h>
+#include "util/format/u_format.h"
+#include "util/simple_mtx.h"
+
+/* [tr] HK_TR_CLRCOUNT: every 5 s on stderr, the image clears recorded since,
+ * by shape: the caller (img: vkCmdClear*Image; pass: a render pass with clears
+ * and no draws), the image's extent, plane, level and layers cleared, the
+ * format, the path (fast: the metadata's solid tiles; fill: every texel), the
+ * image's usage and the bytes one clear covers */
+static struct {
+   uint32_t h, n;
+   uint64_t bytes;
+   char key[192];
+} tr_clr[256];
+static simple_mtx_t tr_clr_lock = SIMPLE_MTX_INITIALIZER;
+static int tr_clr_on = -1;
+static uint64_t tr_clr_t0;
+
+static void
+tr_clr_count(struct hk_image *image, bool whole_3d, enum pipe_format format,
+             unsigned plane, unsigned level, unsigned layers, bool fast,
+             uint64_t bytes)
+{
+   if (likely(tr_clr_on == 0))
+      return;
+   if (tr_clr_on < 0) {
+      tr_clr_on = getenv("HK_TR_CLRCOUNT") != NULL;
+      if (!tr_clr_on)
+         return;
+   }
+
+   char key[192];
+   snprintf(key, sizeof(key), "%s %ux%ux%u a%u p%u L%u/%u %s %s cmp=%d u=%x",
+            whole_3d ? "img" : "pass", image->vk.extent.width,
+            image->vk.extent.height, image->vk.extent.depth,
+            image->vk.array_layers, plane, level, layers,
+            util_format_short_name(format), fast ? "fast" : "fill",
+            image->planes[plane].layout.compressed, (unsigned)image->vk.usage);
+   uint32_t h = 2166136261u;
+   for (const char *c = key; *c; ++c)
+      h = (h ^ (uint8_t)*c) * 16777619u;
+   h |= 1;
+
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   uint64_t now = ts.tv_sec * 1000000000ull + ts.tv_nsec;
+
+   simple_mtx_lock(&tr_clr_lock);
+   if (!tr_clr_t0)
+      tr_clr_t0 = now;
+   if (now - tr_clr_t0 >= 5000000000ull) {
+      double secs = (now - tr_clr_t0) / 1e9;
+      for (unsigned i = 0; i < ARRAY_SIZE(tr_clr); ++i) {
+         if (!tr_clr[i].n)
+            continue;
+         fprintf(stderr, "[tr] clr %.1f/s %.2f MB each: %s\n",
+                 tr_clr[i].n / secs, tr_clr[i].bytes / (double)tr_clr[i].n / 1e6,
+                 tr_clr[i].key);
+         tr_clr[i].n = 0;
+         tr_clr[i].bytes = 0;
+      }
+      fprintf(stderr, "[tr] clr --\n");
+      tr_clr_t0 = now;
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(tr_clr); ++i) {
+      unsigned j = (h + i) % ARRAY_SIZE(tr_clr);
+      if (tr_clr[j].h == 0) {
+         tr_clr[j].h = h;
+         memcpy(tr_clr[j].key, key, sizeof(key));
+      }
+      if (tr_clr[j].h == h) {
+         tr_clr[j].n++;
+         tr_clr[j].bytes += bytes;
+         break;
+      }
+   }
+   simple_mtx_unlock(&tr_clr_lock);
+}
+
 void
 hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                enum pipe_format view_format, const uint32_t *clear_value,
@@ -94,6 +174,10 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
 
          assert((layout->layer_stride_B % 16) == 0 && "aligned");
          uint32_t layer_stride_uint4 = layout->layer_stride_B / 16;
+
+         tr_clr_count(image, whole_3d, format, plane, level, layer_count,
+                      ail_is_level_logically_compressed(layout, level),
+                      (uint64_t)size * layer_count);
 
          if (ail_is_level_logically_compressed(layout, level)) {
             assert((layout->compression_layer_stride_B % 16) == 0 && "aligned");
