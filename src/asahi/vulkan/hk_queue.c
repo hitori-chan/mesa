@@ -1031,6 +1031,14 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                        cs->stats.tr_pt[0], cs->stats.tr_pt[1],
                        cs->stats.tr_pt[2], cs->stats.tr_pt[3],
                        cs->stats.tr_blend, cs->stats.tr_mask);
+            /* [tr] the main fragment shaders: instructions/bytes/threads*draws */
+            for (unsigned k = 0;
+                 k < ARRAY_SIZE(cs->stats.tr_fs) && cs->stats.tr_fs[k].key; ++k)
+               fprintf(tr_passlog, "%s%u/%u/%u*%u", k ? "," : " fs=",
+                       cs->stats.tr_fs[k].instrs, cs->stats.tr_fs[k].size,
+                       cs->stats.tr_fs[k].threads, cs->stats.tr_fs[k].draws);
+            if (cs->stats.tr_fs_other)
+               fprintf(tr_passlog, ",other*%u", cs->stats.tr_fs_other);
             if (tr_ts)
                fprintf(tr_passlog, " ts=%u", tr_ts_w);
             fputc('\n', tr_passlog);
