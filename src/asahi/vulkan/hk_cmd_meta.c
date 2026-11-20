@@ -1578,6 +1578,8 @@ hk_cmd_fill(struct hk_cmd_buffer *cmd, uint64_t addr, size_t range,
    }
 }
 
+void hk_tr_drawlog_line(const char *line); /* [tr] */
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                  VkDeviceSize dstOffset, VkDeviceSize dstRange, uint32_t data)
@@ -1589,6 +1591,13 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
    uint64_t addr =
       vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
+
+   /* [tr] HK_TR_DRAWLOG: each distinct application fill, by size and value */
+   {
+      char line[96];
+      snprintf(line, sizeof(line), "fill %zu v=%x", range, data);
+      hk_tr_drawlog_line(line);
+   }
 
    hk_cmd_fill(cmd, addr, range, data);
 }
@@ -1607,8 +1616,6 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange),
                hk_pool_upload(cmd, pData, range, 4), range);
 }
-
-void hk_tr_drawlog_line(const char *line); /* [tr] */
 
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
