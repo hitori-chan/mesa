@@ -607,6 +607,13 @@ struct hk_cs {
          uint32_t draws, instrs, size, threads;
       } tr_fs[8];
       uint32_t tr_fs_other;
+      /* [tr] HK_TR_PASSLOG: the stream's libagx kernels by launches, the
+       * first eight met; the launches of any other in tr_k_other
+       */
+      struct {
+         uint32_t idx, n;
+      } tr_k[8];
+      uint32_t tr_k_used, tr_k_other;
    } stats;
 
    /* Timestamp writes. Currently just compute end / fragment end. We could
