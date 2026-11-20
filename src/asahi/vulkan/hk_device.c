@@ -51,6 +51,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"allext",    HK_PERF_ALLEXT,   "virtio: every swapchain image on every submit"},
    {"nooverlap", HK_PERF_NOOVERLAP, "G15: no render's vertex stage under the previous render's fragment stage"},
    {"zsstore",   HK_PERF_ZSSTORE,  "Load and store depth and stencil as the pass begins, written or not"},
+   {"hwtess",    HK_PERF_HWTESS,   "G15: the hardware tessellator for triangle and quad domains, FP16 factors"},
+   {"hwtess32",  HK_PERF_HWTESS32, "G15: hwtess with FP32 factors"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -344,6 +346,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (instance->drirc.misc.disable_border_emulation) {
       dev->perftest |= HK_PERF_NOBORDER;
    }
+
+   /* hwtess32 implies hwtess; G13 has none of ours */
+   if (dev->perftest & HK_PERF_HWTESS32)
+      dev->perftest |= HK_PERF_HWTESS;
+
+   if (pdev->dev.params.gpu_generation < 15)
+      dev->perftest &= ~(HK_PERF_HWTESS | HK_PERF_HWTESS32);
 
    if (HK_PERF(dev, NOROBUST)) {
       dev->vk.enabled_features.robustBufferAccess = false;
