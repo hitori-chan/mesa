@@ -261,6 +261,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto fail_alloc;
       }
+
+      /* [tr] HK_TR_BOZERO: every new allocation zeroed, cached BOs included */
+      if (getenv("HK_TR_BOZERO"))
+         memset(agx_bo_map(mem->bo), 0, mem->bo->size);
    }
 
    /* Shadow map in case this is used for a sparse resident buffer */
