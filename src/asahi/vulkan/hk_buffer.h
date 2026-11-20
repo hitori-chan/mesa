@@ -27,6 +27,13 @@ struct hk_buffer {
    struct agx_va *va;
 
    /**
+    * G15: a sparse residency texel buffer's bitmap of its 16 KiB pages, a set
+    * bit unbound, which its views' fetches read for their residency code.
+    * NULL otherwise.
+    */
+   struct agx_bo *residency;
+
+   /**
     * G15 with soft faults: an unbound page of this sparse residency buffer
     * leaves its read-write alias unmapped, so a shader's load there reads 0
     * and its store is dropped, as residencyNonResidentStrict wants. Its

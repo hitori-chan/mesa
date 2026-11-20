@@ -31,6 +31,7 @@
 #include "hk_physical_device.h"
 
 #include <xf86drm.h>
+#include "util/bitset.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/u_dynarray.h"
@@ -473,6 +474,9 @@ struct hk_bind_builder {
    struct agx_va *va;
    struct hk_image *image;
 
+   /* A sparse buffer's residency bitmap (hk_buffer::residency), or NULL */
+   struct agx_bo *residency;
+
    /* An unbound page's read-write alias stays unmapped
     * (hk_buffer::unbound_unmapped) */
    bool unbound_unmapped;
@@ -558,6 +562,22 @@ hk_flush_bind(struct hk_bind_builder *b)
             }
          }
       }
+   }
+
+   /* Keep the buffer's residency bitmap with its pages: a set bit is unbound.
+    * A bind's offset is page aligned, its size too but at the buffer's end.
+    */
+   if (b->residency) {
+      BITSET_WORD *map = agx_bo_map(b->residency);
+      unsigned first = b->resourceOffset / AIL_PAGESIZE;
+      unsigned last = DIV_ROUND_UP(b->resourceOffset + b->size, AIL_PAGESIZE);
+
+      assert((uint64_t)last * AIL_PAGESIZE <= b->va->size_B);
+
+      if (b->mem)
+         BITSET_CLEAR_RANGE(map, first, last - 1);
+      else
+         BITSET_SET_RANGE(map, first, last - 1);
    }
 
    /* An unbind of a buffer whose unbound pages read 0 through soft faults:
@@ -671,6 +691,7 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
 
    struct hk_bind_builder b =
       hk_bind_builder(device, &buffer->vk.base, buffer->va, NULL);
+   b.residency = buffer->residency;
    b.unbound_unmapped = buffer->unbound_unmapped;
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
