@@ -4115,6 +4115,45 @@ hk_fs_reads_primitive_id(struct hk_graphics_state *gfx)
    return false;
 }
 
+/* [tr] HK_TR_TESSWHY: tessellated draws by the path they took, on stderr every
+ * 5 s, cumulative: hw, or the first reason hk_tess_use_hw kept one in software
+ */
+#include <inttypes.h>
+#include <stdio.h>
+#include "util/os_time.h"
+#include "util/u_atomic.h"
+
+static const char *const tr_tess_why_name[] = {
+   "hw", "gs-or-mesh", "domain-or-points", "no-variants", "indirect",
+   "few-vertices", "statistics", "primitive-id",
+};
+
+static void
+tr_tess_why(unsigned why)
+{
+   static int on = -1;
+   static uint64_t n[ARRAY_SIZE(tr_tess_why_name)];
+   static int64_t last;
+
+   if (on < 0)
+      on = getenv("HK_TR_TESSWHY") != NULL;
+   if (!on)
+      return;
+
+   p_atomic_inc(&n[why]);
+
+   int64_t now = os_time_get_nano();
+   int64_t was = p_atomic_read(&last);
+   if (now - was > 5000000000ll && p_atomic_cmpxchg(&last, was, now) == was) {
+      char line[512];
+      int o = snprintf(line, sizeof(line), "[tr] tesswhy:");
+      for (unsigned i = 0; i < ARRAY_SIZE(n) && o < (int)sizeof(line); ++i)
+         o += snprintf(line + o, sizeof(line) - o, " %s %" PRIu64,
+                       tr_tess_why_name[i], p_atomic_read(&n[i]));
+      fprintf(stderr, "%s\n", line);
+   }
+}
+
 /*
  * Whether a tessellated draw runs on G15's hardware tessellator
  * (unless HK_PERFTEST=swtess): a direct draw of triangles or quads outside
@@ -4136,28 +4175,36 @@ hk_tess_use_hw(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    /* A geometry shader, the passthrough for transform feedback and
     * conservative rasterization included, runs the TES as a compute shader
     */
-   if (gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_MESH])
+   if (gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_MESH]) {
+      tr_tess_why(1);
       return false;
+   }
 
    if (gfx->tess.info.points ||
        (gfx->tess.info.mode != TESS_PRIMITIVE_TRIANGLES &&
-        gfx->tess.info.mode != TESS_PRIMITIVE_QUADS))
+        gfx->tess.info.mode != TESS_PRIMITIVE_QUADS)) {
+      tr_tess_why(2);
       return false;
+   }
 
    /* Shaders compiled under swtess, from a cache */
    if (!tes->variants[HK_TES_VARIANT_HW_TESS].code_size ||
        !hk_only_variant(tcs)->info.tess.hw_factors) {
       perf_debug(cmd, "Hardware tessellation: shaders without its variants");
+      tr_tess_why(3);
       return false;
    }
 
    if (agx_is_indirect(draw.b)) {
       perf_debug(cmd, "Hardware tessellation: indirect draw in software");
+      tr_tess_why(4);
       return false;
    }
 
-   if (draw.b.count[0] < dyn->ts.patch_control_points)
+   if (draw.b.count[0] < dyn->ts.patch_control_points) {
+      tr_tess_why(5);
       return false;
+   }
 
    /* The software tessellator counts these */
    if (hk_stat_enabled(hk_pipeline_stat_addr(
@@ -4168,6 +4215,7 @@ hk_tess_use_hw(struct hk_cmd_buffer *cmd, struct agx_draw draw)
        hk_stat_enabled(hk_pipeline_stat_addr(
           cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT))) {
       perf_debug(cmd, "Hardware tessellation: statistics in software");
+      tr_tess_why(6);
       return false;
    }
 
@@ -4176,9 +4224,11 @@ hk_tess_use_hw(struct hk_cmd_buffer *cmd, struct agx_draw draw)
     */
    if (hk_fs_reads_primitive_id(gfx)) {
       perf_debug(cmd, "Hardware tessellation: primitive ID in software");
+      tr_tess_why(7);
       return false;
    }
 
+   tr_tess_why(0);
    return true;
 }
 
