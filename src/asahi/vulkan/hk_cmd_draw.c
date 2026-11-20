@@ -5153,6 +5153,25 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
       }
       cs->stats.tr_blend += tr_blend;
       cs->stats.tr_mask += tr_mask;
+      struct hk_shader *tr_main =
+         hk_only_variant(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]);
+      if (tr_main) {
+         unsigned k;
+         for (k = 0; k < ARRAY_SIZE(cs->stats.tr_fs); ++k) {
+            if (!cs->stats.tr_fs[k].key) {
+               cs->stats.tr_fs[k].key = tr_main;
+               cs->stats.tr_fs[k].instrs = tr_main->b.info.stats.instrs;
+               cs->stats.tr_fs[k].size = tr_main->b.info.stats.code_size;
+               cs->stats.tr_fs[k].threads = tr_main->b.info.stats.threads;
+            }
+            if (cs->stats.tr_fs[k].key == tr_main) {
+               cs->stats.tr_fs[k].draws++;
+               break;
+            }
+         }
+         if (k == ARRAY_SIZE(cs->stats.tr_fs))
+            cs->stats.tr_fs_other++;
+      }
 
       if (geom || tess) {
          ccs =

@@ -599,6 +599,14 @@ struct hk_cs {
        * and those blending or masking a colour attachment
        */
       uint32_t tr_pt[4], tr_blend, tr_mask;
+      /* [tr] HK_TR_PASSLOG: the pass's main fragment shaders with their
+       * draws, the first eight met; the draws of any other in tr_fs_other
+       */
+      struct {
+         const void *key;
+         uint32_t draws, instrs, size, threads;
+      } tr_fs[8];
+      uint32_t tr_fs_other;
    } stats;
 
    /* Timestamp writes. Currently just compute end / fragment end. We could
