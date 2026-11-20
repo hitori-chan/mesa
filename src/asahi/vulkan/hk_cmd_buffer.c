@@ -269,8 +269,11 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
    perf_debug(cmd, "Begin command buffer");
 
-   /* What the command buffers before this one recorded is not known here */
-   cmd->vertex_dep = true;
+   /* What the command buffers before this one left for its first render is
+    * the queue's to add, at submission (vertex_dep_head) */
+   cmd->vertex_dep = cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
+   cmd->vertex_dep_head = cmd->head_live = true;
+   cmd->head_src = 0;
    cmd->avail_mem = cmd->avail_img = 0;
 
    hk_cmd_buffer_begin_compute(cmd, pBeginInfo);
@@ -314,6 +317,14 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
           "must end rendering before ending the command buffer");
 
    perf_debug(cmd, "End command buffer");
+
+   /* What the barriers after the last render leave for the next command
+    * buffer's first render: a dependency, and writes they made available
+    * that a barrier there could carry on (hk_queue's avail) */
+   cmd->tail_dep = cmd->vertex_dep;
+   cmd->tail_soft = cmd->vertex_dep_image || cmd->vertex_dep_exec;
+   cmd->tail_avail = cmd->avail_mem | cmd->avail_img;
+
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
 
@@ -513,6 +524,18 @@ void
 hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info)
 {
+   /* Until a render waits, a barrier may carry on writes that the command
+    * buffers before made available, which are not known here (hk_queue's
+    * avail) */
+   if (cmd->head_live) {
+      for (uint32_t i = 0; i < info->memoryBarrierCount; ++i)
+         cmd->head_src |= info->pMemoryBarriers[i].srcStageMask;
+      for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i)
+         cmd->head_src |= info->pBufferMemoryBarriers[i].srcStageMask;
+      for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i)
+         cmd->head_src |= info->pImageMemoryBarriers[i].srcStageMask;
+   }
+
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
       hk_memory_dependency(cmd, b->srcStageMask, b->dstStageMask,
@@ -1178,11 +1201,15 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
     */
    cs->cr = render->cr;
    cs->cr.vertex_dep = cmd->vertex_dep;
+   cs->cr.vertex_dep_head = cmd->vertex_dep_head;
+   cmd->vertex_dep_head = false;
    cs->cr.vertex_dep_image = cmd->vertex_dep_image;
    cs->cr.vertex_dep_exec = cmd->vertex_dep_exec;
    /* A vertex stage that waits follows every render before it */
-   if (cmd->vertex_dep)
+   if (cmd->vertex_dep) {
       cmd->avail_mem = cmd->avail_img = 0;
+      cmd->head_live = false;
+   }
    cmd->vertex_dep = cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
    cs->cr.bg.main = render->cr.bg.partial;
    cs->cr.eot.main = render->cr.eot.partial;

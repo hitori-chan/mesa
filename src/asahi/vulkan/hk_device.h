@@ -125,6 +125,7 @@ enum hk_perftest {
    HK_PERF_NOOVERLAP = BITFIELD_BIT(10),
    HK_PERF_ZSSTORE = BITFIELD_BIT(11),
    HK_PERF_IMGCHAIN = BITFIELD_BIT(12),
+   HK_PERF_HEADWAIT = BITFIELD_BIT(13),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

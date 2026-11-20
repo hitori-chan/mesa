@@ -202,10 +202,14 @@ struct hk_render_registers {
     * before it, which the firmware writes after that stream has retired */
    bool wait_cdm_ts;
 
-   /* G15: a barrier from render work to render work came before the pass (or
-    * it is the command buffer's first), so its vertex stage does not run
-    * under the previous pass's fragment stage */
+   /* G15: a barrier from render work to render work came before the pass in
+    * its command buffer, so its vertex stage does not run under the previous
+    * pass's fragment stage */
    bool vertex_dep;
+
+   /* G15: the pass is its command buffer's first: what the command buffers
+    * submitted before it left counts too (hk_queue's head_dep, head_soft) */
+   bool vertex_dep_head;
 
    /* G15: barriers that reach the pass's vertex stage only
     * through images (vertex_dep_image) or only to order its writes after
@@ -627,6 +631,23 @@ struct hk_cmd_buffer {
    /* The next render's vertex_dep, vertex_dep_image and vertex_dep_exec
     * (struct hk_render_registers) */
    bool vertex_dep, vertex_dep_image, vertex_dep_exec;
+
+   /* G15: no render recorded yet: the next is the command buffer's first */
+   bool vertex_dep_head;
+
+   /* G15: no render whose vertex stage waits recorded yet (head_live), and
+    * the source stages of the barriers recorded until one is (head_src): a
+    * chain from the writes the command buffers before made available starts
+    * at one of these (hk_queue's avail) */
+   bool head_live;
+   VkPipelineStageFlags2 head_src;
+
+   /* G15: at the end, what the barriers after the last render leave for the
+    * next render: a dependency (tail_dep) or one through images or of
+    * execution only (tail_soft), and the stages that avail_mem and avail_img
+    * reach (tail_avail) */
+   bool tail_dep, tail_soft;
+   VkPipelineStageFlags2 tail_avail;
 
    /* G15: the stages that writes from render work reach through barriers
     * that left the next render's vertex stage free, as memory (avail_mem)

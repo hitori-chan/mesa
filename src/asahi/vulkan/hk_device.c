@@ -52,6 +52,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"nooverlap", HK_PERF_NOOVERLAP, "G15: no render's vertex stage under the previous render's fragment stage"},
    {"zsstore",   HK_PERF_ZSSTORE,  "Load and store depth and stencil as the pass begins, written or not"},
    {"imgchain",  HK_PERF_IMGCHAIN, "G15: an image barrier chained to memory writes holds the next vertex stage"},
+   {"headwait",  HK_PERF_HEADWAIT, "G15: a command buffer's first render waits for the previous fragment stage"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

@@ -41,6 +41,17 @@ struct hk_queue {
     */
    bool vertex_dep_pending;
 
+   /* G15: what the command buffers submitted before leave for the next
+    * render, which is a command buffer's first: a dependency (tail_dep), one
+    * through images or of execution only (tail_soft), and the stages that the
+    * writes they made available reach since a render last waited (avail);
+    * what the command buffer being submitted makes of them for its first
+    * render (head_dep, head_soft), and whether that render waited
+    * (head_waited)
+    */
+   bool tail_dep, tail_soft, head_dep, head_soft, head_waited;
+   VkPipelineStageFlags2 avail;
+
    /* G15: compute work no later render has waited for, a report behind a
     * render not counted */
    bool compute_pending;
