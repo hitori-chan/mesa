@@ -40,6 +40,9 @@
 #include "util/format/format_utils.h"
 #include "util/format/u_formats.h"
 #include "util/macros.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include <time.h>
 #include "util/ralloc.h"
 #include "util/u_prim.h"
 #include "vulkan/vulkan_core.h"
@@ -4287,6 +4290,120 @@ hk_ia_update(struct hk_cmd_buffer *cmd, struct agx_draw draw,
    }
 }
 
+
+/*
+ * [tr] HK_TR_DRAWLOG=FILE: each distinct state of a draw on a render 2048
+ * pixels wide or more whose colour writes are partial or off or blend, whose
+ * fragment shader is 16 instructions or fewer, or which tests stencil, once,
+ * with the draw's number among all draws.
+ */
+static FILE *tr_drawlog;
+static bool tr_drawlog_init;
+static uint32_t tr_drawlog_seen[4096];
+static unsigned tr_drawlog_n;
+static uint64_t tr_drawlog_draws;
+
+static void
+tr_drawlog_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                struct agx_draw draw)
+{
+   if (unlikely(!tr_drawlog_init)) {
+      tr_drawlog_init = true;
+      const char *p = getenv("HK_TR_DRAWLOG");
+      if (p)
+         tr_drawlog = fopen(p, "w");
+   }
+   if (likely(!tr_drawlog))
+      return;
+
+   tr_drawlog_draws++;
+   if (cs->cr.width < 2048)
+      return;
+
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct hk_api_shader *fso = cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT];
+   struct hk_shader *fs = fso ? hk_only_variant(fso) : NULL;
+   unsigned instrs = fs ? fs->b.info.stats.instrs : 0;
+   bool partial = false, blend = false;
+   char line[1024];
+   int n = snprintf(line, sizeof(line), "%ux%u", cs->cr.width, cs->cr.height);
+
+   for (uint32_t i = 0; i < cmd->state.gfx.render.color_att_count; ++i) {
+      VkFormat f = cmd->state.gfx.render.color_att[i].vk_format;
+      if (f == VK_FORMAT_UNDEFINED)
+         continue;
+      const struct vk_color_blend_attachment_state *cb =
+         &dyn->cb.attachments[i];
+      bool on = dyn->cb.color_write_enables & BITFIELD_BIT(i);
+      partial |= !on || (cb->write_mask & 0xf) != 0xf;
+      blend |= on && cb->blend_enable;
+      n += snprintf(line + n, sizeof(line) - n,
+                    " rt%u=%d:%s:m%x:b%d:%u,%u,%u/%u,%u,%u", i, f,
+                    on ? "on" : "off", cb->write_mask, cb->blend_enable,
+                    cb->src_color_blend_factor, cb->dst_color_blend_factor,
+                    cb->color_blend_op, cb->src_alpha_blend_factor,
+                    cb->dst_alpha_blend_factor, cb->alpha_blend_op);
+   }
+
+   bool st = dyn->ds.stencil.test_enable;
+   if (!partial && !blend && instrs > 16 && !st)
+      return;
+
+   const struct vk_stencil_test_face_state *fr = &dyn->ds.stencil.front;
+   const struct vk_stencil_test_face_state *bk = &dyn->ds.stencil.back;
+   n += snprintf(
+      line + n, sizeof(line) - n,
+      " z=t%dw%dc%d s=t%dw%d f=%u/%u/%u/%u:%x/%x/%x b=%u/%u/%u/%u:%x/%x/%x",
+      dyn->ds.depth.test_enable, dyn->ds.depth.write_enable,
+      dyn->ds.depth.compare_op, st, dyn->ds.stencil.write_enable, fr->op.fail,
+      fr->op.pass, fr->op.depth_fail, fr->op.compare, fr->compare_mask,
+      fr->write_mask, fr->reference, bk->op.fail, bk->op.pass,
+      bk->op.depth_fail, bk->op.compare, bk->compare_mask, bk->write_mask,
+      bk->reference);
+
+   const VkViewport *vp = &dyn->vp.viewports[0];
+   const VkRect2D *sc = &dyn->vp.scissors[0];
+   n += snprintf(line + n, sizeof(line) - n,
+                 " vp=%.0f,%.0f,%.0f,%.0f,%.2f,%.2f sc=%d,%d,%u,%u topo=%d"
+                 " cull=%d",
+                 vp->x, vp->y, vp->width, vp->height, vp->minDepth,
+                 vp->maxDepth, sc->offset.x, sc->offset.y, sc->extent.width,
+                 sc->extent.height, dyn->ia.primitive_topology,
+                 dyn->rs.cull_mode);
+
+   if (draw.b.mode == AGX_CDM_MODE_DIRECT)
+      n += snprintf(line + n, sizeof(line) - n, " idx=%d n=%u,%u",
+                    draw.indexed, draw.b.count[0], draw.b.count[1]);
+   else
+      n += snprintf(line + n, sizeof(line) - n, " idx=%d indirect",
+                    draw.indexed);
+
+   struct hk_linked_shader *lfs = cmd->state.gfx.linked[MESA_SHADER_FRAGMENT];
+   unsigned pt = 9;
+   if (lfs) {
+      agx_unpack(NULL, &lfs->b.fragment_control, FRAGMENT_CONTROL, fc);
+      pt = fc.pass_type;
+   }
+   n += snprintf(line + n, sizeof(line) - n, " fs=%u/%u pt=%u", instrs,
+                 fs ? fs->b.info.stats.code_size : 0, pt);
+
+   uint32_t h = 2166136261u;
+   for (const char *c = line; *c; ++c)
+      h = (h ^ (uint8_t)*c) * 16777619u;
+   for (unsigned i = 0; i < tr_drawlog_n; ++i) {
+      if (tr_drawlog_seen[i] == h)
+         return;
+   }
+   if (tr_drawlog_n < ARRAY_SIZE(tr_drawlog_seen))
+      tr_drawlog_seen[tr_drawlog_n++] = h;
+
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   fprintf(tr_drawlog, "%" PRIu64 " %ld.%03ld %s\n", tr_drawlog_draws,
+           (long)ts.tv_sec, ts.tv_nsec / 1000000, line);
+   fflush(tr_drawlog);
+}
+
 void
 hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
 {
@@ -4345,6 +4462,9 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
       struct hk_cs *ccs = NULL;
       uint8_t *out = cs->current;
       assert(cs->current + 0x1000 < cs->end);
+
+      /* [tr] HK_TR_DRAWLOG */
+      tr_drawlog_draw(cmd, cs, draw);
 
       if (tess && HK_PERF(dev, NOTESS))
          continue;
