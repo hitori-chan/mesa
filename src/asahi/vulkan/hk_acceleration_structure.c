@@ -566,7 +566,17 @@ hk_ray_unit_state(uint64_t table, uint64_t default_entry[2])
  * replays' markers ran in every slot; the default entry's, Apple's
  */
 #define HK_RAY_W1_SLOT    (0x800001D0ull << 32)
+#define HK_RAY_W1_PUSH    (0x80000180ull << 32)
+#define HK_RAY_W1_POP     (0x80000100ull << 32)
 #define HK_RAY_W1_DEFAULT 0x16000000000ull
+
+/* The slots, 27.x's layout (leaf + 8 (variant + 8 group)): the instance
+ * leaf's push and pop, the BLAS's quad leaf under variant 1 (blas-1123's
+ * table)
+ */
+#define HK_RAY_PUSH 584
+#define HK_RAY_POP  585
+#define HK_RAY_QUAD 10
 
 /* A program's stub, as Metal's compute entry's tail (the replays' hwasm.stub):
  * speclm, ldshdr of the body (64 B aligned, its size class from its size),
@@ -630,6 +640,10 @@ hk_ray_unit_init(struct hk_device *dev)
       table[2 * i + 0] = code_va;
       table[2 * i + 1] = HK_RAY_W1_SLOT;
    }
+
+   /* the push and the pop (instance leaves, variant 1) with Apple's words */
+   table[2 * HK_RAY_PUSH + 1] = HK_RAY_W1_PUSH;
+   table[2 * HK_RAY_POP + 1] = HK_RAY_W1_POP;
 
    uint64_t miss[2] = {code_va, HK_RAY_W1_DEFAULT};
    dev->ray_unit.state = hk_ray_unit_state(dev->ray_unit.table->va->addr, miss);
