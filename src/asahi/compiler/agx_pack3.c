@@ -4499,6 +4499,15 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       a3_update_bvh(&a, I, emission);
       return;
 
+   case AGX_OPCODE_RAY_BARRIER:
+      if (I->imm >> 12)
+         a3_fail(&a, "ray_barrier flags out of range");
+      a3_begin(&a, I, AGX3_BARRIER, T_BARRIER);
+      a3_set(&a, BARRIER_FLAGS, I->imm);
+      a3_set(&a, BARRIER_WAIT, 0);
+      a3_emit(&a, emission);
+      return;
+
    case AGX_OPCODE_STACK_LOAD:
    case AGX_OPCODE_STACK_STORE:
       a3_stack_mem(&a, I, emission);

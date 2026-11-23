@@ -454,6 +454,11 @@ op("continue_ray", _, dests = 0, srcs = 1, imms = [IMM],
 # src[0] (a 64-bit register pair)
 op("update_bvh", _, dests = 0, srcs = 2,
    can_eliminate = False, can_reorder = False, schedule_class = "barrier")
+
+# The barrier Metal's ray queries put before intersect_ray and the release
+# (IMM 2376) and before continue_ray (2312); the flags' meaning is not known
+op("ray_barrier", _, dests = 0, imms = [IMM],
+   can_eliminate = False, can_reorder = False, schedule_class = "barrier")
 op("st_vary", None, dests = 0, srcs = 2, can_eliminate = False)
 op("no_varyings", (0x80000051, 4, _), dests = 0, can_eliminate = False)
 op("stop", (0x88, 2, _), dests = 0, can_eliminate = False,

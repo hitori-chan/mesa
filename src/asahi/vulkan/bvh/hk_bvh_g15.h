@@ -57,6 +57,37 @@ struct hk_g15_unit {
  */
 #define HK_G15_PAD (HK_G15_PREFIX + HK_G15_ALIGN)
 
+/* G15's ray-unit SCS in Metal's layout (spec agx-g15c/ray-tracing.md, SCS
+ * memory): 96 cliques of 32 rays; the traversal stacks from 0x58000, 8 bytes
+ * a level a ray, then the driver payload, the per-ray record (DriverData).
+ * 232 levels and 92 bytes are Metal's with one instance level, the layout
+ * the replays ran (Run 1, #706).
+ */
+#define HK_RAY_CLIQUES     96
+#define HK_RAY_DEPTH       232
+#define HK_RAY_DRIVER_DATA 92
+#define HK_RAY_STACKS      0x58000
+#define HK_RAY_RECORDS                                                         \
+   (HK_RAY_STACKS + 8 * HK_RAY_DEPTH * HK_RAY_CLIQUES * 32)
+/* The packed layout word: the depth, the instance levels, the cliques; the
+ * user payload, the driver payload's bytes a ray
+ */
+#define HK_RAY_LAYOUT_LO   (HK_RAY_DEPTH | 1 << 16 | HK_RAY_CLIQUES << 24)
+#define HK_RAY_LAYOUT_HI   (HK_RAY_DRIVER_DATA << 16)
+
+/* SCS addresses: DriverParameters, the rays (32 bytes a slot) and their
+ * object-space copies, and the record's segments (each a clique's 32 lanes
+ * together)
+ */
+#define HK_RAY_PARAMS      0x6000
+#define HK_RAY_RAYS        0x8000
+#define HK_RAY_OBJECT      0x20000
+#define HK_RAY_HEADER      0x000
+#define HK_RAY_COMMITTED   0x100
+#define HK_RAY_TRIANGLE    0x200
+#define HK_RAY_INSTANCE    0x780
+#define HK_RAY_LEAF        0xA00
+
 /* Levels the encoder dispatches: one a level of the 8-wide tree, which
  * opens at least three of the binary tree's levels a node unless the
  * binary tree runs out of inner nodes under it.

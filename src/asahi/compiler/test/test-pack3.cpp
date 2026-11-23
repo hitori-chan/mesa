@@ -141,6 +141,13 @@ TEST_F(Pack3, UpdateBvh)
              "5f04549e00000400");
 }
 
+TEST_F(Pack3, RayBarrier)
+{
+   /* Metal's trace-inst2ff kernel: before intersect_ray and continue_ray */
+   EXPECT_EQ(pack(agx_ray_barrier(b, 2376)), "070454480900");
+   EXPECT_EQ(pack(agx_ray_barrier(b, 2312)), "070454080900");
+}
+
 TEST_F(Pack3, ContinueRay)
 {
    std::string s = pack(agx_continue_ray(b, r32(3), 4));
