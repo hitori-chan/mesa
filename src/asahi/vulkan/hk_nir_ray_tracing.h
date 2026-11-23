@@ -124,6 +124,13 @@ enum hk_rq_mode {
 
 bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
 
+/* A ray's word 7 for G15's ray unit, from its origin, direction and the
+ * structure's bounds (hk_nir_lower_ray_queries.c): the query's, and the
+ * object-space copy's in the instance leaf's push (hk_ray_programs.c)
+ */
+nir_def *hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d,
+                          nir_def *bmin, nir_def *bmax, nir_def *options);
+
 /* A ray-tracing pipeline's kernel (hk_nir_rt_pipeline.c) */
 
 /* A group handle: the IDs of its general or closest-hit, any-hit and

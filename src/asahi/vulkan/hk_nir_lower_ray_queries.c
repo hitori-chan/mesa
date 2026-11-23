@@ -746,9 +746,9 @@ rq_scs_release(nir_builder *b, nir_def *addr, unsigned offset, unsigned mask)
  * the error from the origin's distance to the structure's bounds; the
  * options (rt-lowering's reading of agx.intersection_query.next)
  */
-static nir_def *
-rq_unit_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
-              nir_def *bmax, nir_def *options)
+nir_def *
+hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
+                 nir_def *bmax, nir_def *options)
 {
    nir_def *zero = nir_imm_float(b, 0.0);
    nir_def *below = nir_imm_float(b, uif(0x3F7FFFFE));
@@ -834,7 +834,7 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    /* sr106: the lane in 4:0, the clique above; the record a clique's, each
     * segment its 32 lanes together
     */
-   nir_def *slot = nir_load_ray_slot_agx(b);
+   nir_def *slot = nir_u2u32(b, nir_load_ray_slot_agx(b));
    nir_def *lane = nir_iand_imm(b, slot, 31);
    nir_def *first = nir_iand_imm(b, slot, 0xFE0);
    nir_def *rec = nir_iadd_imm(b, nir_imul_imm(b, first, HK_RAY_DRIVER_DATA),
@@ -894,7 +894,7 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    options = nir_bcsel(
       b, nir_test_mask(b, flags, SpvRayFlagsCullFrontFacingTrianglesKHRMask),
       nir_ior_imm(b, options, 1 << 19), options);
-   nir_def *w7 = rq_unit_word7(b, origin, dir, bmin, bmax, options);
+   nir_def *w7 = hk_nir_ray_word7(b, origin, dir, bmin, bmax, options);
 
    rq_scs_store(b,
                 nir_vec4(b, nir_channel(b, origin, 0), nir_channel(b, dir, 0),

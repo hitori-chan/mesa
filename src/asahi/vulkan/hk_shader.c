@@ -1832,7 +1832,7 @@ hk_backend_hash(nir_shader *nir, const struct agx_shader_key *key,
    hk_hash_nir(&ctx, nir);
 
    /* A field added to the key is added here too */
-   STATIC_ASSERT(sizeof(struct agx_shader_key) == 24);
+   STATIC_ASSERT(sizeof(struct agx_shader_key) == 28);
    const uint32_t k[] = {
       key->dev.needs_g13x_coherency,
       key->dev.soft_fault,
@@ -1844,6 +1844,7 @@ hk_backend_hash(nir_shader *nir, const struct agx_shader_key *key,
       key->promote_textures,
       key->no_stop,
       key->secondary,
+      key->ray_program,
       key->vs_prolog,
       key->fs.ignore_tib_dependencies,
       key->fs.inside_sample_loop,
