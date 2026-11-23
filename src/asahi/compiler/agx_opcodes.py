@@ -146,8 +146,11 @@ SR = enum("sr", {
    144: 'helper_op',
    146: 'helper_arg_l',
    147: 'helper_arg_h',
-   # G15's ray unit: the thread's slot in SCS memory (spec agx-g15c
-   # ray-tracing.md, SCS memory)
+   # G15's ray unit (spec agx-g15c ray-tracing.md, SCS memory): in a driver
+   # program, its token (SR_TOKENID) and the ray (SR_RAYPOINTER, 11:0 the
+   # ray's slot); in the issuing thread, its slot (SR_VRID_SET)
+   104: 'ray_token',
+   105: 'ray_pointer',
    106: 'ray_slot',
 
    # G15 only (the numbers are not hardware encodings): its vertex and

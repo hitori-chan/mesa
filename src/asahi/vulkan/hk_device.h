@@ -203,6 +203,19 @@ hk_device_physical(struct hk_device *dev)
 VkResult hk_device_init_meta(struct hk_device *dev);
 void hk_device_init_accel_struct(struct hk_device *dev);
 VkResult hk_ray_unit_init(struct hk_device *dev);
+
+/* G15's ray-unit driver programs (hk_ray_programs.c) */
+enum hk_ray_program {
+   HK_RAY_PROGRAM_MISS,
+   HK_RAY_PROGRAM_PUSH,
+   HK_RAY_PROGRAM_POP,
+   HK_RAY_PROGRAM_QUAD,
+   HK_RAY_PROGRAMS,
+};
+
+struct agx_shader_part;
+void hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
+                            struct agx_shader_part *bin);
 void hk_ray_unit_finish(struct hk_device *dev);
 void hk_device_finish_meta(struct hk_device *dev);
 
