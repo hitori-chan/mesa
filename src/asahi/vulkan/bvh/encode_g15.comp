@@ -281,7 +281,11 @@ write_instance_leaf(uint32_t block, uint32_t offset)
    for (uint32_t i = 0; i < 32; i++)
       DEREF(INDEX(uint32_t, dst, i)) = 0;
    DEREF(INDEX(uint32_t, dst, 0)) = HK_G15_LEAF_INSTANCE;
-   DEREF(INDEX(uint32_t, dst, 1)) = 1;
+   /* the bottom level's slot in the BVH heap, which the push hands to
+    * update_bvh
+    */
+   DEREF(INDEX(uint32_t, dst, 1)) =
+      DEREF(REF(hk_g15_unit)(OFFSET(src.base_ptr, HK_G15_UNIT))).slot;
    DEREF(INDEX(uint32_t, dst, 2)) = ((src.sbt_offset_and_flags & 0xffffffu) << 4) |
                                     ((src.sbt_offset_and_flags >> 24) & 0xfu);
    DEREF(INDEX(uint32_t, dst, 3)) = src.custom_instance_and_mask >> 24;
@@ -566,6 +570,15 @@ finish()
    hk.copy_dispatch_size[1] = 1;
    hk.copy_dispatch_size[2] = 1;
    DEREF(args.output_header) = hk;
+
+   hk_g15_unit u;
+   u.slot = args.slot;
+   u.pad = 0;
+   u.heap = args.heap;
+   DEREF(REF(hk_g15_unit)(OFFSET(args.output_header, HK_G15_UNIT))) = u;
+   if (args.slot != 0)
+      DEREF(REF(uvec4)(OFFSET(args.heap, args.slot * 16))) =
+         uvec4(unpackUint2x32(uint64_t(args.output_bvh)), 0, 0);
 }
 
 void
