@@ -131,6 +131,16 @@ TEST_F(Pack3, IntersectRay)
              "5f10540000c125c0864f4c00");
 }
 
+TEST_F(Pack3, UpdateBvh)
+{
+   /* The replay's push (2026-11-23, #706): update_bvh r30_r31, r10, and the
+    * index an immediate */
+   agx_index heap = agx_register(60, AGX_SIZE_64);
+   EXPECT_EQ(pack(agx_update_bvh(b, heap, r32(10))), "5f04541e0a100c00");
+   EXPECT_EQ(pack(agx_update_bvh(b, heap, agx_immediate(1))),
+             "5f04549e00000400");
+}
+
 TEST_F(Pack3, ContinueRay)
 {
    std::string s = pack(agx_continue_ray(b, r32(3), 4));
