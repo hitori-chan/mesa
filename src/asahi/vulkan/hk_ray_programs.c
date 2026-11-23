@@ -148,12 +148,12 @@ rp_miss(nir_builder *b)
 
 /* The instance leaf's push (Apple's agx.cliqueS_transform_and_commit, variant
  * 1): a ray whose mask the instance's misses is skipped (code 1); else the
- * ray in the instance's object space goes to the copy, the Header records
- * the level (23:19) and the instance's facing flip (13), the record the
- * candidate instance leaf, and the walk goes on in the bottom level's tree
- * (update_bvh, the heap's entry the leaf's +0x04) on the copy (bit 12), the
- * Header's flags 6:1 its ray flags (16:21). The token's +0x80 word a lane is
- * the leaf's function-table offset with the record's addend.
+ * walk goes on in the bottom level's tree (update_bvh, the heap's entry the
+ * leaf's +0x04) on the object-space copy (bit 12), the Header's flags 6:1
+ * its ray flags (16:21); the Header records the level (23:19) and the
+ * instance's facing flip (13), the record the candidate instance leaf, and
+ * the copy the ray in the instance's object space. The token's +0x80 word a
+ * lane is the leaf's function-table offset with the record's addend.
  *
  * The instance leaf (encode_g15.comp, write_instance_leaf): +0x04 the heap
  * entry, +0x08 the binding-table offset << 4 | Vulkan's instance flags,
@@ -175,7 +175,6 @@ rp_push(nir_builder *b)
       /* Apple's order (o_push1.ll; Run 1's inst2-push-apple descended):
        * the reply, the token's +0x80 word and update_bvh, then the record
        * and the ray, which leaves the transform the most registers
-       * registers
        */
       nir_def *flags = nir_channel(b, head, 2);
       nir_def *h = nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_HEADER);
