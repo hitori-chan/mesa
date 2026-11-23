@@ -492,9 +492,9 @@ struct agx_shader_key {
    bool secondary;
 
    /* Set for a G15 ray-unit driver program (hk_ray_programs.c), which the
-    * unit starts with the registers its table entry grants: r0-r31, no
-    * uniforms, no stack (with secondary set, so no preamble and no spill),
-    * and no yields, the unit waiting on its reply.
+    * unit starts through a stub of ours: no uniforms, no stack (with
+    * secondary set, so no preamble and no spill), at most r63, and no
+    * yields, the unit waiting on its reply.
     */
    bool ray_program;
 
