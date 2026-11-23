@@ -11,6 +11,7 @@
 #include "util/rwlock.h"
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
+#include "util/u_idalloc.h"
 #include "util/u_queue.h"
 #include "agx_bg_eot.h"
 #include "agx_pack.h"
@@ -112,6 +113,23 @@ struct hk_device {
       simple_mtx_t lock;
    } scratch;
 
+   /* G15's ray unit under hwrt with the kernel's DRM_ASAHI_FEATURE_RAY_QUERY:
+    * the driver table, the state a compute command that uses the unit
+    * carries, and the BVH heap, an entry an acceleration structure's tree
+    * (hk_ray_unit_init); table and heap NULL without them
+    */
+   struct {
+      struct agx_bo *table;
+      /* the driver programs and their stubs (hk_ray_programs.h) */
+      struct agx_bo *programs;
+      struct drm_asahi_cmd_compute_ray_query state;
+      struct agx_bo *heap;
+      /* the heap's slots, 0 reserved (none), and those in use */
+      simple_mtx_t lock;
+      struct util_idalloc slots;
+      unsigned live;
+   } ray_unit;
+
    uint32_t perftest;
 
    /* A pipeline's stages but its last, compiled beside the calling thread
@@ -192,6 +210,21 @@ hk_device_physical(struct hk_device *dev)
 
 VkResult hk_device_init_meta(struct hk_device *dev);
 void hk_device_init_accel_struct(struct hk_device *dev);
+VkResult hk_ray_unit_init(struct hk_device *dev);
+
+/* G15's ray-unit driver programs (hk_ray_programs.c) */
+enum hk_ray_program {
+   HK_RAY_PROGRAM_MISS,
+   HK_RAY_PROGRAM_PUSH,
+   HK_RAY_PROGRAM_POP,
+   HK_RAY_PROGRAM_QUAD,
+   HK_RAY_PROGRAMS,
+};
+
+struct agx_shader_part;
+void hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
+                            struct agx_shader_part *bin);
+void hk_ray_unit_finish(struct hk_device *dev);
 void hk_device_finish_meta(struct hk_device *dev);
 
 VkResult hk_sampler_heap_add(struct hk_device *dev,

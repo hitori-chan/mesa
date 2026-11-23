@@ -111,7 +111,50 @@ struct hk_ray_traversal_args {
 nir_def *hk_build_ray_traversal(nir_builder *b,
                                 const struct hk_ray_traversal_args *args);
 
-bool hk_nir_lower_ray_queries(struct nir_shader *shader);
+/* How ray queries run: Honeykrisp's walk over its BVH; under hwrt G15's ray
+ * unit over its own, in compute shaders (the ray unit's state rides on a
+ * compute command), or a miss elsewhere and without the kernel's
+ * DRM_ASAHI_FEATURE_RAY_QUERY, since nothing else walks that BVH
+ */
+enum hk_rq_mode {
+   HK_RQ_SOFTWARE,
+   HK_RQ_UNIT,
+   HK_RQ_MISS,
+};
+
+bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
+
+/* A ray's word 7 for G15's ray unit, from its origin, direction and the
+ * structure's bounds (hk_nir_lower_ray_queries.c): the query's, and the
+ * object-space copy's in the instance leaf's push (hk_ray_programs.c)
+ */
+nir_def *hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d,
+                          nir_def *bmin, nir_def *bmax, nir_def *options);
+
+/* G15's ray unit's candidate path (HK_HWRT_CAND=1; not the default yet: the
+ * unit's resume after a hand-back has not run): non-opaque triangles and the
+ * ray flags' opacity and culls; the shader cache must be off while it is set
+ */
+bool hk_hwrt_cand(void);
+
+/* A quad leaf's triangle tri (0: v0 v1 v2, 1: v2 v1 v3) against a ray in
+ * Woop, Benthin and Wald's form (hk_ray_programs.c), the quad program's test:
+ * the issuing kernel's candidate test is the same code
+ */
+struct hk_g15_wbw {
+   nir_def *o[3], *s[3], *row[3];
+   nir_def *cull_back, *cull_front, *flip;
+};
+
+struct hk_g15_tri {
+   nir_def *hit, *t, *u, *v, *front, *prim, *geom;
+};
+
+void hk_g15_wbw_init(nir_builder *b, nir_def *o, nir_def *d, nir_def *w7,
+                     nir_def *header, struct hk_g15_wbw *r);
+struct hk_g15_tri hk_g15_tri_test(nir_builder *b, nir_def *leaf, nir_def *tri,
+                                  const struct hk_g15_wbw *r, nir_def *tmin,
+                                  nir_def *tmax);
 
 /* A ray-tracing pipeline's kernel (hk_nir_rt_pipeline.c) */
 
