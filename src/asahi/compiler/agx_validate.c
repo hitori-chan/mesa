@@ -186,6 +186,7 @@ agx_write_registers(const agx_instr *I, unsigned d)
    case AGX_OPCODE_LOCAL_LOAD:
    case AGX_OPCODE_STACK_LOAD:
    case AGX_OPCODE_LD_TILE:
+   case AGX_OPCODE_SCS_LOAD:
       /* Can write 16-bit or 32-bit. Anything logically 64-bit is already
        * expanded to 32-bit in the mask.
        */
@@ -276,6 +277,7 @@ agx_read_registers(const agx_instr *I, unsigned s, bool g15)
    case AGX_OPCODE_LOCAL_STORE:
    case AGX_OPCODE_STACK_STORE:
    case AGX_OPCODE_ST_TILE:
+   case AGX_OPCODE_SCS_STORE:
       /* G15's 8-bit tile store takes the bytes its mask writes, packed two
        * to a 16-bit half (agx_emit_local_store_pixel) */
       if (I->op == AGX_OPCODE_ST_TILE && s == 0 && g15 &&

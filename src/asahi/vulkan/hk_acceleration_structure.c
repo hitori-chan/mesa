@@ -7,11 +7,15 @@
  * (bvh/hk_bvh_defines.h), which hk_nir_ray_tracing.c walks. With
  * ASAHI_MESA_DEBUG=hwrt, encode_g15.comp writes G15's ray-intersection format
  * instead (bvh/hk_bvh_g15.h), which nothing walks yet; copy_g15.comp copies
- * them, and their serialization is not done.
+ * them, and their serialization is not done. Under hwrt each structure takes
+ * a slot in the device's BVH heap when it is made (hk_ray_heap_bind).
  */
 
+#include "asahi/compiler/agx_compile.h"
 #include "bvh/hk_bvh_defines.h"
 #include "bvh/hk_bvh_g15.h"
+#include "hk_ray_programs.h"
+#include "util/os_misc.h"
 #include "util/u_math.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -92,6 +96,149 @@ hk_hwrt(const struct hk_device *dev)
 {
    return dev->dev.params.gpu_generation >= 15 &&
           (dev->dev.debug & AGX_DBG_HWRT);
+}
+
+/* The BVH heap: 16-byte entries {tree VA, 0}, as Metal's (its
+ * bvh_state_words_heap, spec agx-g15c/ray-tracing.md, The uniforms), slot 0
+ * unused as Metal's. The push's update_bvh takes the slot as a 16-bit
+ * immediate or a register; 65536 slots is ours, not Metal's limit (not
+ * known).
+ */
+#define HK_RAY_HEAP_SLOTS 65536
+
+struct hk_acceleration_structure {
+   struct vk_acceleration_structure vk;
+   /* its slot in the BVH heap, 0 without one */
+   uint32_t slot;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(hk_acceleration_structure, vk.base,
+                               VkAccelerationStructureKHR,
+                               VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR)
+
+static uint64_t
+hk_ray_heap_va(const struct hk_device *dev)
+{
+   return dev->ray_unit.heap ? dev->ray_unit.heap->va->addr : 0;
+}
+
+/* A slot for the structure. Its memory may be bound after it is made, so the
+ * build and the copies write its entry (encode_g15.comp, copy_g15.comp).
+ */
+static VkResult
+hk_ray_heap_bind(struct hk_device *dev, struct hk_acceleration_structure *as)
+{
+   if (!dev->ray_unit.heap)
+      return VK_SUCCESS;
+
+   simple_mtx_lock(&dev->ray_unit.lock);
+   unsigned slot = util_idalloc_alloc(&dev->ray_unit.slots);
+   if (slot >= HK_RAY_HEAP_SLOTS) {
+      util_idalloc_free(&dev->ray_unit.slots, slot);
+      simple_mtx_unlock(&dev->ray_unit.lock);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "the BVH heap's %u slots are taken", HK_RAY_HEAP_SLOTS);
+   }
+   dev->ray_unit.live++;
+   simple_mtx_unlock(&dev->ray_unit.lock);
+
+   as->slot = slot;
+   return VK_SUCCESS;
+}
+
+static void
+hk_ray_heap_unbind(struct hk_device *dev, struct hk_acceleration_structure *as)
+{
+   if (!as->slot)
+      return;
+
+   uint64_t *entry = (uint64_t *)agx_bo_map(dev->ray_unit.heap) + 2 * as->slot;
+   entry[0] = entry[1] = 0;
+
+   simple_mtx_lock(&dev->ray_unit.lock);
+   util_idalloc_free(&dev->ray_unit.slots, as->slot);
+   assert(dev->ray_unit.live > 0);
+   dev->ray_unit.live--;
+   simple_mtx_unlock(&dev->ray_unit.lock);
+}
+
+/* vk_common_CreateAccelerationStructureKHR's, with a slot */
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_CreateAccelerationStructureKHR(
+   VkDevice device, const VkAccelerationStructureCreateInfoKHR *pCreateInfo,
+   const VkAllocationCallbacks *pAllocator,
+   VkAccelerationStructureKHR *pAccelerationStructure)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VK_FROM_HANDLE(vk_buffer, buffer, pCreateInfo->buffer);
+
+   struct hk_acceleration_structure *as =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*as),
+                       VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR);
+   if (!as)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   as->vk.buffer = buffer;
+   as->vk.offset = pCreateInfo->offset;
+   as->vk.size = pCreateInfo->size;
+
+   if (pCreateInfo->deviceAddress &&
+       vk_acceleration_structure_get_va(&as->vk) !=
+          pCreateInfo->deviceAddress) {
+      vk_object_free(&dev->vk, pAllocator, as);
+      return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   }
+
+   VkResult result = hk_ray_heap_bind(dev, as);
+   if (result != VK_SUCCESS) {
+      vk_object_free(&dev->vk, pAllocator, as);
+      return result;
+   }
+
+   *pAccelerationStructure = hk_acceleration_structure_to_handle(as);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_CreateAccelerationStructure2KHR(
+   VkDevice device, const VkAccelerationStructureCreateInfo2KHR *pCreateInfo,
+   const VkAllocationCallbacks *pAllocator,
+   VkAccelerationStructureKHR *pAccelerationStructure)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+
+   struct hk_acceleration_structure *as =
+      vk_object_zalloc(&dev->vk, pAllocator, sizeof(*as),
+                       VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR);
+   if (!as)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   as->vk.addr = pCreateInfo->addressRange.address;
+   as->vk.size = pCreateInfo->addressRange.size;
+
+   VkResult result = hk_ray_heap_bind(dev, as);
+   if (result != VK_SUCCESS) {
+      vk_object_free(&dev->vk, pAllocator, as);
+      return result;
+   }
+
+   *pAccelerationStructure = hk_acceleration_structure_to_handle(as);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_DestroyAccelerationStructureKHR(
+   VkDevice device, VkAccelerationStructureKHR accelerationStructure,
+   const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VK_FROM_HANDLE(hk_acceleration_structure, as, accelerationStructure);
+
+   if (!as)
+      return;
+
+   hk_ray_heap_unbind(dev, as);
+   vk_object_free(&dev->vk, pAllocator, as);
 }
 
 /* Honeykrisp's header and the 16 KiB alignment, then the tree: blocks 0 to
@@ -298,6 +445,10 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
             .geometry_type = vk_get_as_geometry_type(state->build_info),
             .level = level,
             .build_flags = state->config.build_flags,
+            .heap = hk_ray_heap_va(dev),
+            .slot = hk_acceleration_structure_from_handle(
+                       state->build_info->dstAccelerationStructure)
+                       ->slot,
          };
 
          disp->CmdPushConstants(commandBuffer, layout,
@@ -398,6 +549,213 @@ hk_device_init_accel_struct(struct hk_device *dev)
    dev->vk.cmd_fill_buffer_addr = hk_cmd_fill_buffer_addr;
 }
 
+/* The driver programs' stack and spill pages per core: Apple's 44; ours are
+ * not measured
+ */
+#define HK_RAY_STACK_PAGES   44
+/* 14 leaf kinds x 8 variants x 8 leaf slots, 16 bytes an entry (27.x's
+ * firmware: 0x1A040 = 0)
+ */
+#define HK_RAY_TABLE_SIZE    0x3800
+
+/* The ray unit's state for a compute command (the kernel's
+ * DRM_ASAHI_COMPUTE_RAY_QUERY): the SCS's 4 KiB pages per core are its
+ * layout's end rounded up plus one, their list's a 256th of them, as Metal
+ * sizes them (t8: 815 and 4; with instances 1550 and 7).
+ */
+static struct drm_asahi_cmd_compute_ray_query
+hk_ray_unit_state(uint64_t table, uint64_t default_entry[2])
+{
+   uint64_t rays = HK_RAY_CLIQUES * 32;
+   uint64_t end = HK_RAY_STACKS + 8 * HK_RAY_DEPTH * rays +
+                  HK_RAY_DRIVER_DATA * rays;
+   uint32_t pages = DIV_ROUND_UP(end, 4096) + 1;
+
+   return (struct drm_asahi_cmd_compute_ray_query){
+      .table = table,
+      .table_size = HK_RAY_TABLE_SIZE,
+      .window = table,
+      .window_last_page = 0,
+      .default_entry = {default_entry[0], default_entry[1]},
+      .scs_pages = pages,
+      .scs_list_pages = DIV_ROUND_UP(pages, 256),
+      .stack_pages = HK_RAY_STACK_PAGES,
+      .cliques = HK_RAY_CLIQUES,
+      .depth = HK_RAY_DEPTH,
+   };
+}
+
+/* A table entry's high word (spec agx-g15c/ray-tracing-programs.md): the
+ * program's shader info as Apple's triangle entries carry it, which the
+ * replays' markers ran in every slot; the default entry's, Apple's
+ */
+#define HK_RAY_W1_SLOT    (0x800001D0ull << 32)
+#define HK_RAY_W1_PUSH    (0x80000180ull << 32)
+#define HK_RAY_W1_POP     (0x80000100ull << 32)
+#define HK_RAY_W1_DEFAULT 0x16000000000ull
+
+/* The slots, 27.x's layout (leaf + 8 (variant + 8 group)): the instance
+ * leaf's push and pop, the BLAS's quad leaf under variant 1 (blas-1123's
+ * table)
+ */
+#define HK_RAY_PUSH 584
+#define HK_RAY_POP  585
+#define HK_RAY_QUAD 10
+
+/* A program's stub, as Metal's compute entry's tail (the replays' hwasm.stub):
+ * speclm, ldshdr of the body (64 B aligned, its size class from its size),
+ * spectpr with no coordinate registers or stack, stop: 32 bytes
+ */
+static void
+hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
+{
+   static const uint8_t speclm[8] = {0x77, 0x00, 0x2a, 0x41, 0, 0, 0, 0};
+   static const uint8_t spectpr[10] = {0xf7, 0x00, 0x2a, 0, 0, 0, 0, 0, 0, 0};
+   static const uint8_t stop[4] = {0x0e, 0, 0, 0};
+   static const uint8_t size_class[4] = {2, 0, 1, 3};
+   uint64_t lo = 0x2A0177 | ((body >> 6) << 23);
+   uint16_t hi = (size_class[MIN2(size >> 7, 3)] << 1) | ((body >> 47) & 1);
+
+   assert((body & 63) == 0 && body < BITFIELD64_BIT(48));
+   memcpy(out, speclm, 8);
+   memcpy(out + 8, &lo, 8);
+   memcpy(out + 16, &hi, 2);
+   memcpy(out + 18, spectpr, 10);
+   memcpy(out + 28, stop, 4);
+}
+
+/* The driver table, in a 16 KiB page of its own, which is the window: its
+ * entries start the driver programs through their stubs
+ * (ray-tracing-programs.md). The push, the pop and the quad leaf's start
+ * ours (hk_ray_programs.c); every other slot and the default the miss, which
+ * answers as the replays' markers did (no hit, the walk goes on), so no leaf
+ * the unit meets starts an unmapped program.
+ */
+VkResult
+hk_ray_unit_init(struct hk_device *dev)
+{
+   if (!hk_hwrt(dev) ||
+       !(dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY))
+      return VK_SUCCESS;
+
+   /* HK_HWRT_PROGRAMS, a test of the walk: the compiled programs installed,
+    * of m (the miss, in every slot and the default), p (the push and the
+    * pop) and q (the quad leaf's); "pq" when unset, "none" the hand-made
+    * miss alone
+    */
+   static const struct {
+      enum hk_ray_program p;
+      char c;
+      unsigned slot;
+      uint64_t w1;
+   } ours[] = {
+      {HK_RAY_PROGRAM_MISS, 'm', 0, 0},
+      {HK_RAY_PROGRAM_PUSH, 'p', HK_RAY_PUSH, HK_RAY_W1_PUSH},
+      {HK_RAY_PROGRAM_POP, 'p', HK_RAY_POP, HK_RAY_W1_POP},
+      {HK_RAY_PROGRAM_QUAD, 'q', HK_RAY_QUAD, HK_RAY_W1_SLOT},
+   };
+   const char *want = os_get_option("HK_HWRT_PROGRAMS");
+   struct agx_shader_part bins[ARRAY_SIZE(ours)] = {0};
+   bool on[ARRAY_SIZE(ours)];
+
+   /* each program a 64-byte stub, then its body: the hand-made miss's first */
+   size_t size = 64 + ALIGN_POT(sizeof(hk_ray_miss), 64);
+   for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i) {
+      on[i] = strchr(want ? want : "pq", ours[i].c) != NULL;
+      if (on[i]) {
+         hk_ray_program_compile(dev, ours[i].p, &bins[i]);
+         size += 64 + ALIGN_POT(bins[i].info.binary_size, 64);
+      }
+   }
+
+   dev->ray_unit.programs =
+      agx_bo_create(&dev->dev, ALIGN_POT(size, 0x4000), 0,
+                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Ray unit driver programs");
+   if (!dev->ray_unit.programs) {
+      for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i)
+         free(bins[i].binary);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   uint8_t *code = agx_bo_map(dev->ray_unit.programs);
+   uint64_t code_va = dev->ray_unit.programs->va->addr;
+   uint64_t at[ARRAY_SIZE(ours)];
+   memset(code, 0, ALIGN_POT(size, 0x4000));
+   memcpy(code + 64, hk_ray_miss, sizeof(hk_ray_miss));
+   hk_ray_stub(code, code_va + 64, sizeof(hk_ray_miss));
+
+   size_t off = 64 + ALIGN_POT(sizeof(hk_ray_miss), 64);
+   for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i) {
+      if (!on[i])
+         continue;
+      unsigned len = bins[i].info.binary_size;
+      memcpy(code + off + 64, bins[i].binary, len);
+      hk_ray_stub(code + off, code_va + off + 64, len);
+      at[i] = code_va + off;
+      off += 64 + ALIGN_POT(len, 64);
+      free(bins[i].binary);
+   }
+   uint64_t miss_va = on[0] ? at[0] : code_va;
+
+   dev->ray_unit.table =
+      agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
+   if (!dev->ray_unit.table) {
+      agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
+      dev->ray_unit.programs = NULL;
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   uint64_t *table = agx_bo_map(dev->ray_unit.table);
+   memset(table, 0, 0x4000);
+   for (unsigned i = 0; i < HK_RAY_TABLE_SIZE / 16; ++i) {
+      table[2 * i + 0] = miss_va;
+      table[2 * i + 1] = HK_RAY_W1_SLOT;
+   }
+
+   /* the push and the pop (instance leaves, variant 1) with Apple's words */
+   table[2 * HK_RAY_PUSH + 1] = HK_RAY_W1_PUSH;
+   table[2 * HK_RAY_POP + 1] = HK_RAY_W1_POP;
+   for (unsigned i = 1; i < ARRAY_SIZE(ours); ++i) {
+      if (on[i])
+         table[2 * ours[i].slot + 0] = at[i];
+   }
+
+   uint64_t miss[2] = {miss_va, HK_RAY_W1_DEFAULT};
+   dev->ray_unit.state = hk_ray_unit_state(dev->ray_unit.table->va->addr, miss);
+   assert(dev->ray_unit.state.scs_pages == 1550);
+
+   dev->ray_unit.heap = agx_bo_create(&dev->dev, HK_RAY_HEAP_SLOTS * 16, 0, 0,
+                                      "BVH heap");
+   if (!dev->ray_unit.heap) {
+      agx_bo_unreference(&dev->dev, dev->ray_unit.table);
+      agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
+      dev->ray_unit.table = NULL;
+      dev->ray_unit.programs = NULL;
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   memset(agx_bo_map(dev->ray_unit.heap), 0, HK_RAY_HEAP_SLOTS * 16);
+   simple_mtx_init(&dev->ray_unit.lock, mtx_plain);
+   util_idalloc_init(&dev->ray_unit.slots, 1024);
+   util_idalloc_reserve(&dev->ray_unit.slots, 0);
+   return VK_SUCCESS;
+}
+
+void
+hk_ray_unit_finish(struct hk_device *dev)
+{
+   if (dev->ray_unit.heap) {
+      /* an acceleration structure the application left behind */
+      assert(dev->ray_unit.live == 0);
+      util_idalloc_fini(&dev->ray_unit.slots);
+      simple_mtx_destroy(&dev->ray_unit.lock);
+      agx_bo_unreference(&dev->dev, dev->ray_unit.heap);
+   }
+
+   agx_bo_unreference(&dev->dev, dev->ray_unit.table);
+   agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_GetAccelerationStructureBuildSizesKHR(
    VkDevice device, VkAccelerationStructureBuildTypeKHR buildType,
@@ -451,6 +809,8 @@ hk_cmd_copy_g15(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *src
    const struct hk_copy_g15_args push = {
       .src = vk_acceleration_structure_get_va(src),
       .dst = vk_acceleration_structure_get_va(dst),
+      .heap = hk_ray_heap_va(dev),
+      .slot = container_of(dst, struct hk_acceleration_structure, vk)->slot,
    };
    uint64_t room = dst->size > HK_G15_PAD ? dst->size - HK_G15_PAD : 0;
 
