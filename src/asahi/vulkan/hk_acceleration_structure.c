@@ -13,6 +13,7 @@
 
 #include "bvh/hk_bvh_defines.h"
 #include "bvh/hk_bvh_g15.h"
+#include "hk_ray_programs.h"
 #include "util/u_math.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -524,15 +525,6 @@ hk_device_init_accel_struct(struct hk_device *dev)
    dev->vk.cmd_fill_buffer_addr = hk_cmd_fill_buffer_addr;
 }
 
-/* G15's ray-unit SCS in Metal's layout (spec agx-g15c/ray-tracing.md, SCS
- * memory): 96 cliques of 32 rays; the traversal stacks from 0x58000, 8 bytes
- * a level a ray, then the driver payload. 232 levels and 92 bytes are
- * Metal's with one instance level, the layout the replays ran (Run 1, #706).
- */
-#define HK_RAY_CLIQUES       96
-#define HK_RAY_DEPTH         232
-#define HK_RAY_DRIVER_DATA   92
-#define HK_RAY_STACKS        0x58000
 /* The driver programs' stack and spill pages per core: Apple's 44; ours are
  * not measured
  */
@@ -569,9 +561,40 @@ hk_ray_unit_state(uint64_t table, uint64_t default_entry[2])
    };
 }
 
+/* A table entry's high word (spec agx-g15c/ray-tracing-programs.md): the
+ * program's shader info as Apple's triangle entries carry it, which the
+ * replays' markers ran in every slot; the default entry's, Apple's
+ */
+#define HK_RAY_W1_SLOT    (0x800001D0ull << 32)
+#define HK_RAY_W1_DEFAULT 0x16000000000ull
+
+/* A program's stub, as Metal's compute entry's tail (the replays' hwasm.stub):
+ * speclm, ldshdr of the body (64 B aligned, its size class from its size),
+ * spectpr with no coordinate registers or stack, stop: 32 bytes
+ */
+static void
+hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
+{
+   static const uint8_t speclm[8] = {0x77, 0x00, 0x2a, 0x41, 0, 0, 0, 0};
+   static const uint8_t spectpr[10] = {0xf7, 0x00, 0x2a, 0, 0, 0, 0, 0, 0, 0};
+   static const uint8_t stop[4] = {0x0e, 0, 0, 0};
+   static const uint8_t size_class[4] = {2, 0, 1, 3};
+   uint64_t lo = 0x2A0177 | ((body >> 6) << 23);
+   uint16_t hi = (size_class[MIN2(size >> 7, 3)] << 1) | ((body >> 47) & 1);
+
+   assert((body & 63) == 0 && body < BITFIELD64_BIT(48));
+   memcpy(out, speclm, 8);
+   memcpy(out + 8, &lo, 8);
+   memcpy(out + 16, &hi, 2);
+   memcpy(out + 18, spectpr, 10);
+   memcpy(out + 28, stop, 4);
+}
+
 /* The driver table, in a 16 KiB page of its own, which is the window: its
- * entries start the driver programs (ray-tracing-programs.md). Empty until
- * the programs land: no shader issues a ray query on the unit yet.
+ * entries start the driver programs through their stubs
+ * (ray-tracing-programs.md). Every slot and the default start the miss,
+ * which answers as the replays' markers did (no hit, the walk goes on), so
+ * no leaf the unit meets starts an unmapped program.
  */
 VkResult
 hk_ray_unit_init(struct hk_device *dev)
@@ -580,21 +603,45 @@ hk_ray_unit_init(struct hk_device *dev)
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY))
       return VK_SUCCESS;
 
-   dev->ray_unit.table =
-      agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
-   if (!dev->ray_unit.table)
+   dev->ray_unit.programs =
+      agx_bo_create(&dev->dev, 0x4000, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
+                    "Ray unit driver programs");
+   if (!dev->ray_unit.programs)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   memset(agx_bo_map(dev->ray_unit.table), 0, 0x4000);
-   uint64_t none[2] = {0, 0};
-   dev->ray_unit.state = hk_ray_unit_state(dev->ray_unit.table->va->addr, none);
+   /* the miss's stub at 0, its body at 64 */
+   uint8_t *code = agx_bo_map(dev->ray_unit.programs);
+   uint64_t code_va = dev->ray_unit.programs->va->addr;
+   memset(code, 0, 0x4000);
+   memcpy(code + 64, hk_ray_miss, sizeof(hk_ray_miss));
+   hk_ray_stub(code, code_va + 64, sizeof(hk_ray_miss));
+
+   dev->ray_unit.table =
+      agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
+   if (!dev->ray_unit.table) {
+      agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
+      dev->ray_unit.programs = NULL;
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   uint64_t *table = agx_bo_map(dev->ray_unit.table);
+   memset(table, 0, 0x4000);
+   for (unsigned i = 0; i < HK_RAY_TABLE_SIZE / 16; ++i) {
+      table[2 * i + 0] = code_va;
+      table[2 * i + 1] = HK_RAY_W1_SLOT;
+   }
+
+   uint64_t miss[2] = {code_va, HK_RAY_W1_DEFAULT};
+   dev->ray_unit.state = hk_ray_unit_state(dev->ray_unit.table->va->addr, miss);
    assert(dev->ray_unit.state.scs_pages == 1550);
 
    dev->ray_unit.heap = agx_bo_create(&dev->dev, HK_RAY_HEAP_SLOTS * 16, 0, 0,
                                       "BVH heap");
    if (!dev->ray_unit.heap) {
       agx_bo_unreference(&dev->dev, dev->ray_unit.table);
+      agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
       dev->ray_unit.table = NULL;
+      dev->ray_unit.programs = NULL;
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
@@ -617,6 +664,7 @@ hk_ray_unit_finish(struct hk_device *dev)
    }
 
    agx_bo_unreference(&dev->dev, dev->ray_unit.table);
+   agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
 }
 
 VKAPI_ATTR void VKAPI_CALL

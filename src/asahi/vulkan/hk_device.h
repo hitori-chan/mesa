@@ -116,6 +116,8 @@ struct hk_device {
     */
    struct {
       struct agx_bo *table;
+      /* the driver programs and their stubs (hk_ray_programs.h) */
+      struct agx_bo *programs;
       struct drm_asahi_cmd_compute_ray_query state;
       struct agx_bo *heap;
       /* the heap's slots, 0 reserved (none), and those in use */
