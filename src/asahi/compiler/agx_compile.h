@@ -234,6 +234,11 @@ struct agx_shader_info {
    /* Potentially uses the sampler heap (conservative) */
    bool uses_sampler_heap;
 
+   /* Issues ray queries on G15's ray unit (intersect_ray): its compute
+    * command carries the ray unit's state (hk_ray_unit)
+    */
+   bool uses_ray_unit;
+
    /* Number of texture/sampler state registers pushed by the preamble. */
    uint8_t texture_state_count, sampler_state_count;
 

@@ -108,6 +108,15 @@ struct hk_device {
       simple_mtx_t lock;
    } scratch;
 
+   /* G15's ray unit under hwrt with the kernel's DRM_ASAHI_FEATURE_RAY_QUERY:
+    * the driver table and the state a compute command that uses the unit
+    * carries (hk_ray_unit_init); table NULL without them
+    */
+   struct {
+      struct agx_bo *table;
+      struct drm_asahi_cmd_compute_ray_query state;
+   } ray_unit;
+
    uint32_t perftest;
 
    /* A pipeline's stages but its last, compiled beside the calling thread
@@ -184,6 +193,7 @@ hk_device_physical(struct hk_device *dev)
 
 VkResult hk_device_init_meta(struct hk_device *dev);
 void hk_device_init_accel_struct(struct hk_device *dev);
+VkResult hk_ray_unit_init(struct hk_device *dev);
 void hk_device_finish_meta(struct hk_device *dev);
 
 VkResult hk_sampler_heap_add(struct hk_device *dev,

@@ -376,6 +376,74 @@ hk_device_init_accel_struct(struct hk_device *dev)
    dev->vk.cmd_fill_buffer_addr = hk_cmd_fill_buffer_addr;
 }
 
+/* G15's ray-unit SCS in Metal's layout (spec agx-g15c/ray-tracing.md, SCS
+ * memory): 96 cliques of 32 rays; the traversal stacks from 0x58000, 8 bytes
+ * a level a ray, then the driver payload. 232 levels and 92 bytes are
+ * Metal's with one instance level, the layout the replays ran (Run 1, #706).
+ */
+#define HK_RAY_CLIQUES       96
+#define HK_RAY_DEPTH         232
+#define HK_RAY_DRIVER_DATA   92
+#define HK_RAY_STACKS        0x58000
+/* The driver programs' stack and spill pages per core: Apple's 44; ours are
+ * not measured
+ */
+#define HK_RAY_STACK_PAGES   44
+/* 14 leaf kinds x 8 variants x 8 leaf slots, 16 bytes an entry (27.x's
+ * firmware: 0x1A040 = 0)
+ */
+#define HK_RAY_TABLE_SIZE    0x3800
+
+/* The ray unit's state for a compute command (the kernel's
+ * DRM_ASAHI_COMPUTE_RAY_QUERY): the SCS's 4 KiB pages per core are its
+ * layout's end rounded up plus one, their list's a 256th of them, as Metal
+ * sizes them (t8: 815 and 4; with instances 1550 and 7).
+ */
+static struct drm_asahi_cmd_compute_ray_query
+hk_ray_unit_state(uint64_t table, uint64_t default_entry[2])
+{
+   uint64_t rays = HK_RAY_CLIQUES * 32;
+   uint64_t end = HK_RAY_STACKS + 8 * HK_RAY_DEPTH * rays +
+                  HK_RAY_DRIVER_DATA * rays;
+   uint32_t pages = DIV_ROUND_UP(end, 4096) + 1;
+
+   return (struct drm_asahi_cmd_compute_ray_query){
+      .table = table,
+      .table_size = HK_RAY_TABLE_SIZE,
+      .window = table,
+      .window_last_page = 0,
+      .default_entry = {default_entry[0], default_entry[1]},
+      .scs_pages = pages,
+      .scs_list_pages = DIV_ROUND_UP(pages, 256),
+      .stack_pages = HK_RAY_STACK_PAGES,
+      .cliques = HK_RAY_CLIQUES,
+      .depth = HK_RAY_DEPTH,
+   };
+}
+
+/* The driver table, in a 16 KiB page of its own, which is the window: its
+ * entries start the driver programs (ray-tracing-programs.md). Empty until
+ * the programs land: no shader issues a ray query on the unit yet.
+ */
+VkResult
+hk_ray_unit_init(struct hk_device *dev)
+{
+   if (!hk_hwrt(dev) ||
+       !(dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY))
+      return VK_SUCCESS;
+
+   dev->ray_unit.table =
+      agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
+   if (!dev->ray_unit.table)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   memset(agx_bo_map(dev->ray_unit.table), 0, 0x4000);
+   uint64_t none[2] = {0, 0};
+   dev->ray_unit.state = hk_ray_unit_state(dev->ray_unit.table->va->addr, none);
+   assert(dev->ray_unit.state.scs_pages == 1550);
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_GetAccelerationStructureBuildSizesKHR(
    VkDevice device, VkAccelerationStructureBuildTypeKHR buildType,
