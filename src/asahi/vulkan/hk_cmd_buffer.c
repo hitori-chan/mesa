@@ -942,6 +942,7 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    /* Not scratch but this is the most convenient place for this... */
    cs->uses_sampler_heap |= s->b.info.uses_sampler_heap;
+   cs->uses_ray_unit |= s->b.info.uses_ray_unit;
 
    if (max_scratch_size == 0)
       return;
