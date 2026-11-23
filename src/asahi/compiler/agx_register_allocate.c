@@ -1729,6 +1729,14 @@ agx_ra(agx_context *ctx)
    if (g15)
       max_possible_regs = MIN2(max_possible_regs, agx_g15_max_regs(ctx));
 
+   /* A ray-unit driver program cannot spill (no stack in its stub). G15
+    * declares no register count anywhere (spec compute-program.md, The GPR
+    * count): r63 keeps it within what Apple's compute and main programs use
+    * (r39, r70). The replays' programs ran r0-r31; above is not verified.
+    */
+   if (ctx->key->ray_program)
+      max_possible_regs = MIN2(max_possible_regs, 128);
+
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.
     */
