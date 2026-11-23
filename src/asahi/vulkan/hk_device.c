@@ -492,7 +492,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    return VK_SUCCESS;
 
 fail_ray_unit:
-   agx_bo_unreference(&dev->dev, dev->ray_unit.table);
+   hk_ray_unit_finish(dev);
 fail_meta:
    hk_device_finish_meta(dev);
 fail_mem_cache:
@@ -576,7 +576,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
    agx_bo_unreference(&dev->dev, dev->atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->heap);
-   agx_bo_unreference(&dev->dev, dev->ray_unit.table);
+   hk_ray_unit_finish(dev);
    agx_bg_eot_cleanup(&dev->bg_eot);
    agx_close_device(&dev->dev);
    vk_free(&dev->vk.alloc, dev);
