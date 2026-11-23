@@ -307,7 +307,8 @@ struct rp_hit {
 /* The triangle (A, B, C): within its edges (U, V, W of one sign), not edge
  * on (det 0), tmin < t < tmax, not culled. Front facing is det > 0, as
  * Vulkan's (lavapipe's reading of the same test), flipped by the
- * instance's flag.
+ * instance's flag. A ray through a shared edge or vertex (U, V or W 0) hits
+ * both triangles: lavapipe's tie-break is not ported.
  */
 static struct rp_hit
 rp_triangle(nir_builder *b, nir_def *A[3], nir_def *B[3], nir_def *C[3],
@@ -315,9 +316,17 @@ rp_triangle(nir_builder *b, nir_def *A[3], nir_def *B[3], nir_def *C[3],
             nir_def *cull_front, nir_def *flip)
 {
    nir_def *zero = nir_imm_float(b, 0.0);
-   nir_def *U = nir_ffma(b, C[0], B[1], nir_fneg(b, nir_fmul(b, C[1], B[0])));
-   nir_def *V = nir_ffma(b, A[0], C[1], nir_fneg(b, nir_fmul(b, A[1], C[0])));
-   nir_def *W = nir_ffma(b, B[0], A[1], nir_fneg(b, nir_fmul(b, B[1], A[0])));
+
+   /* Exact, as the test's: a fused a b - c d is not antisymmetric, so the
+    * quad's shared edge would leak and a lone triangle's T1 (v3 = v2) would
+    * not be degenerate
+    */
+   uint32_t math = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   nir_def *U = nir_fsub(b, nir_fmul(b, C[0], B[1]), nir_fmul(b, C[1], B[0]));
+   nir_def *V = nir_fsub(b, nir_fmul(b, A[0], C[1]), nir_fmul(b, A[1], C[0]));
+   nir_def *W = nir_fsub(b, nir_fmul(b, B[0], A[1]), nir_fmul(b, B[1], A[0]));
+   b->fp_math_ctrl = math;
 
    nir_def *neg = nir_ior(b, nir_ior(b, nir_flt(b, U, zero), nir_flt(b, V, zero)),
                           nir_flt(b, W, zero));
