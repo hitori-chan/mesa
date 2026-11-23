@@ -955,6 +955,12 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          if (g15_render && g15_barrier_retire(dev) && !queue->compute_pending)
             header.cdm_barrier = DRM_ASAHI_BARRIER_NONE;
 
+         /* The ray unit's state follows the compute command, in its size */
+         bool ray_unit = cs->type == HK_CS_CDM && cs->uses_ray_unit;
+         assert(!ray_unit || dev->ray_unit.table);
+         if (ray_unit)
+            header.size += sizeof(struct drm_asahi_cmd_compute_ray_query);
+
          util_dynarray_append(&payload, header);
 
          if (cs->type == HK_CS_CDM) {
@@ -986,9 +992,14 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             if (cs->cr.wait_cdm_ts && dev->dev.params.gpu_generation >= 15)
                cmd.flags |= DRM_ASAHI_COMPUTE_WAIT_STORES;
 
+            if (ray_unit)
+               cmd.flags |= DRM_ASAHI_COMPUTE_RAY_QUERY;
+
             queue->vertex_stores = false;
             queue->compute_pending |= !cs->post_gfx;
             util_dynarray_append(&payload, cmd);
+            if (ray_unit)
+               util_dynarray_append(&payload, dev->ray_unit.state);
             nr_cdm++;
          } else {
             assert(cs->type == HK_CS_VDM);
