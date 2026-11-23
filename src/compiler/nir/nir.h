@@ -263,6 +263,12 @@ typedef enum {
     */
    nir_ray_query_value_intersection_instance_node_agx,
    nir_ray_query_value_intersection_primitive_node_agx,
+   /* Driver-internal, for a ray-tracing pipeline lowered onto the driver's
+    * ray queries: the intersection's instance node and primitive (leaf)
+    * addresses in the driver's own acceleration-structure format, 64-bit
+    */
+   nir_ray_query_value_intersection_instance_addr,
+   nir_ray_query_value_intersection_primitive_addr,
 } nir_ray_query_value;
 
 /**
