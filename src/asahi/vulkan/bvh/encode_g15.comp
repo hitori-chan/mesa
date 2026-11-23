@@ -232,8 +232,11 @@ entry_size()
    return aabbs() ? 48 : instances() ? 128 : HK_G15_BLOCK;
 }
 
-/* A box leaf at byte at: its type, the box and the primitive ID; the
- * geometry ID at +0x1c (inferred: 0 in Metal's builds of one geometry)
+/* A box leaf at byte at: its type, the box, the geometry ID at +0x1c with
+ * the geometry's opacity in bit 31 and the primitive ID at +0x20, as Apple's
+ * box program reads them (agx.bounding_box_test, agx.commit_parallel.
+ * bounding_box: the ID words' 29:0, bit 31 opaque unless the Header's 15:14
+ * force it)
  */
 uint32_t
 write_box_leaf(uint32_t at, uint32_t offset)
@@ -248,7 +251,8 @@ write_box_leaf(uint32_t at, uint32_t offset)
       DEREF(INDEX(float, dst, 1 + k)) = src.base.aabb.min[k];
       DEREF(INDEX(float, dst, 4 + k)) = src.base.aabb.max[k];
    }
-   DEREF(INDEX(uint32_t, dst, 7)) = src.geometry_id_and_flags & 0x00ffffffu;
+   DEREF(INDEX(uint32_t, dst, 7)) =
+      src.geometry_id_and_flags & (0x00ffffffu | VK_GEOMETRY_OPAQUE);
    DEREF(INDEX(uint32_t, dst, 8)) = src.primitive_id;
    return HK_G15_LEAF_BOX;
 }
@@ -281,7 +285,11 @@ write_instance_leaf(uint32_t block, uint32_t offset)
    for (uint32_t i = 0; i < 32; i++)
       DEREF(INDEX(uint32_t, dst, i)) = 0;
    DEREF(INDEX(uint32_t, dst, 0)) = HK_G15_LEAF_INSTANCE;
-   DEREF(INDEX(uint32_t, dst, 1)) = 1;
+   /* the bottom level's slot in the BVH heap, which the push hands to
+    * update_bvh
+    */
+   DEREF(INDEX(uint32_t, dst, 1)) =
+      DEREF(REF(hk_g15_unit)(OFFSET(src.base_ptr, HK_G15_UNIT))).slot;
    DEREF(INDEX(uint32_t, dst, 2)) = ((src.sbt_offset_and_flags & 0xffffffu) << 4) |
                                     ((src.sbt_offset_and_flags >> 24) & 0xfu);
    DEREF(INDEX(uint32_t, dst, 3)) = src.custom_instance_and_mask >> 24;
@@ -566,6 +574,15 @@ finish()
    hk.copy_dispatch_size[1] = 1;
    hk.copy_dispatch_size[2] = 1;
    DEREF(args.output_header) = hk;
+
+   hk_g15_unit u;
+   u.slot = args.slot;
+   u.pad = 0;
+   u.heap = args.heap;
+   DEREF(REF(hk_g15_unit)(OFFSET(args.output_header, HK_G15_UNIT))) = u;
+   if (args.slot != 0)
+      DEREF(REF(uvec4)(OFFSET(args.heap, args.slot * 16))) =
+         uvec4(unpackUint2x32(uint64_t(args.output_bvh)), 0, 0);
 }
 
 void
