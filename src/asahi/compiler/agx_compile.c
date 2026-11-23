@@ -3041,25 +3041,33 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_load_scs_agx: {
       unsigned nr = instr->def.num_components;
+      unsigned bits = instr->def.bit_size;
 
-      assert(instr->def.bit_size == 32 && nr <= 4);
+      assert((bits == 16 || bits == 32) && nr <= 4);
       agx_scs_load_to(b, dst, agx_src_index(&instr->src[0]), agx_zero(),
-                      AGX_FORMAT_I32, BITFIELD_MASK(nr), 0,
-                      nir_intrinsic_base(instr));
+                      bits == 16 ? AGX_FORMAT_I16 : AGX_FORMAT_I32,
+                      BITFIELD_MASK(nr), 0, nir_intrinsic_base(instr));
       agx_emit_cached_split(b, dst, nr);
       return NULL;
    }
 
-   case nir_intrinsic_store_scs_agx:
-      assert(nir_src_bit_size(instr->src[0]) == 32);
+   case nir_intrinsic_store_scs_agx: {
+      unsigned bits = nir_src_bit_size(instr->src[0]);
+
+      assert(bits == 16 || bits == 32);
       return agx_scs_store(b, agx_src_index(&instr->src[0]),
                            agx_src_index(&instr->src[1]), agx_zero(),
-                           AGX_FORMAT_I32, nir_intrinsic_write_mask(instr), 0,
+                           bits == 16 ? AGX_FORMAT_I16 : AGX_FORMAT_I32,
+                           nir_intrinsic_write_mask(instr), 0,
                            nir_intrinsic_base(instr));
+   }
+
+   case nir_intrinsic_barrier_ray_agx:
+      return agx_ray_barrier(b, nir_intrinsic_base(instr));
 
    case nir_intrinsic_release_scs_agx:
       return agx_scs_release(b, agx_src_index(&instr->src[0]), agx_zero(),
-                             nir_intrinsic_write_mask(instr), 0,
+                             nir_intrinsic_flags(instr), 0,
                              nir_intrinsic_base(instr));
 
    case nir_intrinsic_intersect_ray_agx:

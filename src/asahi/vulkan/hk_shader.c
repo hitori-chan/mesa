@@ -120,8 +120,12 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                              ((uint64_t)!!(perf & HK_PERF_HWTESS) << 2) |
                              ((uint64_t)!!(perf & HK_PERF_HWTESS32) << 3);
 
+   /* under hwrt the kernel's ray-query feature picks the queries' lowering */
+   const uint64_t rq_unit =
+      !!(pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY);
+
    return pdev->dev.debug | (agx_get_compiler_debug() << 32) |
-          (perf_key << 56) |
+          (perf_key << 56) | (rq_unit << 60) |
           ((uint64_t)pdev->sampled_views_as_arrays << 63) |
           ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 62);
 }
@@ -202,7 +206,17 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    /* Into a walk whose state and stack are local variables, which
     * agx_preprocess_nir puts in registers or scratch.
     */
-   NIR_PASS(_, nir, hk_nir_lower_ray_queries);
+   const struct hk_physical_device *pdev =
+      container_of(vk_pdev, struct hk_physical_device, vk);
+   enum hk_rq_mode rq = HK_RQ_SOFTWARE;
+   if (pdev->dev.params.gpu_generation >= 15 &&
+       (pdev->dev.debug & AGX_DBG_HWRT)) {
+      rq = (pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY) &&
+                 nir->info.stage == MESA_SHADER_COMPUTE
+              ? HK_RQ_UNIT
+              : HK_RQ_MISS;
+   }
+   NIR_PASS(_, nir, hk_nir_lower_ray_queries, rq);
 
    /* Optimize but allow copies because we haven't lowered them yet */
    agx_preprocess_nir(nir);

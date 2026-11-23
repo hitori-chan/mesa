@@ -111,7 +111,18 @@ struct hk_ray_traversal_args {
 nir_def *hk_build_ray_traversal(nir_builder *b,
                                 const struct hk_ray_traversal_args *args);
 
-bool hk_nir_lower_ray_queries(struct nir_shader *shader);
+/* How ray queries run: Honeykrisp's walk over its BVH; under hwrt G15's ray
+ * unit over its own, in compute shaders (the ray unit's state rides on a
+ * compute command), or a miss elsewhere and without the kernel's
+ * DRM_ASAHI_FEATURE_RAY_QUERY, since nothing else walks that BVH
+ */
+enum hk_rq_mode {
+   HK_RQ_SOFTWARE,
+   HK_RQ_UNIT,
+   HK_RQ_MISS,
+};
+
+bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
 
 /* A ray-tracing pipeline's kernel (hk_nir_rt_pipeline.c) */
 
