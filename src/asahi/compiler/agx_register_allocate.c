@@ -1119,8 +1119,8 @@ try_kill_early_sources(struct ra_ctx *rctx, const agx_instr *I,
     */
    if (region_base == region_end ||
        (rctx->ssa_to_reg[I->src[first_source].value] & (dest_size - 1)) ||
-       ((region_end < dest_end) && dest_end < AGX_NUM_REGS &&
-        BITSET_TEST_RANGE(rctx->used_regs[RA_GPR], region_end, dest_end)))
+       ((region_end < dest_end) && dest_end <= AGX_NUM_REGS &&
+        BITSET_TEST_RANGE(rctx->used_regs[RA_GPR], region_end, dest_end - 1)))
       return;
 
    for (unsigned s = first_source; s <= last_source; ++s) {
