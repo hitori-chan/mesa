@@ -10,8 +10,9 @@
  * takes a structure 16 KiB aligned (Metal's builds are; one at a heap offset
  * of 0x1000 was refused): Honeykrisp's header (hk_bvh_header, what the
  * copies, the queries and the builder's bounds read use) stays at the
- * structure's address and the tree starts at the next 16 KiB boundary after
- * it (hk_g15_tree). An inner node is eight 64-bit words: bits
+ * structure's address, the unit's words (hk_g15_unit) after it, and the tree
+ * starts at the next 16 KiB boundary after them (hk_g15_tree). An inner node
+ * is eight 64-bit words: bits
  * 63-22 of word i child i's box, seven bits a bound on a grid from the node's
  * origin; bits 21-0 of the eight the node's header (the origin, the scale
  * exponents, the child base B, the inner and leaf child counts, the leaf
@@ -32,14 +33,29 @@
 #define HK_G15_HEADER_SIZE 0xb8
 #define HK_G15_ALIGN       16384
 
-/* Where the tree of the structure at va starts, past Honeykrisp's header */
+/* After Honeykrisp's header, the ray unit's words: the structure's slot in
+ * the device's BVH heap, 0 for none (intersect_ray's and update_bvh's B), and
+ * the heap's address (their A). The build and the copies write them and the
+ * slot's entry in the heap, {the tree's address, 0}; a query reads them, and
+ * an instance leaf holds its bottom level's slot.
+ */
+struct hk_g15_unit {
+   uint32_t slot;
+   uint32_t pad;
+   uint64_t heap;
+};
+
+#define HK_G15_UNIT   64
+#define HK_G15_PREFIX 128
+
+/* Where the tree of the structure at va starts, past the two headers */
 #define hk_g15_tree(va)                                                        \
-   (((va) + 64 + HK_G15_ALIGN - 1) / HK_G15_ALIGN * HK_G15_ALIGN)
+   (((va) + HK_G15_PREFIX + HK_G15_ALIGN - 1) / HK_G15_ALIGN * HK_G15_ALIGN)
 
 /* The bytes a structure needs beyond its tree, wherever it is placed: the
- * header and the alignment
+ * headers and the alignment
  */
-#define HK_G15_PAD (64 + HK_G15_ALIGN)
+#define HK_G15_PAD (HK_G15_PREFIX + HK_G15_ALIGN)
 
 /* Levels the encoder dispatches: one a level of the 8-wide tree, which
  * opens at least three of the binary tree's levels a node unless the
@@ -126,17 +142,27 @@ struct hk_encode_g15_args {
     * by its pair (vk_ir_triangle_node_quad)
     */
    uint32_t build_flags;
+   /* the structure's hk_g15_unit */
+   uint64_t heap;
+   uint32_t slot;
+   uint32_t pad;
 };
 
-/* A copy: the structures' addresses, Honeykrisp's headers */
+/* A copy: the structures' addresses, Honeykrisp's headers, and the
+ * destination's hk_g15_unit
+ */
 struct hk_copy_g15_args {
    VOID_REF src;
    VOID_REF dst;
+   uint64_t heap;
+   uint32_t slot;
+   uint32_t pad;
 };
 
 #ifdef VULKAN
 TYPE(hk_g15_encode_state, 4);
 TYPE(hk_g15_task, 4);
+TYPE(hk_g15_unit, 8);
 #endif
 
 #endif
