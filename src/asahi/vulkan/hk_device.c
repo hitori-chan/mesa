@@ -451,6 +451,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    hk_device_init_accel_struct(dev);
 
+   result = hk_ray_unit_init(dev);
+   if (result != VK_SUCCESS)
+      goto fail_meta;
+
    /* Precompile an empty fragment shader that can be used to handle API-level
     * null fragment shaders. We do this at device-time to make binds cheap.
     * Regardless, compiling this shader should be fast.
@@ -566,6 +570,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
    agx_bo_unreference(&dev->dev, dev->atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->heap);
+   agx_bo_unreference(&dev->dev, dev->ray_unit.table);
    agx_bg_eot_cleanup(&dev->bg_eot);
    agx_close_device(&dev->dev);
    vk_free(&dev->vk.alloc, dev);
