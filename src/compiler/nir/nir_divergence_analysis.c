@@ -386,6 +386,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_descriptor_set_agx:
    case nir_intrinsic_load_rt_params_agx:
    case nir_intrinsic_load_rt_stack_agx:
+   case nir_intrinsic_load_rt_user_agx:
    case nir_intrinsic_load_sm_count_nv:
    case nir_intrinsic_load_warps_per_sm_nv:
    case nir_intrinsic_load_fs_config_intel:
@@ -1200,6 +1201,10 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_helper_arg_hi_agx:
    case nir_intrinsic_stack_map_agx:
    case nir_intrinsic_stack_unmap_agx:
+   case nir_intrinsic_load_scs_agx:
+   case nir_intrinsic_load_ray_slot_agx:
+   case nir_intrinsic_load_ray_token_agx:
+   case nir_intrinsic_load_ray_pointer_agx:
    case nir_intrinsic_load_exported_agx:
    case nir_intrinsic_load_local_pixel_agx:
    case nir_intrinsic_load_coefficients_agx:
