@@ -10,8 +10,9 @@
  * takes a structure 16 KiB aligned (Metal's builds are; one at a heap offset
  * of 0x1000 was refused): Honeykrisp's header (hk_bvh_header, what the
  * copies, the queries and the builder's bounds read use) stays at the
- * structure's address and the tree starts at the next 16 KiB boundary after
- * it (hk_g15_tree). An inner node is eight 64-bit words: bits
+ * structure's address, the unit's words (hk_g15_unit) after it, and the tree
+ * starts at the next 16 KiB boundary after them (hk_g15_tree). An inner node
+ * is eight 64-bit words: bits
  * 63-22 of word i child i's box, seven bits a bound on a grid from the node's
  * origin; bits 21-0 of the eight the node's header (the origin, the scale
  * exponents, the child base B, the inner and leaf child counts, the leaf
@@ -32,14 +33,91 @@
 #define HK_G15_HEADER_SIZE 0xb8
 #define HK_G15_ALIGN       16384
 
-/* Where the tree of the structure at va starts, past Honeykrisp's header */
+/* After Honeykrisp's header, the ray unit's words: the structure's slot in
+ * the device's BVH heap, 0 for none (intersect_ray's and update_bvh's B), and
+ * the heap's address (their A). The build and the copies write them and the
+ * slot's entry in the heap, {the tree's address, 0}; a query reads them, and
+ * an instance leaf holds its bottom level's slot.
+ */
+struct hk_g15_unit {
+   uint32_t slot;
+   uint32_t pad;
+   uint64_t heap;
+};
+
+#define HK_G15_UNIT   64
+#define HK_G15_PREFIX 128
+
+/* Where the tree of the structure at va starts, past the two headers */
 #define hk_g15_tree(va)                                                        \
-   (((va) + 64 + HK_G15_ALIGN - 1) / HK_G15_ALIGN * HK_G15_ALIGN)
+   (((va) + HK_G15_PREFIX + HK_G15_ALIGN - 1) / HK_G15_ALIGN * HK_G15_ALIGN)
 
 /* The bytes a structure needs beyond its tree, wherever it is placed: the
- * header and the alignment
+ * headers and the alignment
  */
-#define HK_G15_PAD (64 + HK_G15_ALIGN)
+#define HK_G15_PAD (HK_G15_PREFIX + HK_G15_ALIGN)
+
+/* G15's ray-unit SCS in Metal's layout (spec agx-g15c/ray-tracing.md, SCS
+ * memory): 96 cliques of 32 rays; the traversal stacks from 0x58000, 8 bytes
+ * a level a ray, then the driver payload, the per-ray record (DriverData).
+ * 232 levels are Metal's with one instance level, as the replays ran (Run 1,
+ * #706); the record is Metal's 92 bytes then the candidates' segment of our
+ * own (HK_RAY_HITS), 860 bytes a ray.
+ */
+#define HK_RAY_CLIQUES     96
+#define HK_RAY_DEPTH       232
+#define HK_RAY_DRIVER_DATA (92 + HK_RAY_HIT_SLOTS * 4 * 8)
+#define HK_RAY_STACKS      0x58000
+#define HK_RAY_RECORDS                                                         \
+   (HK_RAY_STACKS + 8 * HK_RAY_DEPTH * HK_RAY_CLIQUES * 32)
+/* The packed layout word: the depth, the instance levels, the cliques; the
+ * user payload, the driver payload's bytes a ray
+ */
+#define HK_RAY_LAYOUT_LO   (HK_RAY_DEPTH | 1 << 16 | HK_RAY_CLIQUES << 24)
+#define HK_RAY_LAYOUT_HI   (HK_RAY_DRIVER_DATA << 16)
+
+/* SCS addresses: DriverParameters, the rays (32 bytes a slot) and their
+ * object-space copies, and the record's segments (each a clique's 32 lanes
+ * together)
+ */
+#define HK_RAY_PARAMS      0x6000
+#define HK_RAY_RAYS        0x8000
+#define HK_RAY_OBJECT      0x20000
+#define HK_RAY_HEADER      0x000
+#define HK_RAY_COMMITTED   0x100
+#define HK_RAY_TRIANGLE    0x200
+#define HK_RAY_INSTANCE    0x780
+#define HK_RAY_LEAF        0xA00
+
+/* The candidate path: the hits the quad and box programs find on
+ * non-opaque triangles and on boxes, kept in the record as Metal's query
+ * keeps them in RayQueryCandidates (agx.commit_parallel.triangle, the
+ * runtime library: the count in its metadata word, the ray handed back,
+ * code 3, once the count + 8 passes the compiler's capacity): each program
+ * appends its hits and the walk goes on; once more than eight wait, the next
+ * group could overflow, so the ray is handed back (CommittedCommon bit 62,
+ * as the unit's own request for it). A group adds HK_RAY_HIT_GROUP at most:
+ * a node's eight leaf children, each a quad of two triangles a ray may both
+ * hit (Metal's eight are a triangle a leaf, inferred): the slots are the
+ * eight kept and a group's sixteen (with sixteen slots, a group with more
+ * hits than the slots left lost the rest: dEQP-VK.ray_query.stress's
+ * stacked triangles, inferred). The issuing kernel hands each hit to the
+ * shader as a candidate, as tested, and resumes the walk, or, the walk
+ * over, hands on what is left. 24 hits a ray, four 8-byte rows each, a
+ * lane's 8 bytes on: hit j's row r at HK_RAY_HITS + 0x400 j + 0x100 r:
+ * t and u; v and the primitive ID; the geometry ID with bit 31 a triangle's
+ * front facing or a box's opacity, and the leaf's low word with the
+ * triangle in bit 0 (bit 1 a box); the instance leaf's low word, and the
+ * leaf's bits 47:32 with the instance leaf's in 31:16. Their count is the
+ * word at 0x600 (Metal's IntersectionFunctionBufferUserData, which our
+ * programs leave unused).
+ */
+#define HK_RAY_HB_META     0x600
+#define HK_RAY_HIT_GROUP   16
+#define HK_RAY_HIT_SLOTS   (8 + HK_RAY_HIT_GROUP)
+#define HK_RAY_HITS        (92 * 32)
+#define HK_RAY_HIT_ROW     0x100
+#define HK_RAY_HIT_STRIDE  (4 * HK_RAY_HIT_ROW)
 
 /* Levels the encoder dispatches: one a level of the 8-wide tree, which
  * opens at least three of the binary tree's levels a node unless the
@@ -126,17 +204,27 @@ struct hk_encode_g15_args {
     * by its pair (vk_ir_triangle_node_quad)
     */
    uint32_t build_flags;
+   /* the structure's hk_g15_unit */
+   uint64_t heap;
+   uint32_t slot;
+   uint32_t pad;
 };
 
-/* A copy: the structures' addresses, Honeykrisp's headers */
+/* A copy: the structures' addresses, Honeykrisp's headers, and the
+ * destination's hk_g15_unit
+ */
 struct hk_copy_g15_args {
    VOID_REF src;
    VOID_REF dst;
+   uint64_t heap;
+   uint32_t slot;
+   uint32_t pad;
 };
 
 #ifdef VULKAN
 TYPE(hk_g15_encode_state, 4);
 TYPE(hk_g15_task, 4);
+TYPE(hk_g15_unit, 8);
 #endif
 
 #endif

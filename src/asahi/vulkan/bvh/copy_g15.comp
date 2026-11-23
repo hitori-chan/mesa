@@ -46,6 +46,15 @@ main()
       hk_bvh_header h = DEREF(REF(hk_bvh_header)(args.src));
       h.leaf_nodes_offset = uint32_t(dst - args.dst);
       DEREF(REF(hk_bvh_header)(args.dst)) = h;
+
+      hk_g15_unit u;
+      u.slot = args.slot;
+      u.pad = 0;
+      u.heap = args.heap;
+      DEREF(REF(hk_g15_unit)(OFFSET(args.dst, HK_G15_UNIT))) = u;
+      if (args.slot != 0)
+         DEREF(REF(uvec4)(OFFSET(args.heap, args.slot * 16))) =
+            uvec4(unpackUint2x32(uint64_t(dst)), 0, 0);
    }
 
    if (uint64_t(i) * 16 >= end)
