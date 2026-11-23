@@ -5373,6 +5373,50 @@
   </ins>
 
   <!--
+   update_bvh's A, the BVH heap (64-bit): 0:6 the register pair, 7 register.
+   The uniform form (libLLVM 32023's tree 555293) is not modelled.
+  -->
+  <encoding name="bvhheap">
+    <case>
+      <exact bit="7">1</exact>
+      <immediate name="reg" bit="0:6" shift="1"/>
+      <property name="size64"/>
+    </case>
+  </encoding>
+
+  <!--
+   update_bvh's B, the index in the heap: 0:15 the 16-bit immediate, or the
+   register (0:7, 13 32-bit); 16 register, 17 uniform (tree 555301, not
+   modelled).
+  -->
+  <encoding name="bvhidx">
+    <case>
+      <exact bit="13 16:17">011</exact>
+      <immediate name="reg" bit="1:7" shift="1"/>
+      <property name="size32"/>
+      <carry bit="0"/>
+    </case>
+    <case>
+      <exact bit="16:17">00</exact>
+      <immediate name="imm" bit="0:15"/>
+    </case>
+  </encoding>
+
+  <!--
+   update_bvh: in an instance leaf's driver program, points the unit's walk
+   at the bottom level, entry B of the BVH heap A (`{tree VA, 0}` entries,
+   intersect_ray's A). Tree 555267; both forms ran in the replay's push
+   (2026-11-23, #706), whose rays then walked the bottom level.
+  -->
+  <ins name="update_bvh" display="update_bvh" length="8">
+    <exact bit="0:10">10001011111</exact>
+    <src kind="bvhheap" bit="24:30 50"/>
+    <src kind="bvhidx" bit="31:46 51 52"/>
+    <modifier name="wait" bit="12:17" kind="wait"/>
+    <modifier name="unk" bit="18 20 22" kind="expect3"/>
+  </ins>
+
+  <!--
    The entry program's own instructions (Apple's entry state loader; Mesa's
    agx_esl.c emits them, metal-compute.md), from libLLVM 32023's encoder and
    noopwafel's demo15. speclm sets up threadgroup memory: the sample count's
