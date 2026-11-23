@@ -872,6 +872,15 @@ a3_sr(const struct a3 *a, enum agx_sr sr)
     * on the hardware). Whether sr93 includes the base vertex is not known. */
    case AGX_SR_VERTEX_ID:
       return 93;
+   /* the ray unit's slot: Metal's ray query reads sr106 into cr4096's low
+    * half and cr2 (spec agx-g15c/ray-tracing.md, The kernel) */
+   case AGX_SR_RAY_SLOT:
+      return 106;
+   /* a driver program's token and ray (ray-tracing-programs.md) */
+   case AGX_SR_RAY_TOKEN:
+      return 104;
+   case AGX_SR_RAY_POINTER:
+      return 105;
    case AGX_SR_INSTANCE_ID:
       return 88;
    /* A post-tessellation vertex shader's patch and position in the patch:
@@ -1081,6 +1090,8 @@ a3_memshift(const struct a3 *a, unsigned bytes)
 #define T_SCS_REL "5f02540f00100000402d00006100" /* scs_release 15, r0, r4l */
 #define T_ISECT   "5f10540000c125c0864f4c00"     /* intersect_ray du16, u46 */
 #define T_CONT    "5f1154040000"                 /* continue_ray 4 */
+/* the replay's push (2026-11-23, #706, hwrt-blas.sh's fix arm) */
+#define T_UPDBVH  "5f04541e0a100c00"             /* update_bvh r30_r31, r10 */
 
 /* Apple's texture instructions (the 2026-10-16 capture's kernels and the
  * QuartzCore corpus, texture.md) */
@@ -1230,6 +1241,9 @@ enum {
    ISECT_WAIT = 6,
    CONT_K = 0,
    CONT_WAIT = 1,
+   UPDBVH_A = 0,
+   UPDBVH_B = 1,
+   UPDBVH_WAIT = 2,
    ZS_CR = 0,
    ZS_G = 1,
    ZS_MODE = 2,
@@ -2999,6 +3013,18 @@ agx3_cr_count(const agx_instr *I)
       /* the mov to cr0 before movmsk: Apple's discard shader has 1 here;
        * with 0, movmsk does not kill (boots #333-#360) */
       return 1;
+   case AGX_OPCODE_INTERSECT_RAY:
+      /* its cr4096 and cr4097 (a3_intersect_ray: the slot and the options,
+       * then 0) are the y halves of cr0 and cr1, as zs_emit's (Apple's
+       * depth shader writes only those two and counts 2); an entry program
+       * that backs none drops them, and the unit then takes no ray (hwrt-ray2,
+       * #732: no start, no fault). Every captured Metal ray kernel counts 3
+       * (spectpr 3, 0, 0; rt-captures ent-trace-*)
+       */
+      return 2;
+   case AGX_OPCODE_CONTINUE_RAY:
+      /* cr2, the slot (a3_continue_ray) */
+      return 3;
    default:
       return 0;
    }
@@ -4257,7 +4283,10 @@ a3_fmul_cf(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 
 /* G15's ray tracing (ray-tracing.md). An SCS address is B + (C << shift) +
  * the offset; B and C are each a register, a uniform or an immediate (the IR's
- * zero or a constant index), C 16- or 32-bit. Bit 72 is set as Metal's
+ * zero or a constant index), C 16- or 32-bit. The 16-bit offset is signed, as
+ * device memory's: Metal's compiler emits none past 0x7fff and puts 0x8000
+ * (RayCorePairs) in a register; a query's ray stored and read back through
+ * offsets 0x8000-0x8018 read back 0 (#732). Bit 72 is set as Metal's
  * kernels set it, when B or C is not an immediate (its meaning is not known).
  * ldscs delivers in A3_SYNC_G and is waited for at once, as ldtg. ldscs's mask
  * has its own code (AGX3.xml scs_load_mask), stscs's is device memory's. */
@@ -4287,7 +4316,7 @@ a3_scs_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       base.type != AGX_INDEX_IMMEDIATE || index.type != AGX_INDEX_IMMEDIATE;
    unsigned b, x, s, o, u;
 
-   if (I->shift > 4 || I->imm > 0xffff)
+   if (I->shift > 4 || I->imm > 0x7fff)
       a3_fail(a, "SCS address out of range");
 
    if (release) {
@@ -4330,14 +4359,29 @@ a3_scs_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       a3_wait(a, I, A3_SYNC_G, emission);
 }
 
+/* A barrier with Metal's ray-query flags, which its kernels put after the
+ * control-register moves: 2376 before intersect_ray, 2312 before
+ * continue_ray (trace-inst2ff; the flags' meaning is not known) */
+static void
+a3_ray_barrier(struct a3 *a, const agx_instr *I, unsigned flags,
+               struct util_dynarray *emission)
+{
+   a3_begin(a, I, AGX3_BARRIER, T_BARRIER);
+   a3_set(a, BARRIER_FLAGS, flags);
+   a3_set(a, BARRIER_WAIT, 0);
+   a3_emit(a, emission);
+}
+
 /* intersect_ray: cr4096 and cr4097 first, in group 0 (Metal's kernel: the
- * options and the slot, then 0), which it waits for, as Metal's does */
+ * options and the slot, then 0), which it waits for, as Metal's does; then
+ * Metal's barrier */
 static void
 a3_intersect_ray(struct a3 *a, const agx_instr *I,
                  struct util_dynarray *emission)
 {
    a3_mov_cr(a, I, 4096, I->src[4], emission);
    a3_mov_cr(a, I, 4097, I->src[5], emission);
+   a3_ray_barrier(a, I, 2376, emission);
 
    if (I->imm >> 13)
       a3_fail(a, "intersect_ray field out of range");
@@ -4358,6 +4402,7 @@ a3_continue_ray(struct a3 *a, const agx_instr *I,
                 struct util_dynarray *emission)
 {
    a3_mov_cr(a, I, 2, I->src[0], emission);
+   a3_ray_barrier(a, I, 2312, emission);
 
    if (I->imm >> 13)
       a3_fail(a, "continue_ray field out of range");
@@ -4365,6 +4410,28 @@ a3_continue_ray(struct a3 *a, const agx_instr *I,
    a3_begin(a, I, AGX3_CONTINUE_RAY, T_CONT);
    a3_set(a, CONT_K, I->imm);
    a3_set(a, CONT_WAIT, BITFIELD_BIT(0));
+   a3_emit(a, emission);
+}
+
+/* update_bvh: A the heap, a 64-bit register pair; B the index, a register or
+ * a 16-bit immediate */
+static void
+a3_update_bvh(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
+{
+   if (I->src[0].type != AGX_INDEX_REGISTER || I->src[0].size != AGX_SIZE_64)
+      a3_fail(a, "update_bvh's heap is not a register pair");
+
+   /* the replays' push, which the unit ran, waited on every group first
+    * (#709's inst2-push-fix)
+    */
+   a3_begin(a, I, AGX3_WAIT, T_WAIT);
+   a3_set(a, WAIT_MASK, 0x3f);
+   a3_emit(a, emission);
+
+   a3_begin(a, I, AGX3_UPDATE_BVH, T_UPDBVH);
+   a3_set(a, UPDBVH_A, a3_reg(a, UPDBVH_A, I->src[0], 0, 0, 0));
+   a3_set(a, UPDBVH_B, a3_scs_src(a, UPDBVH_B, I->src[1]));
+   a3_set(a, UPDBVH_WAIT, 0);
    a3_emit(a, emission);
 }
 
@@ -5406,6 +5473,16 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
 
    case AGX_OPCODE_CONTINUE_RAY:
       a3_continue_ray(&a, I, emission);
+      return;
+
+   case AGX_OPCODE_UPDATE_BVH:
+      a3_update_bvh(&a, I, emission);
+      return;
+
+   case AGX_OPCODE_RAY_BARRIER:
+      if (I->imm >> 12)
+         a3_fail(&a, "ray_barrier flags out of range");
+      a3_ray_barrier(&a, I, I->imm, emission);
       return;
 
    case AGX_OPCODE_STACK_LOAD:

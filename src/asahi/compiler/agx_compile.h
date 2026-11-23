@@ -234,6 +234,11 @@ struct agx_shader_info {
    /* Potentially uses the sampler heap (conservative) */
    bool uses_sampler_heap;
 
+   /* Issues ray queries on G15's ray unit (intersect_ray): its compute
+    * command carries the ray unit's state (hk_ray_unit)
+    */
+   bool uses_ray_unit;
+
    /* Number of texture/sampler state registers pushed by the preamble. */
    uint8_t texture_state_count, sampler_state_count;
 
@@ -492,6 +497,13 @@ struct agx_shader_key {
     * off preambles.
     */
    bool secondary;
+
+   /* Set for a G15 ray-unit driver program (hk_ray_programs.c), which the
+    * unit starts through a stub of ours: no uniforms, no stack (with
+    * secondary set, so no preamble and no spill), at most r63, and no
+    * yields, the unit waiting on its reply.
+    */
+   bool ray_program;
 
    /* Set for a vertex shader linked after a vertex prolog, which exports the
     * vertex and instance IDs. G15 reads them from special registers otherwise.

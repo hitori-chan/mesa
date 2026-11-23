@@ -2782,6 +2782,32 @@ intrinsic("hit_object_execute_agx", src_comp=[-1, 1, 1, 1, 1, 1, 3, 1, 3, 1, -1]
 intrinsic("load_hit_state_agx", dest_comp=0, indices=[BASE], flags=[CAN_ELIMINATE])
 intrinsic("store_hit_state_agx", src_comp=[0], indices=[BASE])
 
+# G15's ray unit (agx_pack3.c; spec agx-g15c/ray-tracing.md). SCS memory, the
+# ray's, its record's and the driver's: 16 or 32-bit elements at the 32-bit
+# address src[0] (a store's src[1]) + BASE, BASE 16 bits.
+load("scs_agx", [1], [BASE], [])
+store("scs_agx", [1], [BASE, WRITE_MASK], [])
+# Frees the 16-byte chunks the mask FLAGS names at src[0] + BASE, a lane's each
+intrinsic("release_scs_agx", src_comp=[1], indices=[BASE, FLAGS])
+# Starts the walk of the ray in SCS memory: the BVH heap (64-bit), the
+# structure's slot in it, C, D, cr4096's and cr4097's values
+intrinsic("intersect_ray_agx", src_comp=[1, 1, 1, 1, 1, 1])
+# Resumes the walk; the source is the slot (sr106)
+intrinsic("continue_ray_agx", src_comp=[1])
+# In an instance leaf's driver program: the walk goes on in the bottom level,
+# the BVH heap's (src[0], 64-bit) entry src[1]
+intrinsic("update_bvh_agx", src_comp=[1, 1])
+# Metal's barrier before intersect_ray and the release (BASE 2376) and before
+# continue_ray (2312)
+intrinsic("barrier_ray_agx", indices=[BASE])
+# The thread's slot in the unit's SCS memory (sr106): bits 4:0 the lane, the
+# rest the clique. 16 bits, as Metal and the replays read it.
+system_value("ray_slot_agx", 1, bit_sizes=[16])
+# In a ray-unit driver program: its token (sr104), whose SCS memory is at
+# token * 512, and the ray (sr105), 11:0 the ray's slot
+system_value("ray_token_agx", 1, bit_sizes=[16])
+system_value("ray_pointer_agx", 1, bit_sizes=[16])
+
 # Image loads go through the texture cache, which is not coherent with the PBE
 # or memory access, so fencing is necessary for writes to become visible.
 

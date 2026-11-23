@@ -146,6 +146,12 @@ SR = enum("sr", {
    144: 'helper_op',
    146: 'helper_arg_l',
    147: 'helper_arg_h',
+   # G15's ray unit (spec agx-g15c ray-tracing.md, SCS memory): in a driver
+   # program, its token (SR_TOKENID) and the ray (SR_RAYPOINTER, 11:0 the
+   # ray's slot); in the issuing thread, its slot (SR_VRID_SET)
+   104: 'ray_token',
+   105: 'ray_pointer',
+   106: 'ray_slot',
 
    # G15 only (the numbers are not hardware encodings): its vertex and
    # instance IDs are special registers, where G13 preloads r5 and r6
@@ -444,6 +450,17 @@ op("intersect_ray", _, dests = 0, srcs = 6, imms = [IMM],
 
 # Resumes the unit's traversal; the source is cr2's value (the slot)
 op("continue_ray", _, dests = 0, srcs = 1, imms = [IMM],
+   can_eliminate = False, can_reorder = False, schedule_class = "barrier")
+
+# In an instance leaf's driver program: the walk goes on in the bottom level,
+# entry src[1] (a 32-bit register or a 16-bit immediate) of the BVH heap
+# src[0] (a 64-bit register pair)
+op("update_bvh", _, dests = 0, srcs = 2,
+   can_eliminate = False, can_reorder = False, schedule_class = "barrier")
+
+# The barrier Metal's ray queries put before intersect_ray and the release
+# (IMM 2376) and before continue_ray (2312); the flags' meaning is not known
+op("ray_barrier", _, dests = 0, imms = [IMM],
    can_eliminate = False, can_reorder = False, schedule_class = "barrier")
 op("st_vary", None, dests = 0, srcs = 2, can_eliminate = False)
 op("no_varyings", (0x80000051, 4, _), dests = 0, can_eliminate = False)
