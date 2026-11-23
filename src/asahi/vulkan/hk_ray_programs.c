@@ -172,52 +172,10 @@ rp_push(nir_builder *b)
 
    nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, mask, 0xff), 0));
    {
-      nir_def *flags = nir_channel(b, head, 2);
-      nir_def *m[12];
-      for (unsigned i = 0; i < 3; ++i) {
-         nir_def *c = nir_load_global(b, 4, 32, nir_iadd_imm(b, leaf, 0x10 + 16 * i),
-                                      .align_mul = 16);
-         for (unsigned j = 0; j < 4; ++j)
-            m[4 * i + j] = nir_channel(b, c, j);
-      }
-      nir_def *bmin =
-         nir_load_global(b, 3, 32, nir_iadd_imm(b, leaf, 0x40), .align_mul = 64);
-      nir_def *bmax =
-         nir_load_global(b, 3, 32, nir_iadd_imm(b, leaf, 0x4c), .align_mul = 4);
-
-      nir_def *world = rp_ray(b, &p);
-      nir_def *r0 = nir_load_scs_agx(b, 4, 32, world, .base = 0);
-      nir_def *r1 = nir_load_scs_agx(b, 4, 32, world, .base = 0x10);
-      nir_def *o[3] = {nir_channel(b, r0, 0), nir_channel(b, r0, 2),
-                       nir_channel(b, r1, 0)};
-      nir_def *d[3] = {nir_channel(b, r0, 1), nir_channel(b, r0, 3),
-                       nir_channel(b, r1, 1)};
-      nir_def *oo[3], *od[3];
-
-      /* column c, row r at 3 c + r */
-      for (unsigned r = 0; r < 3; ++r) {
-         oo[r] = m[9 + r];
-         od[r] = nir_imm_float(b, 0.0);
-         for (unsigned c = 0; c < 3; ++c) {
-            oo[r] = nir_ffma(b, m[3 * c + r], o[c], oo[r]);
-            od[r] = nir_ffma(b, m[3 * c + r], d[c], od[r]);
-         }
-      }
-
-      /* the ray's options (word 7 bits 19:16), less the culls if the
-       * instance disables them
+      /* The record first, which frees the Header and the leaf's address
+       * before the transform: the program has 32 registers and no stack
        */
-      nir_def *options = nir_iand_imm(b, nir_channel(b, r1, 3), 0xf0000);
-      options = nir_bcsel(b, nir_test_mask(b, flags, 1),
-                          nir_iand_imm(b, options, ~0xc0000), options);
-      nir_def *w7 = hk_nir_ray_word7(b, nir_vec(b, oo, 3), nir_vec(b, od, 3),
-                                     bmin, bmax, options);
-
-      nir_def *obj = nir_iadd_imm(b, world, HK_RAY_OBJECT);
-      rp_store(b, nir_vec4(b, oo[0], od[0], oo[1], od[1]), obj, 0);
-      rp_store(b, nir_vec4(b, oo[2], od[2], nir_channel(b, r1, 2), w7), obj,
-               0x10);
-
+      nir_def *flags = nir_channel(b, head, 2);
       nir_def *h = nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_HEADER);
       nir_def *h2 = nir_ior(
          b, nir_ior_imm(b, nir_iand_imm(b, h, ~0xf82000u), 0x80000),
@@ -231,9 +189,54 @@ rp_push(nir_builder *b)
       rp_store(b, nir_u2u16(b, nir_ushr_imm(b, lo, 16)), rec6, HK_RAY_LEAF + 0xc2);
       rp_store(b, nir_u2u16(b, hi), rec6, HK_RAY_LEAF + 0xc4);
 
-      nir_def *ray_flags = nir_ishl_imm(
-         b, nir_iand_imm(b, nir_ushr_imm(b, h, 1), 0x3f), 16);
-      rp_reply(b, &p, nir_ior(b, nir_ior_imm(b, ray_flags, 0x1000), p.vrid));
+      nir_def *reply = nir_ior(
+         b, nir_ishl_imm(b, nir_iand_imm(b, nir_ushr_imm(b, h, 1), 0x3f), 16),
+         nir_ior_imm(b, p.vrid, 0x1000));
+
+      nir_def *world = rp_ray(b, &p);
+      nir_def *r0 = nir_load_scs_agx(b, 4, 32, world, .base = 0);
+      nir_def *r1 = nir_load_scs_agx(b, 4, 32, world, .base = 0x10);
+      nir_def *o[3] = {nir_channel(b, r0, 0), nir_channel(b, r0, 2),
+                       nir_channel(b, r1, 0)};
+      nir_def *d[3] = {nir_channel(b, r0, 1), nir_channel(b, r0, 3),
+                       nir_channel(b, r1, 1)};
+      nir_def *oo[3], *od[3];
+
+      /* a row of the transform at a time (column c, row r at 3 c + r) */
+      for (unsigned r = 0; r < 3; ++r) {
+         nir_def *m[4];
+         for (unsigned c = 0; c < 4; ++c) {
+            m[c] = nir_load_global(b, 1, 32,
+                                   nir_iadd_imm(b, leaf, 0x10 + 4 * (3 * c + r)),
+                                   .align_mul = 4);
+         }
+         oo[r] = m[3];
+         od[r] = nir_imm_float(b, 0.0);
+         for (unsigned c = 0; c < 3; ++c) {
+            oo[r] = nir_ffma(b, m[c], o[c], oo[r]);
+            od[r] = nir_ffma(b, m[c], d[c], od[r]);
+         }
+      }
+
+      /* the ray's options (word 7 bits 19:16), less the culls if the
+       * instance disables them
+       */
+      nir_def *options = nir_iand_imm(b, nir_channel(b, r1, 3), 0xf0000);
+      options = nir_bcsel(b, nir_test_mask(b, flags, 1),
+                          nir_iand_imm(b, options, ~0xc0000), options);
+      nir_def *bmin =
+         nir_load_global(b, 3, 32, nir_iadd_imm(b, leaf, 0x40), .align_mul = 64);
+      nir_def *bmax =
+         nir_load_global(b, 3, 32, nir_iadd_imm(b, leaf, 0x4c), .align_mul = 4);
+      nir_def *w7 = hk_nir_ray_word7(b, nir_vec(b, oo, 3), nir_vec(b, od, 3),
+                                     bmin, bmax, options);
+
+      nir_def *obj = nir_iadd_imm(b, world, HK_RAY_OBJECT);
+      rp_store(b, nir_vec4(b, oo[0], od[0], oo[1], od[1]), obj, 0);
+      rp_store(b, nir_vec4(b, oo[2], od[2], nir_channel(b, r1, 2), w7), obj,
+               0x10);
+
+      rp_reply(b, &p, reply);
       rp_store(b, nir_iadd(b, nir_ushr_imm(b, flags, 4), nir_channel(b, inst, 1)),
                nir_iadd(b, p.token, nir_imul_imm(b, p.lane, 4)), 0x80);
 
