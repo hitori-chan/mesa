@@ -829,6 +829,10 @@ a3_sr(const struct a3 *a, enum agx_sr sr)
     * on the hardware). Whether sr93 includes the base vertex is not known. */
    case AGX_SR_VERTEX_ID:
       return 93;
+   /* the ray unit's slot: Metal's ray query reads sr106 into cr4096's low
+    * half and cr2 (spec agx-g15c/ray-tracing.md, The kernel) */
+   case AGX_SR_RAY_SLOT:
+      return 106;
    case AGX_SR_INSTANCE_ID:
       return 88;
    /* A post-tessellation vertex shader's patch and position in the patch:
