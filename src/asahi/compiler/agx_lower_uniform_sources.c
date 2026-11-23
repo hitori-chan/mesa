@@ -71,6 +71,15 @@ agx_instr_accepts_uniform(enum agx_opcode op, unsigned src_index,
     * (agx_pack3.c) */
    case AGX_OPCODE_PACK_UNORM:
    case AGX_OPCODE_UNPACK_UNORM:
+   /* G15's ray instructions: registers only in the packer (a3_mov_cr's
+    * control-register values among them), though the hardware takes uniforms
+    * in some (spec agx-g15c/ray-tracing.md) */
+   case AGX_OPCODE_SCS_LOAD:
+   case AGX_OPCODE_SCS_STORE:
+   case AGX_OPCODE_SCS_RELEASE:
+   case AGX_OPCODE_INTERSECT_RAY:
+   case AGX_OPCODE_CONTINUE_RAY:
+   case AGX_OPCODE_UPDATE_BVH:
       return false;
    case AGX_OPCODE_EXPORT:
    case AGX_OPCODE_PHI:
