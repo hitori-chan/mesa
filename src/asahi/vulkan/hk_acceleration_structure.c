@@ -15,6 +15,7 @@
 #include "bvh/hk_bvh_defines.h"
 #include "bvh/hk_bvh_g15.h"
 #include "hk_ray_programs.h"
+#include "util/os_misc.h"
 #include "util/u_math.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -606,8 +607,7 @@ hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
  * (ray-tracing-programs.md). The push, the pop and the quad leaf's start
  * ours (hk_ray_programs.c); every other slot and the default the miss, which
  * answers as the replays' markers did (no hit, the walk goes on), so no leaf
- * the unit meets starts an unmapped program. hwrtmiss leaves the miss in
- * every slot.
+ * the unit meets starts an unmapped program.
  */
 VkResult
 hk_ray_unit_init(struct hk_device *dev)
@@ -616,30 +616,41 @@ hk_ray_unit_init(struct hk_device *dev)
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY))
       return VK_SUCCESS;
 
+   /* HK_HWRT_PROGRAMS, a test of the walk: the compiled programs installed,
+    * of m (the miss, in every slot and the default), p (the push and the
+    * pop) and q (the quad leaf's); "pq" when unset, "none" the hand-made
+    * miss alone
+    */
    static const struct {
       enum hk_ray_program p;
+      char c;
       unsigned slot;
       uint64_t w1;
    } ours[] = {
-      {HK_RAY_PROGRAM_PUSH, HK_RAY_PUSH, HK_RAY_W1_PUSH},
-      {HK_RAY_PROGRAM_POP, HK_RAY_POP, HK_RAY_W1_POP},
-      {HK_RAY_PROGRAM_QUAD, HK_RAY_QUAD, HK_RAY_W1_SLOT},
+      {HK_RAY_PROGRAM_MISS, 'm', 0, 0},
+      {HK_RAY_PROGRAM_PUSH, 'p', HK_RAY_PUSH, HK_RAY_W1_PUSH},
+      {HK_RAY_PROGRAM_POP, 'p', HK_RAY_POP, HK_RAY_W1_POP},
+      {HK_RAY_PROGRAM_QUAD, 'q', HK_RAY_QUAD, HK_RAY_W1_SLOT},
    };
+   const char *want = os_get_option("HK_HWRT_PROGRAMS");
    struct agx_shader_part bins[ARRAY_SIZE(ours)] = {0};
-   unsigned n = (dev->dev.debug & AGX_DBG_HWRTMISS) ? 0 : ARRAY_SIZE(ours);
+   bool on[ARRAY_SIZE(ours)];
 
-   /* each program a 64-byte stub, then its body: the miss's first */
+   /* each program a 64-byte stub, then its body: the hand-made miss's first */
    size_t size = 64 + ALIGN_POT(sizeof(hk_ray_miss), 64);
-   for (unsigned i = 0; i < n; ++i) {
-      hk_ray_program_compile(dev, ours[i].p, &bins[i]);
-      size += 64 + ALIGN_POT(bins[i].info.binary_size, 64);
+   for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i) {
+      on[i] = strchr(want ? want : "pq", ours[i].c) != NULL;
+      if (on[i]) {
+         hk_ray_program_compile(dev, ours[i].p, &bins[i]);
+         size += 64 + ALIGN_POT(bins[i].info.binary_size, 64);
+      }
    }
 
    dev->ray_unit.programs =
       agx_bo_create(&dev->dev, ALIGN_POT(size, 0x4000), 0,
                     AGX_BO_EXEC | AGX_BO_LOW_VA, "Ray unit driver programs");
    if (!dev->ray_unit.programs) {
-      for (unsigned i = 0; i < n; ++i)
+      for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i)
          free(bins[i].binary);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
@@ -652,7 +663,9 @@ hk_ray_unit_init(struct hk_device *dev)
    hk_ray_stub(code, code_va + 64, sizeof(hk_ray_miss));
 
    size_t off = 64 + ALIGN_POT(sizeof(hk_ray_miss), 64);
-   for (unsigned i = 0; i < n; ++i) {
+   for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i) {
+      if (!on[i])
+         continue;
       unsigned len = bins[i].info.binary_size;
       memcpy(code + off + 64, bins[i].binary, len);
       hk_ray_stub(code + off, code_va + off + 64, len);
@@ -660,6 +673,7 @@ hk_ray_unit_init(struct hk_device *dev)
       off += 64 + ALIGN_POT(len, 64);
       free(bins[i].binary);
    }
+   uint64_t miss_va = on[0] ? at[0] : code_va;
 
    dev->ray_unit.table =
       agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
@@ -672,21 +686,19 @@ hk_ray_unit_init(struct hk_device *dev)
    uint64_t *table = agx_bo_map(dev->ray_unit.table);
    memset(table, 0, 0x4000);
    for (unsigned i = 0; i < HK_RAY_TABLE_SIZE / 16; ++i) {
-      table[2 * i + 0] = code_va;
+      table[2 * i + 0] = miss_va;
       table[2 * i + 1] = HK_RAY_W1_SLOT;
    }
 
-   /* the push and the pop (instance leaves, variant 1) with Apple's words,
-    * the miss's program in them under hwrtmiss
-    */
+   /* the push and the pop (instance leaves, variant 1) with Apple's words */
    table[2 * HK_RAY_PUSH + 1] = HK_RAY_W1_PUSH;
    table[2 * HK_RAY_POP + 1] = HK_RAY_W1_POP;
-   for (unsigned i = 0; i < n; ++i) {
-      table[2 * ours[i].slot + 0] = at[i];
-      table[2 * ours[i].slot + 1] = ours[i].w1;
+   for (unsigned i = 1; i < ARRAY_SIZE(ours); ++i) {
+      if (on[i])
+         table[2 * ours[i].slot + 0] = at[i];
    }
 
-   uint64_t miss[2] = {code_va, HK_RAY_W1_DEFAULT};
+   uint64_t miss[2] = {miss_va, HK_RAY_W1_DEFAULT};
    dev->ray_unit.state = hk_ray_unit_state(dev->ray_unit.table->va->addr, miss);
    assert(dev->ray_unit.state.scs_pages == 1550);
 
