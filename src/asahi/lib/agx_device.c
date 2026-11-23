@@ -85,7 +85,6 @@ static const struct debug_named_value agx_debug_options[] = {
    {"nocompresscopy", AGX_DBG_NOCOMPRESSCOPY, "Leave an image a copy writes uncompressed on G15 unless it is a render target (Vulkan)"},
    {"rtdispatch", AGX_DBG_RTDISPATCH, "Run every ray-tracing pipeline through the dispatcher loop, recursion's (a test of it)"},
    {"hwrt",      AGX_DBG_HWRT,     "Walk ray queries on G15's ray unit, over its own BVH (Vulkan)"},
-   {"hwrtmiss",  AGX_DBG_HWRTMISS, "With hwrt, the miss in every driver-table slot (a test of the walk alone)"},
    {"bodumpverbose", AGX_DBG_BODUMPVERBOSE,   "Include extra info with dumps"},
    DEBUG_NAMED_VALUE_END
 };
