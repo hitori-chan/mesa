@@ -1254,9 +1254,9 @@ struct drm_asahi_cmd_compute {
  * passes in its compute command, in its order. The ray unit takes its
  * per-ray storage (SCS) and the driver programs' stacks from the queue's
  * compute pool, per GPU core: the kernel sizes the pool from @scs_pages,
- * @scs_list_pages and @stack_pages, and rejects a command it cannot back
- * (EINVAL). Every address is a VA in the queue's VM, outside its kernel
- * range.
+ * @scs_list_pages and @stack_pages. It refuses a command whose values it does
+ * not take (EINVAL) or whose pool it cannot make (ENOMEM). Every address is a
+ * VA in the queue's VM, outside its kernel range.
  */
 struct drm_asahi_cmd_compute_ray_query {
 	/**
