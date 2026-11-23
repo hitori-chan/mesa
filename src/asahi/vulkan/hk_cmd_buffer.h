@@ -563,6 +563,9 @@ struct hk_cs {
     */
    bool uses_sampler_heap;
 
+   /* A dispatch issues ray queries on the ray unit (hk_ray_unit) */
+   bool uses_ray_unit;
+
    /* Scratch requirements */
    struct {
       union {
@@ -644,6 +647,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->stream_linked = true;
 
    a->uses_sampler_heap |= b->uses_sampler_heap;
+   a->uses_ray_unit |= b->uses_ray_unit;
    a->scratch.cs.main |= b->scratch.cs.main;
    a->scratch.cs.preamble |= b->scratch.cs.preamble;
 
