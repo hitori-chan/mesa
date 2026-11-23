@@ -445,6 +445,12 @@ op("intersect_ray", _, dests = 0, srcs = 6, imms = [IMM],
 # Resumes the unit's traversal; the source is cr2's value (the slot)
 op("continue_ray", _, dests = 0, srcs = 1, imms = [IMM],
    can_eliminate = False, can_reorder = False, schedule_class = "barrier")
+
+# In an instance leaf's driver program: the walk goes on in the bottom level,
+# entry src[1] (a 32-bit register or a 16-bit immediate) of the BVH heap
+# src[0] (a 64-bit register pair)
+op("update_bvh", _, dests = 0, srcs = 2,
+   can_eliminate = False, can_reorder = False, schedule_class = "barrier")
 op("st_vary", None, dests = 0, srcs = 2, can_eliminate = False)
 op("no_varyings", (0x80000051, 4, _), dests = 0, can_eliminate = False)
 op("stop", (0x88, 2, _), dests = 0, can_eliminate = False,

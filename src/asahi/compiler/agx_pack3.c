@@ -1025,6 +1025,8 @@ a3_memshift(const struct a3 *a, unsigned bytes)
 #define T_SCS_REL "5f02540f00100000402d00006100" /* scs_release 15, r0, r4l */
 #define T_ISECT   "5f10540000c125c0864f4c00"     /* intersect_ray du16, u46 */
 #define T_CONT    "5f1154040000"                 /* continue_ray 4 */
+/* the replay's push (2026-11-23, #706, hwrt-blas.sh's fix arm) */
+#define T_UPDBVH  "5f04541e0a100c00"             /* update_bvh r30_r31, r10 */
 
 /* Apple's texture instructions (the 2026-10-16 capture's kernels and the
  * QuartzCore corpus, texture.md) */
@@ -1169,6 +1171,9 @@ enum {
    ISECT_WAIT = 6,
    CONT_K = 0,
    CONT_WAIT = 1,
+   UPDBVH_A = 0,
+   UPDBVH_B = 1,
+   UPDBVH_WAIT = 2,
    ZS_CR = 0,
    ZS_G = 1,
    ZS_MODE = 2,
@@ -3515,6 +3520,21 @@ a3_continue_ray(struct a3 *a, const agx_instr *I,
    a3_emit(a, emission);
 }
 
+/* update_bvh: A the heap, a 64-bit register pair; B the index, a register or
+ * a 16-bit immediate */
+static void
+a3_update_bvh(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
+{
+   if (I->src[0].type != AGX_INDEX_REGISTER || I->src[0].size != AGX_SIZE_64)
+      a3_fail(a, "update_bvh's heap is not a register pair");
+
+   a3_begin(a, I, AGX3_UPDATE_BVH, T_UPDBVH);
+   a3_set(a, UPDBVH_A, a3_reg(a, UPDBVH_A, I->src[0], 0, 0, 0));
+   a3_set(a, UPDBVH_B, a3_scs_src(a, UPDBVH_B, I->src[1]));
+   a3_set(a, UPDBVH_WAIT, 0);
+   a3_emit(a, emission);
+}
+
 /* zs_emit (depthf) reads movmsk's coverage word and the depth from the
  * coordinate registers Apple's depth-output shader writes before it: its
  * 10-byte mov and cmpsel name cr4096 and cr4097 (the destination's y field,
@@ -4337,6 +4357,10 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
 
    case AGX_OPCODE_CONTINUE_RAY:
       a3_continue_ray(&a, I, emission);
+      return;
+
+   case AGX_OPCODE_UPDATE_BVH:
+      a3_update_bvh(&a, I, emission);
       return;
 
    case AGX_OPCODE_STACK_LOAD:

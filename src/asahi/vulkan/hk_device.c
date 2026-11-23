@@ -469,7 +469,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_compile_shader(dev, &info, NULL, NULL, pAllocator, &dev->null_fs);
    if (!dev->null_fs) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      goto fail_meta;
+      goto fail_ray_unit;
    }
 
    *pDevice = hk_device_to_handle(dev);
@@ -487,6 +487,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    return VK_SUCCESS;
 
+fail_ray_unit:
+   agx_bo_unreference(&dev->dev, dev->ray_unit.table);
 fail_meta:
    hk_device_finish_meta(dev);
 fail_mem_cache:
