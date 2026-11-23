@@ -3599,14 +3599,29 @@ a3_scs_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       a3_wait(a, I, A3_SYNC_G, emission);
 }
 
+/* A barrier with Metal's ray-query flags, which its kernels put after the
+ * control-register moves: 2376 before intersect_ray, 2312 before
+ * continue_ray (trace-inst2ff; the flags' meaning is not known) */
+static void
+a3_ray_barrier(struct a3 *a, const agx_instr *I, unsigned flags,
+               struct util_dynarray *emission)
+{
+   a3_begin(a, I, AGX3_BARRIER, T_BARRIER);
+   a3_set(a, BARRIER_FLAGS, flags);
+   a3_set(a, BARRIER_WAIT, 0);
+   a3_emit(a, emission);
+}
+
 /* intersect_ray: cr4096 and cr4097 first, in group 0 (Metal's kernel: the
- * options and the slot, then 0), which it waits for, as Metal's does */
+ * options and the slot, then 0), which it waits for, as Metal's does; then
+ * Metal's barrier */
 static void
 a3_intersect_ray(struct a3 *a, const agx_instr *I,
                  struct util_dynarray *emission)
 {
    a3_mov_cr(a, I, 4096, I->src[4], emission);
    a3_mov_cr(a, I, 4097, I->src[5], emission);
+   a3_ray_barrier(a, I, 2376, emission);
 
    if (I->imm >> 13)
       a3_fail(a, "intersect_ray field out of range");
@@ -3627,6 +3642,7 @@ a3_continue_ray(struct a3 *a, const agx_instr *I,
                 struct util_dynarray *emission)
 {
    a3_mov_cr(a, I, 2, I->src[0], emission);
+   a3_ray_barrier(a, I, 2312, emission);
 
    if (I->imm >> 13)
       a3_fail(a, "continue_ray field out of range");
@@ -4502,10 +4518,7 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
    case AGX_OPCODE_RAY_BARRIER:
       if (I->imm >> 12)
          a3_fail(&a, "ray_barrier flags out of range");
-      a3_begin(&a, I, AGX3_BARRIER, T_BARRIER);
-      a3_set(&a, BARRIER_FLAGS, I->imm);
-      a3_set(&a, BARRIER_WAIT, 0);
-      a3_emit(&a, emission);
+      a3_ray_barrier(&a, I, I->imm, emission);
       return;
 
    case AGX_OPCODE_STACK_LOAD:

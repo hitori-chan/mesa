@@ -847,7 +847,9 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    /* DriverParameters, the core's, as each of Metal's threads writes them:
     * zeros, the packed layout, the binding tables (none here, zero), the
     * heap at 0x6030 (where our push reads it), DriverData's start at 0x6050;
-    * then the clique's {0, 1} at 0x6100 + 48 a clique
+    * then the clique's {0, 1} at 0x6100 + 48 a clique. Metal stores its
+    * descriptor's first words at 0x6040 and 0x6034-0x603f's own values;
+    * zeros there are not verified.
     */
    rq_scs_store(b, nir_imm_ivec4(b, 0, 0, HK_RAY_LAYOUT_LO, HK_RAY_LAYOUT_HI),
                 z, HK_RAY_PARAMS);
@@ -906,7 +908,7 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    /* cr4096 the flags and the slot, cr4097 0; D 1, the instanced variant */
    nir_def *cr4096 =
       nir_ior_imm(b, nir_iand_imm(b, slot, 0xFFFF), HK_RQ_FLAGS << 16);
-   nir_barrier_ray_agx(b, .base = 2376);
+   /* the packer puts Metal's barrier after the control-register moves */
    nir_intersect_ray_agx(b, heap, as_slot, z, nir_imm_int(b, 1), cr4096, z);
 
    /* While bit 62 of CommittedCommon is set, the unit waits on the kernel */
@@ -914,9 +916,11 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    {
       nir_def *w = rq_scs_load(b, rec8, HK_RAY_COMMITTED + 4, 1);
       nir_break_if(b, nir_ieq_imm(b, nir_iand_imm(b, w, 1u << 30), 0));
+      /* Metal clears the bit with an i8 store at +0x107 (not verified that a
+       * word's store is the same to the unit)
+       */
       rq_scs_store(b, nir_iand_imm(b, w, ~(1u << 30)), rec8,
                    HK_RAY_COMMITTED + 4);
-      nir_barrier_ray_agx(b, .base = 2312);
       nir_continue_ray_agx(b, slot);
    }
    nir_pop_loop(b, NULL);
@@ -969,7 +973,8 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    nir_pop_if(b, NULL);
 
    /* The release, as Metal's: both copies of the clique's rays and its
-    * record, each lane its share
+    * record, each lane its share. Metal passes the lane as C, shifted; here
+    * it is folded into B (not verified to be the same to the unit).
     */
    nir_barrier_ray_agx(b, .base = 2376);
    nir_def *rays = nir_iadd(b, nir_imul_imm(b, first, 32),
