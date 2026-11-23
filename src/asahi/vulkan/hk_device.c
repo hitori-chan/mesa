@@ -470,6 +470,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    hk_device_init_accel_struct(dev);
 
+   result = hk_ray_unit_init(dev);
+   if (result != VK_SUCCESS)
+      goto fail_meta;
+
    /* Precompile an empty fragment shader that can be used to handle API-level
     * null fragment shaders. We do this at device-time to make binds cheap.
     * Regardless, compiling this shader should be fast.
@@ -484,7 +488,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_compile_shader(dev, &info, NULL, NULL, pAllocator, &dev->null_fs);
    if (!dev->null_fs) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      goto fail_meta;
+      goto fail_ray_unit;
    }
 
    *pDevice = hk_device_to_handle(dev);
@@ -502,6 +506,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    return VK_SUCCESS;
 
+fail_ray_unit:
+   hk_ray_unit_finish(dev);
 fail_meta:
    hk_device_finish_meta(dev);
 fail_mem_cache:
@@ -587,6 +593,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->heap);
    agx_bo_unreference(&dev->dev, dev->g15_rob_sink);
+   hk_ray_unit_finish(dev);
    agx_bg_eot_cleanup(&dev->bg_eot);
    agx_close_device(&dev->dev);
    vk_free(&dev->vk.alloc, dev);
