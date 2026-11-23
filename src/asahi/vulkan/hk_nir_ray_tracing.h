@@ -111,7 +111,78 @@ struct hk_ray_traversal_args {
 nir_def *hk_build_ray_traversal(nir_builder *b,
                                 const struct hk_ray_traversal_args *args);
 
-bool hk_nir_lower_ray_queries(struct nir_shader *shader);
+/* How ray queries run: Honeykrisp's walk over its BVH; under hwrt G15's ray
+ * unit over its own, in compute shaders (the ray unit's state rides on a
+ * compute command), or a miss elsewhere and without the kernel's
+ * DRM_ASAHI_FEATURE_RAY_QUERY, since nothing else walks that BVH
+ */
+enum hk_rq_mode {
+   HK_RQ_SOFTWARE,
+   HK_RQ_UNIT,
+   HK_RQ_MISS,
+};
+
+bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
+
+/* The ray query a ray-tracing pipeline's trace is lowered to
+ * (hk_nir_rt_pipeline.c, HK_RT_TRACE_QUERY): the query lowering knows it by
+ * its name, and on G15's candidate path hands it each candidate while the
+ * walk waits (ray_query_buf_size)
+ */
+#define HK_RT_TRACE_QUERY_NAME "trace.query"
+/* The same when the walk meets no box: the pipeline has no intersection
+ * shader or skips AABBs, and its flags skip them, so the unit culls every
+ * box and G15's candidate path tests triangles alone
+ */
+#define HK_RT_TRACE_QUERY_TRI_NAME "trace.query.tri"
+
+/* A ray's word 7 for G15's ray unit, from its origin, direction and the
+ * structure's bounds (hk_nir_lower_ray_queries.c): the query's, and the
+ * object-space copy's in the instance leaf's push (hk_ray_programs.c)
+ */
+nir_def *hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d,
+                          nir_def *bmin, nir_def *bmax, nir_def *options);
+
+/* G15's ray unit's candidate path, the default under hwrt: non-opaque
+ * triangles and boxes as candidates, the ray's and the instances' forced
+ * opacity and the culls. HK_HWRT_CAND=0 takes the opaque path instead, which
+ * forces every triangle opaque and culls every box (a control). In the
+ * shader cache's key
+ */
+bool hk_hwrt_cand(void);
+
+/* A quad leaf's triangle tri (0: v0 v1 v2, 1: v2 v1 v3) against a ray in
+ * Woop, Benthin and Wald's form (hk_ray_programs.c), the quad program's test:
+ * the issuing kernel's candidate test is the same code
+ */
+struct hk_g15_wbw {
+   nir_def *o[3], *s[3], *row[3];
+   nir_def *cull_back, *cull_front, *flip;
+};
+
+struct hk_g15_tri {
+   nir_def *hit, *t, *u, *v, *front, *prim, *geom;
+};
+
+void hk_g15_wbw_init(nir_builder *b, nir_def *o, nir_def *d, nir_def *w7,
+                     nir_def *header, struct hk_g15_wbw *r);
+struct hk_g15_tri hk_g15_tri_test(nir_builder *b, nir_def *leaf, nir_def *tri,
+                                  const struct hk_g15_wbw *r, nir_def *tmin,
+                                  nir_def *tmax);
+
+/* A box leaf against a ray (inv the direction's reciprocal, FLT_MAX for a
+ * zero component), the box program's test and the issuing kernel's: a hit,
+ * the entry t (hk_ray_programs.c); its opacity and whether the ray's flags
+ * in the Header cull it
+ */
+struct hk_g15_box {
+   nir_def *hit, *t;
+};
+
+struct hk_g15_box hk_g15_box_test(nir_builder *b, nir_def *leaf, nir_def *o,
+                                  nir_def *inv, nir_def *tmin, nir_def *tmax);
+void hk_g15_box_flags(nir_builder *b, nir_def *gw, nir_def *header,
+                      nir_def **opaque, nir_def **culled);
 
 /* A ray-tracing pipeline's kernel (hk_nir_rt_pipeline.c) */
 
