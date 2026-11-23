@@ -3039,6 +3039,48 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       return agx_stack_unmap_to(b, dst, nir_src_as_uint(instr->src[0]));
    }
 
+   case nir_intrinsic_load_scs_agx: {
+      unsigned nr = instr->def.num_components;
+
+      assert(instr->def.bit_size == 32 && nr <= 4);
+      agx_scs_load_to(b, dst, agx_src_index(&instr->src[0]), agx_zero(),
+                      AGX_FORMAT_I32, BITFIELD_MASK(nr), 0,
+                      nir_intrinsic_base(instr));
+      agx_emit_cached_split(b, dst, nr);
+      return NULL;
+   }
+
+   case nir_intrinsic_store_scs_agx:
+      assert(nir_src_bit_size(instr->src[0]) == 32);
+      return agx_scs_store(b, agx_src_index(&instr->src[0]),
+                           agx_src_index(&instr->src[1]), agx_zero(),
+                           AGX_FORMAT_I32, nir_intrinsic_write_mask(instr), 0,
+                           nir_intrinsic_base(instr));
+
+   case nir_intrinsic_release_scs_agx:
+      return agx_scs_release(b, agx_src_index(&instr->src[0]), agx_zero(),
+                             nir_intrinsic_write_mask(instr), 0,
+                             nir_intrinsic_base(instr));
+
+   case nir_intrinsic_intersect_ray_agx:
+      assert(b->shader->stage == MESA_SHADER_COMPUTE);
+      b->shader->out->uses_ray_unit = true;
+      return agx_intersect_ray(
+         b, agx_src_index(&instr->src[0]), agx_src_index(&instr->src[1]),
+         agx_src_index(&instr->src[2]), agx_src_index(&instr->src[3]),
+         agx_src_index(&instr->src[4]), agx_src_index(&instr->src[5]), 0);
+
+   /* 4: Metal's kernels' (spec agx-g15c/ray-tracing.md, The instructions) */
+   case nir_intrinsic_continue_ray_agx:
+      return agx_continue_ray(b, agx_src_index(&instr->src[0]), 4);
+
+   case nir_intrinsic_update_bvh_agx:
+      return agx_update_bvh(b, agx_src_index(&instr->src[0]),
+                            agx_src_index(&instr->src[1]));
+
+   case nir_intrinsic_load_ray_slot_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_RAY_SLOT);
+
    case nir_intrinsic_load_scratch:
       agx_emit_load_scratch(b, dst, instr);
       return NULL;
