@@ -209,6 +209,15 @@ agx_optimizer_inline_imm(agx_instr **defs, agx_instr *I, bool g15)
       if (I->op == AGX_OPCODE_SPLIT)
          continue;
 
+      /* G15's ray instructions: registers for an SCS store's value, the BVH
+       * heap and the control registers' values (a3_mov_cr)
+       */
+      if ((I->op == AGX_OPCODE_SCS_STORE && s == 0) ||
+          (I->op == AGX_OPCODE_INTERSECT_RAY && (s == 0 || s >= 4)) ||
+          I->op == AGX_OPCODE_CONTINUE_RAY ||
+          (I->op == AGX_OPCODE_UPDATE_BVH && s == 0))
+         continue;
+
       if ((I->op == AGX_OPCODE_IMAGE_WRITE ||
            I->op == AGX_OPCODE_BLOCK_IMAGE_STORE) &&
           !image_write_source_can_be_immediate(I, s))
