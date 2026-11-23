@@ -3089,6 +3089,12 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_load_ray_slot_agx:
       return agx_get_sr_to(b, dst, AGX_SR_RAY_SLOT);
 
+   case nir_intrinsic_load_ray_token_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_RAY_TOKEN);
+
+   case nir_intrinsic_load_ray_pointer_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_RAY_POINTER);
+
    case nir_intrinsic_load_scratch:
       agx_emit_load_scratch(b, dst, instr);
       return NULL;
@@ -5451,7 +5457,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
 
    /* G15: a compute loop spinning on memory yields, as Apple's do */
    if (key->dev.gpu_generation >= 15 &&
-       mesa_shader_stage_is_compute(nir->info.stage))
+       mesa_shader_stage_is_compute(nir->info.stage) && !key->ray_program)
       NIR_PASS(_, nir, agx_nir_insert_yields);
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);

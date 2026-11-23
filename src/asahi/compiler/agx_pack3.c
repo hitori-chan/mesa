@@ -826,6 +826,11 @@ a3_sr(const struct a3 *a, enum agx_sr sr)
     * half and cr2 (spec agx-g15c/ray-tracing.md, The kernel) */
    case AGX_SR_RAY_SLOT:
       return 106;
+   /* a driver program's token and ray (ray-tracing-programs.md) */
+   case AGX_SR_RAY_TOKEN:
+      return 104;
+   case AGX_SR_RAY_POINTER:
+      return 105;
    case AGX_SR_INSTANCE_ID:
       return 88;
    /* A post-tessellation vertex shader's patch and position in the patch:
@@ -3547,6 +3552,13 @@ a3_update_bvh(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 {
    if (I->src[0].type != AGX_INDEX_REGISTER || I->src[0].size != AGX_SIZE_64)
       a3_fail(a, "update_bvh's heap is not a register pair");
+
+   /* the replays' push, which the unit ran, waited on every group first
+    * (#709's inst2-push-fix)
+    */
+   a3_begin(a, I, AGX3_WAIT, T_WAIT);
+   a3_set(a, WAIT_MASK, 0x3f);
+   a3_emit(a, emission);
 
    a3_begin(a, I, AGX3_UPDATE_BVH, T_UPDBVH);
    a3_set(a, UPDBVH_A, a3_reg(a, UPDBVH_A, I->src[0], 0, 0, 0));

@@ -2728,8 +2728,12 @@ intrinsic("update_bvh_agx", src_comp=[1, 1])
 # continue_ray (2312)
 intrinsic("barrier_ray_agx", indices=[BASE])
 # The thread's slot in the unit's SCS memory (sr106): bits 4:0 the lane, the
-# rest the clique
-system_value("ray_slot_agx", 1, bit_sizes=[32])
+# rest the clique. 16 bits, as Metal and the replays read it.
+system_value("ray_slot_agx", 1, bit_sizes=[16])
+# In a ray-unit driver program: its token (sr104), whose SCS memory is at
+# token * 512, and the ray (sr105), 11:0 the ray's slot
+system_value("ray_token_agx", 1, bit_sizes=[16])
+system_value("ray_pointer_agx", 1, bit_sizes=[16])
 
 # Image loads go through the texture cache, which is not coherent with the PBE
 # or memory access, so fencing is necessary for writes to become visible.

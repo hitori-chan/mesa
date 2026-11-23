@@ -464,6 +464,13 @@ struct agx_shader_key {
     */
    bool secondary;
 
+   /* Set for a G15 ray-unit driver program (hk_ray_programs.c), which the
+    * unit starts with the registers its table entry grants: r0-r31, no
+    * uniforms, no stack (with secondary set, so no preamble and no spill),
+    * and no yields, the unit waiting on its reply.
+    */
+   bool ray_program;
+
    /* Set for a vertex shader linked after a vertex prolog, which exports the
     * vertex and instance IDs. G15 reads them from special registers otherwise.
     */

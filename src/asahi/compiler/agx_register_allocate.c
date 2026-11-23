@@ -1565,6 +1565,10 @@ agx_ra(agx_context *ctx)
    if (g15)
       max_possible_regs = MIN2(max_possible_regs, agx_g15_max_regs(ctx));
 
+   /* A ray-unit driver program has r0-r31 (its table entry's grant) */
+   if (ctx->key->ray_program)
+      max_possible_regs = MIN2(max_possible_regs, 64);
+
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.
     */
