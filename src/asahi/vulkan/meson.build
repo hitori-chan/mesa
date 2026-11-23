@@ -4,6 +4,7 @@ hk_files = files(
   'bvh/hk_bvh_defines.h',
   'bvh/hk_bvh_g15.h',
   'hk_acceleration_structure.c',
+  'hk_ray_programs.c',
   'hk_buffer.c',
   'hk_buffer.h',
   'hk_buffer_view.c',

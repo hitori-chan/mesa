@@ -1617,6 +1617,8 @@ d70654931600         uvst     ^dr19, 2
 5f025604002c2000808b83006800 ldscs    5, i8, x, r2l, r0, r11, lsl 3, 263, 1, wait 5
 5f10540000c125c0864f4c00 intersect_ray du16, u46, u54, u62, 0, wait 0
 5f1154040000         continue_ray 4, wait 0
+5f04541e0a100c00     update_bvh dr30, r10
+5f04549e00000400     update_bvh dr30, 1
 df025400000000005c020d4c0000 stscs    i32, xyzw, r0_r1_r2_r3, 0, 0, 24680, 0, 1
 df02540a769820005c0520c00800 stscs    i32, xyzw, r5_r6_r7_r8, u59, r38, lsl 2, 256, 1, 0
 df02540a780420005c0500400800 stscs    i32, xyzw, r5_r6_r7_r8, u60, r1, 0, 1, 0

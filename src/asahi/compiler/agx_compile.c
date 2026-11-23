@@ -3627,6 +3627,62 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       return agx_stack_unmap_to(b, dst, nir_src_as_uint(instr->src[0]));
    }
 
+   case nir_intrinsic_load_scs_agx: {
+      unsigned nr = instr->def.num_components;
+      unsigned bits = instr->def.bit_size;
+
+      assert((bits == 16 || bits == 32) && nr <= 4);
+      agx_scs_load_to(b, dst, agx_src_index(&instr->src[0]), agx_zero(),
+                      bits == 16 ? AGX_FORMAT_I16 : AGX_FORMAT_I32,
+                      BITFIELD_MASK(nr), 0, nir_intrinsic_base(instr));
+      agx_emit_cached_split(b, dst, nr);
+      return NULL;
+   }
+
+   case nir_intrinsic_store_scs_agx: {
+      unsigned bits = nir_src_bit_size(instr->src[0]);
+
+      assert(bits == 16 || bits == 32);
+      return agx_scs_store(b, agx_src_index(&instr->src[0]),
+                           agx_src_index(&instr->src[1]), agx_zero(),
+                           bits == 16 ? AGX_FORMAT_I16 : AGX_FORMAT_I32,
+                           nir_intrinsic_write_mask(instr), 0,
+                           nir_intrinsic_base(instr));
+   }
+
+   case nir_intrinsic_barrier_ray_agx:
+      return agx_ray_barrier(b, nir_intrinsic_base(instr));
+
+   case nir_intrinsic_release_scs_agx:
+      return agx_scs_release(b, agx_src_index(&instr->src[0]), agx_zero(),
+                             nir_intrinsic_flags(instr), 0,
+                             nir_intrinsic_base(instr));
+
+   case nir_intrinsic_intersect_ray_agx:
+      assert(b->shader->stage == MESA_SHADER_COMPUTE);
+      b->shader->out->uses_ray_unit = true;
+      return agx_intersect_ray(
+         b, agx_src_index(&instr->src[0]), agx_src_index(&instr->src[1]),
+         agx_src_index(&instr->src[2]), agx_src_index(&instr->src[3]),
+         agx_src_index(&instr->src[4]), agx_src_index(&instr->src[5]), 0);
+
+   /* 4: Metal's kernels' (spec agx-g15c/ray-tracing.md, The instructions) */
+   case nir_intrinsic_continue_ray_agx:
+      return agx_continue_ray(b, agx_src_index(&instr->src[0]), 4);
+
+   case nir_intrinsic_update_bvh_agx:
+      return agx_update_bvh(b, agx_src_index(&instr->src[0]),
+                            agx_src_index(&instr->src[1]));
+
+   case nir_intrinsic_load_ray_slot_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_RAY_SLOT);
+
+   case nir_intrinsic_load_ray_token_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_RAY_TOKEN);
+
+   case nir_intrinsic_load_ray_pointer_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_RAY_POINTER);
+
    case nir_intrinsic_load_scratch:
       agx_emit_load_scratch(b, dst, instr);
       return NULL;
@@ -6228,7 +6284,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
 
    /* G15: a compute loop spinning on memory yields, as Apple's do */
    if (key->dev.gpu_generation >= 15 &&
-       mesa_shader_stage_is_compute(nir->info.stage))
+       mesa_shader_stage_is_compute(nir->info.stage) && !key->ray_program)
       NIR_PASS(_, nir, agx_nir_insert_yields);
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
