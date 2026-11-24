@@ -2712,6 +2712,9 @@ agx3_cr_count(const agx_instr *I)
        * with 0, movmsk does not kill (boots #333-#360) */
       return 1;
    case AGX_OPCODE_INTERSECT_RAY:
+      /* [tr] HK_HWRT_CR0=1: none backed, as build 13 (hwrt-ray3's control) */
+      if (debug_get_bool_option("HK_HWRT_CR0", false))
+         return 0;
       /* its cr4096 and cr4097 (a3_intersect_ray: the slot and the options,
        * then 0) are the y halves of cr0 and cr1, as zs_emit's (Apple's
        * depth shader writes only those two and counts 2); an entry program
@@ -2721,6 +2724,8 @@ agx3_cr_count(const agx_instr *I)
        */
       return 2;
    case AGX_OPCODE_CONTINUE_RAY:
+      if (debug_get_bool_option("HK_HWRT_CR0", false))
+         return 0;
       /* cr2, the slot (a3_continue_ray) */
       return 3;
    default:
@@ -3463,7 +3468,10 @@ a3_scs_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       base.type != AGX_INDEX_IMMEDIATE || index.type != AGX_INDEX_IMMEDIATE;
    unsigned b, x, s, o, u;
 
-   if (I->shift > 4 || I->imm > 0x7fff)
+   /* [tr] 0xffff: the query's trace reads its ray once in build 12's form
+    * (offset 0x8018), to show where that offset goes
+    */
+   if (I->shift > 4 || I->imm > 0xffff)
       a3_fail(a, "SCS address out of range");
 
    if (release) {
@@ -3536,8 +3544,19 @@ a3_intersect_ray(struct a3 *a, const agx_instr *I,
    a3_begin(a, I, AGX3_INTERSECT_RAY, T_ISECT);
    a3_set(a, ISECT_A, a3_reg(a, ISECT_A, I->src[0], 0, 0, 0));
    a3_set(a, ISECT_B, a3_scs_src(a, ISECT_B, I->src[1]));
-   a3_set(a, ISECT_C, a3_scs_src(a, ISECT_C, I->src[2]));
-   a3_set(a, ISECT_D, a3_scs_src(a, ISECT_D, I->src[3]));
+   /* [tr] C and D in a register (HK_HWRT_D): their register-only flags
+    * (C's bits 68 and 82, D's 77 and 83: raysrc's 8 and 9) clear, as
+    * Metal's compiler sets B's; a3_fix_carry would take bit 82 or 83 from the
+    * template, where it marks Metal's uniform (libLLVM_32023_272 tree 554955)
+    */
+   uint64_t c = a3_scs_src(a, ISECT_C, I->src[2]);
+   uint64_t d = a3_scs_src(a, ISECT_D, I->src[3]);
+   if (c & BITFIELD_BIT(10))
+      c &= ~(BITFIELD_BIT(8) | BITFIELD_BIT(9));
+   if (d & BITFIELD_BIT(10))
+      d &= ~(BITFIELD_BIT(8) | BITFIELD_BIT(9));
+   a3_set(a, ISECT_C, c);
+   a3_set(a, ISECT_D, d);
    a3_set(a, ISECT_K, I->imm);
    a3_set(a, ISECT_WAIT, BITFIELD_BIT(0));
    a3_emit(a, emission);

@@ -5,6 +5,7 @@
 
 #include "bvh/hk_bvh_defines.h"
 #include "bvh/hk_bvh_g15.h"
+#include "util/os_misc.h"
 #include "util/u_math.h"
 #include "hk_nir_ray_tracing.h"
 
@@ -867,7 +868,20 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x70);
 
    nir_def *clique = nir_imul_imm(b, nir_ushr_imm(b, slot, 5), 48);
-   rq_scs_store(b, nir_imm_ivec4(b, 0, 1, 0, 0), clique, HK_RAY_PARAMS + 0x100);
+   /* [tr] HK_HWRT_CLIQUE=1: the clique's first words as Metal's instanced
+    * kernel leaves them, {0, 1, u56, 0}: {0, 0, u56, 0} at trace-inst2ff
+    * 0x106, then {0, 1} over the first two at 0x388 (r6, r7 = mov_imm 1 at
+    * 0x304), u56 the packed layout's low word (0x600100E8 there, 0x60000070
+    * in trace-t8)
+    */
+   bool tr_clique = hk_hwrt_trace_va && os_get_option("HK_HWRT_CLIQUE") &&
+                    atoi(os_get_option("HK_HWRT_CLIQUE"));
+   bool tr_d = hk_hwrt_trace_va && os_get_option("HK_HWRT_D") &&
+               atoi(os_get_option("HK_HWRT_D"));
+   rq_scs_store(b,
+                tr_clique ? nir_imm_ivec4(b, 0, 1, HK_RAY_LAYOUT_LO, 0)
+                          : nir_imm_ivec4(b, 0, 1, 0, 0),
+                clique, HK_RAY_PARAMS + 0x100);
    rq_scs_store(b, z4, clique, HK_RAY_PARAMS + 0x110);
    rq_scs_store(b, nir_imm_ivec2(b, 0, 0), clique, HK_RAY_PARAMS + 0x120);
 
@@ -907,16 +921,44 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
                          tmax, w7),
                 ray, 0x10);
 
+   /* [tr] the ray read back before the unit takes it: tmax and word 7 through
+    * the register base, tmax through build 12's form (offset 0x8018); the
+    * mark's bits 8 and 9 the arms compiled in (HK_HWRT_D, HK_HWRT_CLIQUE)
+    */
+   nir_def *tr_back = NULL;
+   if (hk_hwrt_trace_va) {
+      nir_def *reg = rq_scs_load(b, ray, 0x18, 2);
+      nir_def *off = rq_scs_load(b, nir_imul_imm(b, slot, 32), 0x8018, 1);
+      tr_back = nir_vec4(b, nir_channel(b, reg, 0), nir_channel(b, reg, 1), off,
+                         nir_imm_int(b, 0x5e0000b0 | (tr_d ? 0x100 : 0) |
+                                         (tr_clique ? 0x200 : 0)));
+   }
+
    /* cr4096 the flags and the slot, cr4097 0; D 1, the instanced variant */
    nir_def *cr4096 =
       nir_ior_imm(b, nir_iand_imm(b, slot, 0xFFFF), HK_RQ_FLAGS << 16);
-   /* the packer puts Metal's barrier after the control-register moves */
-   nir_intersect_ray_agx(b, heap, as_slot, z, nir_imm_int(b, 1), cr4096, z);
+   /* the packer puts Metal's barrier after the control-register moves.
+    * [tr] HK_HWRT_D=1: D as Metal's instanced kernel passes it, u62 =
+    * 0x0FE00001 (the high half the clique mask), in a register; otherwise the
+    * immediate 1, whose field has 8 bits
+    */
+   nir_intersect_ray_agx(b, heap, as_slot, z,
+                         nir_imm_int(b, tr_d ? 0x0FE00001 : 1), cr4096, z);
 
    /* While bit 62 of CommittedCommon is set, the unit waits on the kernel */
+   nir_variable *loops = NULL, *last = NULL;
+   if (hk_hwrt_trace_va) {
+      loops = nir_local_variable_create(b->impl, glsl_uint_type(), "tr_loops");
+      last = nir_local_variable_create(b->impl, glsl_uint_type(), "tr_last");
+      nir_store_var(b, loops, nir_imm_int(b, 0), 1);
+   }
    nir_push_loop(b);
    {
       nir_def *w = rq_scs_load(b, rec8, HK_RAY_COMMITTED + 4, 1);
+      if (hk_hwrt_trace_va) {
+         nir_store_var(b, last, w, 1);
+         nir_store_var(b, loops, nir_iadd_imm(b, nir_load_var(b, loops), 1), 1);
+      }
       nir_break_if(b, nir_ieq_imm(b, nir_iand_imm(b, w, 1u << 30), 0));
       /* Metal clears the bit with an i8 store at +0x107 (not verified that a
        * word's store is the same to the unit)
@@ -973,6 +1015,29 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
          0x1);
    }
    nir_pop_if(b, NULL);
+
+   /* [tr] the query's record, an invocation's: the loop's turns, sr106,
+    * CommittedCommon, the Header, t, the last +0x104 the loop read, word 7
+    */
+   if (hk_hwrt_trace_va) {
+      nir_def *inv = nir_iand_imm(
+         b, nir_channel(b, nir_load_global_invocation_id(b, 32), 0), 4095);
+      nir_def *at = nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, inv, 32)),
+                                 hk_hwrt_trace_va + HK_RAY_TRACE_QUERY);
+      nir_store_global(
+         b,
+         nir_vec4(b, nir_ior_imm(b, nir_load_var(b, loops), 0x5e000000), slot,
+                  nir_channel(b, cc, 0), nir_channel(b, cc, 1)),
+         at, .align_mul = 32);
+      nir_store_global(b,
+                       nir_vec4(b, h0, t, nir_load_var(b, last), w7),
+                       nir_iadd_imm(b, at, 16), .align_mul = 16);
+      nir_store_global(
+         b, tr_back,
+         nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, inv, 16)),
+                      hk_hwrt_trace_va + HK_RAY_TRACE_QUERY2),
+         .align_mul = 16);
+   }
 
    /* The release, as Metal's: both copies of the clique's rays and its
     * record, each lane its share. Metal passes the lane as C, shifted; here

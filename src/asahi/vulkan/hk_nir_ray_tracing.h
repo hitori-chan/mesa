@@ -124,6 +124,22 @@ enum hk_rq_mode {
 
 bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
 
+/* [tr] HK_HWRT_TRACE (hk_ray_unit_init): the trace buffer's VA, 0 without;
+ * the driver programs' records a program HK_RAY_TRACE_PROG apart, each a
+ * ray's (slot x 4 + its group lane, 32 B), the queries' after them, an
+ * invocation's 32 B. The shaders take the VA as an immediate: the shader
+ * cache must be off while it is set.
+ */
+extern uint64_t hk_hwrt_trace_va;
+#define HK_RAY_TRACE_PROG  0x80000
+#define HK_RAY_TRACE_QUERY (4 * HK_RAY_TRACE_PROG)
+/* [tr] a query's ray read back before intersect_ray, an invocation's 16 B:
+ * tmax and word 7 through the register base (build 13's form), tmax through
+ * build 12's (offset 0x8018), and a mark
+ */
+#define HK_RAY_TRACE_QUERY2 (HK_RAY_TRACE_QUERY + 4096 * 32)
+#define HK_RAY_TRACE_SIZE   (HK_RAY_TRACE_QUERY2 + 4096 * 16)
+
 /* A ray's word 7 for G15's ray unit, from its origin, direction and the
  * structure's bounds (hk_nir_lower_ray_queries.c): the query's, and the
  * object-space copy's in the instance leaf's push (hk_ray_programs.c)

@@ -124,6 +124,8 @@ struct hk_device {
       simple_mtx_t lock;
       struct util_idalloc slots;
       unsigned live;
+      /* [tr] HK_HWRT_TRACE: the programs' and the queries' records */
+      struct agx_bo *trace;
    } ray_unit;
 
    uint32_t perftest;

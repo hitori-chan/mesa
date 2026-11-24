@@ -20,6 +20,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_nir_ray_tracing.h"
 #include "hk_physical_device.h"
 #include "vk_acceleration_structure.h"
 #include "vk_meta.h"
@@ -150,6 +151,13 @@ hk_ray_heap_unbind(struct hk_device *dev, struct hk_acceleration_structure *as)
       return;
 
    uint64_t *entry = (uint64_t *)agx_bo_map(dev->ray_unit.heap) + 2 * as->slot;
+   /* [tr] the entry as the unit last read it, before it is cleared */
+   if (dev->ray_unit.trace) {
+      fprintf(stderr,
+              "hwrt-trace: heap slot %u: %#" PRIx64 " %#" PRIx64
+              " (structure %#" PRIx64 ")\n",
+              as->slot, entry[0], entry[1], vk_acceleration_structure_get_va(&as->vk));
+   }
    entry[0] = entry[1] = 0;
 
    simple_mtx_lock(&dev->ray_unit.lock);
@@ -609,12 +617,107 @@ hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
  * answers as the replays' markers did (no hit, the walk goes on), so no leaf
  * the unit meets starts an unmapped program.
  */
+/* [tr] HK_HWRT_TRACE (hk_nir_ray_tracing.h) */
+uint64_t hk_hwrt_trace_va;
+
+/* [tr] the trace's records at the device's end, on stderr: each program's
+ * per ray and group lane, each query's per invocation
+ */
+static const uint32_t *hk_ray_trace_map;
+/* [tr] the BVH heap, whose first entries the dump prints */
+static const uint64_t *hk_ray_heap_map;
+
+static void
+hk_ray_trace_dump(void)
+{
+   static const char *const names[HK_RAY_PROGRAMS] = {"miss", "push", "pop",
+                                                      "quad"};
+   const uint32_t *w = hk_ray_trace_map;
+   if (!w)
+      return;
+   hk_ray_trace_map = NULL;
+   unsigned starts[HK_RAY_PROGRAMS] = {0}, records[HK_RAY_PROGRAMS] = {0};
+   unsigned queries = 0, hits = 0;
+
+   for (unsigned p = 0; p < HK_RAY_PROGRAMS; ++p) {
+      for (unsigned r = 0; r < HK_RAY_TRACE_PROG / 32; ++r) {
+         const uint32_t *x = w + (p * HK_RAY_TRACE_PROG + r * 32) / 4;
+         if (!x[0] && !x[1] && !x[6])
+            continue;
+         records[p]++;
+         starts[p] += x[0] & 0xffff;
+         float f;
+         memcpy(&f, &x[7], 4);
+         fprintf(stderr,
+                 "hwrt-trace: %s slot %u g %u: w0 %#x starts %u sr105 %#x "
+                 "leaf %#x:%08x sr104 %u lane %u count %u index %u reply %#x "
+                 "extra %#x (%g)\n",
+                 names[p], r / 4, r % 4, x[0], x[0] & 0xffff, x[1],
+                 x[3] & 0xffff, x[2], x[4], x[5] & 0xff, (x[5] >> 8) & 0xff,
+                 (x[5] >> 16) & 0xff, x[6], x[7], f);
+      }
+   }
+   for (unsigned i = 0; i < 4096; ++i) {
+      const uint32_t *x = w + (HK_RAY_TRACE_QUERY + i * 32) / 4;
+      if (!x[0])
+         continue;
+      queries++;
+      hits += (x[2] >> 30) != 0;
+      float t;
+      memcpy(&t, &x[5], 4);
+      fprintf(stderr,
+              "hwrt-trace: query %u: loops %u slot %u cc %#x %#x header %#x "
+              "t %g cc+4 at the loop's end %#x w7 %#x\n",
+              i, x[0] & 0xffff, x[1], x[2], x[3], x[4], t, x[6], x[7]);
+      const uint32_t *y = w + (HK_RAY_TRACE_QUERY2 + i * 16) / 4;
+      float tr, to;
+      memcpy(&tr, &y[0], 4);
+      memcpy(&to, &y[2], 4);
+      fprintf(stderr,
+              "hwrt-trace: query %u before the unit: tmax %g w7 %#x (register "
+              "base), tmax %g (offset 0x8018) mark %#x\n",
+              i, tr, y[1], to, y[3]);
+   }
+   for (unsigned i = 0; hk_ray_heap_map && i < 8; ++i) {
+      if (hk_ray_heap_map[2 * i] || hk_ray_heap_map[2 * i + 1])
+         fprintf(stderr, "hwrt-trace: heap %u: %#" PRIx64 " %#" PRIx64 "\n", i,
+                 hk_ray_heap_map[2 * i], hk_ray_heap_map[2 * i + 1]);
+   }
+   hk_ray_heap_map = NULL;
+   fprintf(stderr,
+           "hwrt-trace: starts miss %u push %u pop %u quad %u; records %u %u "
+           "%u %u; queries %u, committed %u\n",
+           starts[0], starts[1], starts[2], starts[3], records[0], records[1],
+           records[2], records[3], queries, hits);
+}
+
 VkResult
 hk_ray_unit_init(struct hk_device *dev)
 {
    if (!hk_hwrt(dev) ||
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY))
       return VK_SUCCESS;
+
+   /* [tr] the trace buffer, before the programs are compiled with its VA */
+   if (os_get_option("HK_HWRT_TRACE")) {
+      dev->ray_unit.trace = agx_bo_create(&dev->dev, HK_RAY_TRACE_SIZE, 0, 0,
+                                          "Ray unit trace");
+      if (dev->ray_unit.trace) {
+         memset(agx_bo_map(dev->ray_unit.trace), 0, HK_RAY_TRACE_SIZE);
+         hk_hwrt_trace_va = dev->ray_unit.trace->va->addr;
+         /* at the device's end, or at exit if the device never ends (a
+          * lost device, a failed wait): the mapping outlives the GPU
+          */
+         static bool registered;
+         hk_ray_trace_map = agx_bo_map(dev->ray_unit.trace);
+         if (!registered) {
+            registered = true;
+            atexit(hk_ray_trace_dump);
+         }
+         fprintf(stderr, "hwrt-trace: buffer at %#" PRIx64 "\n",
+                 hk_hwrt_trace_va);
+      }
+   }
 
    /* HK_HWRT_PROGRAMS, a test of the walk: the compiled programs installed,
     * of m (the miss, in every slot and the default), p (the push and the
@@ -672,6 +775,25 @@ hk_ray_unit_init(struct hk_device *dev)
       at[i] = code_va + off;
       off += 64 + ALIGN_POT(len, 64);
       free(bins[i].binary);
+      /* [tr] where each compiled program went, its size and registers;
+       * HK_HWRT_DUMP=DIR its body as DIR/<c><slot>.bin
+       */
+      if (dev->ray_unit.trace) {
+         fprintf(stderr,
+                 "hwrt-trace: program %c%u: stub %#" PRIx64 ", %u bytes, "
+                 "%u half-registers\n",
+                 ours[i].c, ours[i].slot, at[i], len, bins[i].info.nr_gprs);
+         const char *dir = os_get_option("HK_HWRT_DUMP");
+         char path[512];
+         if (dir && snprintf(path, sizeof(path), "%s/%c%u.bin", dir, ours[i].c,
+                             ours[i].slot) < (int)sizeof(path)) {
+            FILE *f = fopen(path, "wb");
+            if (f) {
+               fwrite(code + at[i] - code_va + 64, 1, len, f);
+               fclose(f);
+            }
+         }
+      }
    }
    uint64_t miss_va = on[0] ? at[0] : code_va;
 
@@ -713,6 +835,8 @@ hk_ray_unit_init(struct hk_device *dev)
    }
 
    memset(agx_bo_map(dev->ray_unit.heap), 0, HK_RAY_HEAP_SLOTS * 16);
+   if (dev->ray_unit.trace)
+      hk_ray_heap_map = agx_bo_map(dev->ray_unit.heap);
    simple_mtx_init(&dev->ray_unit.lock, mtx_plain);
    util_idalloc_init(&dev->ray_unit.slots, 1024);
    util_idalloc_reserve(&dev->ray_unit.slots, 0);
@@ -722,6 +846,13 @@ hk_ray_unit_init(struct hk_device *dev)
 void
 hk_ray_unit_finish(struct hk_device *dev)
 {
+   if (dev->ray_unit.trace) {
+      hk_ray_trace_dump();
+      agx_bo_unreference(&dev->dev, dev->ray_unit.trace);
+      dev->ray_unit.trace = NULL;
+      hk_hwrt_trace_va = 0;
+   }
+
    if (dev->ray_unit.heap) {
       /* an acceleration structure the application left behind */
       assert(dev->ray_unit.live == 0);
