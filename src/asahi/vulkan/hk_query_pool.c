@@ -164,6 +164,17 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_dispatch_timestamp_nop(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (dev->dev.params.gpu_generation >= 15) {
+      perf_debug(cmd, "A launch for a timestamp");
+      libagx_nop(cmd, agx_1d(1), AGX_BARRIER_ALL);
+   }
+}
+
+void
 hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
                bool after_gfx)
 {
