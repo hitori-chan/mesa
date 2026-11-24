@@ -23,8 +23,8 @@
 /* A program's inputs: the token's SCS memory (sr104 x 512), the lane (sr2),
  * the lane's count and index in its ray's group (token + 2 lane), the
  * leaves' address bits 47:32 and in 31:16 the unit's request for the ray
- * back (token + 0xC4), and the ray (sr105): 11:0 its slot, bit 12 the copy
- * the walk is on (the object-space copy after a push)
+ * back (token + 0xC4), and the ray's slot (sr105 11:0; 16:12 the copy the
+ * walk is on, which Apple's programs never read: each knows its variant's)
  */
 struct hk_rp {
    nir_def *token;
@@ -33,7 +33,6 @@ struct hk_rp {
    nir_def *index;
    nir_def *word;
    nir_def *vrid;
-   nir_def *copy;
    nir_def *rec;
    nir_def *rl;
 };
@@ -54,7 +53,6 @@ rp_begin(nir_builder *b)
 
    nir_def *ptr = nir_u2u32(b, nir_load_ray_pointer_agx(b));
    p.vrid = nir_iand_imm(b, ptr, 0xfff);
-   p.copy = nir_iand_imm(b, ptr, 0x1000);
 
    /* The ray's record, a clique's 32 rays together (8 bytes a lane in the
     * segments the programs touch but the instance leaves')
@@ -129,8 +127,8 @@ rp_hand_back(nir_builder *b, struct hk_rp *p, nir_def *rec8, nir_def *code)
 }
 
 /* The miss: the default entry's and every leaf's but ours (Apple's
- * agx.commit_parallel_miss): the group's first lane answers code 1, nothing
- * here, the walk goes on
+ * agx.commit_parallel_miss, o_miss.ll): the group's first lane answers code
+ * 1 and the slot, no copy bit, nothing here, the walk goes on
  */
 static void
 rp_miss(nir_builder *b)
@@ -140,8 +138,7 @@ rp_miss(nir_builder *b)
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
       nir_def *code = rp_hand_back(b, &p, rp_rec8(b, &p), nir_imm_int(b, 1));
-      rp_reply(b, &p,
-               nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior(b, p.copy, p.vrid)));
+      rp_reply(b, &p, nir_ior(b, nir_ishl_imm(b, code, 13), p.vrid));
    }
    nir_pop_if(b, NULL);
 }
@@ -253,9 +250,10 @@ rp_push(nir_builder *b)
    nir_pop_if(b, NULL);
 }
 
-/* The pop (Apple's agx.cliqueS_pop_commit_end): the object copy's tmax, the
- * nearest hit's in the bottom level, to the world ray; the Header's 15:13
- * back from 12:10, its level (23:19) cleared; code 0 on the world copy
+/* The pop (Apple's agx.cliqueS_pop_commit_end, o_pop1.ll): the object
+ * copy's tmax, the nearest hit's in the bottom level, to the world ray; the
+ * Header's 15:13 back from 12:10, its level (23:19) cleared; every lane
+ * answers at token + 4 lane, code 0 on the world copy
  */
 static void
 rp_pop(nir_builder *b)
@@ -271,7 +269,7 @@ rp_pop(nir_builder *b)
    h = nir_ior(b, nir_iand_imm(b, h, ~0xf8e000u),
                nir_iand_imm(b, nir_ishl_imm(b, h, 3), 0xe000));
    rp_store(b, h, rec8, HK_RAY_HEADER);
-   rp_reply(b, &p, p.vrid);
+   rp_store(b, p.vrid, nir_iadd(b, p.token, nir_imul_imm(b, p.lane, 4)), 0);
 }
 
 /* The ray as the triangle test takes it (Woop, Benthin and Wald's
@@ -350,7 +348,9 @@ rp_triangle(nir_builder *b, nir_def *A[3], nir_def *B[3], nir_def *C[3],
 }
 
 /* The quad leaf's (variant 1, entry 10; Apple's triangle_test and
- * agx.commit_parallel.triangle): T0 = (v0, v1, v2) and T1 = (v2, v1, v3),
+ * agx.commit_parallel.triangle, o_tri2v1.ll): the ray the object-space copy
+ * (variant 1's, the ray at +0x20000 whatever sr105 says), the reply's bit
+ * 12 set. T0 = (v0, v1, v2) and T1 = (v2, v1, v3),
  * each stored with its rotation r (its primitive word's 31:30), its vertex
  * k the original's (k + r) mod 3. The group's first lane walks the group's
  * leaves in turn (Apple's lanes test one each and reduce with shuffles),
@@ -367,10 +367,7 @@ rp_quad(nir_builder *b)
    {
       nir_def *rec8 = rp_rec8(b, &p);
       nir_def *rec6 = rp_rec6(b, &p);
-      nir_def *ray = nir_iadd(b, rp_ray(b, &p),
-                              nir_bcsel(b, nir_ine_imm(b, p.copy, 0),
-                                        nir_imm_int(b, HK_RAY_OBJECT),
-                                        nir_imm_int(b, 0)));
+      nir_def *ray = nir_iadd_imm(b, rp_ray(b, &p), HK_RAY_OBJECT);
       nir_def *hdr = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_HEADER);
       nir_def *h = nir_channel(b, hdr, 0);
       nir_def *tmin = nir_channel(b, hdr, 1);
@@ -416,21 +413,24 @@ rp_quad(nir_builder *b)
          nir_store_var(b, i, nir_iadd_imm(b, n, 1), 1);
 
          nir_def *leaf = rp_leaf(b, &p, nir_iadd(b, p.lane, n));
-         nir_def *ids = nir_load_global(b, 3, 32, nir_iadd_imm(b, leaf, 0x34),
-                                        .align_mul = 4);
-         nir_def *v[4][3];
-         for (unsigned j = 0; j < 4; ++j)
-            rp_vertex(b, leaf, &r, j, v[j]);
 
+         /* a triangle at a time, its three vertices loaded for it and its
+          * IDs on a hit: r0-r47 where the four vertices at once took r0-r53
+          * (r0-r31 would need the walk's state out of registers)
+          */
          for (unsigned tri = 0; tri < 2; ++tri) {
-            nir_def **A = tri ? v[2] : v[0];
-            nir_def **C = tri ? v[3] : v[2];
+            static const unsigned corners[2][3] = {{0, 1, 2}, {2, 1, 3}};
+            nir_def *v[3][3];
+            for (unsigned j = 0; j < 3; ++j)
+               rp_vertex(b, leaf, &r, corners[tri][j], v[j]);
             struct rp_hit x =
-               rp_triangle(b, A, v[1], C, tmin, nir_load_var(b, best),
+               rp_triangle(b, v[0], v[1], v[2], tmin, nir_load_var(b, best),
                            cull_back, cull_front, flip);
 
             nir_push_if(b, x.hit);
             {
+               nir_def *ids = nir_load_global(
+                  b, 3, 32, nir_iadd_imm(b, leaf, 0x34), .align_mul = 4);
                nir_def *id = nir_channel(b, ids, 1 + tri);
                nir_def *rot = nir_ushr_imm(b, id, 30);
 
@@ -495,7 +495,7 @@ rp_quad(nir_builder *b)
       code = nir_if_phi(b, code2, code);
 
       rp_reply(b, &p,
-               nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior(b, p.copy, p.vrid)));
+               nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior_imm(b, p.vrid, 0x1000)));
    }
    nir_pop_if(b, NULL);
 }
