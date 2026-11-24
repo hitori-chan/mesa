@@ -5432,9 +5432,14 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
 
    if (key->dev.gpu_generation >= 15 &&
        (nir->info.stage != MESA_SHADER_FRAGMENT ||
-        (agx_compiler_debug & AGX_DBG_NODFDX)))
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_derivatives_g15,
-               nir_metadata_control_flow, NULL);
+        (agx_compiler_debug & AGX_DBG_NODFDX))) {
+      bool tr_lowered = false;
+      NIR_PASS(tr_lowered, nir, nir_shader_intrinsics_pass,
+               lower_derivatives_g15, nir_metadata_control_flow, NULL);
+      /* [tr] the A/B's proof that the arm took */
+      if (tr_lowered && nir->info.stage == MESA_SHADER_FRAGMENT)
+         fprintf(stderr, "agx: [tr] nodfdx: a fragment shader's derivatives lowered\n");
+   }
 
    /* The generic preprocessing left the reductions and scans G13 has */
    if (key->dev.gpu_generation >= 15)

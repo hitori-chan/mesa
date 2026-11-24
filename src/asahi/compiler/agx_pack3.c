@@ -2909,6 +2909,15 @@ a3_reads_lanes(const agx_instr *I)
 void
 agx3_end_helpers(agx_context *ctx)
 {
+   /* [tr] the A/B's proof that the arm took */
+   if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble) {
+      unsigned tr_n = 0;
+      agx_foreach_instr_global(ctx, I)
+         tr_n += I->op == AGX_OPCODE_DFDX || I->op == AGX_OPCODE_DFDY;
+      if (tr_n)
+         fprintf(stderr, "agx: [tr] dfdx: %u derivatives\n", tr_n);
+   }
+
    /* A prolog runs before the main program, whose own samples follow it; a
     * program agx_fast_link runs once a sample loops back to its start,
     * which the IR does not show
@@ -2917,6 +2926,20 @@ agx3_end_helpers(agx_context *ctx)
        ctx->key->secondary || ctx->key->fs.inside_sample_loop ||
        (agx_compiler_debug & AGX_DBG_HELPERS))
       return;
+
+   /* [tr] AGX_TR_DFDX_END=first: bit 11 on the first derivative whatever
+    * follows (wrong code), to see whether it ends the helper lanes: the later
+    * derivatives would read the stopped lanes */
+   const char *tr_end = getenv("AGX_TR_DFDX_END");
+   if (tr_end && !strcmp(tr_end, "first")) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_DFDX || I->op == AGX_OPCODE_DFDY) {
+            I->g15_end_helpers = true;
+            fprintf(stderr, "agx: [tr] dfdx end: the first derivative ends the helpers\n");
+            return;
+         }
+      }
+   }
 
    agx_instr *last = NULL;
    agx_block *last_block = NULL;
