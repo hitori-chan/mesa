@@ -88,6 +88,22 @@ struct hk_g15_unit {
 #define HK_RAY_INSTANCE    0x780
 #define HK_RAY_LEAF        0xA00
 
+/* The candidate path (HK_HWRT_CAND, not the default yet): the quad leaves of
+ * non-opaque triangles a group's program met, handed back to the issuing
+ * kernel (reply code 3 with CommittedCommon bit 62, as the unit's own
+ * request for the ray back), which tests them, hands each hit to the shader
+ * as a candidate and resumes the walk. Their low words, five a ray, and a
+ * word of the count (3:0, 15 an overflow) and the leaves' bits 47:32 (31:16)
+ * lie in segments our programs leave unused (Metal's
+ * CommittedPerPrimitiveData, IntersectionFunctionBufferData and its user
+ * data), so the layout stays Metal's: 0x400, 0x404, 0x500, 0x504, 0x604 a
+ * lane's 8 bytes on, the word at 0x600.
+ */
+#define HK_RAY_HB_META     0x600
+#define HK_RAY_HB_LEAVES   5
+#define HK_RAY_HB_AT(k)                                                        \
+   ((k) < 2 ? 0x400 + 4 * (k) : (k) < 4 ? 0x500 + 4 * ((k) - 2) : 0x604)
+
 /* Levels the encoder dispatches: one a level of the 8-wide tree, which
  * opens at least three of the binary tree's levels a node unless the
  * binary tree runs out of inner nodes under it.
