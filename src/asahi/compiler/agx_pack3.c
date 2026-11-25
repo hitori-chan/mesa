@@ -3531,7 +3531,10 @@ a3_fmul_cf(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 
 /* G15's ray tracing (ray-tracing.md). An SCS address is B + (C << shift) +
  * the offset; B and C are each a register, a uniform or an immediate (the IR's
- * zero or a constant index), C 16- or 32-bit. Bit 72 is set as Metal's
+ * zero or a constant index), C 16- or 32-bit. The 16-bit offset is signed, as
+ * device memory's: Metal's compiler emits none past 0x7fff and puts 0x8000
+ * (RayCorePairs) in a register; a query's ray stored and read back through
+ * offsets 0x8000-0x8018 read back 0 (#732). Bit 72 is set as Metal's
  * kernels set it, when B or C is not an immediate (its meaning is not known).
  * ldscs delivers in A3_SYNC_G and is waited for at once, as ldtg. ldscs's mask
  * has its own code (AGX3.xml scs_load_mask), stscs's is device memory's. */
@@ -3561,7 +3564,7 @@ a3_scs_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       base.type != AGX_INDEX_IMMEDIATE || index.type != AGX_INDEX_IMMEDIATE;
    unsigned b, x, s, o, u;
 
-   if (I->shift > 4 || I->imm > 0xffff)
+   if (I->shift > 4 || I->imm > 0x7fff)
       a3_fail(a, "SCS address out of range");
 
    if (release) {
