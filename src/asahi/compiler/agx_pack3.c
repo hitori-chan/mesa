@@ -2711,6 +2711,18 @@ agx3_cr_count(const agx_instr *I)
       /* the mov to cr0 before movmsk: Apple's discard shader has 1 here;
        * with 0, movmsk does not kill (boots #333-#360) */
       return 1;
+   case AGX_OPCODE_INTERSECT_RAY:
+      /* its cr4096 and cr4097 (a3_intersect_ray: the slot and the options,
+       * then 0) are the y halves of cr0 and cr1, as zs_emit's (Apple's
+       * depth shader writes only those two and counts 2); an entry program
+       * that backs none drops them, and the unit then takes no ray (hwrt-ray2,
+       * #732: no start, no fault). Every captured Metal ray kernel counts 3
+       * (spectpr 3, 0, 0; rt-captures ent-trace-*)
+       */
+      return 2;
+   case AGX_OPCODE_CONTINUE_RAY:
+      /* cr2, the slot (a3_continue_ray) */
+      return 3;
    default:
       return 0;
    }
