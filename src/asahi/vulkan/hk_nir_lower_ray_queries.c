@@ -836,7 +836,13 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    nir_def *rec = nir_iadd_imm(b, nir_imul_imm(b, first, HK_RAY_DRIVER_DATA),
                                HK_RAY_RECORDS);
    nir_def *rec8 = nir_iadd(b, rec, nir_imul_imm(b, lane, 8));
-   nir_def *ray = nir_imul_imm(b, slot, 32);
+   /* The ray's SCS address whole in a register, as Metal's kernel takes it
+    * (RayCorePairs in a uniform) and our driver programs do: an SCS
+    * instruction's 16-bit offset is signed, as device memory's, so 0x8000
+    * cannot be one (Metal's compiler never emits one past 0x7fff, and
+    * materializes 32768 for its release, trace-inst2ff 0x5a4)
+    */
+   nir_def *ray = nir_iadd_imm(b, nir_imul_imm(b, slot, 32), HK_RAY_RAYS);
    nir_def *z = nir_imm_int(b, 0);
    nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
 
@@ -895,11 +901,11 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    rq_scs_store(b,
                 nir_vec4(b, nir_channel(b, origin, 0), nir_channel(b, dir, 0),
                          nir_channel(b, origin, 1), nir_channel(b, dir, 1)),
-                ray, HK_RAY_RAYS);
+                ray, 0);
    rq_scs_store(b,
                 nir_vec4(b, nir_channel(b, origin, 2), nir_channel(b, dir, 2),
                          tmax, w7),
-                ray, HK_RAY_RAYS + 0x10);
+                ray, 0x10);
 
    /* cr4096 the flags and the slot, cr4097 0; D 1, the instanced variant */
    nir_def *cr4096 =
@@ -929,7 +935,7 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    nir_def *h0 = rq_scs_load(b, rec8, HK_RAY_HEADER, 1);
    nir_def *copy = nir_bcsel(b, nir_test_mask(b, h0, 1 << 19),
                              nir_imm_int(b, HK_RAY_OBJECT), z);
-   nir_def *t = rq_scs_load(b, nir_iadd(b, ray, copy), HK_RAY_RAYS + 0x18, 1);
+   nir_def *t = rq_scs_load(b, nir_iadd(b, ray, copy), 0x18, 1);
    nir_def *cc = rq_scs_load(b, rec8, HK_RAY_COMMITTED, 2);
    nir_def *type = nir_ushr_imm(b, nir_channel(b, cc, 0), 30);
 
@@ -973,11 +979,12 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
     * it is folded into B (not verified to be the same to the unit).
     */
    nir_barrier_ray_agx(b, .base = 2376);
-   nir_def *rays = nir_iadd(b, nir_imul_imm(b, first, 32),
-                            nir_imul_imm(b, lane, 16));
-   rq_scs_release(b, rays, HK_RAY_RAYS, 0xf);
-   rq_scs_release(b, rays, HK_RAY_RAYS + 0x200, 0xf);
-   nir_def *objs = nir_iadd_imm(b, rays, HK_RAY_RAYS + HK_RAY_OBJECT);
+   nir_def *rays = nir_iadd_imm(
+      b, nir_iadd(b, nir_imul_imm(b, first, 32), nir_imul_imm(b, lane, 16)),
+      HK_RAY_RAYS);
+   rq_scs_release(b, rays, 0, 0xf);
+   rq_scs_release(b, rays, 0x200, 0xf);
+   nir_def *objs = nir_iadd_imm(b, rays, HK_RAY_OBJECT);
    rq_scs_release(b, objs, 0, 0xf);
    rq_scs_release(b, objs, 0x200, 0xf);
    nir_def *rec16 = nir_iadd(b, rec, nir_imul_imm(b, lane, 16));
