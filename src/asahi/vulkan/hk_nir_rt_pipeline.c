@@ -121,6 +121,12 @@ struct rt_clone {
    /* The walk's state, made at the first trace */
    struct rt_traversal trav;
    bool has_trav;
+
+   /* HK_RT_TRACE_QUERY: the trace's ray query and the hit kind of the
+    * intersection shaders' last report, made at the first trace
+    */
+   nir_variable *rq;
+   nir_variable *aabb_kind;
 };
 
 static void inline_stage(struct rt_clone *parent, nir_builder *b,
@@ -424,11 +430,22 @@ store_ray(struct rt_clone *c, nir_builder *b, nir_intrinsic_instr *intr)
 /* The walk of the ray in c->vars, the any-hit and intersection shaders
  * inlined: c->trav.hit tells whether it committed a hit
  */
+static void build_walk_query(struct rt_clone *c, nir_builder *b);
+
 static void
 build_walk(struct rt_clone *c, nir_builder *b)
 {
    union rt_vars *v = &c->vars;
    const struct hk_rt_kernel_info *info = c->rb->info;
+
+   if (info->trace == HK_RT_TRACE_QUERY) {
+      build_walk_query(c, b);
+      return;
+   }
+   if (info->trace == HK_RT_TRACE_MISS) {
+      nir_store_var(b, rt_traversal(c, b->impl)->hit, nir_imm_false(b), 0x1);
+      return;
+   }
 
    nir_def *accel_struct = nir_load_var(b, v->bvh_base);
    nir_def *flags = nir_load_var(b, v->flags);
@@ -482,6 +499,296 @@ build_walk(struct rt_clone *c, nir_builder *b)
 
 static void build_shading(struct rt_clone *c, nir_builder *b, nir_def *hit,
                           nir_def *miss_index);
+
+static nir_def *
+rq_get(nir_builder *b, nir_def *q, nir_ray_query_value value, bool committed,
+       unsigned num_components, unsigned bit_size)
+{
+   return nir_rq_load(b, num_components, bit_size, q, .ray_query_value = value,
+                      .committed = committed);
+}
+
+/* The intersection's instance, primitive and geometry from the query into
+ * the stages' state, and its hit group's index in the table
+ */
+static nir_def *
+rq_hit_state(struct rt_clone *c, nir_builder *b, nir_def *q, bool committed)
+{
+   union rt_vars *v = &c->vars;
+
+   nir_store_var(b, v->instance_addr,
+                 rq_get(b, q, nir_ray_query_value_intersection_instance_addr,
+                        committed, 1, 64),
+                 0x1);
+   nir_store_var(b, v->primitive_id,
+                 rq_get(b, q, nir_ray_query_value_intersection_primitive_index,
+                        committed, 1, 32),
+                 0x1);
+   nir_def *geometry = rq_get(
+      b, q, nir_ray_query_value_intersection_geometry_index, committed, 1, 32);
+   nir_store_var(b, v->geometry_id_and_flags, geometry, 0x1);
+
+   nir_def *instance_offset =
+      rq_get(b, q, nir_ray_query_value_intersection_instance_sbt_index,
+             committed, 1, 32);
+   return nir_iadd(
+      b, nir_iadd(b, nir_load_var(b, v->sbt_offset), instance_offset),
+      nir_imul(b, nir_load_var(b, v->sbt_stride), geometry));
+}
+
+/* The trace as a ray query (HK_RT_TRACE_QUERY): the kernel's ray-query
+ * lowering walks it, on G15's ray unit under hwrt. The walk commits opaque
+ * triangles itself and stops at the rest: a non-opaque triangle runs its
+ * hit group's any-hit shader, which confirms it or not, and an AABB its
+ * intersection shader, whose accepted report generates the hit. After the
+ * walk the committed hit sets the state the closest-hit shader reads.
+ *
+ * A pipeline without any-hit shaders accepts every non-opaque triangle, so
+ * its rays are opaque but where an opacity cull needs the difference: the
+ * unit then walks to the end without handing a leaf back.
+ */
+static void
+build_walk_query(struct rt_clone *c, nir_builder *b)
+{
+   union rt_vars *v = &c->vars;
+   const struct rt_builder *rb = c->rb;
+   const struct hk_rt_kernel_info *info = rb->info;
+   struct rt_traversal *t = rt_traversal(c, b->impl);
+
+   if (!c->rq) {
+      c->rq = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
+                                        "trace.query");
+      c->rq->data.ray_query = true;
+      c->aabb_kind =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "trace.aabb_kind");
+   }
+
+   bool ahits =
+      util_dynarray_num_elements(&rb->by_stage[MESA_SHADER_ANY_HIT], uint32_t);
+   bool isecs = util_dynarray_num_elements(
+      &rb->by_stage[MESA_SHADER_INTERSECTION], uint32_t);
+
+   nir_def *accel_struct = nir_load_var(b, v->bvh_base);
+   nir_def *flags = nir_load_var(b, v->flags);
+
+   if (info->skip_triangles)
+      flags = nir_ior_imm(b, flags, SpvRayFlagsSkipTrianglesKHRMask);
+   else if (info->skip_aabbs || !isecs)
+      flags = nir_ior_imm(b, flags, SpvRayFlagsSkipAABBsKHRMask);
+
+   if (!ahits) {
+      nir_def *culls = nir_test_mask(b, flags,
+                                     SpvRayFlagsCullOpaqueKHRMask |
+                                        SpvRayFlagsCullNoOpaqueKHRMask);
+      nir_def *opaque = nir_ior_imm(
+         b, nir_iand_imm(b, flags, ~SpvRayFlagsNoOpaqueKHRMask),
+         SpvRayFlagsOpaqueKHRMask);
+      flags = nir_bcsel(b, culls, flags, opaque);
+   }
+
+   nir_def *first_hit =
+      nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask);
+   nir_store_var(b, t->hit, nir_imm_false(b), 0x1);
+
+   nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
+   {
+      nir_def *q = &nir_build_deref_var(b, c->rq)->def;
+      nir_rq_initialize(b, q, accel_struct, flags, nir_load_var(b, v->cull_mask),
+                        nir_load_var(b, v->origin), nir_load_var(b, v->tmin),
+                        nir_load_var(b, v->dir), nir_load_var(b, v->tmax));
+
+      nir_push_loop(b);
+      {
+         q = &nir_build_deref_var(b, c->rq)->def;
+         nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
+
+         /* the candidate's type: 0 a triangle, 1 an AABB */
+         nir_def *type = rq_get(b, q, nir_ray_query_value_intersection_type,
+                                false, 1, 32);
+         nir_def *attribs = nir_imm_int(b, 0);
+
+         nir_def *prev_instance_addr = nir_load_var(b, v->instance_addr);
+         nir_def *prev_primitive_id = nir_load_var(b, v->primitive_id);
+         nir_def *prev_geometry_id_and_flags =
+            nir_load_var(b, v->geometry_id_and_flags);
+
+         nir_store_var(b, v->terminate, first_hit, 0x1);
+
+         nir_push_if(b, nir_ieq_imm(b, type, 0));
+         {
+            /* A non-opaque triangle: the any-hit shader decides, its
+             * gl_HitTEXT the candidate's t
+             */
+            nir_store_var(b, v->accept, nir_imm_true(b), 0x1);
+
+            nir_def *prev_tmax = nir_load_var(b, v->tmax);
+            nir_def *prev_hit_kind = nir_load_var(b, v->hit_kind);
+            nir_def *prev_primitive_addr = nir_load_var(b, v->primitive_addr);
+            nir_def *prev_barycentrics =
+               nir_load_scratch(b, 2, 32, attribs, .align_mul = 4);
+
+            nir_def *index = rq_hit_state(c, b, q, false);
+            nir_store_var(
+               b, v->tmax,
+               rq_get(b, q, nir_ray_query_value_intersection_t, false, 1, 32),
+               0x1);
+            nir_def *front = rq_get(
+               b, q, nir_ray_query_value_intersection_front_face, false, 1, 1);
+            nir_store_var(b, v->hit_kind,
+                          nir_bcsel(b, front, nir_imm_int(b, 0xFE),
+                                    nir_imm_int(b, 0xFF)),
+                          0x1);
+            nir_store_var(
+               b, v->primitive_addr,
+               rq_get(b, q, nir_ray_query_value_intersection_primitive_addr,
+                      false, 1, 64),
+               0x1);
+            nir_store_scratch(
+               b,
+               rq_get(b, q, nir_ray_query_value_intersection_barycentrics,
+                      false, 2, 32),
+               attribs, .align_mul = 4);
+
+            if (ahits) {
+               nir_def *id = sbt_lookup(
+                  c, b,
+                  offsetof(VkTraceRaysIndirectCommand2KHR,
+                           hitShaderBindingTableAddress),
+                  index, 1);
+               build_stage_ladder(c, b, id, MESA_SHADER_ANY_HIT);
+            }
+
+            nir_push_if(b, nir_load_var(b, v->accept));
+            {
+               q = &nir_build_deref_var(b, c->rq)->def;
+               nir_rq_confirm_intersection(b, q);
+               nir_push_if(b, nir_load_var(b, v->terminate));
+               {
+                  nir_rq_terminate(b, q);
+                  nir_jump(b, nir_jump_break);
+               }
+               nir_pop_if(b, NULL);
+            }
+            nir_push_else(b, NULL);
+            {
+               nir_store_var(b, v->tmax, prev_tmax, 0x1);
+               nir_store_var(b, v->hit_kind, prev_hit_kind, 0x1);
+               nir_store_var(b, v->primitive_addr, prev_primitive_addr, 0x1);
+               nir_store_scratch(b, prev_barycentrics, attribs,
+                                 .align_mul = 4);
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_push_else(b, NULL);
+         if (isecs) {
+            /* An AABB: the intersection shader, its gl_RayTmaxEXT the
+             * nearest committed t; its accepted reports lower v->tmax
+             * (lower_report_intersection, which runs the any-hit shader)
+             */
+            nir_store_var(b, v->accept, nir_imm_false(b), 0x1);
+            q = &nir_build_deref_var(b, c->rq)->def;
+            nir_store_var(
+               b, v->opaque,
+               rq_get(b, q,
+                      nir_ray_query_value_intersection_candidate_aabb_opaque,
+                      false, 1, 1),
+               0x1);
+            nir_store_var(
+               b, v->tmax,
+               rq_get(b, q, nir_ray_query_value_intersection_t, true, 1, 32),
+               0x1);
+
+            nir_def *prev_attribs[HIT_ATTRIBS_SIZE / 4];
+            for (unsigned i = 0; i < ARRAY_SIZE(prev_attribs); i++) {
+               prev_attribs[i] = nir_load_scratch(b, 1, 32, nir_imm_int(b, i * 4),
+                                                  .align_mul = 4);
+            }
+
+            nir_def *index = rq_hit_state(c, b, q, false);
+            nir_def *id = sbt_lookup(
+               c, b,
+               offsetof(VkTraceRaysIndirectCommand2KHR,
+                        hitShaderBindingTableAddress),
+               index, 2);
+            build_stage_ladder(c, b, id, MESA_SHADER_INTERSECTION);
+
+            nir_push_if(b, nir_load_var(b, v->accept));
+            {
+               q = &nir_build_deref_var(b, c->rq)->def;
+               nir_store_var(b, c->aabb_kind, nir_load_var(b, v->hit_kind),
+                             0x1);
+               nir_rq_generate_intersection(b, q, nir_load_var(b, v->tmax));
+               nir_push_if(b, nir_load_var(b, v->terminate));
+               {
+                  nir_rq_terminate(b, q);
+                  nir_jump(b, nir_jump_break);
+               }
+               nir_pop_if(b, NULL);
+            }
+            nir_push_else(b, NULL);
+            {
+               for (unsigned i = 0; i < ARRAY_SIZE(prev_attribs); i++) {
+                  nir_store_scratch(b, prev_attribs[i], nir_imm_int(b, i * 4),
+                                    .align_mul = 4);
+               }
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+
+         /* what the next candidate does not set is the committed hit's,
+          * read after the walk
+          */
+         nir_store_var(b, v->instance_addr, prev_instance_addr, 0x1);
+         nir_store_var(b, v->primitive_id, prev_primitive_id, 0x1);
+         nir_store_var(b, v->geometry_id_and_flags, prev_geometry_id_and_flags,
+                       0x1);
+      }
+      nir_pop_loop(b, NULL);
+
+      /* The committed hit: 1 a triangle, 2 a generated (AABB) one */
+      q = &nir_build_deref_var(b, c->rq)->def;
+      nir_def *committed =
+         rq_get(b, q, nir_ray_query_value_intersection_type, true, 1, 32);
+      nir_push_if(b, nir_ine_imm(b, committed, 0));
+      {
+         nir_def *index = rq_hit_state(c, b, q, true);
+         nir_store_var(b, v->sbt_index, index, 0x1);
+         nir_store_var(
+            b, v->tmax,
+            rq_get(b, q, nir_ray_query_value_intersection_t, true, 1, 32), 0x1);
+
+         nir_push_if(b, nir_ieq_imm(b, committed, 1));
+         {
+            nir_def *front = rq_get(
+               b, q, nir_ray_query_value_intersection_front_face, true, 1, 1);
+            nir_store_var(b, v->hit_kind,
+                          nir_bcsel(b, front, nir_imm_int(b, 0xFE),
+                                    nir_imm_int(b, 0xFF)),
+                          0x1);
+            nir_store_var(
+               b, v->primitive_addr,
+               rq_get(b, q, nir_ray_query_value_intersection_primitive_addr,
+                      true, 1, 64),
+               0x1);
+            nir_store_scratch(
+               b,
+               rq_get(b, q, nir_ray_query_value_intersection_barycentrics, true,
+                      2, 32),
+               nir_imm_int(b, 0), .align_mul = 4);
+         }
+         nir_push_else(b, NULL);
+         {
+            nir_store_var(b, v->hit_kind, nir_load_var(b, c->aabb_kind), 0x1);
+         }
+         nir_pop_if(b, NULL);
+
+         nir_store_var(b, t->hit, nir_imm_true(b), 0x1);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+}
 
 static void
 lower_trace_ray(struct rt_clone *c, nir_builder *b, nir_intrinsic_instr *intr)
@@ -726,6 +1033,51 @@ return_now(nir_builder *b)
    nir_pop_if(b, NULL);
 }
 
+/* The hit's instance getters and vertex positions on G15's structures
+ * (hwrt): its instance leaf and quad leaf, as the ray query reads them
+ */
+static nir_def *
+lower_g15_intrinsic(struct rt_clone *c, nir_builder *b,
+                    nir_intrinsic_instr *intr)
+{
+   union rt_vars *v = &c->vars;
+   nir_def *leaf = nir_load_var(b, v->instance_addr);
+   nir_def *origin = nir_load_var(b, v->origin);
+   nir_def *dir = nir_load_var(b, v->dir);
+   nir_ray_query_value value;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_ray_instance_custom_index:
+      value = nir_ray_query_value_intersection_instance_custom_index;
+      break;
+   case nir_intrinsic_load_instance_id:
+      value = nir_ray_query_value_intersection_instance_id;
+      break;
+   case nir_intrinsic_load_ray_world_to_object:
+      value = nir_ray_query_value_intersection_world_to_object;
+      break;
+   case nir_intrinsic_load_ray_object_to_world:
+      value = nir_ray_query_value_intersection_object_to_world;
+      break;
+   case nir_intrinsic_load_ray_object_origin:
+      value = nir_ray_query_value_intersection_object_ray_origin;
+      break;
+   case nir_intrinsic_load_ray_object_direction:
+      value = nir_ray_query_value_intersection_object_ray_direction;
+      break;
+   case nir_intrinsic_load_ray_triangle_vertex_positions:
+      return hk_nir_g15_positions(b, nir_load_var(b, v->primitive_addr),
+                                  nir_intrinsic_column(intr));
+   default:
+      UNREACHABLE("not an instance getter");
+   }
+
+   bool column = value == nir_ray_query_value_intersection_world_to_object ||
+                 value == nir_ray_query_value_intersection_object_to_world;
+   return hk_nir_g15_instance_value(
+      b, leaf, value, column ? nir_intrinsic_column(intr) : 0, origin, dir);
+}
+
 static nir_def *
 lower_rt_intrinsic(struct rt_clone *c, nir_builder *b,
                    nir_intrinsic_instr *intr)
@@ -787,6 +1139,21 @@ lower_rt_intrinsic(struct rt_clone *c, nir_builder *b,
    case nir_intrinsic_load_cull_mask:
       return nir_iand_imm(b, nir_load_var(b, v->cull_mask), 0xFF);
 
+   case nir_intrinsic_load_ray_instance_custom_index:
+   case nir_intrinsic_load_instance_id:
+   case nir_intrinsic_load_ray_world_to_object:
+   case nir_intrinsic_load_ray_object_to_world:
+   case nir_intrinsic_load_ray_object_origin:
+   case nir_intrinsic_load_ray_object_direction:
+   case nir_intrinsic_load_ray_triangle_vertex_positions:
+      if (c->rb->info->g15)
+         return lower_g15_intrinsic(c, b, intr);
+      break;
+   default:
+      break;
+   }
+
+   switch (intr->intrinsic) {
    case nir_intrinsic_load_ray_instance_custom_index: {
       nir_def *addr = nir_iadd_imm(
          b, nir_load_var(b, v->instance_addr),
