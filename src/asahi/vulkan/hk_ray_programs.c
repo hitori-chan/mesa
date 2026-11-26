@@ -21,13 +21,17 @@
 #include "hk_nir_ray_tracing.h"
 #include "util/os_misc.h"
 
-/* HK_HWRT_CAND=1: the candidate path (hk_nir_ray_tracing.h) */
+/* The candidate path, the default; HK_HWRT_CAND=0 the opaque path
+ * (hk_nir_ray_tracing.h)
+ */
 bool
 hk_hwrt_cand(void)
 {
    static int cand = -1;
-   if (cand < 0)
-      cand = os_get_option("HK_HWRT_CAND") && atoi(os_get_option("HK_HWRT_CAND"));
+   if (cand < 0) {
+      const char *v = os_get_option("HK_HWRT_CAND");
+      cand = !v || atoi(v);
+   }
    return cand;
 }
 
