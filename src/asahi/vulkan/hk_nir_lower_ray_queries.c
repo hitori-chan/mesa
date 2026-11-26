@@ -1146,14 +1146,18 @@ rq_unit_at(nir_builder *b)
    return u;
 }
 
-/* The Header and cr4096's flags from Vulkan's ray flags as Metal's u52 and
- * u53 (spec ray-tracing.md, The options): u53 bit 0 force opaque, 1 force
- * non-opaque, 2 cull opaque, 3 cull non-opaque, 4 no function table; the
- * Header u53 << 1, bit 8 (the barycentrics), the forced opacity in 15:14 and
- * its copy in 12:11, 17 cull opaque, 18 cull non-opaque. It gives Metal's
- * table back (opaque: 0x4922 and 17, the opaque walk's); skip triangles is
- * both culls, which Vulkan's flags never combine (our quad program's
- * reading).
+/* The Header and cr4096's flags from Vulkan's ray flags as Metal's ray
+ * query issues them (agx.intersection_query.next, state 0: the runtime
+ * library's l_next1.ll; spec ray-tracing.md, The options). The flags (u53)
+ * are 0x21 always, bit 4 with boxes culled (ours: no box program), bits 2
+ * and 3 (cull opaque and non-opaque) both to skip triangles. A ray's forced
+ * opacity is not in them: it is the Header's 15:14 (its copy in 12:11), which
+ * the quad program reads with the leaf's type. Without bit 0 or 5 (Metal's
+ * intersector without a function table, u53 16) the unit starts no program
+ * at a non-opaque leaf: Metal's intersector forces opaque there, its query
+ * sets both. The Header: the flags << 1, bit 8 (the barycentrics), the
+ * forced opacity, 17 cull opaque, 18 cull non-opaque (both: skip triangles,
+ * our quad program's reading).
  */
 static void
 rq_unit_flags(nir_builder *b, nir_def *flags, nir_def **header, nir_def **u53)
@@ -1161,31 +1165,34 @@ rq_unit_flags(nir_builder *b, nir_def *flags, nir_def **header, nir_def **u53)
    nir_def *z = nir_imm_int(b, 0);
    nir_def *opq = nir_test_mask(b, flags, SpvRayFlagsOpaqueKHRMask);
    nir_def *noopq = nir_test_mask(b, flags, SpvRayFlagsNoOpaqueKHRMask);
-   nir_def *cullopq = nir_test_mask(b, flags, SpvRayFlagsCullOpaqueKHRMask);
-   nir_def *cullno = nir_test_mask(b, flags, SpvRayFlagsCullNoOpaqueKHRMask);
    nir_def *skip = nir_test_mask(b, flags, SpvRayFlagsSkipTrianglesKHRMask);
+   nir_def *cullopq = nir_ior(
+      b, nir_test_mask(b, flags, SpvRayFlagsCullOpaqueKHRMask), skip);
+   nir_def *cullno = nir_ior(
+      b, nir_test_mask(b, flags, SpvRayFlagsCullNoOpaqueKHRMask), skip);
 
-   nir_def *u = nir_imm_int(b, 16);
-   u = nir_ior(b, u, nir_bcsel(b, opq, nir_imm_int(b, 1), z));
-   u = nir_ior(b, u, nir_bcsel(b, noopq, nir_imm_int(b, 2), z));
-   u = nir_ior(b, u, nir_bcsel(b, cullopq, nir_imm_int(b, 4), z));
-   u = nir_ior(b, u, nir_bcsel(b, cullno, nir_imm_int(b, 8), z));
+   /* the opacity culls are the quad program's (the Header's 17 and 18):
+    * with bit 0 the unit takes every leaf as opaque, and bit 2 then culled
+    * every triangle (#757: cull opaque, 0 candidates of 10)
+    */
+   nir_def *u = nir_bcsel(b, skip, nir_imm_int(b, 0x3d), nir_imm_int(b, 0x31));
 
    nir_def *h = nir_ior_imm(b, nir_ishl_imm(b, u, 1), 0x100);
    h = nir_ior(b, h, nir_bcsel(b, opq, nir_imm_int(b, 0x4800), z));
    h = nir_ior(b, h, nir_bcsel(b, noopq, nir_imm_int(b, 0x9000), z));
-   h = nir_ior(b, h, nir_bcsel(b, nir_ior(b, cullopq, skip),
-                               nir_imm_int(b, 1 << 17), z));
-   h = nir_ior(b, h, nir_bcsel(b, nir_ior(b, cullno, skip),
-                               nir_imm_int(b, 1 << 18), z));
+   h = nir_ior(b, h, nir_bcsel(b, cullopq, nir_imm_int(b, 1 << 17), z));
+   h = nir_ior(b, h, nir_bcsel(b, cullno, nir_imm_int(b, 1 << 18), z));
    *header = h;
    *u53 = u;
 }
 
 /* The walk's start: rq_unit_query's stores and intersect_ray, the Header and
- * flags from the ray flags, the hand-back's word cleared
+ * flags from the ray flags, the hand-back's word cleared; returns
+ * CommittedCommon's high word read right after intersect_ray, as the opaque
+ * walk (rq_unit_query) and Metal's kernel (trace-inst2ff 0x3c6-0x3d2) read
+ * it: no other instruction between the two
  */
-static void
+static nir_def *
 rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
               const struct rq_unit_at *u)
 {
@@ -1218,7 +1225,11 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
    h = nir_ior(b, nir_iand_imm(b, h, 0x1F010000), header);
    rq_scs_store(b, nir_vec2(b, h, tmin), u->rec8, HK_RAY_HEADER);
    rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u->rec8, HK_RAY_COMMITTED);
-   rq_scs_store(b, z, u->rec8, HK_RAY_HB_META);
+   /* the hand-back's word and its fifth leaf, a lane's 8 bytes in one
+    * store, as every record store of Metal's kernels before intersect_ray
+    * (trace-inst2ff 0x1d2-0x3b2: the Header, CommittedCommon, InstanceData)
+    */
+   rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u->rec8, HK_RAY_HB_META);
    nir_def *inst = rq_scs_load(b, u->rec8, HK_RAY_INSTANCE, 1);
    inst = nir_ior(b, nir_iand_imm(b, inst, ~0x100FFu), mask);
    rq_scs_store(b, nir_vec2(b, inst, z), u->rec8, HK_RAY_INSTANCE);
@@ -1247,6 +1258,7 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
    nir_def *cr4096 = nir_ior(b, nir_iand_imm(b, u->slot, 0xFFFF),
                              nir_ishl_imm(b, u53, 16));
    nir_intersect_ray_agx(b, heap, as_slot, z, nir_imm_int(b, 1), cr4096, z);
+   return rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
 }
 
 /* The committed hit in the record (the opaque walk's readback) into the
@@ -1304,7 +1316,12 @@ rq_unit_read_committed(nir_builder *b, nir_def *index,
    nir_pop_if(b, NULL);
 }
 
-/* The release at the walk's end, rq_unit_query's */
+/* The release: each lane a share of its clique's rays (both copies) and
+ * records, at the walk's end on the opaque path (rq_unit_query, where the
+ * walk ends within the call), at the entry point's end on the candidate path
+ * (every lane's walk over: Metal's kernel releases after its continue_ray
+ * loop, trace-inst2ff 0x59e-0x662)
+ */
 static void
 rq_unit_release(nir_builder *b, const struct rq_unit_at *u)
 {
@@ -1453,6 +1470,12 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
    nir_variable *found =
       nir_local_variable_create(b->impl, glsl_bool_type(), "rq_found");
    nir_store_var(b, found, nir_imm_false(b), 1);
+   /* CommittedCommon's high word as read right after intersect_ray or
+    * continue_ray (the walk's answer, bit 62 a hand-back)
+    */
+   nir_variable *answer =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_answer");
+   nir_store_var(b, answer, nir_imm_int(b, 0), 1);
 
    nir_push_if(b, rq_load_var(b, index, vars->incomplete));
    {
@@ -1461,7 +1484,7 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
       nir_push_if(b, nir_ieq_imm(b, rq_load_var(b, index, vars->unit_state),
                                  RQ_IDLE));
       {
-         rq_unit_start(b, index, vars, &u);
+         nir_store_var(b, answer, rq_unit_start(b, index, vars, &u), 1);
          nir_def *e = nir_iadd_imm(b, nir_load_var(b, vars->epoch), 1);
          nir_store_var(b, vars->epoch, e, 1);
          rq_store_var(b, index, vars->unit_epoch, e, 0x1);
@@ -1499,7 +1522,7 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          nir_push_if(b, nir_ieq_imm(b, rq_load_var(b, index, vars->unit_state),
                                     RQ_ISSUED));
          {
-            nir_def *w = rq_scs_load(b, u.rec8, HK_RAY_COMMITTED + 4, 1);
+            nir_def *w = nir_load_var(b, answer);
             nir_push_if(b, nir_test_mask(b, w, 1u << 30));
             {
                nir_def *meta = rq_scs_load(b, u.rec8, HK_RAY_HB_META, 1);
@@ -1607,8 +1630,13 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          }
          nir_pop_if(b, NULL);
 
-         /* None left: the walk's end (its result, the release), a walk lost,
-          * or its resume
+         /* None left: the walk's end (its result), a walk lost, or its
+          * resume. No release here: each lane releases a share of its
+          * clique's rays and records, not its own, and the other lanes'
+          * walks may still be suspended on a hand-back (#757: a lane done
+          * zeroed its neighbours' tmax and instance leaves). The entry
+          * point's end releases, as Metal's kernel does after its loop
+          * (hk_nir_lower_ray_queries)
           */
          nir_def *st = rq_load_var(b, index, vars->unit_state);
          nir_push_if(b, nir_ine_imm(b, st, RQ_SUSPENDED));
@@ -1616,7 +1644,6 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
             nir_push_if(b, nir_ieq_imm(b, st, RQ_DONE));
             {
                rq_unit_read_committed(b, index, vars, &u);
-               rq_unit_release(b, &u);
             }
             nir_pop_if(b, NULL);
             rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
@@ -1639,11 +1666,13 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          nir_pop_if(b, NULL);
 
          rq_store_var(b, index, vars->resumes, nir_iadd_imm(b, resumes, 1), 0x1);
-         rq_scs_store(b, nir_imm_int(b, 0), u.rec8, HK_RAY_HB_META);
+         rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u.rec8, HK_RAY_HB_META);
          nir_def *w = rq_scs_load(b, u.rec8, HK_RAY_COMMITTED + 4, 1);
          rq_scs_store(b, nir_iand_imm(b, w, ~(1u << 30)), u.rec8,
                       HK_RAY_COMMITTED + 4);
          nir_continue_ray_agx(b, u.slot);
+         nir_store_var(b, answer, rq_scs_load(b, u.rec8, HK_RAY_COMMITTED + 4, 1),
+                       1);
          rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_ISSUED), 0x1);
       }
       nir_pop_loop(b, NULL);
@@ -1790,6 +1819,14 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
    }
 
    ralloc_free(query_ht);
+
+   /* The candidate path's release, once every lane's walk is over */
+   if (epoch) {
+      nir_builder eb =
+         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(shader)));
+      struct rq_unit_at u = rq_unit_at(&eb);
+      rq_unit_release(&eb, &u);
+   }
 
    if (progress) {
       NIR_PASS(_, shader, nir_lower_continue_constructs);
