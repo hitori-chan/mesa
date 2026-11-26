@@ -145,6 +145,12 @@ bool hk_hwrt_cand(void);
  */
 bool hk_hwrt_pipe(void);
 
+/* HK_HWRT_ELECT=1: one lane a SIMD group writes the unit's DriverParameters
+ * and clique words (hk_nir_lower_ray_queries.c, rq_unit_params). Not in the
+ * shader cache's key: an A/B runs with the cache off.
+ */
+bool hk_hwrt_elect(void);
+
 /* G15's instance leaf's getters (the ray query's on the unit: instance and
  * custom index, the transforms by column, the object-space ray from the
  * world one); NULL for a value the leaf does not hold
