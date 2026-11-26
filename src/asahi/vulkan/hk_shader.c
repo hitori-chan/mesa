@@ -136,17 +136,22 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
 
    const uint64_t cdbg = agx_get_compiler_debug();
 
-   /* under hwrt the kernel's ray-query feature picks the queries' lowering;
-    * bit 31, which the device's debug flags leave free (bits 60 and 61 are
-    * the compiler's) */
+   /* under hwrt the kernel's ray-query feature picks the queries' lowering,
+    * HK_HWRT_CAND their path and HK_HWRT_PIPE the pipelines' traces. Every
+    * bit of the key is taken (the compiler's flags 0-25 and 60-61), so each of
+    * the three is a 64-bit tag XORed in, no tag in the key when it is off. */
    const uint64_t rq_unit =
       !!(pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY);
+   const uint64_t rq_knobs = (rq_unit ? 0x9e3779b97f4a7c15ull : 0) ^
+                             (hk_hwrt_cand() ? 0xc2b2ae3d27d4eb4full : 0) ^
+                             (hk_hwrt_pipe() ? 0x165667b19e3779f9ull : 0);
 
-   return pdev->dev.debug | (rq_unit << 31) |
-          ((cdbg & BITFIELD64_MASK(24)) << 32) |
-          (perf_key << 56) | (((cdbg >> 24) & 1) << 60) | (((cdbg >> 25) & 1) << 61) |
-          ((uint64_t)pdev->sampled_views_as_arrays << 63) |
-          ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 62);
+   return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
+           (perf_key << 56) | (((cdbg >> 24) & 1) << 60) |
+           (((cdbg >> 25) & 1) << 61) |
+           ((uint64_t)pdev->sampled_views_as_arrays << 63) |
+           ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 62)) ^
+          rq_knobs;
 }
 
 const nir_shader_compiler_options *
@@ -254,13 +259,20 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
  * are lowered in the kernel.
  */
 static void
-hk_preprocess_rt_stage(nir_shader *nir)
+hk_preprocess_rt_stage(struct vk_physical_device *vk_pdev, nir_shader *nir)
 {
+   const struct hk_physical_device *pdev =
+      container_of(vk_pdev, struct hk_physical_device, vk);
+
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_lower_system_values);
 
-   /* Into variables of plain values, before they go to SSA */
-   NIR_PASS(_, nir, hk_nir_lower_hit_objects);
+   /* Into variables of plain values, before they go to SSA; under hwrt the
+    * structures are G15's (hk_rt_pipeline.c)
+    */
+   NIR_PASS(_, nir, hk_nir_lower_hit_objects,
+            pdev->dev.params.gpu_generation >= 15 &&
+               (pdev->dev.debug & AGX_DBG_HWRT));
 
    NIR_PASS(_, nir, nir_lower_var_copies);
 
@@ -310,7 +322,7 @@ hk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                   UNUSED const struct vk_pipeline_robustness_state *rs)
 {
    if (mesa_shader_stage_is_rt(nir->info.stage)) {
-      hk_preprocess_rt_stage(nir);
+      hk_preprocess_rt_stage(vk_pdev, nir);
       return;
    }
 
