@@ -524,6 +524,13 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    uint32_t column = nir_intrinsic_column(instr);
 
    nir_ray_query_value value = nir_intrinsic_ray_query_value(instr);
+   /* a ray-tracing pipeline's trace (hk_nir_rt_pipeline.c, HK_HWRT_PIPE):
+    * the addresses in whichever format the walk has
+    */
+   if (value == nir_ray_query_value_intersection_instance_addr)
+      return rq_load_var(b, index, intersection->instance_addr);
+   if (value == nir_ray_query_value_intersection_primitive_addr)
+      return rq_load_var(b, index, intersection->primitive_addr);
    if (vars->cand &&
        value == nir_ray_query_value_intersection_triangle_vertex_positions) {
       return rq_unit_positions(
@@ -1406,6 +1413,23 @@ rq_unit_positions(nir_builder *b, nir_def *addr, unsigned column)
    }
    nir_pop_if(b, NULL);
    return nir_if_phi(b, pos, nir_imm_zero(b, 3, 32));
+}
+
+/* G15's instance leaf's getters and a quad leaf's vertex positions for a
+ * ray-tracing pipeline's stages (hk_nir_ray_tracing.h)
+ */
+nir_def *
+hk_nir_g15_instance_value(nir_builder *b, nir_def *leaf,
+                          nir_ray_query_value value, unsigned column,
+                          nir_def *origin, nir_def *direction)
+{
+   return lower_rq_load_unit(b, leaf, value, column, origin, direction);
+}
+
+nir_def *
+hk_nir_g15_positions(nir_builder *b, nir_def *addr, unsigned column)
+{
+   return rq_unit_positions(b, addr, column);
 }
 
 /* The shader leaves a walk (terminate, or accept-first after a confirm):
