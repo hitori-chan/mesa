@@ -137,6 +137,33 @@ nir_def *hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d,
  */
 bool hk_hwrt_cand(void);
 
+/* HK_HWRT_PIPE=1: a ray-tracing pipeline's traces as ray queries
+ * (hk_nir_rt_pipeline.c), so G15's ray unit walks them under hwrt; without
+ * hwrt the ray query's software walk (a control). Not the default: the
+ * unit's walk has not run a pipeline. Under hwrt without it a trace misses,
+ * since the software walk cannot read G15's format.
+ */
+bool hk_hwrt_pipe(void);
+
+/* HK_HWRT_ELECT=1: one lane a SIMD group writes the unit's DriverParameters
+ * and clique words (hk_nir_lower_ray_queries.c, rq_unit_params). Not in the
+ * shader cache's key: an A/B runs with the cache off.
+ */
+bool hk_hwrt_elect(void);
+
+/* G15's instance leaf's getters (the ray query's on the unit: instance and
+ * custom index, the transforms by column, the object-space ray from the
+ * world one); NULL for a value the leaf does not hold
+ */
+nir_def *hk_nir_g15_instance_value(nir_builder *b, nir_def *leaf,
+                                   nir_ray_query_value value, unsigned column,
+                                   nir_def *origin, nir_def *direction);
+
+/* A triangle's vertex positions from its G15 quad leaf (the address with the
+ * triangle in bit 0), 0 for an address of 0
+ */
+nir_def *hk_nir_g15_positions(nir_builder *b, nir_def *addr, unsigned column);
+
 /* A quad leaf's triangle tri (0: v0 v1 v2, 1: v2 v1 v3) against a ray in
  * Woop, Benthin and Wald's form (hk_ray_programs.c), the quad program's test:
  * the issuing kernel's candidate test is the same code
@@ -188,6 +215,20 @@ struct hk_rt_kernel_info {
 
    bool skip_triangles;
    bool skip_aabbs;
+
+   /* How a trace walks: hk's software walk over its own BVH; as a ray
+    * query, lowered with the kernel's other queries (HK_HWRT_PIPE: on G15's
+    * ray unit under hwrt); or not at all, a miss (hwrt without
+    * HK_HWRT_PIPE: no software walk reads G15's format)
+    */
+   enum hk_rt_trace {
+      HK_RT_TRACE_WALK,
+      HK_RT_TRACE_QUERY,
+      HK_RT_TRACE_MISS,
+   } trace;
+
+   /* The structures are G15's (hwrt): its instance and quad leaves */
+   bool g15;
 
    /* maxPipelineRayRecursionDepth */
    uint32_t max_recursion_depth;
