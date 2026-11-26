@@ -405,6 +405,10 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       }
    }
 
+   /* Under hwrt the structures are G15's, which only the ray unit walks */
+   const bool hwrt = dev->dev.params.gpu_generation >= 15 &&
+                     (dev->dev.debug & AGX_DBG_HWRT);
+
    const struct hk_rt_kernel_info kernel_info = {
       .stages = stages,
       .stage_count = stage_count,
@@ -415,6 +419,10 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       .skip_aabbs =
          info->flags & VK_PIPELINE_CREATE_2_RAY_TRACING_SKIP_AABBS_BIT_KHR,
       .max_recursion_depth = info->max_recursion_depth,
+      .trace = hk_hwrt_pipe() ? HK_RT_TRACE_QUERY
+               : hwrt         ? HK_RT_TRACE_MISS
+                              : HK_RT_TRACE_WALK,
+      .g15 = hwrt,
    };
 
    bool dispatcher = (dev->dev.debug & AGX_DBG_RTDISPATCH) ||
