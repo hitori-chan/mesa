@@ -566,6 +566,11 @@ struct hk_cs {
    /* A dispatch issues ray queries on the ray unit (hk_ray_unit) */
    bool uses_ray_unit;
 
+   /* A VDM control stream's vertex or fragment stage issues ray queries on
+    * the ray unit: the render command carries that stage's state
+    */
+   bool ray_unit_vs, ray_unit_fs;
+
    /* Scratch requirements */
    struct {
       union {
