@@ -3660,7 +3660,9 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
                              nir_intrinsic_base(instr));
 
    case nir_intrinsic_intersect_ray_agx:
-      assert(b->shader->stage == MESA_SHADER_COMPUTE);
+      /* any stage: the command its stage runs in carries the unit's state
+       * (hk_queue.c), a compute command's or a render stage's
+       */
       b->shader->out->uses_ray_unit = true;
       return agx_intersect_ray(
          b, agx_src_index(&instr->src[0]), agx_src_index(&instr->src[1]),
