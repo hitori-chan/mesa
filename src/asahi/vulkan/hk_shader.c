@@ -235,10 +235,15 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    enum hk_rq_mode rq = HK_RQ_SOFTWARE;
    if (pdev->dev.params.gpu_generation >= 15 &&
        (pdev->dev.debug & AGX_DBG_HWRT)) {
-      rq = (pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY) &&
-                 nir->info.stage == MESA_SHADER_COMPUTE
-              ? HK_RQ_UNIT
-              : HK_RQ_MISS;
+      /* A graphics stage runs as compute or in a render's vertex or
+       * fragment stage (its hardware stage, known only when it is compiled):
+       * on the unit only when a render command takes the unit's state too
+       */
+      const uint64_t features = pdev->dev.params.features;
+      bool unit = (features & DRM_ASAHI_FEATURE_RAY_QUERY) &&
+                  (nir->info.stage == MESA_SHADER_COMPUTE ||
+                   (features & DRM_ASAHI_FEATURE_RENDER_RAY_QUERY));
+      rq = unit ? HK_RQ_UNIT : HK_RQ_MISS;
    }
    NIR_PASS(_, nir, hk_nir_lower_ray_queries, rq);
 
