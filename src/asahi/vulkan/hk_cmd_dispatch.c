@@ -16,6 +16,8 @@
 #include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_nir_ray_tracing.h"
+#include "util/os_misc.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "libagx_dgc.h"
@@ -87,6 +89,45 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
          agx_translate_sampler_state_count(info->sampler_state_count, false);
       cfg.uniform_register_count = info->push_count;
       cfg.preshader_register_count = info->nr_preamble_gprs;
+   }
+
+   /* [tr] a ray-unit dispatch: HK_HWRT_LAUNCH=1 sets the launch's two
+    * words Metal's ray-query kernels carry (metal-compute.md, The launch
+    * block: word 0 bit 23, the complexity hint; word 1 18:0 0x60, the
+    * thread-invariant spill), and with HK_HWRT_TRACE the launch's first two
+    * words and the shader's coordinate registers (the entry program's
+    * specTPR) print. The space first, so the launch lands at cs->current.
+    */
+   if (dev->dev.params.gpu_generation >= 15 && info->uses_ray_unit && usc) {
+      hk_ensure_cs_has_space(cs->cmd, cs, 0x2000);
+      uint32_t *at = (uint32_t *)cs->current;
+      hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size);
+      if (os_get_option("HK_HWRT_LAUNCH") &&
+          atoi(os_get_option("HK_HWRT_LAUNCH"))) {
+         at[0] |= BITFIELD_BIT(23);
+         at[1] |= 0x60;
+      }
+      /* [tr] the two apart: HK_HWRT_LAUNCH_W0 and _W1, masks OR'd into the
+       * words (0x800000 and 0x60 Metal's), printed once a process
+       */
+      static uint32_t w0 = UINT32_MAX, w1;
+      if (w0 == UINT32_MAX) {
+         const char *s0 = os_get_option("HK_HWRT_LAUNCH_W0");
+         const char *s1 = os_get_option("HK_HWRT_LAUNCH_W1");
+         w0 = s0 ? strtoul(s0, NULL, 0) : 0;
+         w1 = s1 ? strtoul(s1, NULL, 0) : 0;
+         if (w0 || w1)
+            fprintf(stderr, "hwrt-launch: words 0 and 1 OR %#x %#x\n", w0,
+                    w1);
+      }
+      at[0] |= w0;
+      at[1] |= w1;
+      if (hk_hwrt_trace_va)
+         fprintf(stderr,
+                 "hwrt-trace: ray-unit dispatch: launch %08x %08x, cr_count %u,"
+                 " stack %u\n",
+                 at[0], at[1], info->cr_count, info->stack_size);
+      return;
    }
 
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size);

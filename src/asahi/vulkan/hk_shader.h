@@ -411,6 +411,11 @@ struct hk_linked_shader {
       uint8_t data[HK_MAX_LINKED_USC_SIZE];
       size_t size;
    } usc;
+
+   /* [tr] A kernel on G15's ray unit under HK_HWRT_CAP_OMU: its entry
+    * program's specTPR OMU cost, 0 none (hk_fast_link)
+    */
+   uint8_t hwrt_omu;
 };
 
 struct hk_linked_shader *
