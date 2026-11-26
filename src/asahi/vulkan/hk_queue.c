@@ -961,6 +961,22 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          if (ray_unit)
             header.size += sizeof(struct drm_asahi_cmd_compute_ray_query);
 
+         /* and a render's G15 part, once for each stage that uses the unit,
+          * the vertex stage's first (the shaders' lowering asked for the
+          * kernel's DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
+          */
+         uint32_t ray_stages = 0;
+         if (g15_render && cs->ray_unit_vs)
+            ray_stages |= DRM_ASAHI_RENDER_RAY_QUERY_VERTEX;
+         if (g15_render && cs->ray_unit_fs)
+            ray_stages |= DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT;
+         assert(!ray_stages ||
+                (dev->ray_unit.table &&
+                 (dev->dev.params.features &
+                  DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)));
+         header.size += util_bitcount(ray_stages) *
+                        sizeof(struct drm_asahi_cmd_compute_ray_query);
+
          util_dynarray_append(&payload, header);
 
          if (cs->type == HK_CS_CDM) {
@@ -1014,6 +1030,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             if (g15_barrier_retire(dev))
                cmd.flags |= DRM_ASAHI_RENDER_BARRIER_RETIRE;
 
+            cmd.flags |= ray_stages;
+
             queue->vertex_stores |= cs->cr.vertex_stores;
             queue->compute_pending = false;
             util_dynarray_append(&payload, cmd);
@@ -1022,6 +1040,14 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                struct drm_asahi_cmd_render_g15 g;
                asahi_fill_vdm_command_g15(cs, &g);
                util_dynarray_append(&payload, g);
+
+               /* every stage takes the device's one state: the same table,
+                * programs and SCS layout as compute
+                */
+               if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_VERTEX)
+                  util_dynarray_append(&payload, dev->ray_unit.state);
+               if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT)
+                  util_dynarray_append(&payload, dev->ray_unit.state);
             }
 
             nr_vdm++;
