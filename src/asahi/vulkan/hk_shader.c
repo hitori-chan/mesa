@@ -3595,10 +3595,15 @@ const struct vk_device_shader_ops hk_device_shader_ops = {
  * memory sets how many workgroups it holds: 80 KiB (40 workgroups of 2 KiB,
  * 20 of 4, 10 of 8 and 5 of 16 at 32 threads; 5 of 16 KiB at 256), so a
  * kernel that issues the unit's walk takes enough of it that a core holds
- * about HK_HWRT_CAP of its threads.
+ * about HK_HWRT_CAP of its threads. 1,024 is the best over coherent and
+ * incoherent rays (hwrt-cap, #757, 2^17-2^20 rays on s2's scene, medians of
+ * three cycles): 2^20 incoherent 1.72 ms against 640's 2.32 and 1,280's
+ * 1.69, coherent 0.76-1.69 against 0.98 and 1.08; 2^18 coherent 0.30 against
+ * 0.34 and 0.54; uncapped 7.2 and 10.9 ms at 2^20, the shader walk 1.73 and
+ * 3.66.
  */
 #define HK_G15_SHARED_A_CORE (80 * 1024)
-#define HK_HWRT_CAP          640
+#define HK_HWRT_CAP          1024
 
 /* The threads a core keeps of a kernel that issues the unit's walk, 0 for
  * no cap */
