@@ -137,17 +137,22 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
 
    const uint64_t cdbg = agx_get_compiler_debug();
 
-   /* under hwrt the kernel's ray-query feature picks the queries' lowering;
-    * bit 31, which the device's debug flags leave free (bits 60 and 61 are
-    * the compiler's) */
+   /* under hwrt the kernel's ray-query feature picks the queries' lowering,
+    * HK_HWRT_CAND their path and HK_HWRT_PIPE the pipelines' traces. Every
+    * bit of the key is taken (the compiler's flags 0-25 and 60-61), so each of
+    * the three is a 64-bit tag XORed in, no tag in the key when it is off. */
    const uint64_t rq_unit =
       !!(pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY);
+   const uint64_t rq_knobs = (rq_unit ? 0x9e3779b97f4a7c15ull : 0) ^
+                             (hk_hwrt_cand() ? 0xc2b2ae3d27d4eb4full : 0) ^
+                             (hk_hwrt_pipe() ? 0x165667b19e3779f9ull : 0);
 
-   return pdev->dev.debug | (rq_unit << 31) |
-          ((cdbg & BITFIELD64_MASK(24)) << 32) |
-          (perf_key << 56) | (((cdbg >> 24) & 1) << 60) | (((cdbg >> 25) & 1) << 61) |
-          ((uint64_t)pdev->sampled_views_as_arrays << 63) |
-          ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 62);
+   return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
+           (perf_key << 56) | (((cdbg >> 24) & 1) << 60) |
+           (((cdbg >> 25) & 1) << 61) |
+           ((uint64_t)pdev->sampled_views_as_arrays << 63) |
+           ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 62)) ^
+          rq_knobs;
 }
 
 const nir_shader_compiler_options *

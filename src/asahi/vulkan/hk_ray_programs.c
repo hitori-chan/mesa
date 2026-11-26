@@ -31,6 +31,28 @@ hk_hwrt_cand(void)
    return cand;
 }
 
+/* HK_HWRT_PIPE=1: ray-tracing pipelines' traces as ray queries
+ * (hk_nir_ray_tracing.h)
+ */
+bool
+hk_hwrt_pipe(void)
+{
+   static int pipe = -1;
+   if (pipe < 0)
+      pipe = os_get_option("HK_HWRT_PIPE") && atoi(os_get_option("HK_HWRT_PIPE"));
+   return pipe;
+}
+
+/* HK_HWRT_ELECT=1 (hk_nir_ray_tracing.h) */
+bool
+hk_hwrt_elect(void)
+{
+   static int elect = -1;
+   if (elect < 0)
+      elect = os_get_option("HK_HWRT_ELECT") && atoi(os_get_option("HK_HWRT_ELECT"));
+   return elect;
+}
+
 /* A program's inputs: the token's SCS memory (sr104 x 512), the lane (sr2),
  * the lane's count and index in its ray's group (token + 2 lane), the
  * leaves' address bits 47:32 and in 31:16 the unit's request for the ray
