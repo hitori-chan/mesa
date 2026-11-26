@@ -524,6 +524,13 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    uint32_t column = nir_intrinsic_column(instr);
 
    nir_ray_query_value value = nir_intrinsic_ray_query_value(instr);
+   /* a ray-tracing pipeline's trace (hk_nir_rt_pipeline.c, HK_HWRT_PIPE):
+    * the addresses in whichever format the walk has
+    */
+   if (value == nir_ray_query_value_intersection_instance_addr)
+      return rq_load_var(b, index, intersection->instance_addr);
+   if (value == nir_ray_query_value_intersection_primitive_addr)
+      return rq_load_var(b, index, intersection->primitive_addr);
    if (vars->cand &&
        value == nir_ray_query_value_intersection_triangle_vertex_positions) {
       return rq_unit_positions(
@@ -859,6 +866,45 @@ hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
    return nir_ior(b, w7, nir_ishl_imm(b, sy, 22));
 }
 
+/* DriverParameters, the core's, as each of Metal's threads writes them:
+ * zeros, the packed layout, the binding tables (none here, zero), the heap
+ * at 0x6030 (where our push reads it), DriverData's start at 0x6050; then
+ * the clique's {0, 1} at 0x6100 + 48 a clique. Metal stores its descriptor's
+ * first words at 0x6040 and 0x6034-0x603f's own values; zeros there are not
+ * verified. HK_HWRT_ELECT=1: one lane a SIMD group writes them (every lane's
+ * values are the same; the group's intersect_ray comes after in its own
+ * program order), 11 stores a group instead of 11 a lane.
+ */
+static void
+rq_unit_params(nir_builder *b, nir_def *heap, nir_def *slot, nir_def *z,
+               nir_def *z4)
+{
+   bool elect = hk_hwrt_elect();
+   if (elect)
+      nir_push_if(b, nir_elect(b, 1));
+
+   rq_scs_store(b, nir_imm_ivec4(b, 0, 0, HK_RAY_LAYOUT_LO, HK_RAY_LAYOUT_HI),
+                z, HK_RAY_PARAMS);
+   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x10);
+   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x20);
+   rq_scs_store(b, nir_vec4(b, nir_unpack_64_2x32_split_x(b, heap),
+                            nir_unpack_64_2x32_split_y(b, heap), z, z),
+                z, HK_RAY_PARAMS + 0x30);
+   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x40);
+   rq_scs_store(b, nir_imm_ivec4(b, HK_RAY_RECORDS, 0, 0, 0), z,
+                HK_RAY_PARAMS + 0x50);
+   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x60);
+   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x70);
+
+   nir_def *clique = nir_imul_imm(b, nir_ushr_imm(b, slot, 5), 48);
+   rq_scs_store(b, nir_imm_ivec4(b, 0, 1, 0, 0), clique, HK_RAY_PARAMS + 0x100);
+   rq_scs_store(b, z4, clique, HK_RAY_PARAMS + 0x110);
+   rq_scs_store(b, nir_imm_ivec2(b, 0, 0), clique, HK_RAY_PARAMS + 0x120);
+
+   if (elect)
+      nir_pop_if(b, NULL);
+}
+
 /* Metal's intersector Header and cr4096 flags (spec, The options: u52, u53)
  * for its default: every triangle forced opaque, no function table
  */
@@ -906,30 +952,7 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    nir_def *z = nir_imm_int(b, 0);
    nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
 
-   /* DriverParameters, the core's, as each of Metal's threads writes them:
-    * zeros, the packed layout, the binding tables (none here, zero), the
-    * heap at 0x6030 (where our push reads it), DriverData's start at 0x6050;
-    * then the clique's {0, 1} at 0x6100 + 48 a clique. Metal stores its
-    * descriptor's first words at 0x6040 and 0x6034-0x603f's own values;
-    * zeros there are not verified.
-    */
-   rq_scs_store(b, nir_imm_ivec4(b, 0, 0, HK_RAY_LAYOUT_LO, HK_RAY_LAYOUT_HI),
-                z, HK_RAY_PARAMS);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x10);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x20);
-   rq_scs_store(b, nir_vec4(b, nir_unpack_64_2x32_split_x(b, heap),
-                            nir_unpack_64_2x32_split_y(b, heap), z, z),
-                z, HK_RAY_PARAMS + 0x30);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x40);
-   rq_scs_store(b, nir_imm_ivec4(b, HK_RAY_RECORDS, 0, 0, 0), z,
-                HK_RAY_PARAMS + 0x50);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x60);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x70);
-
-   nir_def *clique = nir_imul_imm(b, nir_ushr_imm(b, slot, 5), 48);
-   rq_scs_store(b, nir_imm_ivec4(b, 0, 1, 0, 0), clique, HK_RAY_PARAMS + 0x100);
-   rq_scs_store(b, z4, clique, HK_RAY_PARAMS + 0x110);
-   rq_scs_store(b, nir_imm_ivec2(b, 0, 0), clique, HK_RAY_PARAMS + 0x120);
+   rq_unit_params(b, heap, slot, z, z4);
 
    /* The record: the Header, keeping the bits Metal keeps, the minimum
     * distance in its high word; CommittedCommon cleared; InstanceData the
@@ -1187,23 +1210,7 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
    nir_def *z = nir_imm_int(b, 0);
    nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
 
-   rq_scs_store(b, nir_imm_ivec4(b, 0, 0, HK_RAY_LAYOUT_LO, HK_RAY_LAYOUT_HI),
-                z, HK_RAY_PARAMS);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x10);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x20);
-   rq_scs_store(b, nir_vec4(b, nir_unpack_64_2x32_split_x(b, heap),
-                            nir_unpack_64_2x32_split_y(b, heap), z, z),
-                z, HK_RAY_PARAMS + 0x30);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x40);
-   rq_scs_store(b, nir_imm_ivec4(b, HK_RAY_RECORDS, 0, 0, 0), z,
-                HK_RAY_PARAMS + 0x50);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x60);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x70);
-
-   nir_def *clique = nir_imul_imm(b, nir_ushr_imm(b, u->slot, 5), 48);
-   rq_scs_store(b, nir_imm_ivec4(b, 0, 1, 0, 0), clique, HK_RAY_PARAMS + 0x100);
-   rq_scs_store(b, z4, clique, HK_RAY_PARAMS + 0x110);
-   rq_scs_store(b, nir_imm_ivec2(b, 0, 0), clique, HK_RAY_PARAMS + 0x120);
+   rq_unit_params(b, heap, u->slot, z, z4);
 
    nir_def *header, *u53;
    rq_unit_flags(b, flags, &header, &u53);
@@ -1383,6 +1390,10 @@ rq_unit_confirm(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 static nir_def *
 rq_unit_positions(nir_builder *b, nir_def *addr, unsigned column)
 {
+   /* the else value before the if: nir_if_phi's sources come from its
+    * branches (a constant built after the if breaks nir_validate)
+    */
+   nir_def *zero = nir_imm_zero(b, 3, 32);
    nir_def *pos;
    nir_push_if(b, nir_ine_imm(b, addr, 0));
    {
@@ -1405,7 +1416,24 @@ rq_unit_positions(nir_builder *b, nir_def *addr, unsigned column)
       pos = nir_vec(b, c, 3);
    }
    nir_pop_if(b, NULL);
-   return nir_if_phi(b, pos, nir_imm_zero(b, 3, 32));
+   return nir_if_phi(b, pos, zero);
+}
+
+/* G15's instance leaf's getters and a quad leaf's vertex positions for a
+ * ray-tracing pipeline's stages (hk_nir_ray_tracing.h)
+ */
+nir_def *
+hk_nir_g15_instance_value(nir_builder *b, nir_def *leaf,
+                          nir_ray_query_value value, unsigned column,
+                          nir_def *origin, nir_def *direction)
+{
+   return lower_rq_load_unit(b, leaf, value, column, origin, direction);
+}
+
+nir_def *
+hk_nir_g15_positions(nir_builder *b, nir_def *addr, unsigned column)
+{
+   return rq_unit_positions(b, addr, column);
 }
 
 /* The shader leaves a walk (terminate, or accept-first after a confirm):
