@@ -876,10 +876,9 @@ hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
  * program order), 11 stores a group instead of 11 a lane.
  */
 static void
-rq_unit_params(nir_builder *b, nir_def *heap, nir_def *slot)
+rq_unit_params(nir_builder *b, nir_def *heap, nir_def *slot, nir_def *z,
+               nir_def *z4)
 {
-   nir_def *z = nir_imm_int(b, 0);
-   nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
    bool elect = hk_hwrt_elect();
    if (elect)
       nir_push_if(b, nir_elect(b, 1));
@@ -951,8 +950,9 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
     */
    nir_def *ray = nir_iadd_imm(b, nir_imul_imm(b, slot, 32), HK_RAY_RAYS);
    nir_def *z = nir_imm_int(b, 0);
+   nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
 
-   rq_unit_params(b, heap, slot);
+   rq_unit_params(b, heap, slot, z, z4);
 
    /* The record: the Header, keeping the bits Metal keeps, the minimum
     * distance in its high word; CommittedCommon cleared; InstanceData the
@@ -1208,8 +1208,9 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
    nir_def *tmax = rq_load_var(b, index, vars->closest.t);
    nir_def *mask = nir_ushr_imm(b, rq_load_var(b, index, vars->cull_mask), 24);
    nir_def *z = nir_imm_int(b, 0);
+   nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
 
-   rq_unit_params(b, heap, u->slot);
+   rq_unit_params(b, heap, u->slot, z, z4);
 
    nir_def *header, *u53;
    rq_unit_flags(b, flags, &header, &u53);
