@@ -220,6 +220,14 @@ enum drm_asahi_feature {
 	 * unit indexes the driver table with eight leaf slots a variant).
 	 */
 	DRM_ASAHI_FEATURE_RAY_QUERY = (1UL) << 2,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_RENDER_RAY_QUERY: A render command may set
+	 * DRM_ASAHI_RENDER_RAY_QUERY_VERTEX and
+	 * DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT (with
+	 * DRM_ASAHI_FEATURE_RAY_QUERY).
+	 */
+	DRM_ASAHI_FEATURE_RENDER_RAY_QUERY = (1UL) << 3,
 };
 
 /**
@@ -827,6 +835,23 @@ enum drm_asahi_render_flags {
 	DRM_ASAHI_RENDER_OVERLAP_VERTEX = (1U << 6),
 
 	/**
+	 * @DRM_ASAHI_RENDER_RAY_QUERY_VERTEX: The render's vertex stage issues
+	 * ray queries on the ray unit: its struct drm_asahi_cmd_compute_ray_query
+	 * follows struct drm_asahi_cmd_render_g15, and the header's size covers
+	 * it. Only with DRM_ASAHI_FEATURE_RENDER_RAY_QUERY: a kernel without it
+	 * skips the state and runs the stage without the unit.
+	 */
+	DRM_ASAHI_RENDER_RAY_QUERY_VERTEX = (1U << 7),
+
+	/**
+	 * @DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT: The render's fragment stage
+	 * issues ray queries on the ray unit: its struct
+	 * drm_asahi_cmd_compute_ray_query follows, after the vertex stage's if
+	 * that is there too. Only with DRM_ASAHI_FEATURE_RENDER_RAY_QUERY.
+	 */
+	DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT = (1U << 8),
+
+	/**
 	 * @DRM_ASAHI_RENDER_DBIAS_IS_INT: Use integer depth bias formula.
 	 *
 	 * Graphics specifications contain two alternate formulas for depth
@@ -1158,6 +1183,14 @@ struct drm_asahi_cmd_render {
  * and the pointers inside it (PPP updates) are written as VA - 64 GiB, the
  * render targets a PBE writes are relative to 1 TiB, and the VM's kernel
  * range must reach into [64 GiB, 576 GiB) (the parameter buffer's blocks).
+ *
+ * A stage that issues ray queries on the ray unit
+ * (DRM_ASAHI_RENDER_RAY_QUERY_VERTEX, DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT)
+ * has its state after this struct, a struct drm_asahi_cmd_compute_ray_query
+ * each, the vertex stage's first, checked as a compute command's. The
+ * stages' SCS and driver stacks come from the queue's render pool, which
+ * holds both stages' on every core: a pass whose stages need more than the
+ * pool can hold is refused (EINVAL).
  */
 struct drm_asahi_cmd_render_g15 {
 	/** @bg: Background program: the binding word, the entry program's VA */
@@ -1247,10 +1280,13 @@ struct drm_asahi_cmd_compute {
 };
 
 /**
- * struct drm_asahi_cmd_compute_ray_query - A compute command's ray-unit state
+ * struct drm_asahi_cmd_compute_ray_query - A command's ray-unit state
  *
  * Follows struct drm_asahi_cmd_compute when its flags have
- * DRM_ASAHI_COMPUTE_RAY_QUERY (G15). These are the values macOS's driver
+ * DRM_ASAHI_COMPUTE_RAY_QUERY (G15), and struct drm_asahi_cmd_render_g15
+ * once for each render stage DRM_ASAHI_RENDER_RAY_QUERY_VERTEX and
+ * DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT name (a render stage's per-core SCS
+ * and stacks come from the queue's render pool). These are the values macOS's driver
  * passes in its compute command, in its order. The ray unit takes its
  * per-ray storage (SCS) and the driver programs' stacks from the queue's
  * compute pool, per GPU core: the kernel sizes the pool from @scs_pages,
