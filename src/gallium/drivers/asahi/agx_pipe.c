@@ -1989,7 +1989,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
     * permission. Sort this out later.
     */
 
-   ctx->queue_id = agx_create_command_queue(agx_device(screen), priority);
+   agx_create_command_queue(agx_device(screen), priority, &ctx->queue_id);
    ctx->virt_ring_idx = priority + 1;
 
    pctx->destroy = agx_destroy_context;
