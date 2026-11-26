@@ -232,8 +232,11 @@ entry_size()
    return aabbs() ? 48 : instances() ? 128 : HK_G15_BLOCK;
 }
 
-/* A box leaf at byte at: its type, the box and the primitive ID; the
- * geometry ID at +0x1c (inferred: 0 in Metal's builds of one geometry)
+/* A box leaf at byte at: its type, the box, the geometry ID at +0x1c with
+ * the geometry's opacity in bit 31 and the primitive ID at +0x20, as Apple's
+ * box program reads them (agx.bounding_box_test, agx.commit_parallel.
+ * bounding_box: the ID words' 29:0, bit 31 opaque unless the Header's 15:14
+ * force it)
  */
 uint32_t
 write_box_leaf(uint32_t at, uint32_t offset)
@@ -248,7 +251,8 @@ write_box_leaf(uint32_t at, uint32_t offset)
       DEREF(INDEX(float, dst, 1 + k)) = src.base.aabb.min[k];
       DEREF(INDEX(float, dst, 4 + k)) = src.base.aabb.max[k];
    }
-   DEREF(INDEX(uint32_t, dst, 7)) = src.geometry_id_and_flags & 0x00ffffffu;
+   DEREF(INDEX(uint32_t, dst, 7)) =
+      src.geometry_id_and_flags & (0x00ffffffu | VK_GEOMETRY_OPAQUE);
    DEREF(INDEX(uint32_t, dst, 8)) = src.primitive_id;
    return HK_G15_LEAF_BOX;
 }
