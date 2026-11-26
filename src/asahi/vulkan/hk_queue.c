@@ -41,6 +41,11 @@
 #include "layout.h"
 #include "vk_drm_syncobj.h"
 #include "vk_sync.h"
+#include "util/u_atomic.h"
+
+/* [tr] the render commands that carried the ray unit's state: all, those
+ * with the vertex stage's, those with the fragment stage's */
+static uint32_t hk_tr_rq_render[3];
 
 /* The ray unit's state for a command (or a render stage) whose programs that
  * issue the unit's walk hold at most stack bytes a thread of thread-private
@@ -1000,6 +1005,19 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                   DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)));
          header.size += util_bitcount(ray_stages) *
                         sizeof(struct drm_asahi_cmd_compute_ray_query);
+         /* [tr] the render commands that carried the unit's state, by stage */
+         if (ray_stages) {
+            /* the first one at once: an app killed before its device ends prints no count */
+            if (p_atomic_inc_return(&hk_tr_rq_render[0]) == 1)
+               fprintf(stderr,
+                       "hwrt-trace: the first ray-unit render command (vertex %u, fragment %u)\n",
+                       !!(ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_VERTEX),
+                       !!(ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT));
+            if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_VERTEX)
+               p_atomic_inc(&hk_tr_rq_render[1]);
+            if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT)
+               p_atomic_inc(&hk_tr_rq_render[2]);
+         }
 
          util_dynarray_append(&payload, header);
 
@@ -1258,6 +1276,11 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
 void
 hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
+   /* [tr] each arm's proof that its renders took the unit */
+   if (hk_tr_rq_render[0])
+      fprintf(stderr,
+              "hwrt-trace: ray-unit render commands %u (vertex %u, fragment %u)\n",
+              hk_tr_rq_render[0], hk_tr_rq_render[1], hk_tr_rq_render[2]);
    drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
    agx_destroy_command_queue(&dev->dev, queue->drm.id);
    vk_queue_finish(&queue->vk);
