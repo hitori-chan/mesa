@@ -360,11 +360,39 @@ struct rp_hit {
    nir_def *hit, *t, *w[3], *front;
 };
 
+/* Vulkan's watertightness (40.1.1): a ray through a shared edge, or a
+ * closed fan's shared vertex, hits one of the triangles. The software walk's
+ * tie-break (hk_nir_ray_tracing.c, hk_build_intersect_ray_tri), in the
+ * sheared frame where the ray runs along z: an edge belongs to the triangle
+ * whose edge v0 -> v1 points along -x (along -y when it runs along y), the
+ * two triangles' copies running opposite ways; a vertex to the triangle
+ * whose other two vertices lie on either side of x = 0, the first not in
+ * front of it and the second in front, which the winding makes one.
+ */
+static nir_def *
+rp_edge_ours(nir_builder *b, nir_def *v0[3], nir_def *v1[3])
+{
+   nir_def *tx = nir_fsub(b, v1[0], v0[0]);
+   nir_def *ty = nir_fsub(b, v1[1], v0[1]);
+   return nir_bcsel(b, nir_feq_imm(b, tx, 0.0), nir_flt_imm(b, ty, 0.0),
+                    nir_flt_imm(b, tx, 0.0));
+}
+
+static nir_def *
+rp_vertex_ours(nir_builder *b, nir_def *v0[3], nir_def *v1[3], nir_def *v2[3])
+{
+   nir_def *e0 = nir_fsub(b, v1[0], v0[0]);
+   nir_def *e1 = nir_fsub(b, v2[0], v0[0]);
+   return nir_iand(b, nir_fle_imm(b, e0, 0.0), nir_fgt_imm(b, e1, 0.0));
+}
+
 /* The triangle (A, B, C): within its edges (U, V, W of one sign), not edge
  * on (det 0), tmin < t < tmax, not culled. Front facing is det > 0, as
  * Vulkan's (lavapipe's reading of the same test), flipped by the
  * instance's flag. A ray through a shared edge or vertex (U, V or W 0) hits
- * both triangles: lavapipe's tie-break is not ported.
+ * one triangle (rp_edge_ours): without it the candidate path handed both to
+ * the shader (#757, 2026-11-26: the CTS's watertightness.singlehit, a ray
+ * through an eight-triangle fan's centre, counted 2).
  */
 static struct rp_hit
 rp_triangle(nir_builder *b, nir_def *A[3], nir_def *B[3], nir_def *C[3],
@@ -388,6 +416,34 @@ rp_triangle(nir_builder *b, nir_def *A[3], nir_def *B[3], nir_def *C[3],
                           nir_flt(b, W, zero));
    nir_def *pos = nir_ior(b, nir_ior(b, nir_flt(b, zero, U), nir_flt(b, zero, V)),
                           nir_flt(b, zero, W));
+   nir_def *inside = nir_inot(b, nir_iand(b, neg, pos));
+
+   /* on an edge or a vertex, the tie-break; rare, so behind an if */
+   nir_def *ea = nir_feq(b, U, zero);
+   nir_def *eb = nir_feq(b, V, zero);
+   nir_def *ec = nir_feq(b, W, zero);
+   nir_def *inside_edge;
+   nir_push_if(b, nir_ior(b, ea, nir_ior(b, eb, ec)));
+   {
+      b->fp_math_ctrl = nir_fp_exact;
+      nir_def *on_edge = nir_ior(
+         b, nir_ior(b, nir_iand(b, ea, rp_edge_ours(b, B, C)),
+                    nir_iand(b, eb, rp_edge_ours(b, C, A))),
+         nir_iand(b, ec, rp_edge_ours(b, A, B)));
+      nir_def *va = nir_iand(b, eb, ec);
+      nir_def *vb = nir_iand(b, ea, ec);
+      nir_def *vc = nir_iand(b, ea, eb);
+      nir_def *on_vertex = nir_ior(
+         b, nir_ior(b, nir_iand(b, va, rp_vertex_ours(b, A, B, C)),
+                    nir_iand(b, vb, rp_vertex_ours(b, B, C, A))),
+         nir_iand(b, vc, rp_vertex_ours(b, C, A, B)));
+      nir_def *vertex = nir_ior(b, va, nir_ior(b, vb, vc));
+      b->fp_math_ctrl = math;
+      inside_edge = nir_iand(b, nir_iand(b, inside, on_edge),
+                             nir_ior(b, nir_inot(b, vertex), on_vertex));
+   }
+   nir_pop_if(b, NULL);
+   inside = nir_if_phi(b, inside_edge, inside);
    nir_def *det = nir_fadd(b, U, nir_fadd(b, V, W));
    nir_def *T = nir_ffma(b, U, A[2], nir_ffma(b, V, B[2], nir_fmul(b, W, C[2])));
    nir_def *rcp = nir_frcp(b, det);
@@ -396,7 +452,7 @@ rp_triangle(nir_builder *b, nir_def *A[3], nir_def *B[3], nir_def *C[3],
    h.t = nir_fmul(b, T, rcp);
    h.front = nir_ixor(b, nir_flt(b, zero, det), flip);
    nir_def *culled = nir_bcsel(b, h.front, cull_front, cull_back);
-   h.hit = nir_iand(b, nir_inot(b, nir_iand(b, neg, pos)), nir_fneu(b, det, zero));
+   h.hit = nir_iand(b, inside, nir_fneu(b, det, zero));
    h.hit = nir_iand(b, h.hit, nir_iand(b, nir_flt(b, tmin, h.t), nir_flt(b, h.t, tmax)));
    h.hit = nir_iand(b, h.hit, nir_inot(b, culled));
    h.w[0] = nir_fmul(b, U, rcp);
