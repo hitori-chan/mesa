@@ -131,9 +131,10 @@ bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
 nir_def *hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d,
                           nir_def *bmin, nir_def *bmax, nir_def *options);
 
-/* G15's ray unit's candidate path (HK_HWRT_CAND=1; not the default yet: the
- * unit's resume after a hand-back has not run): non-opaque triangles and the
- * ray flags' opacity and culls; the shader cache must be off while it is set
+/* G15's ray unit's candidate path, the default under hwrt: non-opaque
+ * triangles as candidates, the ray's and the instances' forced opacity and
+ * the culls. HK_HWRT_CAND=0 takes the opaque path instead, which forces
+ * every triangle opaque (a control). In the shader cache's key
  */
 bool hk_hwrt_cand(void);
 
