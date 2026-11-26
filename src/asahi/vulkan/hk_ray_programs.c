@@ -15,6 +15,8 @@
  * them out (hk_nir_lower_ray_queries.c, rq_unit_query).
  */
 
+#include <float.h>
+
 #include "asahi/compiler/agx_compile.h"
 #include "bvh/hk_bvh_g15.h"
 #include "hk_device.h"
@@ -862,11 +864,162 @@ rp_quad_cand(nir_builder *b)
    nir_pop_if(b, NULL);
 }
 
+/* A box leaf's test against a ray (o, the reciprocal of d with a zero
+ * component's FLT_MAX, as the software walk's node test): the slabs' entry
+ * and exit clamped to [tmin, tmax], a hit when the entry is not past the
+ * exit and lies below tmax, the box active (min.x not NaN). Apple's box
+ * program's (agx.bounding_box_test, its query variants: the entry max'ed
+ * with the Header's tmin, the exit min'ed with the ray's tmax, a miss when
+ * the one passes the other; appended while the entry is below tmax). The
+ * leaf (encode_g15.comp, write_box_leaf): min at +0x04, max at +0x10.
+ */
+struct hk_g15_box
+hk_g15_box_test(nir_builder *b, nir_def *leaf, nir_def *o, nir_def *inv,
+                nir_def *tmin, nir_def *tmax)
+{
+   nir_def *lo = nir_load_global(b, 3, 32, nir_iadd_imm(b, leaf, 4), .align_mul = 4);
+   nir_def *hi = nir_load_global(b, 3, 32, nir_iadd_imm(b, leaf, 0x10), .align_mul = 16);
+   nir_def *a = nir_fmul(b, nir_fsub(b, lo, o), inv);
+   nir_def *c = nir_fmul(b, nir_fsub(b, hi, o), inv);
+   nir_def *near = nir_fmin(b, a, c), *far = nir_fmax(b, a, c);
+   nir_def *t0 = nir_fmax(b, nir_fmax(b, nir_channel(b, near, 0), nir_channel(b, near, 1)),
+                          nir_fmax(b, nir_channel(b, near, 2), tmin));
+   nir_def *t1 = nir_fmin(b, nir_fmin(b, nir_channel(b, far, 0), nir_channel(b, far, 1)),
+                          nir_fmin(b, nir_channel(b, far, 2), tmax));
+   nir_def *x = nir_channel(b, lo, 0);
+
+   struct hk_g15_box r;
+   r.hit = nir_iand(b, nir_iand(b, nir_fge(b, t1, t0), nir_flt(b, t0, tmax)),
+                    nir_feq(b, x, x));
+   r.t = t0;
+   return r;
+}
+
+/* A box leaf's opacity (its geometry word, the leaf's +0x1c: bit 31 unless
+ * the Header's 15:14 force it, 1 opaque, 2 not) and whether the ray culls it
+ * (the Header's 18:17 1 culls the opaque, 2 the others; 3, skip triangles,
+ * neither), Apple's (agx.bounding_box_test's query variants)
+ */
+void
+hk_g15_box_flags(nir_builder *b, nir_def *gw, nir_def *header,
+                 nir_def **opaque, nir_def **culled)
+{
+   nir_def *forced = nir_iand_imm(b, header, 0xc000);
+   *opaque = nir_bcsel(b, nir_test_mask(b, gw, 1u << 31),
+                       nir_ine_imm(b, forced, 0x8000),
+                       nir_ieq_imm(b, forced, 0x4000));
+   *culled = nir_ieq(b, nir_ubitfield_extract_imm(b, header, 17, 2),
+                     nir_bcsel(b, *opaque, nir_imm_int(b, 1), nir_imm_int(b, 2)));
+}
+
+/* The box leaf's program on the candidate path (table entries 520 and 521:
+ * the box records' leaves 0 and 1 under variant 1; the unit starts it at a
+ * box leaf while the query's flags (u53) lack bit 4, as Metal's query
+ * leaves it unless it culls boxes). Apple's program for its query
+ * (agx.bounding_box_test and agx.commit_parallel.bounding_box, variants 5-7)
+ * commits nothing: it appends each box the ray enters below tmax, unless
+ * culled by its opacity, to RayQueryCandidates (20 bytes: the leaf's +4, a
+ * flags word, box 0x2801 | 0x80 opaque, | 0x280 not, the entry t and tmax),
+ * answers code 1 (the walk goes on) and hands the ray back (code 3) once
+ * more than two wait; the query reports a box candidate and the shader's
+ * generated t commits it (agx.intersection_query.commit, the type 2). Ours
+ * hands the boxes back as the quad program hands back non-opaque quad
+ * leaves (HK_RAY_HB_*): the issuing kernel tests them again, buffers them
+ * as AABB candidates and resumes the walk. The Header's bit 31 (Metal's for
+ * a box cull, with u53 bit 4) culls every box.
+ */
+static void
+rp_box_cand(nir_builder *b)
+{
+   struct hk_rp p = rp_begin(b);
+
+   nir_push_if(b, nir_ieq_imm(b, p.index, 0));
+   {
+      nir_def *rec8 = rp_rec8(b, &p);
+      nir_def *ray = nir_iadd_imm(b, rp_ray(b, &p), HK_RAY_OBJECT);
+      nir_def *hdr = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_HEADER);
+      nir_def *h = nir_channel(b, hdr, 0);
+      nir_def *tmin = nir_channel(b, hdr, 1);
+      nir_def *r0 = nir_load_scs_agx(b, 4, 32, ray, .base = 0);
+      nir_def *r1 = nir_load_scs_agx(b, 4, 32, ray, .base = 0x10);
+      nir_def *o = nir_vec3(b, nir_channel(b, r0, 0), nir_channel(b, r0, 2),
+                            nir_channel(b, r1, 0));
+      nir_def *d = nir_vec3(b, nir_channel(b, r0, 1), nir_channel(b, r0, 3),
+                            nir_channel(b, r1, 1));
+      nir_def *inv = nir_bcsel(b, nir_feq_imm(b, d, 0.0), nir_imm_vec3(b, FLT_MAX, FLT_MAX, FLT_MAX),
+                               nir_frcp(b, d));
+      nir_def *tmax = nir_channel(b, r1, 2);
+      nir_def *skip = nir_test_mask(b, h, 1u << 31);
+
+      nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "i");
+      nir_variable *nb = nir_local_variable_create(b->impl, glsl_uint_type(), "nb");
+      nir_store_var(b, i, nir_imm_int(b, 0), 1);
+      nir_store_var(b, nb, nir_imm_int(b, 0), 1);
+      nir_def *count = nir_umax(b, p.count, nir_imm_int(b, 1));
+
+      nir_push_loop(b);
+      {
+         nir_def *n = nir_load_var(b, i);
+         nir_break_if(b, nir_uge(b, n, count));
+         nir_store_var(b, i, nir_iadd_imm(b, n, 1), 1);
+
+         nir_def *leaf = rp_leaf(b, &p, nir_iadd(b, p.lane, n));
+         nir_def *gw =
+            nir_load_global(b, 1, 32, nir_iadd_imm(b, leaf, 0x1c), .align_mul = 4);
+         nir_def *opaque, *culled;
+         hk_g15_box_flags(b, gw, h, &opaque, &culled);
+         nir_push_if(b, nir_inot(b, nir_ior(b, culled, skip)));
+         {
+            struct hk_g15_box x = hk_g15_box_test(b, leaf, o, inv, tmin, tmax);
+            nir_push_if(b, x.hit);
+            {
+               nir_def *k = nir_load_var(b, nb);
+               nir_def *lo = nir_unpack_64_2x32_split_x(b, leaf);
+               for (unsigned j = 0; j < HK_RAY_HB_LEAVES; ++j) {
+                  nir_push_if(b, nir_ieq_imm(b, k, j));
+                  rp_store(b, lo, rec8, HK_RAY_HB_AT(j));
+                  nir_pop_if(b, NULL);
+               }
+               nir_store_var(b, nb, nir_iadd_imm(b, k, 1), 1);
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_loop(b, NULL);
+
+      /* the boxes handed back as rp_quad_cand hands back its leaves: the
+       * count (15: more than the slots, the rest lost), the leaves' bits
+       * 47:32, bit 62; else the walk goes on (code 1), or the unit's own
+       * request for the ray back
+       */
+      nir_def *k = nir_load_var(b, nb);
+      nir_push_if(b, nir_ine_imm(b, k, 0));
+      {
+         nir_def *cnt = nir_bcsel(b, nir_ugt_imm(b, k, HK_RAY_HB_LEAVES),
+                                  nir_imm_int(b, HK_RAY_HB_LEAVES | 0x8000), k);
+         rp_store(b,
+                  nir_ior(b, cnt, nir_ishl_imm(b, nir_iand_imm(b, p.word, 0xffff), 16)),
+                  rec8, HK_RAY_HB_META);
+         nir_def *cc = nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_COMMITTED + 4);
+         rp_store(b, nir_ior_imm(b, cc, 1u << 30), rec8, HK_RAY_COMMITTED + 4);
+      }
+      nir_pop_if(b, NULL);
+      nir_def *back = rp_hand_back(b, &p, rec8, nir_imm_int(b, 1));
+      nir_def *code = nir_bcsel(b, nir_ine_imm(b, k, 0), nir_imm_int(b, 3), back);
+
+      rp_reply(b, &p,
+               nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior_imm(b, p.vrid, 0x1000)));
+   }
+   nir_pop_if(b, NULL);
+}
+
 static void (*const rp_build[HK_RAY_PROGRAMS])(nir_builder *) = {
    [HK_RAY_PROGRAM_MISS] = rp_miss,
    [HK_RAY_PROGRAM_PUSH] = rp_push,
    [HK_RAY_PROGRAM_POP] = rp_pop,
    [HK_RAY_PROGRAM_QUAD] = rp_quad,
+   [HK_RAY_PROGRAM_BOX] = rp_box_cand,
 };
 
 static const char *const rp_name[HK_RAY_PROGRAMS] = {
@@ -874,6 +1027,7 @@ static const char *const rp_name[HK_RAY_PROGRAMS] = {
    [HK_RAY_PROGRAM_PUSH] = "hk_ray_push",
    [HK_RAY_PROGRAM_POP] = "hk_ray_pop",
    [HK_RAY_PROGRAM_QUAD] = "hk_ray_quad",
+   [HK_RAY_PROGRAM_BOX] = "hk_ray_box",
 };
 
 /* Compiles program p into bin (bin->binary malloc'ed). Its stub gives it no

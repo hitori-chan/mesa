@@ -132,9 +132,10 @@ nir_def *hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d,
                           nir_def *bmin, nir_def *bmax, nir_def *options);
 
 /* G15's ray unit's candidate path, the default under hwrt: non-opaque
- * triangles as candidates, the ray's and the instances' forced opacity and
- * the culls. HK_HWRT_CAND=0 takes the opaque path instead, which forces
- * every triangle opaque (a control). In the shader cache's key
+ * triangles and boxes as candidates, the ray's and the instances' forced
+ * opacity and the culls. HK_HWRT_CAND=0 takes the opaque path instead, which
+ * forces every triangle opaque and culls every box (a control). In the
+ * shader cache's key
  */
 bool hk_hwrt_cand(void);
 
@@ -183,6 +184,20 @@ void hk_g15_wbw_init(nir_builder *b, nir_def *o, nir_def *d, nir_def *w7,
 struct hk_g15_tri hk_g15_tri_test(nir_builder *b, nir_def *leaf, nir_def *tri,
                                   const struct hk_g15_wbw *r, nir_def *tmin,
                                   nir_def *tmax);
+
+/* A box leaf against a ray (inv the direction's reciprocal, FLT_MAX for a
+ * zero component), the box program's test and the issuing kernel's: a hit,
+ * the entry t (hk_ray_programs.c); its opacity and whether the ray's flags
+ * in the Header cull it
+ */
+struct hk_g15_box {
+   nir_def *hit, *t;
+};
+
+struct hk_g15_box hk_g15_box_test(nir_builder *b, nir_def *leaf, nir_def *o,
+                                  nir_def *inv, nir_def *tmin, nir_def *tmax);
+void hk_g15_box_flags(nir_builder *b, nir_def *gw, nir_def *header,
+                      nir_def **opaque, nir_def **culled);
 
 /* A ray-tracing pipeline's kernel (hk_nir_rt_pipeline.c) */
 
