@@ -1390,6 +1390,10 @@ rq_unit_confirm(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 static nir_def *
 rq_unit_positions(nir_builder *b, nir_def *addr, unsigned column)
 {
+   /* the else value before the if: nir_if_phi's sources come from its
+    * branches (a constant built after the if breaks nir_validate)
+    */
+   nir_def *zero = nir_imm_zero(b, 3, 32);
    nir_def *pos;
    nir_push_if(b, nir_ine_imm(b, addr, 0));
    {
@@ -1412,7 +1416,7 @@ rq_unit_positions(nir_builder *b, nir_def *addr, unsigned column)
       pos = nir_vec(b, c, 3);
    }
    nir_pop_if(b, NULL);
-   return nir_if_phi(b, pos, nir_imm_zero(b, 3, 32));
+   return nir_if_phi(b, pos, zero);
 }
 
 /* G15's instance leaf's getters and a quad leaf's vertex positions for a
