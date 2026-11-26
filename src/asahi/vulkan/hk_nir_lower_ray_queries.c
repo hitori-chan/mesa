@@ -866,6 +866,46 @@ hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
    return nir_ior(b, w7, nir_ishl_imm(b, sy, 22));
 }
 
+/* DriverParameters, the core's, as each of Metal's threads writes them:
+ * zeros, the packed layout, the binding tables (none here, zero), the heap
+ * at 0x6030 (where our push reads it), DriverData's start at 0x6050; then
+ * the clique's {0, 1} at 0x6100 + 48 a clique. Metal stores its descriptor's
+ * first words at 0x6040 and 0x6034-0x603f's own values; zeros there are not
+ * verified. HK_HWRT_ELECT=1: one lane a SIMD group writes them (every lane's
+ * values are the same; the group's intersect_ray comes after in its own
+ * program order), 11 stores a group instead of 11 a lane.
+ */
+static void
+rq_unit_params(nir_builder *b, nir_def *heap, nir_def *slot)
+{
+   nir_def *z = nir_imm_int(b, 0);
+   nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
+   bool elect = hk_hwrt_elect();
+   if (elect)
+      nir_push_if(b, nir_elect(b, 1));
+
+   rq_scs_store(b, nir_imm_ivec4(b, 0, 0, HK_RAY_LAYOUT_LO, HK_RAY_LAYOUT_HI),
+                z, HK_RAY_PARAMS);
+   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x10);
+   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x20);
+   rq_scs_store(b, nir_vec4(b, nir_unpack_64_2x32_split_x(b, heap),
+                            nir_unpack_64_2x32_split_y(b, heap), z, z),
+                z, HK_RAY_PARAMS + 0x30);
+   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x40);
+   rq_scs_store(b, nir_imm_ivec4(b, HK_RAY_RECORDS, 0, 0, 0), z,
+                HK_RAY_PARAMS + 0x50);
+   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x60);
+   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x70);
+
+   nir_def *clique = nir_imul_imm(b, nir_ushr_imm(b, slot, 5), 48);
+   rq_scs_store(b, nir_imm_ivec4(b, 0, 1, 0, 0), clique, HK_RAY_PARAMS + 0x100);
+   rq_scs_store(b, z4, clique, HK_RAY_PARAMS + 0x110);
+   rq_scs_store(b, nir_imm_ivec2(b, 0, 0), clique, HK_RAY_PARAMS + 0x120);
+
+   if (elect)
+      nir_pop_if(b, NULL);
+}
+
 /* Metal's intersector Header and cr4096 flags (spec, The options: u52, u53)
  * for its default: every triangle forced opaque, no function table
  */
@@ -911,32 +951,8 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
     */
    nir_def *ray = nir_iadd_imm(b, nir_imul_imm(b, slot, 32), HK_RAY_RAYS);
    nir_def *z = nir_imm_int(b, 0);
-   nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
 
-   /* DriverParameters, the core's, as each of Metal's threads writes them:
-    * zeros, the packed layout, the binding tables (none here, zero), the
-    * heap at 0x6030 (where our push reads it), DriverData's start at 0x6050;
-    * then the clique's {0, 1} at 0x6100 + 48 a clique. Metal stores its
-    * descriptor's first words at 0x6040 and 0x6034-0x603f's own values;
-    * zeros there are not verified.
-    */
-   rq_scs_store(b, nir_imm_ivec4(b, 0, 0, HK_RAY_LAYOUT_LO, HK_RAY_LAYOUT_HI),
-                z, HK_RAY_PARAMS);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x10);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x20);
-   rq_scs_store(b, nir_vec4(b, nir_unpack_64_2x32_split_x(b, heap),
-                            nir_unpack_64_2x32_split_y(b, heap), z, z),
-                z, HK_RAY_PARAMS + 0x30);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x40);
-   rq_scs_store(b, nir_imm_ivec4(b, HK_RAY_RECORDS, 0, 0, 0), z,
-                HK_RAY_PARAMS + 0x50);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x60);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x70);
-
-   nir_def *clique = nir_imul_imm(b, nir_ushr_imm(b, slot, 5), 48);
-   rq_scs_store(b, nir_imm_ivec4(b, 0, 1, 0, 0), clique, HK_RAY_PARAMS + 0x100);
-   rq_scs_store(b, z4, clique, HK_RAY_PARAMS + 0x110);
-   rq_scs_store(b, nir_imm_ivec2(b, 0, 0), clique, HK_RAY_PARAMS + 0x120);
+   rq_unit_params(b, heap, slot);
 
    /* The record: the Header, keeping the bits Metal keeps, the minimum
     * distance in its high word; CommittedCommon cleared; InstanceData the
@@ -1192,25 +1208,8 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
    nir_def *tmax = rq_load_var(b, index, vars->closest.t);
    nir_def *mask = nir_ushr_imm(b, rq_load_var(b, index, vars->cull_mask), 24);
    nir_def *z = nir_imm_int(b, 0);
-   nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
 
-   rq_scs_store(b, nir_imm_ivec4(b, 0, 0, HK_RAY_LAYOUT_LO, HK_RAY_LAYOUT_HI),
-                z, HK_RAY_PARAMS);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x10);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x20);
-   rq_scs_store(b, nir_vec4(b, nir_unpack_64_2x32_split_x(b, heap),
-                            nir_unpack_64_2x32_split_y(b, heap), z, z),
-                z, HK_RAY_PARAMS + 0x30);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x40);
-   rq_scs_store(b, nir_imm_ivec4(b, HK_RAY_RECORDS, 0, 0, 0), z,
-                HK_RAY_PARAMS + 0x50);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x60);
-   rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x70);
-
-   nir_def *clique = nir_imul_imm(b, nir_ushr_imm(b, u->slot, 5), 48);
-   rq_scs_store(b, nir_imm_ivec4(b, 0, 1, 0, 0), clique, HK_RAY_PARAMS + 0x100);
-   rq_scs_store(b, z4, clique, HK_RAY_PARAMS + 0x110);
-   rq_scs_store(b, nir_imm_ivec2(b, 0, 0), clique, HK_RAY_PARAMS + 0x120);
+   rq_unit_params(b, heap, u->slot);
 
    nir_def *header, *u53;
    rq_unit_flags(b, flags, &header, &u53);
