@@ -76,6 +76,96 @@ struct hk_rp {
    nir_def *rl;
 };
 
+/* [tr] HK_HWRT_CAND_PROG (hk_nir_ray_tracing.h) */
+bool
+hk_hwrt_cand_prog(unsigned bit)
+{
+   const char *v = os_get_option("HK_HWRT_CAND_PROG");
+   return v ? (atoi(v) >> bit) & 1 : hk_hwrt_cand();
+}
+
+/* [tr] HK_HWRT_CANDX (hk_nir_ray_tracing.h) */
+bool
+hk_hwrt_candx(unsigned bit)
+{
+   const char *v = os_get_option("HK_HWRT_CANDX");
+   return v && ((strtoul(v, NULL, 0) >> bit) & 1);
+}
+
+/* [tr] HK_HWRT_HIST (hk_nir_ray_tracing.h) */
+uint64_t hk_hwrt_hist_va;
+
+/* [tr] HK_HWRT_TRACE: the program being built and the trace buffer's VA
+ * (hk_ray_program_compile)
+ */
+static unsigned rp_trace_prog;
+static uint64_t rp_trace_va;
+
+/* [tr] the ray's record (its slot x 4 + its lane in the group) */
+static nir_def *
+rp_trace_at(nir_builder *b, struct hk_rp *p)
+{
+   nir_def *n = nir_iadd(b, nir_imul_imm(b, p->vrid, 4), nir_iand_imm(b, p->index, 3));
+   return nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, n, 32)),
+                       rp_trace_va + rp_trace_prog * HK_RAY_TRACE_PROG);
+}
+
+/* [tr] at the start, before a reply overwrites the token: the starts' count
+ * and the program, sr105, the leaf's low word, the token's +0xC4 word;
+ * sr104 and the lane, count and index
+ */
+static void
+rp_trace_begin(nir_builder *b, struct hk_rp *p, nir_def *ci)
+{
+   if (!rp_trace_va)
+      return;
+   nir_def *at = rp_trace_at(b, p);
+   nir_def *n = nir_load_global(b, 1, 32, at, .align_mul = 32);
+   n = nir_ior_imm(b, nir_iadd_imm(b, nir_iand_imm(b, n, 0xffff), 1),
+                   0x7e000000 | rp_trace_prog << 16);
+   nir_def *lo = nir_load_scs_agx(
+      b, 1, 32, nir_iadd(b, p->token, nir_imul_imm(b, p->lane, 4)), .base = 0x40);
+   nir_store_global(b,
+                    nir_vec4(b, n, nir_u2u32(b, nir_load_ray_pointer_agx(b)), lo,
+                             p->word),
+                    at, .align_mul = 32);
+   nir_store_global(b,
+                    nir_vec2(b, nir_u2u32(b, nir_load_ray_token_agx(b)),
+                             nir_ior(b, p->lane, nir_ishl_imm(b, ci, 8))),
+                    nir_iadd_imm(b, at, 16), .align_mul = 16);
+}
+
+/* [tr] at the end: the lane's reply (0 for none) and a word of the
+ * program's
+ */
+static void
+rp_trace_end(nir_builder *b, struct hk_rp *p, nir_def *reply, nir_def *extra)
+{
+   if (!rp_trace_va)
+      return;
+   nir_store_global(b, nir_vec2(b, reply, extra),
+                    nir_iadd_imm(b, rp_trace_at(b, p), 24), .align_mul = 8);
+}
+
+static nir_def *rp_ray(nir_builder *b, struct hk_rp *p);
+
+/* [tr] what the push read (HK_RAY_TRACE_PUSH2): the Header, InstanceData,
+ * the world ray's tmax, the record's address. Nothing is built untraced: the
+ * scs load would stay (build 4's push instruction for instruction)
+ */
+static void
+rp_trace_push(nir_builder *b, struct hk_rp *p, nir_def *h, nir_def *inst,
+              nir_def *rec8)
+{
+   if (!rp_trace_va)
+      return;
+   nir_def *tmax = nir_load_scs_agx(b, 1, 32, rp_ray(b, p), .base = 0x18);
+   nir_def *n = nir_iadd(b, nir_imul_imm(b, p->vrid, 4), nir_iand_imm(b, p->index, 3));
+   nir_def *at = nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, n, 16)),
+                              rp_trace_va + HK_RAY_TRACE_PUSH2);
+   nir_store_global(b, nir_vec4(b, h, inst, tmax, rec8), at, .align_mul = 16);
+}
+
 static struct hk_rp
 rp_begin(nir_builder *b)
 {
@@ -100,6 +190,17 @@ rp_begin(nir_builder *b)
       b, nir_imul_imm(b, nir_iand_imm(b, p.vrid, 0xfe0), HK_RAY_DRIVER_DATA),
       HK_RAY_RECORDS);
    p.rl = nir_iand_imm(b, p.vrid, 31);
+   rp_trace_begin(b, &p, ci);
+   /* [tr] HK_HWRT_HIST: the launch by its active lanes, its lanes by their
+    * ray's leaf count
+    */
+   if (hk_hwrt_hist_va) {
+      unsigned h = rp_trace_prog * HK_RAY_HIST_PROG;
+      hk_nir_hist_by_lanes(b, h);
+      nir_def *c = nir_umin(b, p.count, nir_imm_int(b, 7));
+      for (unsigned v = 0; v < 8; ++v)
+         hk_nir_hist_count(b, h + 40 + v, nir_ieq_imm(b, c, v));
+   }
    return p;
 }
 
@@ -193,12 +294,16 @@ rp_miss(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
 
+   nir_def *reply, *zero = nir_imm_int(b, 0);
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
       nir_def *code = rp_hand_back(b, &p, rp_rec8(b, &p), nir_imm_int(b, 1));
-      rp_reply(b, &p, nir_ior(b, nir_ishl_imm(b, code, 13), p.vrid));
+      reply = nir_ior(b, nir_ishl_imm(b, code, 13), p.vrid);
+      rp_reply(b, &p, reply);
    }
    nir_pop_if(b, NULL);
+   reply = nir_if_phi(b, reply, zero);
+   rp_trace_end(b, &p, reply, zero);
 }
 
 /* The instance leaf's push (Apple's agx.cliqueS_transform_and_commit, variant
@@ -244,8 +349,25 @@ rp_push(nir_builder *b)
        * right with an instance of each kind)
        */
       nir_def *f6 = nir_iand_imm(b, nir_ushr_imm(b, h, 1), 0x3f);
+      /* [tr] HK_HWRT_CANDX bit 4: build 3's reply, Apple's: flags 1:0 the
+       * instance's forced opacity (1 opaque, 2 not) unless the ray forced one
+       */
+      if (hk_hwrt_cand_prog(0) && hk_hwrt_candx(4)) {
+         nir_def *unforced = nir_ieq_imm(b, nir_iand_imm(b, h, 0xc000), 0);
+         nir_def *f52 = nir_iand_imm(b, f6, 0x3c);
+         f6 = nir_bcsel(b, nir_iand(b, unforced, nir_test_mask(b, flags, 4)),
+                        nir_ior_imm(b, f52, 1), f6);
+         f6 = nir_bcsel(b, nir_iand(b, unforced, nir_test_mask(b, flags, 8)),
+                        nir_ior_imm(b, f52, 2), f6);
+      }
       nir_def *ray_flags = nir_ishl_imm(b, f6, 16);
-      rp_reply(b, &p, nir_ior(b, ray_flags, nir_ior_imm(b, p.vrid, 0x1000)));
+      nir_def *reply = nir_ior(b, ray_flags, nir_ior_imm(b, p.vrid, 0x1000));
+      rp_reply(b, &p, reply);
+      /* [tr] the reply, the leaf's heap index: here, so that nothing of
+       * the trace's lives through the transform (r0-r31, as build 11)
+       */
+      rp_trace_end(b, &p, reply, nir_channel(b, head, 1));
+      rp_trace_push(b, &p, h, nir_channel(b, inst, 0), rec8);
       rp_store(b, nir_iadd(b, nir_ushr_imm(b, flags, 4), nir_channel(b, inst, 1)),
                nir_iadd(b, p.token, nir_imul_imm(b, p.lane, 4)), 0x80);
       nir_def *heap = nir_pack_64_2x32(
@@ -261,7 +383,7 @@ rp_push(nir_builder *b)
        * Apple's push (o_push1.ll, %308-%317); the pop restores the ray's
        * from 12:10
        */
-      if (hk_hwrt_cand()) {
+      if (hk_hwrt_cand_prog(0)) {
          nir_def *inst_force = nir_bcsel(
             b, nir_test_mask(b, flags, 8), nir_imm_int(b, 0x8000),
             nir_bcsel(b, nir_test_mask(b, flags, 4), nir_imm_int(b, 0x4000),
@@ -328,7 +450,10 @@ rp_push(nir_builder *b)
    }
    nir_push_else(b, NULL);
    {
-      rp_reply(b, &p, nir_ior_imm(b, p.vrid, 1 << 13));
+      nir_def *skip = nir_ior_imm(b, p.vrid, 1 << 13);
+      rp_reply(b, &p, skip);
+      rp_trace_end(b, &p, skip, nir_channel(b, head, 1));
+      rp_trace_push(b, &p, nir_imm_int(b, ~0), nir_channel(b, inst, 0), rec8);
    }
    nir_pop_if(b, NULL);
 }
@@ -353,6 +478,7 @@ rp_pop(nir_builder *b)
                nir_iand_imm(b, nir_ishl_imm(b, h, 3), 0xe000));
    rp_store(b, h, rec8, HK_RAY_HEADER);
    rp_store(b, p.vrid, nir_iadd(b, p.token, nir_imul_imm(b, p.lane, 4)), 0);
+   rp_trace_end(b, &p, p.vrid, t);
 }
 
 /* The ray as the triangle test takes it (Woop, Benthin and Wald's
@@ -501,6 +627,7 @@ static void
 rp_quad(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   nir_def *reply, *tbest, *zero = nir_imm_int(b, 0);
 
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
@@ -634,10 +761,15 @@ rp_quad(nir_builder *b)
       nir_pop_if(b, NULL);
       code = nir_if_phi(b, code2, code);
 
-      rp_reply(b, &p,
-               nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior_imm(b, p.vrid, 0x1000)));
+      reply = nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior_imm(b, p.vrid, 0x1000));
+      rp_reply(b, &p, reply);
+      tbest = nir_load_var(b, best);
    }
    nir_pop_if(b, NULL);
+   /* [tr] the reply, the nearest t (tmax for none) */
+   reply = nir_if_phi(b, reply, zero);
+   tbest = nir_if_phi(b, tbest, zero);
+   rp_trace_end(b, &p, reply, tbest);
 }
 
 /* The ray's axes and shear from word 7 (kz 1:0, kx 21:20, ky 23:22), its face
@@ -732,6 +864,7 @@ static void
 rp_quad_cand(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   nir_def *reply, *extra, *zero = nir_imm_int(b, 0);
 
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
@@ -882,10 +1015,17 @@ rp_quad_cand(nir_builder *b)
       nir_pop_if(b, NULL);
       code = nir_if_phi(b, code2, code);
 
-      rp_reply(b, &p,
-               nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior_imm(b, p.vrid, 0x1000)));
+      reply = nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior_imm(b, p.vrid, 0x1000));
+      rp_reply(b, &p, reply);
+      /* [tr] the leaves handed back in 31:16, the nearest t's high bits */
+      extra = nir_ior(b, nir_ishl_imm(b, nir_load_var(b, nb), 16),
+                      nir_ushr_imm(b, nir_load_var(b, best), 16));
    }
    nir_pop_if(b, NULL);
+   /* [tr] the reply, the hand-back's count */
+   reply = nir_if_phi(b, reply, zero);
+   extra = nir_if_phi(b, extra, zero);
+   rp_trace_end(b, &p, reply, extra);
 }
 
 /* A box leaf's test against a ray (o, the reciprocal of d with a zero
@@ -961,6 +1101,7 @@ static void
 rp_box_cand(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   nir_def *reply, *extra, *zero = nir_imm_int(b, 0);
 
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
@@ -1037,10 +1178,16 @@ rp_box_cand(nir_builder *b)
       nir_def *back = rp_hand_back(b, &p, rec8, nir_imm_int(b, 1));
       nir_def *code = nir_bcsel(b, nir_ine_imm(b, k, 0), nir_imm_int(b, 3), back);
 
-      rp_reply(b, &p,
-               nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior_imm(b, p.vrid, 0x1000)));
+      reply = nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior_imm(b, p.vrid, 0x1000));
+      rp_reply(b, &p, reply);
+      /* [tr] the boxes handed back in 31:16, tmax's high bits */
+      extra = nir_ior(b, nir_ishl_imm(b, k, 16), nir_ushr_imm(b, tmax, 16));
    }
    nir_pop_if(b, NULL);
+   /* [tr] the reply, the hand-back's count */
+   reply = nir_if_phi(b, reply, zero);
+   extra = nir_if_phi(b, extra, zero);
+   rp_trace_end(b, &p, reply, extra);
 }
 
 static void (*const rp_build[HK_RAY_PROGRAMS])(nir_builder *) = {
@@ -1073,7 +1220,9 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
 
-   if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
+   rp_trace_prog = p;
+   rp_trace_va = dev->ray_unit.trace ? dev->ray_unit.trace->va->addr : 0;
+   if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand_prog(1))
       rp_quad_cand(&b);
    else
       rp_build[p](&b);

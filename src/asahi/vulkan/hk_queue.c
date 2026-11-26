@@ -12,6 +12,7 @@
  * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
  */
+#include "util/u_atomic.h"
 #include "hk_queue.h"
 
 #include <errno.h>
@@ -1041,6 +1042,24 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                struct drm_asahi_cmd_compute_ray_query rq =
                   hk_ray_unit_state_for(dev, cs->ray_unit_stack);
                util_dynarray_append(&payload, rq);
+               p_atomic_inc(&dev->ray_unit.tr_commands);
+               /* [tr] the first ray-unit commands of a device's trace */
+               static unsigned tr_rq;
+               if (dev->ray_unit.trace && tr_rq++ < 8) {
+                  const struct drm_asahi_cmd_compute_ray_query *q = &rq;
+                  fprintf(stderr,
+                          "hwrt-trace: compute command %u with the ray unit's "
+                          "state: table %#llx size %#llx window %#llx/%llu default "
+                          "%#llx %#llx pages %u/%u/%u cliques %u depth %u\n",
+                          tr_rq, (unsigned long long)q->table,
+                          (unsigned long long)q->table_size,
+                          (unsigned long long)q->window,
+                          (unsigned long long)q->window_last_page,
+                          (unsigned long long)q->default_entry[0],
+                          (unsigned long long)q->default_entry[1], q->scs_pages,
+                          q->scs_list_pages, q->stack_pages, q->cliques,
+                          q->depth);
+               }
             }
             nr_cdm++;
          } else {

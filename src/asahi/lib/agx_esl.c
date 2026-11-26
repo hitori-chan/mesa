@@ -5,6 +5,8 @@
 
 #include "agx_esl.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "compiler/agx_compile.h"
 #include "util/bitset.h"
 #include "util/u_debug.h"
@@ -416,6 +418,33 @@ esl_build(struct util_dynarray *out, const uint8_t *usc, uint64_t shader_base,
       esl_speclm(out, shared_bytes);
       esl_ldshdr(out, main_va, code ? code->main_size : 0);
       esl_spectpr(out, code ? code->stack_size : 0, code ? code->cr_count : 0);
+
+      /* [tr] HK_HWRT_OMU=C: every compute program's specTPR OMU cost (bits
+       * 29:23, C's low 7 bits; C's bit 7 sets bit 30), which Metal computes
+       * as a simdgroup's share of 1024 (AGXMetalG15X_M1_272
+       * calculateOMUCost 0x24bf2e8c4) and leaves 0 in every capture.
+       * Printed once a process. Else the program's own (code->omu,
+       * HK_HWRT_CAP_OMU's kernels on the ray unit).
+       */
+      {
+         static int env_omu = -1;
+         if (env_omu < 0) {
+            const char *c = getenv("HK_HWRT_OMU");
+            env_omu = c ? strtol(c, NULL, 0) & 0xff : 0;
+            if (env_omu)
+               fprintf(stderr, "hwrt-omu: specTPR OMU cost %d, bit 30 %d\n",
+                       env_omu & 0x7f, env_omu >> 7);
+         }
+         int omu = env_omu ? env_omu : (code ? (code->omu & 0x7f) : 0);
+         if (omu) {
+            assert(out->size >= 10);
+            uint8_t *tpr = (uint8_t *)out->data + out->size - 10;
+            uint32_t lo;
+            memcpy(&lo, tpr, 4);
+            lo |= ((uint32_t)(omu & 0x7f) << 23) | ((uint32_t)(omu >> 7) << 30);
+            memcpy(tpr, &lo, 4);
+         }
+      }
       break;
 
    case AGX_ESL_VERTEX: {

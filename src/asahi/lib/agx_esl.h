@@ -46,6 +46,9 @@ struct agx_esl_code {
     * USC SHARED word cannot hold G15's samples and tiles. NULL, or a layout
     * without samples yet, gives demo15's 32x32 tile of one 8 B sample. */
    const struct agx_tilebuffer_layout *tib;
+
+   /* [tr] A compute program's specTPR OMU cost (bits 29:23), 0 none */
+   uint8_t omu;
 };
 
 /* The most thread-private stack a specTPR gives a thread, in bytes: its word

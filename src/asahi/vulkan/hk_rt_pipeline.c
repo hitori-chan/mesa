@@ -18,6 +18,8 @@
 #include "hk_nir_ray_tracing.h"
 #include "hk_shader.h"
 
+#include <stdio.h>
+
 #include "util/blob.h"
 #include "util/log.h"
 #include "util/mesa-blake3.h"
@@ -468,6 +470,27 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
 
    s->info.cs.ray_tracing = true;
    s->info.cs.rt_stack = dispatcher;
+
+   /* [tr] each linked kernel's walk under HK_HWRT_PIPE or hwrt: how its
+    * traces walk and whether its code issues the unit's instructions (the
+    * pipeline arm's proof before any command runs)
+    */
+   if (kernel_info.trace != HK_RT_TRACE_WALK) {
+      static const char *const walks[] = {"walk", "query", "miss"};
+      const bool unit = dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY;
+      unsigned ahit = 0, isec = 0;
+      for (uint32_t i = 0; i < stage_count; i++) {
+         ahit += stages[i].nir->info.stage == MESA_SHADER_ANY_HIT;
+         isec += stages[i].nir->info.stage == MESA_SHADER_INTERSECTION;
+      }
+      fprintf(stderr,
+              "hwrt-trace: rt kernel: tier %u, traces %s, lowering %s%s, "
+              "any-hit %u, intersection %u, ray unit %u, stack %u\n",
+              dispatcher ? 2 : 1, walks[kernel_info.trace],
+              !hwrt ? "software" : unit ? "unit" : "miss",
+              hwrt && unit && hk_hwrt_cand() ? " (candidate path)" : "", ahit,
+              isec, s->b.info.uses_ray_unit, s->b.info.stack_size);
+   }
 
    if (dispatcher) {
       /* The frames start past the kernel's own stack: its scratch, its

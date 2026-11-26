@@ -7,6 +7,7 @@
 
 #include "bvh/hk_bvh_defines.h"
 #include "bvh/hk_bvh_g15.h"
+#include "util/os_misc.h"
 #include "util/u_math.h"
 #include "hk_nir_ray_tracing.h"
 
@@ -368,10 +369,16 @@ ray_query_buf_size(unsigned queries)
 {
    unsigned per_query_B = (12 * 1024) / MAX2(queries, 1);
 
+   /* [tr] HK_HWRT_BUF=N: N entries at most (1: a walk waits in the unit at
+    * every candidate, so a terminate leaves it there; hwrt-pipe2's rung)
+    */
+   unsigned cap = os_get_option("HK_HWRT_BUF") ? atoi(os_get_option("HK_HWRT_BUF")) : 8;
+   cap = CLAMP(cap, 1, 8);
+
    if (per_query_B <= 200 + 48)
       return 1;
 
-   return MIN2((per_query_B - 216) / 32, 8);
+   return MIN2((per_query_B - 216) / 32, cap);
 }
 
 /* One entry when the query is the invocation's only one, a ray-tracing
@@ -1001,7 +1008,18 @@ rq_unit_params(nir_builder *b, nir_def *heap, nir_def *slot, nir_def *z,
    rq_scs_store(b, z4, z, HK_RAY_PARAMS + 0x70);
 
    nir_def *clique = nir_imul_imm(b, nir_ushr_imm(b, slot, 5), 48);
-   rq_scs_store(b, nir_imm_ivec4(b, 0, 1, 0, 0), clique, HK_RAY_PARAMS + 0x100);
+   /* [tr] HK_HWRT_CLIQUE=1: the clique's first words as Metal's instanced
+    * kernel leaves them, {0, 1, u56, 0}: {0, 0, u56, 0} at trace-inst2ff
+    * 0x106, then {0, 1} over the first two at 0x388 (r6, r7 = mov_imm 1 at
+    * 0x304), u56 the packed layout's low word (0x600100E8 there, 0x60000070
+    * in trace-t8)
+    */
+   bool tr_clique = hk_hwrt_trace_va && os_get_option("HK_HWRT_CLIQUE") &&
+                    atoi(os_get_option("HK_HWRT_CLIQUE"));
+   rq_scs_store(b,
+                tr_clique ? nir_imm_ivec4(b, 0, 1, HK_RAY_LAYOUT_LO, 0)
+                          : nir_imm_ivec4(b, 0, 1, 0, 0),
+                clique, HK_RAY_PARAMS + 0x100);
    rq_scs_store(b, z4, clique, HK_RAY_PARAMS + 0x110);
    rq_scs_store(b, nir_imm_ivec2(b, 0, 0), clique, HK_RAY_PARAMS + 0x120);
 
@@ -1057,6 +1075,10 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
 
    rq_unit_params(b, heap, slot, z, z4);
+   bool tr_d = hk_hwrt_trace_va && os_get_option("HK_HWRT_D") &&
+               atoi(os_get_option("HK_HWRT_D"));
+   bool tr_clique = hk_hwrt_trace_va && os_get_option("HK_HWRT_CLIQUE") &&
+                    atoi(os_get_option("HK_HWRT_CLIQUE"));
 
    /* The record: the Header, keeping the bits Metal keeps, the minimum
     * distance in its high word; CommittedCommon cleared; InstanceData the
@@ -1094,22 +1116,54 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
                          tmax, w7),
                 ray, 0x10);
 
+   /* [tr] the ray read back before the unit takes it: tmax and word 7 through
+    * the register base, tmax through build 12's form (offset 0x8018); the
+    * mark's bits 8 and 9 the arms compiled in (HK_HWRT_D, HK_HWRT_CLIQUE)
+    */
+   nir_def *tr_back = NULL;
+   if (hk_hwrt_trace_va) {
+      nir_def *reg = rq_scs_load(b, ray, 0x18, 2);
+      nir_def *off = rq_scs_load(b, nir_imul_imm(b, slot, 32), 0x8018, 1);
+      tr_back = nir_vec4(b, nir_channel(b, reg, 0), nir_channel(b, reg, 1), off,
+                         nir_imm_int(b, 0x5e0000b0 | (tr_d ? 0x100 : 0) |
+                                         (tr_clique ? 0x200 : 0)));
+   }
+
    /* cr4096 the flags and the slot, cr4097 0; D 1, the instanced variant */
    nir_def *cr4096 =
       nir_ior_imm(b, nir_iand_imm(b, slot, 0xFFFF), HK_RQ_FLAGS << 16);
-   /* the packer puts Metal's barrier after the control-register moves */
-   nir_intersect_ray_agx(b, heap, as_slot, z, nir_imm_int(b, 1), cr4096, z);
+   /* the packer puts Metal's barrier after the control-register moves.
+    * [tr] HK_HWRT_D=1: D as Metal's instanced kernel passes it, u62 =
+    * 0x0FE00001 (the high half the clique mask), in a register; otherwise the
+    * immediate 1, whose field has 8 bits
+    */
+   /* [tr] HK_HWRT_HIST: the group at intersect_ray by its active lanes */
+   hk_nir_hist_by_lanes(b, HK_RAY_HIST_QUERY + 3);
+   nir_intersect_ray_agx(b, heap, as_slot, z,
+                         nir_imm_int(b, tr_d ? 0x0FE00001 : 1), cr4096, z);
 
    /* While bit 62 of CommittedCommon is set, the unit waits on the kernel */
+   nir_variable *loops = NULL, *last = NULL;
+   if (hk_hwrt_trace_va) {
+      loops = nir_local_variable_create(b->impl, glsl_uint_type(), "tr_loops");
+      last = nir_local_variable_create(b->impl, glsl_uint_type(), "tr_last");
+      nir_store_var(b, loops, nir_imm_int(b, 0), 1);
+   }
    nir_push_loop(b);
    {
       nir_def *w = rq_scs_load(b, rec8, HK_RAY_COMMITTED + 4, 1);
+      if (hk_hwrt_trace_va) {
+         nir_store_var(b, last, w, 1);
+         nir_store_var(b, loops, nir_iadd_imm(b, nir_load_var(b, loops), 1), 1);
+      }
       nir_break_if(b, nir_ieq_imm(b, nir_iand_imm(b, w, 1u << 30), 0));
       /* Metal clears the bit with an i8 store at +0x107 (not verified that a
        * word's store is the same to the unit)
        */
       rq_scs_store(b, nir_iand_imm(b, w, ~(1u << 30)), rec8,
                    HK_RAY_COMMITTED + 4);
+      /* [tr] HK_HWRT_HIST: the lanes resumed */
+      hk_nir_hist_count(b, HK_RAY_HIST_QUERY + 2, nir_imm_true(b));
       nir_continue_ray_agx(b, slot);
    }
    nir_pop_loop(b, NULL);
@@ -1162,6 +1216,29 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
                    rq_unit_load_prim(b, rec, lane, type), 0x1);
    }
    nir_pop_if(b, NULL);
+
+   /* [tr] the query's record, an invocation's: the loop's turns, sr106,
+    * CommittedCommon, the Header, t, the last +0x104 the loop read, word 7
+    */
+   if (hk_hwrt_trace_va) {
+      nir_def *inv = nir_iand_imm(
+         b, nir_channel(b, nir_load_global_invocation_id(b, 32), 0), 4095);
+      nir_def *at = nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, inv, 32)),
+                                 hk_hwrt_trace_va + HK_RAY_TRACE_QUERY);
+      nir_store_global(
+         b,
+         nir_vec4(b, nir_ior_imm(b, nir_load_var(b, loops), 0x5e000000), slot,
+                  nir_channel(b, cc, 0), nir_channel(b, cc, 1)),
+         at, .align_mul = 32);
+      nir_store_global(b,
+                       nir_vec4(b, h0, t, nir_load_var(b, last), w7),
+                       nir_iadd_imm(b, at, 16), .align_mul = 16);
+      nir_store_global(
+         b, tr_back,
+         nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, inv, 16)),
+                      hk_hwrt_trace_va + HK_RAY_TRACE_QUERY2),
+         .align_mul = 16);
+   }
 
    /* The release, as Metal's: both copies of the clique's rays and its
     * record, each lane its share. Metal passes the lane as C, shifted; here
@@ -1290,7 +1367,26 @@ rq_unit_flags(nir_builder *b, nir_def *flags, nir_def **header, nir_def **u53)
     * culled every one (#757: cull opaque, 0 candidates of 10)
     */
    nir_def *u = nir_bcsel(b, skip, nir_imm_int(b, 0x2d), nir_imm_int(b, 0x21));
+   /* [tr] HK_HWRT_CANDX bit 9: skip triangles without 0x0C in u53 (the
+    * quad program culls them by the Header's 4:3 alone, set below)
+    */
+   if (hk_hwrt_candx(9))
+      u = nir_imm_int(b, 0x21);
    u = nir_ior(b, u, nir_bcsel(b, skip_boxes, nir_imm_int(b, 0x10), z));
+   /* [tr] HK_HWRT_CANDX bit 8: u53 bit 4 always, build 5's flags (every box
+    * culled in the unit: the control of the box program)
+    */
+   if (hk_hwrt_candx(8))
+      u = nir_ior_imm(b, u, 0x10);
+   /* [tr] HK_HWRT_CANDX bits 2 and 3: without bit 5, without bit 0; bit 6
+    * the single opacity culls back (build 2's)
+    */
+   u = nir_iand_imm(b, u, (hk_hwrt_candx(2) ? ~0x20 : ~0) &
+                             (hk_hwrt_candx(3) ? ~0x01 : ~0));
+   if (hk_hwrt_candx(6)) {
+      u = nir_ior(b, u, nir_bcsel(b, cullopq, nir_imm_int(b, 4), z));
+      u = nir_ior(b, u, nir_bcsel(b, cullno, nir_imm_int(b, 8), z));
+   }
 
    nir_def *h = nir_ior_imm(b, nir_ishl_imm(b, u, 1), 0x100);
    h = nir_ior(b, h, nir_bcsel(b, skip_boxes, nir_imm_int(b, 1u << 31), z));
@@ -1298,6 +1394,8 @@ rq_unit_flags(nir_builder *b, nir_def *flags, nir_def **header, nir_def **u53)
    h = nir_ior(b, h, nir_bcsel(b, noopq, nir_imm_int(b, 0x9000), z));
    h = nir_ior(b, h, nir_bcsel(b, cullopq, nir_imm_int(b, 1 << 17), z));
    h = nir_ior(b, h, nir_bcsel(b, cullno, nir_imm_int(b, 1 << 18), z));
+   if (hk_hwrt_candx(9))
+      h = nir_ior(b, h, nir_bcsel(b, skip, nir_imm_int(b, 0x18), z));
    *header = h;
    *u53 = u;
 }
@@ -1345,7 +1443,11 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
     * store, as every record store of Metal's kernels before intersect_ray
     * (trace-inst2ff 0x1d2-0x3b2: the Header, CommittedCommon, InstanceData)
     */
-   rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u->rec8, HK_RAY_HB_META);
+   /* [tr] HK_HWRT_CANDX bit 0: build 4's 4-byte store */
+   if (hk_hwrt_candx(0))
+      rq_scs_store(b, z, u->rec8, HK_RAY_HB_META);
+   else
+      rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u->rec8, HK_RAY_HB_META);
    nir_def *inst = rq_scs_load(b, u->rec8, HK_RAY_INSTANCE, 1);
    inst = nir_ior(b, nir_iand_imm(b, inst, ~0x100FFu), mask);
    rq_scs_store(b, nir_vec2(b, inst, z), u->rec8, HK_RAY_INSTANCE);
@@ -1362,6 +1464,19 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
       nir_ior_imm(b, options, 1 << 19), options);
    nir_def *w7 = hk_nir_ray_word7(b, origin, dir, bmin, bmax, options);
 
+   /* [tr] HK_HWRT_TNUDGE: with tmax = tmin the unit's tmax one step past
+    * it (FLT_MIN from 0), in the ray core only: the programs' and the
+    * kernel's tests see it, the query's committed t does not; no float lies
+    * strictly between, so no triangle can hit (a test of whether the unit's
+    * node test drops a zero-length ray)
+    */
+   if (os_get_option("HK_HWRT_TNUDGE")) {
+      nir_def *up = nir_bcsel(b, nir_fgt_imm(b, tmax, 0.0),
+                              nir_iadd_imm(b, tmax, 1),
+                              nir_imm_float(b, FLT_MIN));
+      tmax = nir_bcsel(b, nir_feq(b, tmax, tmin), up, tmax);
+   }
+
    rq_scs_store(b,
                 nir_vec4(b, nir_channel(b, origin, 0), nir_channel(b, dir, 0),
                          nir_channel(b, origin, 1), nir_channel(b, dir, 1)),
@@ -1373,8 +1488,48 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
 
    nir_def *cr4096 = nir_ior(b, nir_iand_imm(b, u->slot, 0xFFFF),
                              nir_ishl_imm(b, u53, 16));
+   /* [tr] the issue record (HK_RAY_TRACE_QUERY3): the Header stored and,
+    * read back before intersect_ray, the Header, tmax and InstanceData
+    */
+   nir_def *tr_at = NULL, *tr_tmax = NULL, *tr_inst = NULL;
+   /* [tr] HK_HWRT_CANDX bit 5, untraced: the Header read back and stored
+    * again before intersect_ray, as the traced issue record reads it (on
+    * #757 the push read the Header's flags only in traced runs, I)
+    */
+   if (!hk_hwrt_trace_va && hk_hwrt_candx(5))
+      rq_scs_store(b, rq_scs_load(b, u->rec8, HK_RAY_HEADER, 2), u->rec8,
+                   HK_RAY_HEADER);
+   if (hk_hwrt_trace_va) {
+      const char *x = os_get_option("HK_HWRT_CANDX");
+      unsigned long xv = x ? strtoul(x, NULL, 0) : 0;
+      /* CANDX's bits 7:0 in 7:0, 11:8 in 23:20 */
+      unsigned mark = 0x5c000000 | (xv & 0xff) | ((xv >> 8) & 0xf) << 20;
+      /* the slot in 19:8 */
+      nir_def *inv = nir_iand_imm(
+         b, nir_channel(b, nir_load_global_invocation_id(b, 32), 0), 4095);
+      tr_at = nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, inv, 32)),
+                           hk_hwrt_trace_va + HK_RAY_TRACE_QUERY3);
+      nir_def *hdr = rq_scs_load(b, u->rec8, HK_RAY_HEADER, 1);
+      tr_tmax = rq_scs_load(b, u->ray, 0x18, 1);
+      tr_inst = rq_scs_load(b, u->rec8, HK_RAY_INSTANCE, 1);
+      nir_def *w0 = nir_ior_imm(b, nir_ishl_imm(b, nir_iand_imm(b, u->slot, 0xfff), 8),
+                                mark);
+      nir_store_global(b, nir_vec4(b, w0, u->rec8, h, hdr), tr_at,
+                       .align_mul = 32);
+   }
+   /* [tr] HK_HWRT_HIST: the group at intersect_ray by its active lanes */
+   hk_nir_hist_by_lanes(b, HK_RAY_HIST_QUERY + 3);
    nir_intersect_ray_agx(b, heap, as_slot, z, nir_imm_int(b, 1), cr4096, z);
-   return rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
+   /* [tr] HK_HWRT_CANDX bit 1: build 4's, no read here */
+   nir_def *answer =
+      hk_hwrt_candx(1) ? NULL : rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
+   if (tr_at) {
+      nir_store_global(b,
+                       nir_vec3(b, tr_tmax, tr_inst,
+                                answer ? answer : nir_imm_int(b, ~0)),
+                       nir_iadd_imm(b, tr_at, 16), .align_mul = 16);
+   }
+   return answer;
 }
 
 /* The committed hit in the record (the opaque walk's readback) into the
@@ -1633,6 +1788,53 @@ rq_unit_drain(nir_builder *b, const struct rq_unit_at *u)
    nir_pop_loop(b, NULL);
 }
 
+/* [tr] the candidate path's query record at the walk's end, an
+ * invocation's: 0x5d000000 | the resumes, sr106, CommittedCommon; the
+ * Header, the committed t, the state (3 the end, 4 lost: another query took
+ * the slot, the unit restarted a group, or 65536 resumes; 5 left by the
+ * shader), the last hand-back's key
+ */
+static void
+rq_unit_trace_end(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
+                  const struct rq_unit_at *u, nir_def *state)
+{
+   if (!hk_hwrt_trace_va)
+      return;
+   nir_def *inv = nir_iand_imm(
+      b, nir_channel(b, nir_load_global_invocation_id(b, 32), 0), 4095);
+   nir_def *at = nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, inv, 32)),
+                              hk_hwrt_trace_va + HK_RAY_TRACE_QUERY);
+   nir_def *cc = rq_scs_load(b, u->rec8, HK_RAY_COMMITTED, 2);
+   nir_store_global(
+      b,
+      nir_vec4(b,
+               nir_ior_imm(b, nir_umin(b, rq_load_var(b, index, vars->resumes),
+                                       nir_imm_int(b, 0xffff)),
+                           0x5d000000),
+               u->slot, nir_channel(b, cc, 0), nir_channel(b, cc, 1)),
+      at, .align_mul = 32);
+   nir_store_global(b,
+                    nir_vec4(b, rq_scs_load(b, u->rec8, HK_RAY_HEADER, 1),
+                             rq_load_var(b, index, vars->closest.t), state,
+                             rq_load_var(b, index, vars->hb_last)),
+                    nir_iadd_imm(b, at, 16), .align_mul = 16);
+   /* the push's records for the slot (program 1, its four group lanes), as
+    * they stand now: their starts summed into the issue record's last word
+    */
+   nir_def *pr = nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, u->slot, 128)),
+                              hk_hwrt_trace_va + 1 * HK_RAY_TRACE_PROG);
+   nir_def *starts = nir_imm_int(b, 0);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *w0 = nir_load_global(b, 1, 32, nir_iadd_imm(b, pr, 32 * i),
+                                    .align_mul = 32,
+                                    .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+      starts = nir_iadd(b, starts, nir_iand_imm(b, w0, 0xffff));
+   }
+   nir_def *at3 = nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, inv, 32)),
+                               hk_hwrt_trace_va + HK_RAY_TRACE_QUERY3 + 28);
+   nir_store_global(b, starts, at3, .align_mul = 4);
+}
+
 /* The shader leaves a walk (terminate, or accept-first after a confirm):
  * no release, as Metal's abort; a walk that waits on a hand-back drained
  */
@@ -1642,10 +1844,41 @@ rq_unit_abandon(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    nir_push_if(b, rq_unit_ours(b, index, vars));
    {
       struct rq_unit_at u = rq_unit_at(b);
+      rq_unit_trace_end(b, index, vars, &u, nir_imm_int(b, 5));
+      /* [tr] a walk left in the unit, counted, its slot marked */
+      if (hk_hwrt_trace_va) {
+         nir_global_atomic(b, 32, nir_imm_int64(b, hk_hwrt_trace_va + HK_RAY_TRACE_LEFT),
+                           nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
+         nir_store_global(
+            b, nir_imm_int(b, 1),
+            nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, nir_iand_imm(b, u.slot, 4095), 4)),
+                         hk_hwrt_trace_va + HK_RAY_TRACE_LEFT + 64),
+            .align_mul = 4);
+      }
       rq_unit_drain(b, &u);
    }
    nir_pop_if(b, NULL);
    rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_DONE), 0x1);
+}
+
+/* [tr] an issue on a slot whose last walk was left in the unit, counted */
+static void
+rq_unit_trace_left_issue(nir_builder *b, const struct rq_unit_at *u)
+{
+   if (!hk_hwrt_trace_va)
+      return;
+   nir_def *at =
+      nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, nir_iand_imm(b, u->slot, 4095), 4)),
+                   hk_hwrt_trace_va + HK_RAY_TRACE_LEFT + 64);
+   nir_def *left = nir_load_global(b, 1, 32, at, .align_mul = 4,
+                                   .access = ACCESS_COHERENT | ACCESS_VOLATILE);
+   nir_push_if(b, nir_ine_imm(b, left, 0));
+   {
+      nir_global_atomic(b, 32, nir_imm_int64(b, hk_hwrt_trace_va + HK_RAY_TRACE_LEFT + 4),
+                        nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
+      nir_store_global(b, nir_imm_int(b, 0), at, .align_mul = 4);
+   }
+   nir_pop_if(b, NULL);
 }
 
 /* rayQueryProceedEXT on the candidate path (above). The walk runs on in the
@@ -1668,9 +1901,11 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
    /* CommittedCommon's high word as read right after intersect_ray or
     * continue_ray (the walk's answer, bit 62 a hand-back)
     */
-   nir_variable *answer =
-      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_answer");
-   nir_store_var(b, answer, nir_imm_int(b, 0), 1);
+   nir_variable *answer = NULL;
+   if (!hk_hwrt_candx(1)) {
+      answer = nir_local_variable_create(b->impl, glsl_uint_type(), "rq_answer");
+      nir_store_var(b, answer, nir_imm_int(b, 0), 1);
+   }
 
    nir_push_if(b, rq_load_var(b, index, vars->incomplete));
    {
@@ -1679,7 +1914,10 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
       nir_push_if(b, nir_ieq_imm(b, rq_load_var(b, index, vars->unit_state),
                                  RQ_IDLE));
       {
-         nir_store_var(b, answer, rq_unit_start(b, index, vars, &u), 1);
+         rq_unit_trace_left_issue(b, &u);
+         nir_def *a = rq_unit_start(b, index, vars, &u);
+         if (answer)
+            nir_store_var(b, answer, a, 1);
          nir_def *e = nir_iadd_imm(b, nir_load_var(b, vars->epoch), 1);
          nir_store_var(b, vars->epoch, e, 1);
          rq_store_var(b, index, vars->unit_epoch, e, 0x1);
@@ -1718,7 +1956,8 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          nir_push_if(b, nir_ieq_imm(b, rq_load_var(b, index, vars->unit_state),
                                     RQ_ISSUED));
          {
-            nir_def *w = nir_load_var(b, answer);
+            nir_def *w = answer ? nir_load_var(b, answer)
+                                : rq_scs_load(b, u.rec8, HK_RAY_COMMITTED + 4, 1);
             nir_push_if(b, nir_test_mask(b, w, 1u << 30));
             {
                nir_def *meta = rq_scs_load(b, u.rec8, HK_RAY_HB_META, 1);
@@ -1886,9 +2125,13 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
                nir_def *w = rq_scs_load(b, u.rec8, HK_RAY_COMMITTED + 4, 1);
                rq_scs_store(b, nir_iand_imm(b, w, ~(1u << 30)), u.rec8,
                             HK_RAY_COMMITTED + 4);
+               /* [tr] HK_HWRT_HIST: the lanes resumed */
+               hk_nir_hist_count(b, HK_RAY_HIST_QUERY + 2, nir_imm_true(b));
                nir_continue_ray_agx(b, u.slot);
-               nir_store_var(b, answer,
-                             rq_scs_load(b, u.rec8, HK_RAY_COMMITTED + 4, 1), 1);
+               if (answer) {
+                  nir_store_var(b, answer,
+                                rq_scs_load(b, u.rec8, HK_RAY_COMMITTED + 4, 1), 1);
+               }
                rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_ISSUED),
                             0x1);
             }
@@ -1975,6 +2218,7 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          rq_store_var(b, index, vars->buf_next, nir_imm_int(b, 0), 0x1);
          nir_push_if(b, nir_ine_imm(b, st, RQ_SUSPENDED));
          {
+            rq_unit_trace_end(b, index, vars, &u, st);
             rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
             rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_DONE), 0x1);
             nir_jump(b, nir_jump_break);
