@@ -565,6 +565,18 @@ struct hk_cs {
    /* A dispatch issues ray queries on the ray unit (hk_ray_unit) */
    bool uses_ray_unit;
 
+   /* A VDM control stream's vertex or fragment stage issues ray queries on
+    * the ray unit: the render command carries that stage's state
+    */
+   bool ray_unit_vs, ray_unit_fs;
+
+   /* The largest thread-private stack, in bytes a thread, of the programs
+    * that issue ray queries on the unit: a CDM stream's, a VDM stream's
+    * vertex and fragment stages' (the ray-query state's thread_stack, which
+    * the kernel sizes the pool by)
+    */
+   uint32_t ray_unit_stack, ray_unit_vs_stack, ray_unit_fs_stack;
+
    /* Scratch requirements */
    struct {
       union {
@@ -653,6 +665,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
 
    a->uses_sampler_heap |= b->uses_sampler_heap;
    a->uses_ray_unit |= b->uses_ray_unit;
+   a->ray_unit_stack = MAX2(a->ray_unit_stack, b->ray_unit_stack);
    a->scratch.cs.main |= b->scratch.cs.main;
    a->scratch.cs.preamble |= b->scratch.cs.preamble;
 
