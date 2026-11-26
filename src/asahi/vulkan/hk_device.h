@@ -218,6 +218,8 @@ enum hk_ray_program {
    HK_RAY_PROGRAM_PUSH,
    HK_RAY_PROGRAM_POP,
    HK_RAY_PROGRAM_QUAD,
+   /* the box leaf's, on the candidate path only */
+   HK_RAY_PROGRAM_BOX,
    HK_RAY_PROGRAMS,
 };
 
