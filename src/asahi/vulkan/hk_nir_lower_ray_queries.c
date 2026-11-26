@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <float.h>
+
 #include "bvh/hk_bvh_defines.h"
 #include "bvh/hk_bvh_g15.h"
 #include "util/u_math.h"
@@ -429,6 +431,8 @@ insert_terminate_on_first_hit(nir_builder *b, nir_def *index,
 
 static void rq_unit_confirm(nir_builder *b, nir_def *index,
                             struct ray_query_vars *vars);
+static void rq_unit_commit(nir_builder *b, nir_def *index,
+                           struct ray_query_vars *vars, nir_def *t, bool box);
 static void rq_unit_abandon(nir_builder *b, nir_def *index,
                             struct ray_query_vars *vars);
 static nir_def *rq_unit_positions(nir_builder *b, nir_def *addr,
@@ -450,21 +454,34 @@ lower_rq_confirm_intersection(nir_builder *b, nir_def *index,
    }
 }
 
+/* A box candidate's hit at the shader's t, inside [tmin, the committed t];
+ * on G15's unit also in the walk's record (rq_unit_commit), CommittedCommon's
+ * type a box, which the end's readback gives as generated, and with
+ * terminate-on-first-hit the walk left, as a confirm leaves it
+ */
 static void
 lower_rq_generate_intersection(nir_builder *b, nir_def *index,
                                nir_intrinsic_instr *instr,
                                struct ray_query_vars *vars)
 {
+   nir_def *t = instr->src[1].ssa;
    nir_push_if(
       b,
       nir_iand(
          b,
-         nir_fge(b, rq_load_var(b, index, vars->closest.t), instr->src[1].ssa),
-         nir_fge(b, instr->src[1].ssa, rq_load_var(b, index, vars->tmin))));
+         nir_fge(b, rq_load_var(b, index, vars->closest.t), t),
+         nir_fge(b, t, rq_load_var(b, index, vars->tmin))));
    {
       copy_candidate_to_closest(b, index, vars);
+      if (vars->cand)
+         rq_unit_commit(b, index, vars, t, true);
       insert_terminate_on_first_hit(b, index, vars, false);
-      rq_store_var(b, index, vars->closest.t, instr->src[1].ssa, 0x1);
+      rq_store_var(b, index, vars->closest.t, t, 0x1);
+      if (vars->cand) {
+         nir_push_if(b, nir_inot(b, rq_load_var(b, index, vars->incomplete)));
+         rq_unit_abandon(b, index, vars);
+         nir_pop_if(b, NULL);
+      }
    }
    nir_pop_if(b, NULL);
 }
@@ -1142,11 +1159,13 @@ lower_rq_proceed_unit(nir_builder *b, nir_def *index,
  * path, lower_rq_proceed_unit). The walk is the opaque one's (rq_unit_query)
  * but for three things: the Header and cr4096's flags come from the ray flags;
  * the quad program commits only opaque triangles and hands back the quad
- * leaves of non-opaque ones it hits (hk_ray_programs.c, rp_quad_cand); the
- * walk spans proceed calls: each proceed tests the leaves handed back with the
- * quad program's own test and returns at the first hit, a candidate, and
- * resumes the walk when none is left. A confirm commits the candidate in the
- * record, where the unit's walk and its programs read the nearest t.
+ * leaves of non-opaque ones it hits (hk_ray_programs.c, rp_quad_cand), the box
+ * program every box leaf the ray enters (rp_box_cand); the walk spans proceed
+ * calls: each proceed tests the leaves handed back with the programs' own
+ * tests and returns at the first hit, a candidate, and resumes the walk when
+ * none is left. A confirm commits the candidate in the record, a generated
+ * box hit too, at the shader's t, where the unit's walk and its programs read
+ * the nearest t.
  *
  * Metal's intersection query does otherwise (rt-driver-programs/ir/d5.ll,
  * variant 5): its triangle program keeps the hits themselves, 20 bytes each in
@@ -1193,15 +1212,19 @@ rq_unit_at(nir_builder *b)
 /* The Header and cr4096's flags from Vulkan's ray flags as Metal's ray
  * query issues them (agx.intersection_query.next, state 0: the runtime
  * library's l_next1.ll; spec ray-tracing.md, The options). The flags (u53)
- * are 0x21 always, bit 4 with boxes culled (ours: no box program), bits 2
- * and 3 (cull opaque and non-opaque) both to skip triangles. A ray's forced
- * opacity is not in them: it is the Header's 15:14 (its copy in 12:11), which
- * the quad program reads with the leaf's type. Without bit 0 or 5 (Metal's
- * intersector without a function table, u53 16) the unit starts no program
- * at a non-opaque leaf: Metal's intersector forces opaque there, its query
- * sets both. The Header: the flags << 1, bit 8 (the barycentrics), the
- * forced opacity, 17 cull opaque, 18 cull non-opaque (both: skip triangles,
- * our quad program's reading).
+ * are 0x21 always, 0x0C to skip triangles (Metal's with triangles and
+ * curves culled: the unit's opacity culls, which take every triangle under
+ * bit 0 and no box, whose opacity only the box program reads), bit 4 to
+ * skip boxes (the unit then starts no box program; without it the box
+ * program hands the boxes back, hk_ray_programs.c, rp_box_cand). A ray's
+ * forced opacity is not in them: it is the Header's 15:14 (its copy in
+ * 12:11), which the quad and box programs read with the leaf's. Without
+ * bit 0 or 5 (Metal's intersector without a function table, u53 16) the
+ * unit starts no program at a non-opaque leaf: Metal's intersector forces
+ * opaque there, its query sets both. The Header: the flags << 1, bit 8 (the
+ * barycentrics), the forced opacity, 17 cull opaque, 18 cull non-opaque
+ * (both: skip triangles, our quad program's reading; the box program culls
+ * by 18:17 = 1 or 2 alone, Apple's), 31 skip boxes (Metal's).
  */
 static void
 rq_unit_flags(nir_builder *b, nir_def *flags, nir_def **header, nir_def **u53)
@@ -1210,18 +1233,21 @@ rq_unit_flags(nir_builder *b, nir_def *flags, nir_def **header, nir_def **u53)
    nir_def *opq = nir_test_mask(b, flags, SpvRayFlagsOpaqueKHRMask);
    nir_def *noopq = nir_test_mask(b, flags, SpvRayFlagsNoOpaqueKHRMask);
    nir_def *skip = nir_test_mask(b, flags, SpvRayFlagsSkipTrianglesKHRMask);
+   nir_def *skip_boxes = nir_test_mask(b, flags, SpvRayFlagsSkipAABBsKHRMask);
    nir_def *cullopq = nir_ior(
       b, nir_test_mask(b, flags, SpvRayFlagsCullOpaqueKHRMask), skip);
    nir_def *cullno = nir_ior(
       b, nir_test_mask(b, flags, SpvRayFlagsCullNoOpaqueKHRMask), skip);
 
-   /* the opacity culls are the quad program's (the Header's 17 and 18):
-    * with bit 0 the unit takes every leaf as opaque, and bit 2 then culled
-    * every triangle (#757: cull opaque, 0 candidates of 10)
+   /* the single opacity culls are the programs' (the Header's 17 and 18):
+    * with bit 0 the unit takes every triangle as opaque, and bit 2 then
+    * culled every one (#757: cull opaque, 0 candidates of 10)
     */
-   nir_def *u = nir_bcsel(b, skip, nir_imm_int(b, 0x3d), nir_imm_int(b, 0x31));
+   nir_def *u = nir_bcsel(b, skip, nir_imm_int(b, 0x2d), nir_imm_int(b, 0x21));
+   u = nir_ior(b, u, nir_bcsel(b, skip_boxes, nir_imm_int(b, 0x10), z));
 
    nir_def *h = nir_ior_imm(b, nir_ishl_imm(b, u, 1), 0x100);
+   h = nir_ior(b, h, nir_bcsel(b, skip_boxes, nir_imm_int(b, 1u << 31), z));
    h = nir_ior(b, h, nir_bcsel(b, opq, nir_imm_int(b, 0x4800), z));
    h = nir_ior(b, h, nir_bcsel(b, noopq, nir_imm_int(b, 0x9000), z));
    h = nir_ior(b, h, nir_bcsel(b, cullopq, nir_imm_int(b, 1 << 17), z));
@@ -1387,11 +1413,6 @@ rq_unit_release(nir_builder *b, const struct rq_unit_at *u)
                   0x1);
 }
 
-/* A confirm: the candidate committed in the record as the quad program
- * commits (CommittedCommon, the barycentrics, t over the current copy's
- * tmax, the candidate instance leaf as the committed one, the Header's
- * 28:24 = 1), so the walk's later tests and the end's readback see it
- */
 /* The walk still this query's: suspended on a hand-back, no other query
  * issued on the slot since
  */
@@ -1404,18 +1425,29 @@ rq_unit_ours(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
               rq_load_var(b, index, vars->unit_epoch)));
 }
 
+/* A commit: the candidate committed in the record as the quad program
+ * commits (CommittedCommon, its type in 31:30: 1 a triangle, 2 a box; the
+ * barycentrics; t over the current copy's tmax; the candidate instance leaf
+ * as the committed one; the Header's 28:24 = 1), so the walk's later tests
+ * and the end's readback see it: a confirm's t the triangle's, a generated
+ * box's the shader's. Metal's commit (agx.intersection_query.commit) keeps
+ * it in the query's own state and takes the unit's commit at the walk's end
+ * only when nearer; ours prunes the walk with it.
+ */
 static void
-rq_unit_confirm(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
+rq_unit_commit(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
+               nir_def *t, bool box)
 {
    /* another query's record is not ours to write */
    nir_push_if(b, rq_unit_ours(b, index, vars));
    struct rq_unit_at u = rq_unit_at(b);
-   nir_def *front = rq_load_var(b, index, vars->candidate.frontface);
+   nir_def *front = box ? nir_imm_false(b)
+                        : rq_load_var(b, index, vars->candidate.frontface);
    rq_scs_store(
       b,
       nir_vec2(b,
                nir_ior_imm(b, rq_load_var(b, index, vars->candidate.primitive_id),
-                           1u << 30),
+                           (box ? 2u : 1u) << 30),
                nir_ior(b,
                        nir_iand_imm(b,
                                     rq_load_var(b, index,
@@ -1424,13 +1456,14 @@ rq_unit_confirm(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
                        nir_bcsel(b, front, nir_imm_int(b, 1u << 31),
                                  nir_imm_int(b, 0)))),
       u.rec8, HK_RAY_COMMITTED);
-   rq_scs_store(b, rq_load_var(b, index, vars->candidate.barycentrics), u.rec8,
-                HK_RAY_TRIANGLE);
+   if (!box) {
+      rq_scs_store(b, rq_load_var(b, index, vars->candidate.barycentrics),
+                   u.rec8, HK_RAY_TRIANGLE);
+   }
    nir_def *h = rq_scs_load(b, u.rec8, HK_RAY_HEADER, 1);
    nir_def *copy = nir_bcsel(b, nir_test_mask(b, h, 1 << 19),
                              nir_imm_int(b, HK_RAY_OBJECT), nir_imm_int(b, 0));
-   rq_scs_store(b, rq_load_var(b, index, vars->candidate.t),
-                nir_iadd(b, u.ray, copy), 0x18);
+   rq_scs_store(b, t, nir_iadd(b, u.ray, copy), 0x18);
    /* the candidate's instance leaf: a buffered candidate's may be another
     * than the one the walk now waits in (CandidateInstanceLeaf)
     */
@@ -1442,6 +1475,13 @@ rq_unit_confirm(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    rq_scs_store(b, nir_ior_imm(b, nir_iand_imm(b, h, ~0x1f000000u), 0x01000000),
                 u.rec8, HK_RAY_HEADER);
    nir_pop_if(b, NULL);
+}
+
+static void
+rq_unit_confirm(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
+{
+   rq_unit_commit(b, index, vars, rq_load_var(b, index, vars->candidate.t),
+                  false);
 }
 
 /* A triangle's vertex positions from its quad leaf (the address with the
@@ -1620,9 +1660,11 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
             nir_iand(b, nir_ieq_imm(b, st, RQ_SUSPENDED),
                      nir_ult_imm(b, bc, vars->buf_size));
 
-         /* The next triangle of the leaves handed back, against the ray in
-          * the copy the walk is on and its tmax, the nearest committed t; a
-          * hit goes to the buffer
+         /* The next triangle of the leaves handed back, or the next box
+          * (a box leaf's second turn does nothing), against the ray in the
+          * copy the walk is on and its tmax, the nearest committed t; a hit
+          * goes to the buffer: a box with its entry t, its opacity in the
+          * geometry word's bit 31 and bit 1 of its address
           */
          nir_def *k = rq_load_var(b, index, vars->hb_next);
          nir_push_if(b, nir_iand(b, room,
@@ -1651,11 +1693,51 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
                                   nir_channel(b, r1, 0));
             nir_def *d = nir_vec3(b, nir_channel(b, r0, 1), nir_channel(b, r0, 3),
                                   nir_channel(b, r1, 1));
-            struct hk_g15_wbw r;
-            hk_g15_wbw_init(b, o, d, nir_channel(b, r1, 3), h, &r);
-            struct hk_g15_tri x =
-               hk_g15_tri_test(b, leaf, tri, &r, rq_load_var(b, index, vars->tmin),
-                               nir_channel(b, r1, 2));
+            nir_def *tmin = rq_load_var(b, index, vars->tmin);
+            nir_def *type = nir_load_global(b, 1, 32, leaf, .align_mul = 16);
+            nir_def *box = nir_ieq_imm(b, nir_iand_imm(b, type, 0xff), HK_G15_LEAF_BOX);
+
+            struct hk_g15_tri x;
+            nir_def *paddr;
+            nir_push_if(b, box);
+            {
+               nir_def *inv = nir_bcsel(b, nir_feq_imm(b, d, 0.0),
+                                        nir_imm_vec3(b, FLT_MAX, FLT_MAX, FLT_MAX),
+                                        nir_frcp(b, d));
+               struct hk_g15_box y =
+                  hk_g15_box_test(b, leaf, o, inv, tmin, nir_channel(b, r1, 2));
+               nir_def *ids = nir_load_global(b, 2, 32, nir_iadd_imm(b, leaf, 0x1c),
+                                              .align_mul = 4);
+               nir_def *opaque, *culled;
+               hk_g15_box_flags(b, nir_channel(b, ids, 0), h, &opaque, &culled);
+               nir_def *zf = nir_imm_float(b, 0.0);
+               x.hit = nir_iand(b, y.hit, nir_ieq_imm(b, tri, 0));
+               x.t = y.t;
+               x.u = zf;
+               x.v = zf;
+               x.prim = nir_iand_imm(b, nir_channel(b, ids, 1), 0x3fffffff);
+               x.geom = nir_iand_imm(b, nir_channel(b, ids, 0), 0x3fffffff);
+               x.front = opaque;
+               paddr = nir_ior_imm(b, leaf, 2);
+            }
+            nir_push_else(b, NULL);
+            struct hk_g15_tri xt;
+            nir_def *tpaddr;
+            {
+               struct hk_g15_wbw r;
+               hk_g15_wbw_init(b, o, d, nir_channel(b, r1, 3), h, &r);
+               xt = hk_g15_tri_test(b, leaf, tri, &r, tmin, nir_channel(b, r1, 2));
+               tpaddr = nir_ior(b, leaf, nir_u2u64(b, tri));
+            }
+            nir_pop_if(b, NULL);
+            x.hit = nir_if_phi(b, x.hit, xt.hit);
+            x.t = nir_if_phi(b, x.t, xt.t);
+            x.u = nir_if_phi(b, x.u, xt.u);
+            x.v = nir_if_phi(b, x.v, xt.v);
+            x.prim = nir_if_phi(b, x.prim, xt.prim);
+            x.geom = nir_if_phi(b, x.geom, xt.geom);
+            x.front = nir_if_phi(b, x.front, xt.front);
+            paddr = nir_if_phi(b, paddr, tpaddr);
 
             nir_push_if(b, x.hit);
             {
@@ -1668,10 +1750,10 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
                nir_def *inst = nir_ior(
                   b, nir_ior(b, halves[0], nir_ishl_imm(b, halves[1], 16)),
                   nir_ishl_imm(b, halves[2], 32));
+               /* bit 31: a triangle's front facing, a box's opacity */
                nir_def *geom = nir_ior(b, x.geom,
                                        nir_bcsel(b, x.front, nir_imm_int(b, 1u << 31),
                                                  nir_imm_int(b, 0)));
-               nir_def *paddr = nir_ior(b, leaf, nir_u2u64(b, tri));
                nir_def *his = nir_ior(
                   b, nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, paddr), 0xffff),
                   nir_ishl_imm(b, nir_unpack_64_2x32_split_y(b, inst), 16));
@@ -1739,19 +1821,24 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
                nir_def *his = nir_channel(b, e1, 3);
                nir_def *inst = nir_pack_64_2x32_split(b, nir_channel(b, e1, 2),
                                                       nir_ushr_imm(b, his, 16));
+               /* a box: bit 1 of its address, its opacity in bit 31 */
+               nir_def *box = nir_test_mask(b, nir_channel(b, e1, 1), 2);
+               nir_def *b31 = nir_test_mask(b, geom, 1u << 31);
                rq_store_var(b, index, vars->candidate.t, t, 0x1);
                rq_store_var(b, index, vars->candidate.primitive_id,
                             nir_channel(b, e0, 3), 0x1);
                rq_store_var(b, index, vars->candidate.geometry_id_and_flags,
                             nir_iand_imm(b, geom, 0x3FFFFFFF), 0x1);
                rq_store_var(b, index, vars->candidate.frontface,
-                            nir_test_mask(b, geom, 1u << 31), 0x1);
+                            nir_iand(b, b31, nir_inot(b, box)), 0x1);
                rq_store_var(b, index, vars->candidate.barycentrics,
                             nir_channels(b, e0, 0x6), 0x3);
-               rq_store_var(b, index, vars->candidate.opaque, nir_imm_false(b),
-                            0x1);
+               rq_store_var(b, index, vars->candidate.opaque,
+                            nir_iand(b, b31, box), 0x1);
                rq_store_var(b, index, vars->candidate.intersection_type,
-                            nir_imm_int(b, intersection_type_triangle), 0x1);
+                            nir_bcsel(b, box, nir_imm_int(b, intersection_type_aabb),
+                                      nir_imm_int(b, intersection_type_triangle)),
+                            0x1);
                rq_store_var(b, index, vars->candidate.primitive_addr,
                             nir_pack_64_2x32_split(b, nir_channel(b, e1, 1),
                                                    nir_iand_imm(b, his, 0xffff)),

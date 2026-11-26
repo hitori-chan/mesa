@@ -20,6 +20,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_nir_ray_tracing.h"
 #include "hk_physical_device.h"
 #include "vk_acceleration_structure.h"
 #include "vk_meta.h"
@@ -596,11 +597,14 @@ hk_ray_unit_state(uint64_t table, uint64_t default_entry[2])
 
 /* The slots, 27.x's layout (leaf + 8 (variant + 8 group)): the instance
  * leaf's push and pop, the BLAS's quad leaf under variant 1 (blas-1123's
- * table)
+ * table), and the box records' leaves 0 and 1 under variant 1 (group 8,
+ * typeIdx[5]: entries 512 + 8 variant + leaf; Metal's
+ * getCommonDriverIntersectionShaderInfos gives each variant two box records)
  */
 #define HK_RAY_PUSH 584
 #define HK_RAY_POP  585
 #define HK_RAY_QUAD 10
+#define HK_RAY_BOX  520
 
 /* A program's stub, as Metal's compute entry's tail (the replays' hwasm.stub):
  * speclm, ldshdr of the body (64 B aligned, its size class from its size),
@@ -626,10 +630,12 @@ hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
 
 /* The driver table, in a 16 KiB page of its own, which is the window: its
  * entries start the driver programs through their stubs
- * (ray-tracing-programs.md). The push, the pop and the quad leaf's start
- * ours (hk_ray_programs.c); every other slot and the default the miss, which
- * answers as the replays' markers did (no hit, the walk goes on), so no leaf
- * the unit meets starts an unmapped program.
+ * (ray-tracing-programs.md). The push, the pop, the quad leaf's and, on the
+ * candidate path, the box leaf's start ours (hk_ray_programs.c); every
+ * other slot and the default the miss, which answers as the replays'
+ * markers did (no hit, the walk goes on), so no leaf the unit meets starts
+ * an unmapped program. The opaque path's flags cull boxes in the unit (u53
+ * bit 4), so its box slots keep the miss.
  */
 VkResult
 hk_ray_unit_init(struct hk_device *dev)
@@ -640,8 +646,8 @@ hk_ray_unit_init(struct hk_device *dev)
 
    /* HK_HWRT_PROGRAMS, a test of the walk: the compiled programs installed,
     * of m (the miss, in every slot and the default), p (the push and the
-    * pop) and q (the quad leaf's); "pq" when unset, "none" the hand-made
-    * miss alone
+    * pop), q (the quad leaf's) and b (the box leaf's, the candidate path's);
+    * "pqb" when unset, "none" the hand-made miss alone
     */
    static const struct {
       enum hk_ray_program p;
@@ -653,6 +659,7 @@ hk_ray_unit_init(struct hk_device *dev)
       {HK_RAY_PROGRAM_PUSH, 'p', HK_RAY_PUSH, HK_RAY_W1_PUSH},
       {HK_RAY_PROGRAM_POP, 'p', HK_RAY_POP, HK_RAY_W1_POP},
       {HK_RAY_PROGRAM_QUAD, 'q', HK_RAY_QUAD, HK_RAY_W1_SLOT},
+      {HK_RAY_PROGRAM_BOX, 'b', HK_RAY_BOX, HK_RAY_W1_SLOT},
    };
    const char *want = os_get_option("HK_HWRT_PROGRAMS");
    struct agx_shader_part bins[ARRAY_SIZE(ours)] = {0};
@@ -661,7 +668,8 @@ hk_ray_unit_init(struct hk_device *dev)
    /* each program a 64-byte stub, then its body: the hand-made miss's first */
    size_t size = 64 + ALIGN_POT(sizeof(hk_ray_miss), 64);
    for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i) {
-      on[i] = strchr(want ? want : "pq", ours[i].c) != NULL;
+      on[i] = strchr(want ? want : "pqb", ours[i].c) != NULL &&
+              (ours[i].p != HK_RAY_PROGRAM_BOX || hk_hwrt_cand());
       if (on[i]) {
          hk_ray_program_compile(dev, ours[i].p, &bins[i]);
          size += 64 + ALIGN_POT(bins[i].info.binary_size, 64);
@@ -718,6 +726,9 @@ hk_ray_unit_init(struct hk_device *dev)
    for (unsigned i = 1; i < ARRAY_SIZE(ours); ++i) {
       if (on[i])
          table[2 * ours[i].slot + 0] = at[i];
+      /* the box program also in the second box record's slot (leaf 1) */
+      if (on[i] && ours[i].p == HK_RAY_PROGRAM_BOX)
+         table[2 * (ours[i].slot + 1) + 0] = at[i];
    }
 
    uint64_t miss[2] = {miss_va, HK_RAY_W1_DEFAULT};
