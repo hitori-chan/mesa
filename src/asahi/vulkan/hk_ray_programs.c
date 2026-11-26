@@ -208,8 +208,18 @@ rp_push(nir_builder *b)
        */
       nir_def *flags = nir_channel(b, head, 2);
       nir_def *h = nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_HEADER);
-      nir_def *ray_flags = nir_ishl_imm(
-         b, nir_iand_imm(b, nir_ushr_imm(b, h, 1), 0x3f), 16);
+      /* The bottom level's walk keeps the query's flags. On the candidate
+       * path their bit 0 (force opaque) makes the unit start the quad's
+       * program at every leaf, and the instance's forced opacity goes only
+       * in the Header's 15:14 (below), which that program reads. Apple's
+       * push (o_push1.ll, %303-%318) also puts it in flags 1:0 (1 opaque, 2
+       * not), but Apple's query issues D 5-7; under our D 1 the unit starts
+       * no program at a leaf forced non-opaque (flags 1:0 = 2) and the
+       * instance's triangles were lost (#757, 2026-11-26: 27 of 35 rays
+       * right with an instance of each kind)
+       */
+      nir_def *f6 = nir_iand_imm(b, nir_ushr_imm(b, h, 1), 0x3f);
+      nir_def *ray_flags = nir_ishl_imm(b, f6, 16);
       rp_reply(b, &p, nir_ior(b, ray_flags, nir_ior_imm(b, p.vrid, 0x1000)));
       rp_store(b, nir_iadd(b, nir_ushr_imm(b, flags, 4), nir_channel(b, inst, 1)),
                nir_iadd(b, p.token, nir_imul_imm(b, p.lane, 4)), 0x80);
@@ -221,14 +231,15 @@ rp_push(nir_builder *b)
          b, nir_ior_imm(b, nir_iand_imm(b, h, ~0xf82000u), 0x80000),
          nir_ishl_imm(b, nir_iand_imm(b, flags, 2), 12));
       /* The candidate path: the instance's forced opacity (its flags 2 and
-       * 3, Vulkan's FORCE_OPAQUE and FORCE_NO_OPAQUE) in the Header's 15:14
-       * unless the ray forced one, as Apple's push (o_push1.ll); the pop
-       * restores the ray's from 12:10
+       * 3, Vulkan's FORCE_OPAQUE and FORCE_NO_OPAQUE; non-opaque first when
+       * both are set) in the Header's 15:14 unless the ray forced one, as
+       * Apple's push (o_push1.ll, %308-%317); the pop restores the ray's
+       * from 12:10
        */
       if (hk_hwrt_cand()) {
          nir_def *inst_force = nir_bcsel(
-            b, nir_test_mask(b, flags, 4), nir_imm_int(b, 0x4000),
-            nir_bcsel(b, nir_test_mask(b, flags, 8), nir_imm_int(b, 0x8000),
+            b, nir_test_mask(b, flags, 8), nir_imm_int(b, 0x8000),
+            nir_bcsel(b, nir_test_mask(b, flags, 4), nir_imm_int(b, 0x4000),
                       nir_imm_int(b, 0)));
          h2 = nir_ior(b, h2,
                       nir_bcsel(b, nir_test_mask(b, h, 0xc000),
