@@ -1138,28 +1138,29 @@ lower_rq_proceed_unit(nir_builder *b, nir_def *index,
    return nir_imm_false(b);
 }
 
-/* G15's ray unit's candidate path (HK_HWRT_CAND, not the default yet). The
- * walk is the opaque one's (rq_unit_query) but for three things: the Header
- * and cr4096's flags come from the ray flags; the quad program commits only
- * opaque triangles and hands back the quad leaves of non-opaque ones it hits
- * (hk_ray_programs.c, rp_quad_cand); the walk spans proceed calls: each
- * proceed tests the leaves handed back with the quad program's own test and
- * returns at the first hit, a candidate, and resumes the walk when none is
- * left. A confirm commits the candidate in the record, where the unit's
- * walk and its programs read the nearest t.
+/* G15's ray unit's candidate path, the default (HK_HWRT_CAND=0: the opaque
+ * path, lower_rq_proceed_unit). The walk is the opaque one's (rq_unit_query)
+ * but for three things: the Header and cr4096's flags come from the ray flags;
+ * the quad program commits only opaque triangles and hands back the quad
+ * leaves of non-opaque ones it hits (hk_ray_programs.c, rp_quad_cand); the
+ * walk spans proceed calls: each proceed tests the leaves handed back with the
+ * quad program's own test and returns at the first hit, a candidate, and
+ * resumes the walk when none is left. A confirm commits the candidate in the
+ * record, where the unit's walk and its programs read the nearest t.
  *
  * Metal's intersection query does otherwise (rt-driver-programs/ir/d5.ll,
- * variant 5): its triangle program keeps the hits themselves, 20 bytes each
- * in RayQueryCandidates with their count in RayQueryMetadata 24:21, and
- * hands the ray back (code 3, metadata bit 0, no bit 62) only when they near
- * the segment's end; the rest wait for the walk's end. That needs a larger
- * record, more SCS pages than the kernel's pool allows at 96 cliques.
+ * variant 5): its triangle program keeps the hits themselves, 20 bytes each in
+ * RayQueryCandidates with their count in RayQueryMetadata 24:21, and hands the
+ * ray back (code 3, metadata bit 0, no bit 62) only when they near the
+ * segment's end; the rest wait for the walk's end. That needs a larger record,
+ * more SCS pages than the kernel's pool allows at 96 cliques.
  *
- * One slot an invocation: a walk left in the unit (a proceed loop left
- * early) is lost when another query starts (the epoch), and never released
- * (Metal's abort does nothing either). A hand-back of the leaf the last one
- * began with, in the same instance, would mean the unit restarts a group
- * after code 3: the query then ends (not verified that it does not).
+ * One slot an invocation: a walk left in the unit (a proceed loop left early)
+ * is lost when another query starts (the epoch), and released only at the
+ * entry point's end (Metal's abort does nothing either). A hand-back of the
+ * leaf the last one began with, in the same instance, would mean the unit
+ * restarts a group after code 3: the query then ends (not verified that it
+ * does not).
  */
 enum rq_unit_state {
    RQ_IDLE,
