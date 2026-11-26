@@ -4447,6 +4447,66 @@ const struct vk_device_shader_ops hk_device_shader_ops = {
    .cmd_bind_rt_shader = hk_cmd_bind_rt_shader,
 };
 
+/* G15's ray unit walks a kernel's rays fastest with about 640-1,280 of them
+ * in flight a core: rqbench's queries over 10^6 rays (#757, hwrt-wave,
+ * 2026-11-26) took 4.1-10.5 ms with 2,200-2,470 a core resident (no
+ * threadgroup memory, workgroups of 32-256), 0.89 ms at 640, 1.05 ms at
+ * 1,280 and 1.7-2.0 ms at 320, against the shader walk's 1.7-2.1. Metal's
+ * ray-query kernels carry no occupancy field (their specLM asks for no
+ * threadgroup memory, their specTPR's OMU cost is 0). A core's threadgroup
+ * memory sets how many workgroups it holds: 80 KiB (40 workgroups of 2 KiB,
+ * 20 of 4, 10 of 8 and 5 of 16 at 32 threads; 5 of 16 KiB at 256), so a
+ * kernel that issues the unit's walk takes enough of it that a core holds
+ * about HK_HWRT_CAP of its threads. 1,024 is the best over coherent and
+ * incoherent rays (hwrt-cap, #757, 2^17-2^20 rays on s2's scene, medians of
+ * three cycles): 2^20 incoherent 1.72 ms against 640's 2.32 and 1,280's
+ * 1.69, coherent 0.76-1.69 against 0.98 and 1.08; 2^18 coherent 0.30 against
+ * 0.34 and 0.54; uncapped 7.2 and 10.9 ms at 2^20, the shader walk 1.73 and
+ * 3.66.
+ */
+#define HK_G15_SHARED_A_CORE (80 * 1024)
+#define HK_HWRT_CAP          1024
+
+/* The threads a core keeps of a kernel that issues the unit's walk, 0 for
+ * no cap */
+static unsigned
+hk_hwrt_cap(void)
+{
+   return HK_HWRT_CAP;
+}
+
+/* The threadgroup memory added to such a kernel's own so that a core holds
+ * about cap of its threads (*threads: the workgroups' threads that fit), 0
+ * to leave it as compiled: no cap, a workgroup of cap threads or more, or
+ * its own already that large. Workgroups under 32 threads are not measured.
+ */
+static unsigned
+hk_hwrt_shared_pad(const struct agx_shader_info *info, unsigned cap,
+                   unsigned *threads)
+{
+   unsigned wg = info->workgroup_size[0] * info->workgroup_size[1] *
+                 info->workgroup_size[2];
+
+   if (!cap || !wg || wg >= cap || info->imageblock_stride)
+      return 0;
+
+   /* The workgroups a core, rounded up (1,280 a core cost less than 320),
+    * each its share of the core's memory in the USC word's 256 B units,
+    * within the API's limit
+    */
+   unsigned groups = DIV_ROUND_UP(cap, wg);
+   unsigned bytes = ROUND_DOWN_TO(HK_G15_SHARED_A_CORE / groups, 256);
+   bytes = MIN2(bytes, HK_MAX_SHARED_SIZE);
+
+   if (bytes <= info->local_size)
+      return 0;
+
+   if (threads)
+      *threads = (HK_G15_SHARED_A_CORE / bytes) * wg;
+
+   return bytes - info->local_size;
+}
+
 struct hk_linked_shader *
 hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
              struct agx_shader_part *prolog, struct agx_shader_part *epilog,
@@ -4483,7 +4543,12 @@ hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
    if (s->b.uses_txf && dev->dev.params.gpu_generation < 15)
       agx_usc_push_packed(&b, SAMPLER, dev->dev.txf_sampler);
 
-   agx_usc_shared_non_fragment(&b, &main->b.info, 0);
+   /* A kernel on G15's ray unit: its residency capped (hk_hwrt_shared_pad) */
+   unsigned pad = 0;
+   if (!fragment && main->b.info.uses_ray_unit)
+      pad = hk_hwrt_shared_pad(&main->b.info, hk_hwrt_cap(), NULL);
+
+   agx_usc_shared_non_fragment(&b, &main->b.info, pad);
    agx_usc_push_packed(&b, SHADER, s->b.shader);
    agx_usc_push_packed(&b, REGISTERS, s->b.regs);
 
