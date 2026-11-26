@@ -123,13 +123,15 @@ TEST_F(Pack3, ReleaseScs)
 TEST_F(Pack3, IntersectRay)
 {
    /* mov cr4096, r37, group 0; mov cr4097, r8, group 0;
-    * barrier 2376; intersect_ray du16, u46, u54, u62, 0, wait 0 */
+    * barrier 2376; intersect_ray du16, u46, u54, u62, 0, wait 0; wait 5 (the
+    * walk's end, as Metal's next ldscs waits on group 5) */
    EXPECT_EQ(pack(agx_intersect_ray(b, agx_uniform(32, AGX_SIZE_64), u32(46),
                                     u32(54), u32(62), r32(37), r32(8), 0)),
              "0b4b2700420000001000"
              "1b112700420000001000"
              "070454480900"
-             "5f10540000c125c0864f4c00");
+             "5f10540000c125c0864f4c00"
+             "0680");
 }
 
 TEST_F(Pack3, UpdateBvh)
@@ -153,8 +155,10 @@ TEST_F(Pack3, ContinueRay)
 {
    std::string s = pack(agx_continue_ray(b, r32(3), 4));
 
-   /* continue_ray 4, wait 0, after the slot's mov to cr2 and barrier 2312 */
-   ASSERT_GE(s.size(), 24u);
-   EXPECT_EQ(s.substr(s.size() - 24), "070454080900"
-                                      "5f1154040000");
+   /* continue_ray 4, wait 0, after the slot's mov to cr2 and barrier 2312;
+    * wait 5 */
+   ASSERT_GE(s.size(), 28u);
+   EXPECT_EQ(s.substr(s.size() - 28), "070454080900"
+                                      "5f1154040000"
+                                      "0680");
 }

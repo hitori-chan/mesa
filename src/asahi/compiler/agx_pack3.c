@@ -4372,6 +4372,20 @@ a3_ray_barrier(struct a3 *a, const agx_instr *I, unsigned flags,
    a3_emit(a, emission);
 }
 
+/* The wait on the unit's walk (group 5) after intersect_ray and
+ * continue_ray: Metal's first ldscs after each waits on group 5 (the wait
+ * field's bit 17, trace-inst2ff 0x3d2 and 0x448). Without it the kernel read
+ * the walk's answer before the walk ended and released the clique's rays
+ * under it (#757: the push read a Header and tmax of 0, no quad started)
+ */
+static void
+a3_ray_wait(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
+{
+   a3_begin(a, I, AGX3_WAIT, T_WAIT);
+   a3_set(a, WAIT_MASK, BITFIELD_BIT(5));
+   a3_emit(a, emission);
+}
+
 /* intersect_ray: cr4096 and cr4097 first, in group 0 (Metal's kernel: the
  * options and the slot, then 0), which it waits for, as Metal's does; then
  * Metal's barrier */
@@ -4394,6 +4408,7 @@ a3_intersect_ray(struct a3 *a, const agx_instr *I,
    a3_set(a, ISECT_K, I->imm);
    a3_set(a, ISECT_WAIT, BITFIELD_BIT(0));
    a3_emit(a, emission);
+   a3_ray_wait(a, I, emission);
 }
 
 /* continue_ray: the slot to cr2 first (Metal's kernel), in group 0 */
@@ -4411,6 +4426,7 @@ a3_continue_ray(struct a3 *a, const agx_instr *I,
    a3_set(a, CONT_K, I->imm);
    a3_set(a, CONT_WAIT, BITFIELD_BIT(0));
    a3_emit(a, emission);
+   a3_ray_wait(a, I, emission);
 }
 
 /* update_bvh: A the heap, a 64-bit register pair; B the index, a register or
