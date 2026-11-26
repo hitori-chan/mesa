@@ -124,6 +124,15 @@ struct hk_device {
       simple_mtx_t lock;
       struct util_idalloc slots;
       unsigned live;
+      /* [tr] HK_HWRT_TRACE: the programs' and the queries' records */
+      struct agx_bo *trace;
+      /* [tr] HK_HWRT_HIST: the programs' and the queries' histograms */
+      struct agx_bo *hist;
+      /* [tr] the compute commands submitted with the unit's state, printed
+       * as the device ends (traced or not: the proof an untraced run used
+       * the unit)
+       */
+      unsigned tr_commands;
    } ray_unit;
 
    uint32_t perftest;

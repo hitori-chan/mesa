@@ -12,6 +12,7 @@
  * Copyright © 2015 Intel Corporation
  * SPDX-License-Identifier: MIT
  */
+#include "util/u_atomic.h"
 #include "hk_queue.h"
 
 #include <errno.h>
@@ -33,6 +34,7 @@
 #include "util/bitset.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/os_misc.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 
@@ -40,6 +42,11 @@
 #include "layout.h"
 #include "vk_drm_syncobj.h"
 #include "vk_sync.h"
+#include "util/u_atomic.h"
+
+/* [tr] the render commands that carried the ray unit's state: all, those
+ * with the vertex stage's, those with the fragment stage's */
+static uint32_t hk_tr_rq_render[3];
 
 /* The ray unit's state for a command (or a render stage) whose programs that
  * issue the unit's walk hold at most stack bytes a thread of thread-private
@@ -57,8 +64,26 @@ hk_ray_unit_state_for(struct hk_device *dev, uint32_t stack)
 {
    struct drm_asahi_cmd_compute_ray_query q = dev->ray_unit.state;
 
-   if (dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY_STACK)
+   /* [tr] HK_HWRT_POOL=0: the field left 0, the pool the SCS's alone (the
+    * A/B's control); each new largest value a process printed
+    */
+   static int pool = -1;
+   static uint32_t tr_largest;
+   if (pool < 0)
+      pool = !os_get_option("HK_HWRT_POOL") || atoi(os_get_option("HK_HWRT_POOL"));
+
+   if ((dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY_STACK) && pool)
       q.thread_stack = MIN2(stack, AGX_ESL_MAX_STACK_B);
+
+   if (stack > tr_largest || !tr_largest) {
+      tr_largest = MAX2(stack, 1);
+      fprintf(stderr,
+              "hwrt-pool: a ray-query state's thread_stack %u B (the programs' "
+              "%u B; feature %u, HK_HWRT_POOL %s)\n",
+              q.thread_stack, stack,
+              !!(dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY_STACK),
+              pool ? "on" : "0");
+   }
 
    return q;
 }
@@ -999,6 +1024,19 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                   DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)));
          header.size += util_bitcount(ray_stages) *
                         sizeof(struct drm_asahi_cmd_compute_ray_query);
+         /* [tr] the render commands that carried the unit's state, by stage */
+         if (ray_stages) {
+            /* the first one at once: an app killed before its device ends prints no count */
+            if (p_atomic_inc_return(&hk_tr_rq_render[0]) == 1)
+               fprintf(stderr,
+                       "hwrt-trace: the first ray-unit render command (vertex %u, fragment %u)\n",
+                       !!(ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_VERTEX),
+                       !!(ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT));
+            if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_VERTEX)
+               p_atomic_inc(&hk_tr_rq_render[1]);
+            if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT)
+               p_atomic_inc(&hk_tr_rq_render[2]);
+         }
 
          util_dynarray_append(&payload, header);
 
@@ -1041,6 +1079,25 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                struct drm_asahi_cmd_compute_ray_query rq =
                   hk_ray_unit_state_for(dev, cs->ray_unit_stack);
                util_dynarray_append(&payload, rq);
+               p_atomic_inc(&dev->ray_unit.tr_commands);
+               /* [tr] the first ray-unit commands of a device's trace */
+               static unsigned tr_rq;
+               if (dev->ray_unit.trace && tr_rq++ < 8) {
+                  const struct drm_asahi_cmd_compute_ray_query *q = &rq;
+                  fprintf(stderr,
+                          "hwrt-trace: compute command %u with the ray unit's "
+                          "state: table %#llx size %#llx window %#llx/%llu default "
+                          "%#llx %#llx pages %u/%u/%u cliques %u depth %u "
+                          "thread_stack %u\n",
+                          tr_rq, (unsigned long long)q->table,
+                          (unsigned long long)q->table_size,
+                          (unsigned long long)q->window,
+                          (unsigned long long)q->window_last_page,
+                          (unsigned long long)q->default_entry[0],
+                          (unsigned long long)q->default_entry[1], q->scs_pages,
+                          q->scs_list_pages, q->stack_pages, q->cliques,
+                          q->depth, q->thread_stack);
+               }
             }
             nr_cdm++;
          } else {
@@ -1239,6 +1296,11 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
 void
 hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
+   /* [tr] each arm's proof that its renders took the unit */
+   if (hk_tr_rq_render[0])
+      fprintf(stderr,
+              "hwrt-trace: ray-unit render commands %u (vertex %u, fragment %u)\n",
+              hk_tr_rq_render[0], hk_tr_rq_render[1], hk_tr_rq_render[2]);
    drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
    agx_destroy_command_queue(&dev->dev, queue->drm.id);
    vk_queue_finish(&queue->vk);

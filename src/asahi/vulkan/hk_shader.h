@@ -243,6 +243,9 @@ struct hk_shader {
 
    /* Address of the start of the shader data section */
    uint64_t data_addr;
+
+   /* [tr] a ray-tracing kernel's first dispatch printed (trace_rays) */
+   bool tr_dispatched;
 };
 
 enum hk_vs_variant {
@@ -463,6 +466,11 @@ struct hk_linked_shader {
       uint8_t data[HK_MAX_LINKED_USC_SIZE];
       size_t size;
    } usc;
+
+   /* [tr] A kernel on G15's ray unit under HK_HWRT_CAP_OMU: its entry
+    * program's specTPR OMU cost, 0 none (hk_fast_link)
+    */
+   uint8_t hwrt_omu;
 };
 
 struct hk_linked_shader *

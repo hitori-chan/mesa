@@ -1031,6 +1031,9 @@ hk_upload_esl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (s->info.stage == MESA_SHADER_COMPUTE && s->info.cs.rt_stack)
       code.stack_size = cmd->state.rt.descriptors.root.cs.rt_stack[1];
 
+   /* [tr] HK_HWRT_CAP_OMU's cost (hk_fast_link) */
+   code.omu = linked->hwrt_omu;
+
    return hk_upload_esl_code(cmd, &code, agx_esl_stage_for(s->b.info.stage),
                              usc);
 }

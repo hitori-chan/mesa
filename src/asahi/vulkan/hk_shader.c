@@ -8,6 +8,7 @@
  */
 #include "hk_shader.h"
 #include "util/disk_cache.h"
+#include "util/os_misc.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_debug.h"
 #include "util/u_queue.h"
@@ -148,12 +149,34 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                              (hk_hwrt_cand() ? 0xc2b2ae3d27d4eb4full : 0) ^
                              (hk_hwrt_pipe(hwrt) ? 0x165667b19e3779f9ull : 0);
 
-   return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
+   /* [tr] the knobs that change a ray kernel's code or link, each value a
+    * key of its own (HK_HWRT_PIPEBUF, _DRAIN, _OPAQUE, _BUF, _CAP, _CAP_OMU),
+    * so alternated arms share no cached kernel or pipeline
+    */
+   static const char *const tr_knobs[] = {
+      "HK_HWRT_PIPEBUF", "HK_HWRT_DRAIN", "HK_HWRT_OPAQUE",
+      "HK_HWRT_BUF",     "HK_HWRT_CAP",   "HK_HWRT_CAP_OMU",
+   };
+   uint64_t tr_key = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(tr_knobs); ++i) {
+      const char *v = os_get_option(tr_knobs[i]);
+      if (!v)
+         continue;
+      uint64_t h = 0xcbf29ce484222325ull;
+      for (const char *c = tr_knobs[i]; *c; ++c)
+         h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
+      h = (h ^ '=') * 0x100000001b3ull;
+      for (const char *c = v; *c; ++c)
+         h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
+      tr_key ^= h;
+   }
+
+   return ((pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
            (perf_key << 56) | (((cdbg >> 24) & 1) << 60) |
            (((cdbg >> 25) & 1) << 61) |
            ((uint64_t)pdev->sampled_views_as_arrays << 63) |
            ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 62)) ^
-          rq_knobs;
+          rq_knobs) ^ tr_key;
 }
 
 const nir_shader_compiler_options *
@@ -3898,7 +3921,15 @@ const struct vk_device_shader_ops hk_device_shader_ops = {
 static unsigned
 hk_hwrt_cap(void)
 {
-   return HK_HWRT_CAP;
+   /* [tr] HK_HWRT_CAP=N: N threads a core, 0 no cap; printed once a process */
+   static int cap = -1;
+   if (cap < 0) {
+      const char *s = os_get_option("HK_HWRT_CAP");
+      cap = s ? atoi(s) : HK_HWRT_CAP;
+      fprintf(stderr, "hwrt-cap: %d threads a core (%s)\n", cap,
+              s ? "HK_HWRT_CAP" : "the default");
+   }
+   return cap;
 }
 
 /* The threadgroup memory added to such a kernel's own so that a core holds
@@ -3931,6 +3962,49 @@ hk_hwrt_shared_pad(const struct agx_shader_info *info, unsigned cap,
       *threads = (HK_G15_SHARED_A_CORE / bytes) * wg;
 
    return bytes - info->local_size;
+}
+
+/* [tr] HK_HWRT_CAP_OMU=1: the cap by specTPR's OMU cost (bits 29:23), not
+ * threadgroup memory; printed once a process
+ */
+static bool
+hk_hwrt_cap_omu(void)
+{
+   static int omu = -1;
+   if (omu < 0) {
+      omu = os_get_option("HK_HWRT_CAP_OMU") &&
+            atoi(os_get_option("HK_HWRT_CAP_OMU"));
+      if (omu)
+         fprintf(stderr, "hwrt-cap: by the OMU cost (HK_HWRT_CAP_OMU)\n");
+   }
+   return omu;
+}
+
+/* [tr] The OMU cost that keeps about cap threads of such a kernel a core, 0
+ * to leave it (as hk_hwrt_shared_pad): a simdgroup's share of 1024, as
+ * Metal's calculateOMUCost (AGXMetalG15X_M1_272 0x24bf2e8c4) computes it, at
+ * most 127 and 1024 over the workgroup's simdgroups. hwrt-cap's screen (#757,
+ * no cap, 63,904 in flight): cost 32 kept 30,720 rays in flight, 64 15,360,
+ * 32 with bit 30 30,720: 1024 / cost simdgroups a core (I: rounded down).
+ */
+static unsigned
+hk_hwrt_omu_cost(const struct agx_shader_info *info, unsigned cap,
+                 unsigned *threads)
+{
+   unsigned wg = info->workgroup_size[0] * info->workgroup_size[1] *
+                 info->workgroup_size[2];
+
+   if (!cap || !wg || wg >= cap)
+      return 0;
+
+   unsigned sgs = DIV_ROUND_UP(wg, 32);
+   unsigned cost = CLAMP(32 * 1024 / cap, 1, 127);
+   cost = MIN2(cost, 1024 / sgs);
+
+   if (threads)
+      *threads = (1024 / cost / sgs) * wg;
+
+   return cost;
 }
 
 struct hk_linked_shader *
@@ -3971,8 +4045,25 @@ hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
 
    /* A kernel on G15's ray unit: its residency capped (hk_hwrt_shared_pad) */
    unsigned pad = 0;
-   if (!fragment && main->b.info.uses_ray_unit)
-      pad = hk_hwrt_shared_pad(&main->b.info, hk_hwrt_cap(), NULL);
+   if (!fragment && main->b.info.uses_ray_unit) {
+      unsigned threads = 0;
+
+      /* [tr] HK_HWRT_CAP_OMU=1: the cap as the OMU cost instead of the pad */
+      if (hk_hwrt_cap_omu())
+         s->hwrt_omu = hk_hwrt_omu_cost(&main->b.info, hk_hwrt_cap(), &threads);
+      else
+         pad = hk_hwrt_shared_pad(&main->b.info, hk_hwrt_cap(), &threads);
+
+      /* [tr] each kernel on the unit: its threadgroup memory, its OMU cost and
+       * the threads a core it leaves room for
+       */
+      const uint16_t *w = main->b.info.workgroup_size;
+      fprintf(stderr,
+              "hwrt-cap: kernel of %ux%ux%u threads, threadgroup memory %u + "
+              "%u B, OMU cost %u: %u threads a core\n",
+              w[0], w[1], w[2], main->b.info.local_size, pad, s->hwrt_omu,
+              threads);
+   }
 
    agx_usc_shared_non_fragment(&b, &main->b.info, pad);
    agx_usc_push_packed(&b, SHADER, s->b.shader);

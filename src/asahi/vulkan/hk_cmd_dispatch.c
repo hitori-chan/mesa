@@ -16,6 +16,8 @@
 #include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_nir_ray_tracing.h"
+#include "util/os_misc.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "libagx_dgc.h"
@@ -89,6 +91,45 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
 
+   /* [tr] a ray-unit dispatch: HK_HWRT_LAUNCH=1 sets the launch's two
+    * words Metal's ray-query kernels carry (metal-compute.md, The launch
+    * block: word 0 bit 23, the complexity hint; word 1 18:0 0x60, the
+    * thread-invariant spill), and with HK_HWRT_TRACE the launch's first two
+    * words and the shader's coordinate registers (the entry program's
+    * specTPR) print. The space first, so the launch lands at cs->current.
+    */
+   if (dev->dev.params.gpu_generation >= 15 && info->uses_ray_unit && usc) {
+      hk_ensure_cs_has_space(cs->cmd, cs, 0x2000);
+      uint32_t *at = (uint32_t *)cs->current;
+      hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size);
+      if (os_get_option("HK_HWRT_LAUNCH") &&
+          atoi(os_get_option("HK_HWRT_LAUNCH"))) {
+         at[0] |= BITFIELD_BIT(23);
+         at[1] |= 0x60;
+      }
+      /* [tr] the two apart: HK_HWRT_LAUNCH_W0 and _W1, masks OR'd into the
+       * words (0x800000 and 0x60 Metal's), printed once a process
+       */
+      static uint32_t w0 = UINT32_MAX, w1;
+      if (w0 == UINT32_MAX) {
+         const char *s0 = os_get_option("HK_HWRT_LAUNCH_W0");
+         const char *s1 = os_get_option("HK_HWRT_LAUNCH_W1");
+         w0 = s0 ? strtoul(s0, NULL, 0) : 0;
+         w1 = s1 ? strtoul(s1, NULL, 0) : 0;
+         if (w0 || w1)
+            fprintf(stderr, "hwrt-launch: words 0 and 1 OR %#x %#x\n", w0,
+                    w1);
+      }
+      at[0] |= w0;
+      at[1] |= w1;
+      if (hk_hwrt_trace_va)
+         fprintf(stderr,
+                 "hwrt-trace: ray-unit dispatch: launch %08x %08x, cr_count %u,"
+                 " stack %u\n",
+                 at[0], at[1], info->cr_count, info->stack_size);
+      return;
+   }
+
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size);
 }
 
@@ -129,6 +170,17 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
 
    hk_dispatch_with_local_size(cmd, cs, s, grid, local_size);
    cs->stats.calls++;
+
+   /* [tr] a ray-query kernel's first dispatch on the unit (trace_rays' line) */
+   if (s->b.info.uses_ray_unit && !s->tr_dispatched) {
+      s->tr_dispatched = true;
+      fprintf(stderr,
+              "hwrt-trace: rq dispatch: workgroup %ux%ux%u, ray unit 1, stack "
+              "%u B, scratch %u B, gprs %u, code %u B\n",
+              s->b.info.workgroup_size[0], s->b.info.workgroup_size[1],
+              s->b.info.workgroup_size[2], s->b.info.stack_size,
+              s->b.info.scratch_size, s->b.info.nr_gprs, s->b.info.binary_size);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -292,6 +344,34 @@ trace_rays(struct hk_cmd_buffer *cmd, uint64_t params, struct agx_grid grid)
 
    hk_dispatch_with_local_size(cmd, cs, s, grid, local_size);
    cs->stats.calls++;
+
+   /* [tr] each kernel's first dispatch: whether it issues the ray unit's
+    * walk, its stack, scratch, registers and code (each arm's proof, the
+    * disk cache warm or not)
+    */
+   if (!s->tr_dispatched) {
+      s->tr_dispatched = true;
+      char size[48] = "indirect";
+      if (grid.mode == AGX_CDM_MODE_DIRECT)
+         snprintf(size, sizeof(size), "%ux%ux%u", grid.count[0],
+                  grid.count[1], grid.count[2]);
+      fprintf(stderr,
+              "hwrt-trace: rt dispatch: %s rays, workgroup %ux%ux%u, ray unit "
+              "%u, stack %u B, scratch %u B, gprs %u, code %u B\n",
+              size, s->b.info.workgroup_size[0], s->b.info.workgroup_size[1],
+              s->b.info.workgroup_size[2], s->b.info.uses_ray_unit,
+              s->b.info.stack_size, s->b.info.scratch_size, s->b.info.nr_gprs,
+              s->b.info.binary_size);
+   }
+
+   /* [tr] HK_HWRT_SPLIT=1: each trace ends its compute command, a job of
+    * its own in asahi/jobs (a dispatch's GPU time)
+    */
+   static int split = -1;
+   if (split < 0)
+      split = os_get_option("HK_HWRT_SPLIT") && atoi(os_get_option("HK_HWRT_SPLIT"));
+   if (split)
+      hk_cmd_buffer_end_compute(cmd);
 }
 
 static uint64_t

@@ -24,6 +24,7 @@
 #include "nir/nir_builder.h"
 #include "spirv/spirv.h"
 #include "util/hash_table.h"
+#include "util/os_misc.h"
 #include "util/u_dynarray.h"
 
 #define HIT_ATTRIBS_SIZE 32
@@ -427,6 +428,25 @@ store_ray(struct rt_clone *c, nir_builder *b, nir_intrinsic_instr *intr)
    nir_store_var(b, v->tmax, intr->src[9].ssa, 0x1);
 }
 
+/* [tr] HK_HWRT_OPAQUE=1: every trace's flags opaque */
+static bool
+hk_tr_rt_opaque(void)
+{
+   const char *o = os_get_option("HK_HWRT_OPAQUE");
+   return o && atoi(o);
+}
+
+static nir_def *
+hk_tr_rt_opaque_flags(nir_builder *b, nir_def *flags)
+{
+   return nir_ior_imm(b,
+                      nir_iand_imm(b, flags,
+                                   ~(SpvRayFlagsNoOpaqueKHRMask |
+                                     SpvRayFlagsCullOpaqueKHRMask |
+                                     SpvRayFlagsCullNoOpaqueKHRMask)),
+                      SpvRayFlagsOpaqueKHRMask);
+}
+
 /* The walk of the ray in c->vars, the any-hit and intersection shaders
  * inlined: c->trav.hit tells whether it committed a hit
  */
@@ -449,6 +469,9 @@ build_walk(struct rt_clone *c, nir_builder *b)
 
    nir_def *accel_struct = nir_load_var(b, v->bvh_base);
    nir_def *flags = nir_load_var(b, v->flags);
+   /* [tr] HK_HWRT_OPAQUE=1 (build_walk_query) */
+   if (hk_tr_rt_opaque())
+      flags = hk_tr_rt_opaque_flags(b, flags);
    nir_def *cull_mask = nir_load_var(b, v->cull_mask);
    nir_def *origin = nir_load_var(b, v->origin);
    nir_def *tmin = nir_load_var(b, v->tmin);
@@ -585,6 +608,12 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
          SpvRayFlagsOpaqueKHRMask);
       flags = nir_bcsel(b, culls, flags, opaque);
    }
+
+   /* [tr] HK_HWRT_OPAQUE=1: every trace opaque, its opacity culls dropped
+    * (the any-hit path's share; the picture wrong where alpha tests)
+    */
+   if (hk_tr_rt_opaque())
+      flags = hk_tr_rt_opaque_flags(b, flags);
 
    nir_def *first_hit =
       nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask);

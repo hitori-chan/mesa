@@ -131,6 +131,111 @@ bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
  */
 #define HK_RT_TRACE_QUERY_NAME "trace.query"
 
+/* [tr] HK_HWRT_TRACE (hk_ray_unit_init): the trace buffer's VA, 0 without;
+ * the driver programs' records a program HK_RAY_TRACE_PROG apart, each a
+ * ray's (slot x 4 + its group lane, 32 B), the queries' after them, an
+ * invocation's 32 B. The shaders take the VA as an immediate: the shader
+ * cache must be off while it is set.
+ */
+extern uint64_t hk_hwrt_trace_va;
+#define HK_RAY_TRACE_PROG  0x80000
+#define HK_RAY_TRACE_QUERY (5 * HK_RAY_TRACE_PROG)
+/* [tr] a query's ray read back before intersect_ray, an invocation's 16 B:
+ * tmax and word 7 through the register base (build 13's form), tmax through
+ * build 12's (offset 0x8018), and a mark
+ */
+#define HK_RAY_TRACE_QUERY2 (HK_RAY_TRACE_QUERY + 4096 * 32)
+/* [tr] the candidate path's issue, an invocation's 32 B: a mark (0x5c00 <<
+ * 16 | HK_HWRT_CANDX), the record's SCS address, the Header stored, the
+ * Header read back before intersect_ray; the ray's tmax and InstanceData
+ * read back then, the word read right after intersect_ray (~0 without), and
+ * at the walk's end the push's record's first word for the slot (its starts
+ * so far: 0 while the walk had reached no instance)
+ */
+#define HK_RAY_TRACE_QUERY3 (HK_RAY_TRACE_QUERY2 + 4096 * 16)
+/* [tr] what the push read, a ray and group lane's 16 B (slot x 4 + lane):
+ * the Header (~0 when it skipped the instance), InstanceData, the world
+ * ray's tmax (+0x18) and the record's SCS address
+ */
+#define HK_RAY_TRACE_PUSH2  (HK_RAY_TRACE_QUERY3 + 4096 * 32)
+/* [tr] walks left in the unit (hwrt-pipe blocker 3): word 0 the shader's
+ * terminates (or accept-firsts after a confirm) that left a walk suspended,
+ * word 1 the issues on a slot so left, then a slot's word (1 while its walk
+ * is left) from +64
+ */
+#define HK_RAY_TRACE_LEFT   (HK_RAY_TRACE_PUSH2 + 4096 * 4 * 16)
+#define HK_RAY_TRACE_SIZE   (HK_RAY_TRACE_LEFT + 64 + 4096 * 4)
+
+/* [tr] HK_HWRT_HIST=1 (hk_ray_unit_init): the histograms' VA, 0 without, an
+ * immediate in the shaders (the shader cache off). In 32-bit words: each
+ * driver program's (HK_RAY_HIST_PROG apart) launches by their active lanes
+ * (0-32) and its lanes by their ray's leaf count (40-47, 7 for 7 or more);
+ * the queries' (HK_RAY_HIST_QUERY): the bit-62 loop's resumes, lanes (2),
+ * and the SIMD groups at intersect_ray by their active lanes (3-35). Printed
+ * as the device ends.
+ */
+extern uint64_t hk_hwrt_hist_va;
+#define HK_RAY_HIST_PROG   64
+#define HK_RAY_HIST_QUERY  (5 * HK_RAY_HIST_PROG)
+#define HK_RAY_HIST_SIZE   (4 * (HK_RAY_HIST_QUERY + 64))
+
+/* [tr] one atomic a SIMD group: word + the group's active lanes, + 1 */
+static inline void
+hk_nir_hist_by_lanes(nir_builder *b, unsigned word)
+{
+   if (!hk_hwrt_hist_va)
+      return;
+   nir_def *n = nir_bit_count(b, nir_ballot(b, 1, 32, nir_imm_true(b)));
+   nir_push_if(b, nir_elect(b, 1));
+   {
+      nir_def *at = nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, n, 4)),
+                                 hk_hwrt_hist_va + 4 * word);
+      nir_global_atomic(b, 32, at, nir_imm_int(b, 1),
+                        .atomic_op = nir_atomic_op_iadd);
+   }
+   nir_pop_if(b, NULL);
+}
+
+/* [tr] one atomic a SIMD group: word + the lanes where cond holds */
+static inline void
+hk_nir_hist_count(nir_builder *b, unsigned word, nir_def *cond)
+{
+   if (!hk_hwrt_hist_va)
+      return;
+   nir_def *n = nir_bit_count(b, nir_ballot(b, 1, 32, cond));
+   nir_push_if(b, nir_elect(b, 1));
+   {
+      nir_global_atomic(b, 32, nir_imm_int64(b, hk_hwrt_hist_va + 4 * word),
+                        n, .atomic_op = nir_atomic_op_iadd);
+   }
+   nir_pop_if(b, NULL);
+}
+
+/* [tr] HK_HWRT_CAND_PROG=N: the candidate path's programs apart from its
+ * kernel (HK_HWRT_CAND): bit 0 its push, bit 1 its quad program; unset,
+ * HK_HWRT_CAND's (hk_ray_programs.c)
+ */
+bool hk_hwrt_cand_prog(unsigned bit);
+
+/* [tr] HK_HWRT_CANDX=N: build 4's candidate kernel back a piece at a time
+ * (hk_nir_lower_ray_queries.c): bit 0 its hand-back word cleared by 4-byte
+ * stores, bit 1 no read right after intersect_ray and continue_ray (the
+ * loop reads the word at its top); 3 is build 4's kernel. Build 2's flags
+ * a piece at a time: bit 2 without u53 bit 5, bit 3 without bit 0 (12:
+ * build 1's u53 16), bit 5 untraced the Header read back and stored again
+ * before intersect_ray (the issue record's read). Build 2's back: bit 6 the
+ * single opacity culls in u53; bit 7 (the release at each walk's end) is
+ * gone since build 5's buffer, and bit 0 holds only at the walk's start.
+ * Build 3's back: bit 4 the push's reply with the instance's forced opacity
+ * in flags 1:0 (Apple's). Build 6's controls: bit 8 u53 bit 4 always (build
+ * 5's: every box culled in the unit), bit 9 skip triangles without u53's
+ * 0x0C.
+ * AGX_G15_RAYWAIT=0 (agx_pack3.c) drops the wait after intersect_ray and
+ * continue_ray. Not in the shader cache's key: the cache off
+ * (MESA_SHADER_CACHE_DISABLE=true)
+ */
+bool hk_hwrt_candx(unsigned bit);
+
 /* A ray's word 7 for G15's ray unit, from its origin, direction and the
  * structure's bounds (hk_nir_lower_ray_queries.c): the query's, and the
  * object-space copy's in the instance leaf's push (hk_ray_programs.c)
