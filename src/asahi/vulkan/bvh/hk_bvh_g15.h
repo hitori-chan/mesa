@@ -104,6 +104,17 @@ struct hk_g15_unit {
 #define HK_RAY_HB_AT(k)                                                        \
    ((k) < 2 ? 0x400 + 4 * (k) : (k) < 4 ? 0x500 + 4 * ((k) - 2) : 0x604)
 
+/* The committed triangle's quad leaf, for its vertex positions: the address's
+ * low word with the triangle in bit 0 (a leaf is 64-byte aligned), and bits
+ * 47:32. Each commit writes them, the quad programs' and the kernel's
+ * confirm, in two 4-byte segments the unit and our programs leave unused
+ * (Metal's IntersectionFunctionBufferCommittedFunctionId and
+ * CommittedCurveData, which its own commit programs write), a lane's 4
+ * bytes on.
+ */
+#define HK_RAY_PRIM_LO     0x700
+#define HK_RAY_PRIM_HI     0x380
+
 /* Levels the encoder dispatches: one a level of the 8-wide tree, which
  * opens at least three of the binary tree's levels a node unless the
  * binary tree runs out of inner nodes under it.

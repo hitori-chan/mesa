@@ -273,9 +273,10 @@ unsigned hk_nir_rt_stage_stack_size(const nir_shader *nir);
 
 /* A ray-tracing stage's hit objects (hk_nir_lower_hit_objects.c), lowered
  * before the stage is inlined or split: a struct of values each, and the
- * intrinsics below for the traces and runs.
+ * intrinsics below for the traces and runs; g15: the structures are G15's
+ * (hwrt).
  */
-bool hk_nir_lower_hit_objects(nir_shader *nir);
+bool hk_nir_lower_hit_objects(nir_shader *nir, bool g15);
 
 /* The kernel's hit state, by load_hit_state_agx and store_hit_state_agx's
  * BASE: what a trace leaves (hit_object_trace_ray_agx) and what the run of a
