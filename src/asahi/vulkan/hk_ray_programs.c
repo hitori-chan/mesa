@@ -115,6 +115,12 @@ rp_rec6(nir_builder *b, struct hk_rp *p)
    return nir_iadd(b, p->rec, nir_imul_imm(b, p->rl, 6));
 }
 
+static nir_def *
+rp_rec4(nir_builder *b, struct hk_rp *p)
+{
+   return nir_iadd(b, p->rec, nir_imul_imm(b, p->rl, 4));
+}
+
 /* The ray's world copy; the object-space copy is HK_RAY_OBJECT above it */
 static nir_def *
 rp_ray(nir_builder *b, struct hk_rp *p)
@@ -147,6 +153,19 @@ rp_store(nir_builder *b, nir_def *value, nir_def *addr, unsigned base)
 {
    nir_store_scs_agx(b, value, addr, .base = base,
                      .write_mask = nir_component_mask(value->num_components));
+}
+
+/* A committed triangle's quad leaf, the triangle in bit 0, for its vertex
+ * positions (HK_RAY_PRIM_LO, _HI)
+ */
+static void
+rp_commit_leaf(nir_builder *b, struct hk_rp *p, nir_def *leaf, unsigned tri)
+{
+   nir_def *rec4 = rp_rec4(b, p);
+   rp_store(b, nir_ior_imm(b, nir_unpack_64_2x32_split_x(b, leaf), tri), rec4,
+            HK_RAY_PRIM_LO);
+   rp_store(b, nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, leaf), 0xffff),
+            rec4, HK_RAY_PRIM_HI);
 }
 
 /* The unit asks for the ray back (token + 0xC6): code 3, with
@@ -577,6 +596,7 @@ rp_quad(nir_builder *b)
                                                    nir_imm_int(b, 0)))),
                         rec8, HK_RAY_COMMITTED);
                rp_store(b, nir_vec2(b, u, vv), rec8, HK_RAY_TRIANGLE);
+               rp_commit_leaf(b, &p, leaf, tri);
             }
             nir_pop_if(b, NULL);
          }
@@ -779,6 +799,7 @@ rp_quad_cand(nir_builder *b)
                                                          nir_imm_int(b, 0)))),
                               rec8, HK_RAY_COMMITTED);
                      rp_store(b, nir_vec2(b, x.u, x.v), rec8, HK_RAY_TRIANGLE);
+                     rp_commit_leaf(b, &p, leaf, tri);
                   }
                   nir_pop_if(b, NULL);
                }

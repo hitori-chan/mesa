@@ -935,6 +935,20 @@ hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
  * values are the same; the group's intersect_ray comes after in its own
  * program order), 11 stores a group instead of 11 a lane.
  */
+/* The committed triangle's quad leaf (HK_RAY_PRIM_LO, _HI: the quad
+ * programs' commits and the confirm's keep it), the triangle in bit 0; 0 but
+ * for a triangle (type 1), as the positions' reader expects
+ */
+static nir_def *
+rq_unit_load_prim(nir_builder *b, nir_def *rec, nir_def *lane, nir_def *type)
+{
+   nir_def *rec4 = nir_iadd(b, rec, nir_imul_imm(b, lane, 4));
+   nir_def *lo = rq_scs_load(b, rec4, HK_RAY_PRIM_LO, 1);
+   nir_def *hi = nir_iand_imm(b, rq_scs_load(b, rec4, HK_RAY_PRIM_HI, 1), 0xffff);
+   return nir_bcsel(b, nir_ieq_imm(b, type, 1), nir_pack_64_2x32_split(b, lo, hi),
+                    nir_imm_int64(b, 0));
+}
+
 static void
 rq_unit_params(nir_builder *b, nir_def *heap, nir_def *slot, nir_def *z,
                nir_def *z4)
@@ -1114,6 +1128,8 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
          b, index, vars->closest.sbt_offset_and_flags,
          nir_ushr_imm(b, nir_load_global(b, 1, 32, nir_iadd_imm(b, leaf, 8)), 4),
          0x1);
+      rq_store_var(b, index, vars->closest.primitive_addr,
+                   rq_unit_load_prim(b, rec, lane, type), 0x1);
    }
    nir_pop_if(b, NULL);
 
@@ -1357,12 +1373,8 @@ rq_unit_read_committed(nir_builder *b, nir_def *index,
          b, nir_ior(b, halves[0], nir_ishl_imm(b, halves[1], 16)),
          nir_ishl_imm(b, halves[2], 32));
 
-      /* a hit the programs committed since keeps no leaf (positions 0) */
-      nir_def *addr = rq_load_var(b, index, vars->closest.primitive_addr);
       rq_store_var(b, index, vars->closest.primitive_addr,
-                   nir_bcsel(b, nir_feq(b, t, rq_load_var(b, index, vars->closest.t)),
-                             addr, nir_imm_int64(b, 0)),
-                   0x1);
+                   rq_unit_load_prim(b, u->rec, u->lane, type), 0x1);
       rq_store_var(b, index, vars->closest.t, t, 0x1);
       rq_store_var(b, index, vars->closest.intersection_type,
                    nir_bcsel(b, nir_ieq_imm(b, type, 1),
@@ -1425,6 +1437,15 @@ rq_unit_ours(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
               rq_load_var(b, index, vars->unit_epoch)));
 }
 
+/* A commit's quad leaf in the record (rq_unit_load_prim's) */
+static void
+rq_unit_store_prim(nir_builder *b, const struct rq_unit_at *u, nir_def *addr)
+{
+   nir_def *rec4 = nir_iadd(b, u->rec, nir_imul_imm(b, u->lane, 4));
+   rq_scs_store(b, nir_unpack_64_2x32_split_x(b, addr), rec4, HK_RAY_PRIM_LO);
+   rq_scs_store(b, nir_unpack_64_2x32_split_y(b, addr), rec4, HK_RAY_PRIM_HI);
+}
+
 /* A commit: the candidate committed in the record as the quad program
  * commits (CommittedCommon, its type in 31:30: 1 a triangle, 2 a box; the
  * barycentrics; t over the current copy's tmax; the candidate instance leaf
@@ -1460,6 +1481,12 @@ rq_unit_commit(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
       rq_scs_store(b, rq_load_var(b, index, vars->candidate.barycentrics),
                    u.rec8, HK_RAY_TRIANGLE);
    }
+   /* the triangle's quad leaf (a box keeps none: positions are a
+    * triangle's), as the quad programs' commits keep it
+    */
+   nir_def *pa = box ? nir_imm_int64(b, 0)
+                     : rq_load_var(b, index, vars->candidate.primitive_addr);
+   rq_unit_store_prim(b, &u, pa);
    nir_def *h = rq_scs_load(b, u.rec8, HK_RAY_HEADER, 1);
    nir_def *copy = nir_bcsel(b, nir_test_mask(b, h, 1 << 19),
                              nir_imm_int(b, HK_RAY_OBJECT), nir_imm_int(b, 0));
@@ -1485,8 +1512,8 @@ rq_unit_confirm(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 }
 
 /* A triangle's vertex positions from its quad leaf (the address with the
- * triangle in bit 0; 0 for a hit the unit's programs committed, which keep
- * no leaf): the original's vertex j is the stored triangle's (j - r) mod 3
+ * triangle in bit 0, a committed one's from the record, HK_RAY_PRIM_LO; 0
+ * for none): the original's vertex j is the stored triangle's (j - r) mod 3
  * (r its primitive word's 31:30), T0 = v0 v1 v2, T1 = v2 v1 v3; a leaf's x,
  * y and z rows at +0x04, +0x14, +0x24
  */
