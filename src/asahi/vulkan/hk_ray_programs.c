@@ -115,6 +115,12 @@ rp_rec6(nir_builder *b, struct hk_rp *p)
    return nir_iadd(b, p->rec, nir_imul_imm(b, p->rl, 6));
 }
 
+static nir_def *
+rp_rec4(nir_builder *b, struct hk_rp *p)
+{
+   return nir_iadd(b, p->rec, nir_imul_imm(b, p->rl, 4));
+}
+
 /* The ray's world copy; the object-space copy is HK_RAY_OBJECT above it */
 static nir_def *
 rp_ray(nir_builder *b, struct hk_rp *p)
@@ -147,6 +153,19 @@ rp_store(nir_builder *b, nir_def *value, nir_def *addr, unsigned base)
 {
    nir_store_scs_agx(b, value, addr, .base = base,
                      .write_mask = nir_component_mask(value->num_components));
+}
+
+/* A committed triangle's quad leaf, the triangle in bit 0, for its vertex
+ * positions (HK_RAY_PRIM_LO, _HI)
+ */
+static void
+rp_commit_leaf(nir_builder *b, struct hk_rp *p, nir_def *leaf, unsigned tri)
+{
+   nir_def *rec4 = rp_rec4(b, p);
+   rp_store(b, nir_ior_imm(b, nir_unpack_64_2x32_split_x(b, leaf), tri), rec4,
+            HK_RAY_PRIM_LO);
+   rp_store(b, nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, leaf), 0xffff),
+            rec4, HK_RAY_PRIM_HI);
 }
 
 /* The unit asks for the ray back (token + 0xC6): code 3, with
@@ -577,6 +596,7 @@ rp_quad(nir_builder *b)
                                                    nir_imm_int(b, 0)))),
                         rec8, HK_RAY_COMMITTED);
                rp_store(b, nir_vec2(b, u, vv), rec8, HK_RAY_TRIANGLE);
+               rp_commit_leaf(b, &p, leaf, tri);
             }
             nir_pop_if(b, NULL);
          }
@@ -698,13 +718,15 @@ hk_g15_tri_test(nir_builder *b, nir_def *leaf, nir_def *tri,
 /* The quad leaf's program on the candidate path (HK_HWRT_CAND): as rp_quad,
  * but a leaf's opacity is its type's (0x48 opaque, 0x50 not: bits 4:0 8 or
  * 16, Apple's test, d5.ll) unless the Header's 15:14 force it (1 opaque, 2
- * not), and the Header's 17 culls the opaque, 18 the others (both: skip
- * triangles). An opaque leaf's hits are committed here; a non-opaque leaf
- * with a hit nearer than the nearest committed is handed back to the issuing
- * kernel (HK_RAY_HB_*), which tests it again and hands its hits to the
- * shader as candidates. A hand-back is code 3 with CommittedCommon bit 62,
- * as the unit's own request for the ray back; with accept-first and a commit
- * here the ray ends (code 2) and the leaves handed back are dropped.
+ * not), and the Header's 17 culls the opaque, 18 the others (the ray's
+ * opacity cull), 4:3 every one (the flags' 0x0C in 6:1: skip triangles, which
+ * the unit's own culls already take). An opaque leaf's hits are committed
+ * here; a non-opaque leaf with a hit nearer than the nearest committed is
+ * handed back to the issuing kernel (HK_RAY_HB_*), which tests it again and
+ * hands its hits to the shader as candidates. A hand-back is code 3 with
+ * CommittedCommon bit 62, as the unit's own request for the ray back; with
+ * accept-first and a commit here the ray ends (code 2) and the leaves handed
+ * back are dropped.
  */
 static void
 rp_quad_cand(nir_builder *b)
@@ -758,6 +780,7 @@ rp_quad_cand(nir_builder *b)
             nir_ine_imm(b, forced, 0x8000));
          nir_def *culled = nir_bcsel(b, opaque, nir_test_mask(b, h, 1 << 17),
                                      nir_test_mask(b, h, 1 << 18));
+         culled = nir_ior(b, culled, nir_ieq_imm(b, nir_iand_imm(b, h, 0x18), 0x18));
 
          nir_push_if(b, nir_inot(b, culled));
          {
@@ -779,6 +802,7 @@ rp_quad_cand(nir_builder *b)
                                                          nir_imm_int(b, 0)))),
                               rec8, HK_RAY_COMMITTED);
                      rp_store(b, nir_vec2(b, x.u, x.v), rec8, HK_RAY_TRIANGLE);
+                     rp_commit_leaf(b, &p, leaf, tri);
                   }
                   nir_pop_if(b, NULL);
                }
@@ -867,11 +891,15 @@ rp_quad_cand(nir_builder *b)
 /* A box leaf's test against a ray (o, the reciprocal of d with a zero
  * component's FLT_MAX, as the software walk's node test): the slabs' entry
  * and exit clamped to [tmin, tmax], a hit when the entry is not past the
- * exit and lies below tmax, the box active (min.x not NaN). Apple's box
- * program's (agx.bounding_box_test, its query variants: the entry max'ed
- * with the Header's tmin, the exit min'ed with the ray's tmax, a miss when
- * the one passes the other; appended while the entry is below tmax). The
- * leaf (encode_g15.comp, write_box_leaf): min at +0x04, max at +0x10.
+ * exit, the box active (min.x not NaN). Vulkan's interval is closed, so a
+ * ray with tmin = tmax inside the box, or one entering it at the nearest
+ * committed t, has it as a candidate. Apple's test is this one
+ * (agx.bounding_box_test: fcmp ole on the clamped entry and exit;
+ * AGXCompilerCore_272 buildBoundingBoxIntersectionTest 0x2294444ec), but
+ * its commit appends a box only while the entry is below the ray's tmax
+ * (agx.commit_parallel.bounding_box: fcmp olt against RayCore +0x18;
+ * commitIntersectionTestParallel 0x229445e5c), which drops both. The leaf
+ * (encode_g15.comp, write_box_leaf): min at +0x04, max at +0x10.
  */
 struct hk_g15_box
 hk_g15_box_test(nir_builder *b, nir_def *leaf, nir_def *o, nir_def *inv,
@@ -889,16 +917,16 @@ hk_g15_box_test(nir_builder *b, nir_def *leaf, nir_def *o, nir_def *inv,
    nir_def *x = nir_channel(b, lo, 0);
 
    struct hk_g15_box r;
-   r.hit = nir_iand(b, nir_iand(b, nir_fge(b, t1, t0), nir_flt(b, t0, tmax)),
-                    nir_feq(b, x, x));
+   r.hit = nir_iand(b, nir_fge(b, t1, t0), nir_feq(b, x, x));
    r.t = t0;
    return r;
 }
 
 /* A box leaf's opacity (its geometry word, the leaf's +0x1c: bit 31 unless
  * the Header's 15:14 force it, 1 opaque, 2 not) and whether the ray culls it
- * (the Header's 18:17 1 culls the opaque, 2 the others; 3, skip triangles,
- * neither), Apple's (agx.bounding_box_test's query variants)
+ * (the Header's 18:17, the ray's opacity cull: 1 culls the opaque, 2 the
+ * others), Apple's (agx.bounding_box_test's query variants; Metal's query
+ * stores its opacity cull mode there, agx.intersection_query.next)
  */
 void
 hk_g15_box_flags(nir_builder *b, nir_def *gw, nir_def *header,
@@ -923,7 +951,8 @@ hk_g15_box_flags(nir_builder *b, nir_def *gw, nir_def *header,
  * answers code 1 (the walk goes on) and hands the ray back (code 3) once
  * more than two wait; the query reports a box candidate and the shader's
  * generated t commits it (agx.intersection_query.commit, the type 2). Ours
- * hands the boxes back as the quad program hands back non-opaque quad
+ * hands back every box the ray meets in its closed interval (tmax
+ * included: hk_g15_box_test) as the quad program hands back non-opaque quad
  * leaves (HK_RAY_HB_*): the issuing kernel tests them again, buffers them
  * as AABB candidates and resumes the walk. The Header's bit 31 (Metal's for
  * a box cull, with u53 bit 4) culls every box.
