@@ -124,6 +124,13 @@ enum hk_rq_mode {
 
 bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
 
+/* The ray query a ray-tracing pipeline's trace is lowered to
+ * (hk_nir_rt_pipeline.c, HK_RT_TRACE_QUERY): the query lowering knows it by
+ * its name, and on G15's candidate path hands it each candidate while the
+ * walk waits (ray_query_buf_size)
+ */
+#define HK_RT_TRACE_QUERY_NAME "trace.query"
+
 /* A ray's word 7 for G15's ray unit, from its origin, direction and the
  * structure's bounds (hk_nir_lower_ray_queries.c): the query's, and the
  * object-space copy's in the instance leaf's push (hk_ray_programs.c)
