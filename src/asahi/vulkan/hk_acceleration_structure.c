@@ -51,7 +51,22 @@ static_assert(sizeof(struct hk_bvh_instance_node) % 8 == 0 &&
                  sizeof(struct hk_bvh_box_node) % 8 == 0,
               "64-bit pointers stay aligned");
 
-static const struct vk_acceleration_structure_build_args hk_build_args = {
+/* [tr] HK_TR_AXIS=1: build 1's builder off (32-bit keys, each axis
+ * normalized on its own), for an A/B on one build; hk_get_build_config sets
+ * both, so a build's scratch size and its build agree
+ */
+static bool
+hk_tr_axis(void)
+{
+   static int axis = -1;
+
+   if (axis < 0)
+      axis = os_get_option("HK_TR_AXIS") && atoi(os_get_option("HK_TR_AXIS"));
+
+   return axis;
+}
+
+static struct vk_acceleration_structure_build_args hk_build_args = {
    .subgroup_size = 32,
    .bvh_bounds_offset = offsetof(struct hk_bvh_header, bounds),
    .root_flags_offset = -1,
@@ -323,7 +338,14 @@ hk_get_build_config(VkDevice device,
    if (state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH;
 
-   state->config.u64_keys = true;
+   state->config.u64_keys = !hk_tr_axis();
+   hk_build_args.morton_cube = !hk_tr_axis();
+   if (hk_tr_axis()) {
+      static bool said;
+      if (!said)
+         fprintf(stderr, "hk-tr axis: on, 32-bit Morton keys an axis each\n");
+      said = true;
+   }
 
    if (hk_hwrt(dev) &&
        vk_get_as_geometry_type(state->build_info) ==
