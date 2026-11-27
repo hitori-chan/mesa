@@ -99,10 +99,12 @@ hk_hwrt(const struct hk_device *dev)
 /* The BVH heap: 16-byte entries {tree VA, 0}, as Metal's (its
  * bvh_state_words_heap, spec agx-g15c/ray-tracing.md, The uniforms), slot 0
  * unused as Metal's. The push's update_bvh takes the slot as a 16-bit
- * immediate or a register; 65536 slots is ours, not Metal's limit (not
- * known).
+ * immediate or a register; ours passes the instance leaf's 32-bit word in a
+ * register, which reaches slots past 16 bits (a structure at slot 65536
+ * walked). 131072 slots, 2 MiB: a structure and its 65536 bottom levels, as
+ * dEQP-VK's largest builds make; ours, not Metal's limit (not known).
  */
-#define HK_RAY_HEAP_SLOTS 65536
+#define HK_RAY_HEAP_SLOTS 131072
 
 struct hk_acceleration_structure {
    struct vk_acceleration_structure vk;

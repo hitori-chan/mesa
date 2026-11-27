@@ -13,6 +13,9 @@
  * (store_hit_state_agx) and is hit_object_execute_agx. hk_nir_rt_pipeline.c
  * lowers both. Nothing is reordered: the hints are dropped, as
  * rayTracingInvocationReorderReorderingHint (NONE) tells the application.
+ * The getters that read the hit's instance or primitive read the format the
+ * structures have: G15's instance and quad leaves under hwrt (as
+ * hk_nir_rt_pipeline.c's getters do), else the walk's nodes.
  */
 
 #include "bvh/hk_bvh_defines.h"
@@ -414,10 +417,11 @@ instance_load(nir_builder *b, nir_deref_instr *ho, unsigned offset)
 }
 
 static nir_def *lower_get_node(nir_builder *b, nir_deref_instr *ho,
-                               nir_intrinsic_instr *intr);
+                               nir_intrinsic_instr *intr, bool g15);
 
 static nir_def *
-lower_get(nir_builder *b, nir_deref_instr *ho, nir_intrinsic_instr *intr)
+lower_get(nir_builder *b, nir_deref_instr *ho, nir_intrinsic_instr *intr,
+          bool g15)
 {
    switch (intr->intrinsic) {
    case nir_intrinsic_hit_object_get_is_empty:
@@ -473,7 +477,7 @@ lower_get(nir_builder *b, nir_deref_instr *ho, nir_intrinsic_instr *intr)
     */
    nir_def *hit = nir_ieq_imm(b, load(b, ho, HO_KIND), HO_HIT);
    nir_push_if(b, hit);
-   nir_def *value = lower_get_node(b, ho, intr);
+   nir_def *value = lower_get_node(b, ho, intr, g15);
    nir_push_else(b, NULL);
    nir_def *none;
    switch (intr->intrinsic) {
@@ -500,9 +504,55 @@ lower_get(nir_builder *b, nir_deref_instr *ho, nir_intrinsic_instr *intr)
    return nir_if_phi(b, value, none);
 }
 
+/* G15's instance leaf and quad leaf (hwrt), as the pipeline's own getters
+ * read them (hk_nir_rt_pipeline.c's lower_g15_intrinsic)
+ */
 static nir_def *
-lower_get_node(nir_builder *b, nir_deref_instr *ho, nir_intrinsic_instr *intr)
+lower_get_g15(nir_builder *b, nir_deref_instr *ho, nir_intrinsic_instr *intr)
 {
+   nir_ray_query_value value;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_hit_object_get_instance_custom_index:
+      value = nir_ray_query_value_intersection_instance_custom_index;
+      break;
+   case nir_intrinsic_hit_object_get_instance_id:
+      value = nir_ray_query_value_intersection_instance_id;
+      break;
+   case nir_intrinsic_hit_object_get_world_to_object:
+      value = nir_ray_query_value_intersection_world_to_object;
+      break;
+   case nir_intrinsic_hit_object_get_object_to_world:
+      value = nir_ray_query_value_intersection_object_to_world;
+      break;
+   case nir_intrinsic_hit_object_get_object_ray_origin:
+      value = nir_ray_query_value_intersection_object_ray_origin;
+      break;
+   case nir_intrinsic_hit_object_get_object_ray_direction:
+      value = nir_ray_query_value_intersection_object_ray_direction;
+      break;
+   case nir_intrinsic_hit_object_get_triangle_vertex_positions:
+      return hk_nir_g15_positions(b, load(b, ho, HO_PRIMITIVE_ADDR),
+                                  nir_intrinsic_column(intr));
+   default:
+      UNREACHABLE("not a hit object query");
+   }
+
+   bool column = value == nir_ray_query_value_intersection_world_to_object ||
+                 value == nir_ray_query_value_intersection_object_to_world;
+   return hk_nir_g15_instance_value(
+      b, load(b, ho, HO_INSTANCE_ADDR), value,
+      column ? nir_intrinsic_column(intr) : 0, load(b, ho, HO_ORIGIN),
+      load(b, ho, HO_DIR));
+}
+
+static nir_def *
+lower_get_node(nir_builder *b, nir_deref_instr *ho, nir_intrinsic_instr *intr,
+               bool g15)
+{
+   if (g15)
+      return lower_get_g15(b, ho, intr);
+
    switch (intr->intrinsic) {
    case nir_intrinsic_hit_object_get_instance_custom_index:
       return nir_iand_imm(
@@ -556,7 +606,7 @@ lower_get_node(nir_builder *b, nir_deref_instr *ho, nir_intrinsic_instr *intr)
 }
 
 static void
-lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr)
+lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, bool g15)
 {
    b->cursor = nir_before_instr(&intr->instr);
    nir_deref_instr *ho = nir_src_as_deref(intr->src[0]);
@@ -592,7 +642,7 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr)
    case nir_intrinsic_hit_object_reorder_thread:
       break;
    default:
-      nir_def_rewrite_uses(&intr->def, lower_get(b, ho, intr));
+      nir_def_rewrite_uses(&intr->def, lower_get(b, ho, intr, g15));
       break;
    }
 
@@ -600,7 +650,7 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr)
 }
 
 bool
-hk_nir_lower_hit_objects(nir_shader *nir)
+hk_nir_lower_hit_objects(nir_shader *nir, bool g15)
 {
    struct util_dynarray intrs;
    util_dynarray_init(&intrs, NULL);
@@ -647,7 +697,7 @@ hk_nir_lower_hit_objects(nir_shader *nir)
          nir_fixup_deref_types(nir);
 
          util_dynarray_foreach(&intrs, nir_intrinsic_instr *, intr)
-            lower_intrinsic(&b, *intr);
+            lower_intrinsic(&b, *intr, g15);
 
          util_dynarray_clear(&intrs);
          _mesa_set_clear(vars, NULL);

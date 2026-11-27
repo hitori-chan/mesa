@@ -1825,7 +1825,12 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          nir_pop_if(b, NULL);
 
          /* The buffer, one candidate a proceed: the walk is over (or lost),
-          * or it waits with the buffer full
+          * or it waits with the buffer full. A candidate still nearer than
+          * the nearest committed t, which starts as the ray's tmax: a
+          * triangle strictly (the walk's, hk_nir_ray_tracing.c), a box while
+          * its entry is not past it, Vulkan's closed interval as the box
+          * test's (hk_g15_box_test), so that a ray with tmin = tmax inside a
+          * box still meets it
           */
          nir_def *bn = rq_load_var(b, index, vars->buf_next);
          nir_push_if(b, nir_ult(b, bn, bc));
@@ -1833,23 +1838,24 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
             rq_store_var(b, index, vars->buf_next, nir_iadd_imm(b, bn, 1), 0x1);
             nir_def *e = nir_imul_imm(b, bn, 2);
             nir_def *e0 = rq_load_array(b, index, vars->buf, e);
+            nir_def *e1 = rq_load_array(b, index, vars->buf, nir_iadd_imm(b, e, 1));
             nir_def *t = nir_channel(b, e0, 0);
+            /* a box: bit 1 of its address, its opacity in bit 31 */
+            nir_def *box = nir_test_mask(b, nir_channel(b, e1, 1), 2);
+            nir_def *ct = rq_load_var(b, index, vars->closest.t);
+            nir_def *nearer = nir_bcsel(b, box, nir_fge(b, ct, t), nir_flt(b, t, ct));
             nir_def *tofh = nir_iand(
                b,
                nir_test_mask(b, rq_load_var(b, index, vars->flags),
                              SpvRayFlagsTerminateOnFirstHitKHRMask),
                nir_ine_imm(b, rq_load_var(b, index, vars->closest.intersection_type),
                            intersection_type_none));
-            nir_push_if(b, nir_iand(b, nir_flt(b, t, rq_load_var(b, index, vars->closest.t)),
-                                    nir_inot(b, tofh)));
+            nir_push_if(b, nir_iand(b, nearer, nir_inot(b, tofh)));
             {
-               nir_def *e1 = rq_load_array(b, index, vars->buf, nir_iadd_imm(b, e, 1));
                nir_def *geom = nir_channel(b, e1, 0);
                nir_def *his = nir_channel(b, e1, 3);
                nir_def *inst = nir_pack_64_2x32_split(b, nir_channel(b, e1, 2),
                                                       nir_ushr_imm(b, his, 16));
-               /* a box: bit 1 of its address, its opacity in bit 31 */
-               nir_def *box = nir_test_mask(b, nir_channel(b, e1, 1), 2);
                nir_def *b31 = nir_test_mask(b, geom, 1u << 31);
                rq_store_var(b, index, vars->candidate.t, t, 0x1);
                rq_store_var(b, index, vars->candidate.primitive_id,
