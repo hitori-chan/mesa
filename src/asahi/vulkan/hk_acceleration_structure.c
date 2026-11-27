@@ -352,6 +352,23 @@ hk_get_pipeline(struct hk_device *dev, const char *name, const uint32_t *spv,
                                           strlen(name), pipeline);
 }
 
+/* The levels a tree of n leaves can take (encode_g15.comp): a node opens the
+ * binary tree until it has eight children or only leaves, so one over at most
+ * eight leaves holds them all, and one over more has eight children, each
+ * over a leaf at least (the common builder's inner nodes have two children
+ * over its active leaves), the largest over n - 7 at most. Each level is a
+ * dispatch and a barrier, and every barrier starts the next dispatch in a
+ * new control stream (64 KiB of the command pool): the 24 levels for a
+ * one-triangle structure cost 1.6 MiB of command memory, held until the
+ * command buffer is reset.
+ */
+static uint32_t
+hk_g15_levels(uint32_t leaves)
+{
+   uint32_t n = MAX2(leaves, 8);
+   return MIN2(HK_G15_MAX_LEVELS, 1 + DIV_ROUND_UP(n - 8, HK_G15_FANOUT - 1));
+}
+
 static void
 hk_encode_g15(VkCommandBuffer commandBuffer,
               struct vk_acceleration_structure_build_state *states,
@@ -384,9 +401,15 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
                          pipeline);
 
    /* Every build's level, then a barrier: a level's tasks and its indirect
-    * dispatch are the previous level's writes
+    * dispatch are the previous level's writes; the levels the largest build
+    * can take, then the last pass (level HK_G15_MAX_LEVELS)
     */
-   for (uint32_t level = 0; level <= HK_G15_MAX_LEVELS; level++) {
+   uint32_t levels = 1;
+   for (uint32_t i = 0; i < build_count; i++)
+      levels = MAX2(levels, hk_g15_levels(states[i].leaf_node_count));
+
+   for (uint32_t l = 0; l <= levels; l++) {
+      uint32_t level = l == levels ? HK_G15_MAX_LEVELS : l;
       for (uint32_t i = 0; i < build_count; i++) {
          const struct vk_acceleration_structure_build_state *state = &states[i];
          VK_FROM_HANDLE(vk_acceleration_structure, dst,
