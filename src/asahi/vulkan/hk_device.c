@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_device.h"
+#include "hk_nir_ray_tracing.h"
 
 #include "agx_bg_eot.h"
 #include "agx_helpers.h"
@@ -25,6 +26,10 @@
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
 #include "vulkan/vulkan_core.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "vulkan/wsi/wsi_common.h"
 #include "layout.h"
 #include "vk_cmd_enqueue_entrypoints.h"
@@ -131,6 +136,17 @@ hk_upload_rodata(struct hk_device *dev)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    memset(agx_bo_map(dev->atomic64_locks), 0, size);
+
+   /* [tr] HK_TR_RQ: the traversal counters' words, one device's */
+   if (getenv("HK_TR_RQ") && !hk_tr_rq_va) {
+      struct agx_bo *bo = agx_bo_create(&dev->dev, 4096, 0, 0, "[tr] rq");
+      if (bo) {
+         hk_tr_rq_map = agx_bo_map(bo);
+         memset(hk_tr_rq_map, 0, 4096);
+         hk_tr_rq_va = bo->va->addr;
+         fprintf(stderr, "hk-tr rq: on, words at 0x%" PRIx64 "\n", hk_tr_rq_va);
+      }
+   }
    return VK_SUCCESS;
 }
 

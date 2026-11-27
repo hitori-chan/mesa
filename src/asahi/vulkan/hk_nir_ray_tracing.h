@@ -304,6 +304,11 @@ struct hk_g15_box hk_g15_box_test(nir_builder *b, nir_def *leaf, nir_def *o,
 void hk_g15_box_flags(nir_builder *b, nir_def *gw, nir_def *header,
                       nir_def **opaque, nir_def **culled);
 
+/* [tr] HK_TR_RQ (hk_nir_ray_tracing.c) */
+extern uint64_t hk_tr_rq_va;
+extern uint32_t *hk_tr_rq_map;
+void hk_tr_rq_print(void);
+
 /* A ray-tracing pipeline's kernel (hk_nir_rt_pipeline.c) */
 
 /* A group handle: the IDs of its general or closest-hit, any-hit and

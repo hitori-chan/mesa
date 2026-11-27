@@ -27,6 +27,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
+#include "hk_nir_ray_tracing.h"
 #include "hk_physical_device.h"
 
 #include <xf86drm.h>
@@ -1132,6 +1133,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    if (vk_queue_is_lost(&queue->vk))
       return VK_ERROR_DEVICE_LOST;
+
+   hk_tr_rq_print();
 
    VkResult result = queue_submit(dev, queue, submit);
    if (result != VK_SUCCESS)

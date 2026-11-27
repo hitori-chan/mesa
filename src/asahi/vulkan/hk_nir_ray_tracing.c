@@ -11,6 +11,79 @@
 
 #include <float.h>
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+/* [tr] HK_TR_RQ: each traversal's iterations, by stage (hk_tr_rq_print) */
+uint64_t hk_tr_rq_va;
+uint32_t *hk_tr_rq_map;
+
+/* A stage's 64 words at its slot: 0 traversals ended, 1 their most
+ * iterations, 2-9 traversals by iterations (below 2^8, 2^8-2^10, ... 2^20 and
+ * more), 10 the most iterations seen by a running traversal (every 2^14),
+ * 11 the capture's flag, 12-19 the first traversal past 2^20: origin, direction,
+ * tmin, tmax (floats), 20 traversals past 2^20, 21 the most instances an ended
+ * traversal entered, 22 the most a running one has entered (every 2^14), 23 the
+ * captured traversal's instances entered at its capture; 24-26 the same three
+ * for the instances entered whose leaf (bottom level and world-to-object
+ * matrix) is the one entered just before: copies of one instance.
+ */
+static void
+hk_tr_rq_atomic(nir_builder *b, nir_def *base, unsigned word, nir_def *v,
+                nir_atomic_op op)
+{
+   nir_global_atomic(b, 32, nir_iadd_imm(b, base, word * 4), v, .atomic_op = op);
+}
+
+/* At each submission: a stage's words when they changed */
+void
+hk_tr_rq_print(void)
+{
+   static uint32_t last[3][27];
+   static const char *names[3] = {"frag", "comp", "other"};
+
+   if (!hk_tr_rq_map)
+      return;
+
+   for (unsigned s = 0; s < 3; s++) {
+      volatile uint32_t *w = hk_tr_rq_map + s * 64;
+      uint32_t now[27];
+      for (unsigned i = 0; i < 27; i++)
+         now[i] = w[i];
+
+      if (!memcmp(now, last[s], sizeof(now)))
+         continue;
+
+      memcpy(last[s], now, sizeof(now));
+      float r[8];
+      memcpy(r, &now[12], sizeof(r));
+      fprintf(stderr,
+              "hk-tr rq %s: %u ended, most %u; by iterations <2^8 %u, -2^10 %u, "
+              "-2^12 %u, -2^14 %u, -2^16 %u, -2^18 %u, -2^20 %u, more %u; "
+              "running most %u; past 2^20 %u; instances entered: most %u, "
+              "running most %u; copies of the one before: most %u, running "
+              "most %u",
+              names[s], now[0], now[1], now[2], now[3], now[4], now[5], now[6],
+              now[7], now[8], now[9], now[10], now[20], now[21], now[22],
+              now[24], now[26]);
+      if (now[11])
+         fprintf(stderr,
+                 "; first past 2^20: o (%g %g %g) d (%g %g %g) t %g-%g, "
+                 "%u instances entered, %u of them copies of the one before",
+                 r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], now[23],
+                 now[25]);
+      fprintf(stderr, "\n");
+   }
+}
+
+static nir_def *
+hk_tr_rq_base(nir_builder *b)
+{
+   unsigned slot = b->shader->info.stage == MESA_SHADER_FRAGMENT  ? 0
+                   : b->shader->info.stage == MESA_SHADER_COMPUTE ? 1
+                                                                  : 2;
+   return nir_imm_int64(b, hk_tr_rq_va + slot * 256);
+}
 
 nir_def *
 hk_mul_vec3_mat(nir_builder *b, nir_def *vec, nir_def *matrix[],
@@ -579,9 +652,70 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
          b, nir_iand_imm(b, args->flags, SpvRayFlagsSkipAABBsKHRMask), 0),
    };
 
+   nir_variable *tr_cnt = NULL, *tr_inst = NULL, *tr_same = NULL;
+   nir_variable *tr_prev[4] = {NULL};
+   if (hk_tr_rq_va) {
+      tr_cnt = nir_local_variable_create(b->impl, glsl_uint_type(), "tr_cnt");
+      tr_inst = nir_local_variable_create(b->impl, glsl_uint_type(), "tr_inst");
+      tr_same = nir_local_variable_create(b->impl, glsl_uint_type(), "tr_same");
+      nir_store_var(b, tr_cnt, nir_imm_int(b, 0), 0x1);
+      nir_store_var(b, tr_inst, nir_imm_int(b, 0), 0x1);
+      nir_store_var(b, tr_same, nir_imm_int(b, 0), 0x1);
+      /* the leaf entered before: its bottom level's address (lo, hi) and its
+       * three world-to-object rows; never a leaf's at the start
+       */
+      for (unsigned i = 0; i < 4; i++) {
+         tr_prev[i] = nir_local_variable_create(
+            b->impl, glsl_vector_type(GLSL_TYPE_UINT, 4), "tr_prev");
+         nir_store_var(b, tr_prev[i], nir_imm_ivec4(b, -1, -1, -1, -1), 0xf);
+      }
+   }
+
    nir_loop *loop = nir_push_loop(b);
    {
       nir_loop_add_continue_construct(loop);
+
+      if (tr_cnt) {
+         nir_def *base = hk_tr_rq_base(b);
+         nir_def *cnt = nir_iadd_imm(b, nir_load_var(b, tr_cnt), 1);
+         nir_store_var(b, tr_cnt, cnt, 0x1);
+         nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, cnt, 0x3fff), 0));
+         {
+            hk_tr_rq_atomic(b, base, 10, cnt, nir_atomic_op_umax);
+            hk_tr_rq_atomic(b, base, 22, nir_load_var(b, tr_inst), nir_atomic_op_umax);
+            hk_tr_rq_atomic(b, base, 26, nir_load_var(b, tr_same), nir_atomic_op_umax);
+            nir_push_if(b, nir_ieq_imm(b, cnt, 1 << 20));
+            {
+               hk_tr_rq_atomic(b, base, 20, nir_imm_int(b, 1), nir_atomic_op_iadd);
+               nir_def *was = nir_global_atomic_swap(
+                  b, 32, nir_iadd_imm(b, base, 11 * 4), nir_imm_int(b, 0),
+                  nir_imm_int(b, 1), .atomic_op = nir_atomic_op_cmpxchg);
+               nir_push_if(b, nir_ieq_imm(b, was, 0));
+               {
+                  nir_def *w[8] = {
+                     nir_channel(b, args->origin, 0),
+                     nir_channel(b, args->origin, 1),
+                     nir_channel(b, args->origin, 2),
+                     nir_channel(b, args->dir, 0),
+                     nir_channel(b, args->dir, 1),
+                     nir_channel(b, args->dir, 2),
+                     args->tmin,
+                     nir_load_deref(b, args->vars.tmax),
+                  };
+                  for (unsigned i = 0; i < 8; i++)
+                     nir_store_global(b, w[i], nir_iadd_imm(b, base, (12 + i) * 4),
+                                      .align_mul = 4);
+                  nir_store_global(b, nir_load_var(b, tr_inst),
+                                   nir_iadd_imm(b, base, 23 * 4), .align_mul = 4);
+                  nir_store_global(b, nir_load_var(b, tr_same),
+                                   nir_iadd_imm(b, base, 25 * 4), .align_mul = 4);
+               }
+               nir_pop_if(b, NULL);
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+      }
 
       nir_push_if(b, nir_ieq_imm(b, nir_load_deref(b, args->vars.current_node),
                                  HK_BVH_INVALID_NODE));
@@ -656,6 +790,38 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
                }
                nir_pop_if(b, NULL);
 
+               if (tr_inst) {
+                  nir_store_var(b, tr_inst,
+                                nir_iadd_imm(b, nir_load_var(b, tr_inst), 1), 0x1);
+                  nir_def *cur[4] = {
+                     nir_vec4(b, node_data[0], node_data[1], node_data[0],
+                              node_data[1]),
+                     nir_vec4(b, nir_channel(b, wto_matrix[0], 0),
+                              nir_channel(b, wto_matrix[0], 1),
+                              nir_channel(b, wto_matrix[0], 2),
+                              nir_channel(b, wto_matrix[0], 3)),
+                     nir_vec4(b, nir_channel(b, wto_matrix[1], 0),
+                              nir_channel(b, wto_matrix[1], 1),
+                              nir_channel(b, wto_matrix[1], 2),
+                              nir_channel(b, wto_matrix[1], 3)),
+                     nir_vec4(b, nir_channel(b, wto_matrix[2], 0),
+                              nir_channel(b, wto_matrix[2], 1),
+                              nir_channel(b, wto_matrix[2], 2),
+                              nir_channel(b, wto_matrix[2], 3)),
+                  };
+                  nir_def *same = nir_imm_true(b);
+                  for (unsigned i = 0; i < 4; i++) {
+                     same = nir_iand(
+                        b, same,
+                        nir_ball_iequal(b, cur[i], nir_load_var(b, tr_prev[i])));
+                     nir_store_var(b, tr_prev[i], cur[i], 0xf);
+                  }
+                  nir_store_var(b, tr_same,
+                                nir_iadd(b, nir_load_var(b, tr_same),
+                                         nir_b2i32(b, same)),
+                                0x1);
+               }
+
                nir_store_deref(
                   b, args->vars.bvh_base,
                   nir_pack_64_2x32_split(b, node_data[0], node_data[1]), 1);
@@ -712,6 +878,21 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
       nir_pop_if(b, NULL);
    }
    nir_pop_loop(b, loop);
+
+   if (tr_cnt) {
+      nir_def *base = hk_tr_rq_base(b);
+      nir_def *cnt = nir_load_var(b, tr_cnt);
+      hk_tr_rq_atomic(b, base, 0, nir_imm_int(b, 1), nir_atomic_op_iadd);
+      hk_tr_rq_atomic(b, base, 1, cnt, nir_atomic_op_umax);
+      hk_tr_rq_atomic(b, base, 21, nir_load_var(b, tr_inst), nir_atomic_op_umax);
+      hk_tr_rq_atomic(b, base, 24, nir_load_var(b, tr_same), nir_atomic_op_umax);
+      /* below 2^8: 0; 2^(6+2k) to 2^(8+2k): k; 2^20 and more: 7 */
+      nir_def *msb = nir_ufind_msb(b, cnt);
+      nir_def *k = nir_umin(b, nir_ushr_imm(b, nir_imax(b, nir_iadd_imm(b, msb, -6), nir_imm_int(b, 0)), 1),
+                            nir_imm_int(b, 7));
+      nir_def *addr = nir_iadd(b, nir_iadd_imm(b, base, 8), nir_u2u64(b, nir_ishl_imm(b, k, 2)));
+      nir_global_atomic(b, 32, addr, nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
+   }
 
    return nir_load_var(b, incomplete);
 }
