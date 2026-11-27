@@ -945,8 +945,14 @@ hk_reserve_scratch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->uses_ray_unit |= s->b.info.uses_ray_unit;
    if (s->b.info.uses_ray_unit) {
       /* the hardware stage: a render's vertex or fragment stage, or compute */
+      uint32_t stack = s->b.info.stack_size;
       cs->ray_unit_vs |= s->b.info.stage == MESA_SHADER_VERTEX;
       cs->ray_unit_fs |= s->b.info.stage == MESA_SHADER_FRAGMENT;
+      cs->ray_unit_stack = MAX2(cs->ray_unit_stack, stack);
+      if (s->b.info.stage == MESA_SHADER_VERTEX)
+         cs->ray_unit_vs_stack = MAX2(cs->ray_unit_vs_stack, stack);
+      if (s->b.info.stage == MESA_SHADER_FRAGMENT)
+         cs->ray_unit_fs_stack = MAX2(cs->ray_unit_fs_stack, stack);
    }
 
    if (max_scratch_size == 0)
