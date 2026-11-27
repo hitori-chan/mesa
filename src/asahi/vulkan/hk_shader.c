@@ -143,12 +143,34 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                              (hk_hwrt_cand() ? 0xc2b2ae3d27d4eb4full : 0) ^
                              (hk_hwrt_pipe() ? 0x165667b19e3779f9ull : 0);
 
-   return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
+   /* [tr] the knobs that change a ray kernel's code or link, each value a
+    * key of its own (HK_HWRT_PIPEBUF, _DRAIN, _OPAQUE, _BUF, _CAP, _CAP_OMU),
+    * so alternated arms share no cached kernel or pipeline
+    */
+   static const char *const tr_knobs[] = {
+      "HK_HWRT_PIPEBUF", "HK_HWRT_DRAIN", "HK_HWRT_OPAQUE",
+      "HK_HWRT_BUF",     "HK_HWRT_CAP",   "HK_HWRT_CAP_OMU",
+   };
+   uint64_t tr_key = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(tr_knobs); ++i) {
+      const char *v = os_get_option(tr_knobs[i]);
+      if (!v)
+         continue;
+      uint64_t h = 0xcbf29ce484222325ull;
+      for (const char *c = tr_knobs[i]; *c; ++c)
+         h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
+      h = (h ^ '=') * 0x100000001b3ull;
+      for (const char *c = v; *c; ++c)
+         h = (h ^ (uint8_t)*c) * 0x100000001b3ull;
+      tr_key ^= h;
+   }
+
+   return ((pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
            (perf_key << 56) | (((cdbg >> 24) & 1) << 60) |
            (((cdbg >> 25) & 1) << 61) |
            ((uint64_t)pdev->sampled_views_as_arrays << 63) |
            ((uint64_t)instance->drirc.misc.d3d_nearest_mip << 62)) ^
-          rq_knobs;
+          rq_knobs) ^ tr_key;
 }
 
 const nir_shader_compiler_options *

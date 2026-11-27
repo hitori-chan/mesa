@@ -198,6 +198,9 @@ struct hk_shader {
 
    /* Address of the start of the shader data section */
    uint64_t data_addr;
+
+   /* [tr] a ray-tracing kernel's first dispatch printed (trace_rays) */
+   bool tr_dispatched;
 };
 
 enum hk_vs_variant {

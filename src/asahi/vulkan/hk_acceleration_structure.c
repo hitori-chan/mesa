@@ -760,8 +760,9 @@ hk_ray_trace_dump(void)
    hk_ray_heap_map = NULL;
    fprintf(stderr,
            "hwrt-trace: walks left in the unit %u, issues on a slot so left "
-           "%u\n",
-           w[HK_RAY_TRACE_LEFT / 4], w[HK_RAY_TRACE_LEFT / 4 + 1]);
+           "%u, walks drained %u\n",
+           w[HK_RAY_TRACE_LEFT / 4], w[HK_RAY_TRACE_LEFT / 4 + 1],
+           w[HK_RAY_TRACE_LEFT / 4 + 2]);
    fprintf(stderr,
            "hwrt-trace: starts miss %u push %u pop %u quad %u box %u; records "
            "%u %u %u %u %u; queries %u, committed %u\n",

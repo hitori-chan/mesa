@@ -406,8 +406,20 @@ ray_query_buf_size(unsigned queries)
  * (rq_unit_abandon).
  */
 static unsigned
-ray_query_var_buf_size(unsigned queries, unsigned buf_size)
+ray_query_var_buf_size(const nir_variable *var, unsigned queries,
+                       unsigned buf_size)
 {
+   /* [tr] HK_HWRT_PIPEBUF=N: the trace's entries (1-8; 8 r331's);
+    * HK_HWRT_BUF=N: every other query's (ray_query_buf_size's, N at most),
+    * the shader's only one included
+    */
+   bool trace = var->name && !strcmp(var->name, HK_RT_TRACE_QUERY_NAME);
+   const char *pb = os_get_option("HK_HWRT_PIPEBUF");
+   if (trace && pb)
+      return CLAMP(atoi(pb), 1, 8);
+   if (!trace && os_get_option("HK_HWRT_BUF"))
+      return buf_size;
+
    return queries == 1 ? 1 : buf_size;
 }
 
@@ -1845,8 +1857,16 @@ rq_unit_abandon(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    {
       struct rq_unit_at u = rq_unit_at(b);
       rq_unit_trace_end(b, index, vars, &u, nir_imm_int(b, 5));
-      /* [tr] a walk left in the unit, counted, its slot marked */
-      if (hk_hwrt_trace_va) {
+      /* [tr] HK_HWRT_DRAIN=0: no drain (r331's abandon) */
+      const char *dr = os_get_option("HK_HWRT_DRAIN");
+      const bool drain = !dr || atoi(dr);
+      /* [tr] a walk left in the unit, counted, its slot marked (a drained
+       * one counted in word 2, its slot not marked)
+       */
+      if (hk_hwrt_trace_va && drain) {
+         nir_global_atomic(b, 32, nir_imm_int64(b, hk_hwrt_trace_va + HK_RAY_TRACE_LEFT + 8),
+                           nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
+      } else if (hk_hwrt_trace_va) {
          nir_global_atomic(b, 32, nir_imm_int64(b, hk_hwrt_trace_va + HK_RAY_TRACE_LEFT),
                            nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
          nir_store_global(
@@ -1855,7 +1875,8 @@ rq_unit_abandon(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
                          hk_hwrt_trace_va + HK_RAY_TRACE_LEFT + 64),
             .align_mul = 4);
       }
-      rq_unit_drain(b, &u);
+      if (drain)
+         rq_unit_drain(b, &u);
    }
    nir_pop_if(b, NULL);
    rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_DONE), 0x1);
@@ -2278,7 +2299,7 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
          continue;
 
       lower_ray_query(shader, var, stack_size, query_ht, epoch,
-                      ray_query_var_buf_size(queries, buf_size));
+                      ray_query_var_buf_size(var, queries, buf_size));
 
       progress = true;
    }
@@ -2294,7 +2315,7 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
             continue;
 
          lower_ray_query(shader, var, stack_size, query_ht, epoch,
-                         ray_query_var_buf_size(queries, buf_size));
+                         ray_query_var_buf_size(var, queries, buf_size));
 
          progress = true;
       }

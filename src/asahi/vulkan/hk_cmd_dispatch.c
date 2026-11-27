@@ -170,6 +170,17 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
 
    hk_dispatch_with_local_size(cmd, cs, s, grid, local_size);
    cs->stats.calls++;
+
+   /* [tr] a ray-query kernel's first dispatch on the unit (trace_rays' line) */
+   if (s->b.info.uses_ray_unit && !s->tr_dispatched) {
+      s->tr_dispatched = true;
+      fprintf(stderr,
+              "hwrt-trace: rq dispatch: workgroup %ux%ux%u, ray unit 1, stack "
+              "%u B, scratch %u B, gprs %u, code %u B\n",
+              s->b.info.workgroup_size[0], s->b.info.workgroup_size[1],
+              s->b.info.workgroup_size[2], s->b.info.stack_size,
+              s->b.info.scratch_size, s->b.info.nr_gprs, s->b.info.binary_size);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -333,6 +344,34 @@ trace_rays(struct hk_cmd_buffer *cmd, uint64_t params, struct agx_grid grid)
 
    hk_dispatch_with_local_size(cmd, cs, s, grid, local_size);
    cs->stats.calls++;
+
+   /* [tr] each kernel's first dispatch: whether it issues the ray unit's
+    * walk, its stack, scratch, registers and code (each arm's proof, the
+    * disk cache warm or not)
+    */
+   if (!s->tr_dispatched) {
+      s->tr_dispatched = true;
+      char size[48] = "indirect";
+      if (grid.mode == AGX_CDM_MODE_DIRECT)
+         snprintf(size, sizeof(size), "%ux%ux%u", grid.count[0],
+                  grid.count[1], grid.count[2]);
+      fprintf(stderr,
+              "hwrt-trace: rt dispatch: %s rays, workgroup %ux%ux%u, ray unit "
+              "%u, stack %u B, scratch %u B, gprs %u, code %u B\n",
+              size, s->b.info.workgroup_size[0], s->b.info.workgroup_size[1],
+              s->b.info.workgroup_size[2], s->b.info.uses_ray_unit,
+              s->b.info.stack_size, s->b.info.scratch_size, s->b.info.nr_gprs,
+              s->b.info.binary_size);
+   }
+
+   /* [tr] HK_HWRT_SPLIT=1: each trace ends its compute command, a job of
+    * its own in asahi/jobs (a dispatch's GPU time)
+    */
+   static int split = -1;
+   if (split < 0)
+      split = os_get_option("HK_HWRT_SPLIT") && atoi(os_get_option("HK_HWRT_SPLIT"));
+   if (split)
+      hk_cmd_buffer_end_compute(cmd);
 }
 
 static uint64_t
