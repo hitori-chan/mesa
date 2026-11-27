@@ -255,13 +255,20 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
  * are lowered in the kernel.
  */
 static void
-hk_preprocess_rt_stage(nir_shader *nir)
+hk_preprocess_rt_stage(struct vk_physical_device *vk_pdev, nir_shader *nir)
 {
+   const struct hk_physical_device *pdev =
+      container_of(vk_pdev, struct hk_physical_device, vk);
+
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_lower_system_values);
 
-   /* Into variables of plain values, before they go to SSA */
-   NIR_PASS(_, nir, hk_nir_lower_hit_objects);
+   /* Into variables of plain values, before they go to SSA; under hwrt the
+    * structures are G15's (hk_rt_pipeline.c)
+    */
+   NIR_PASS(_, nir, hk_nir_lower_hit_objects,
+            pdev->dev.params.gpu_generation >= 15 &&
+               (pdev->dev.debug & AGX_DBG_HWRT));
 
    NIR_PASS(_, nir, nir_lower_var_copies);
 
@@ -311,7 +318,7 @@ hk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                   UNUSED const struct vk_pipeline_robustness_state *rs)
 {
    if (mesa_shader_stage_is_rt(nir->info.stage)) {
-      hk_preprocess_rt_stage(nir);
+      hk_preprocess_rt_stage(vk_pdev, nir);
       return;
    }
 
