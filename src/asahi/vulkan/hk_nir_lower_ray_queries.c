@@ -1237,10 +1237,12 @@ rq_unit_at(nir_builder *b)
  * 12:11), which the quad and box programs read with the leaf's. Without
  * bit 0 or 5 (Metal's intersector without a function table, u53 16) the
  * unit starts no program at a non-opaque leaf: Metal's intersector forces
- * opaque there, its query sets both. The Header: the flags << 1, bit 8 (the
- * barycentrics), the forced opacity, 17 cull opaque, 18 cull non-opaque
- * (both: skip triangles, our quad program's reading; the box program culls
- * by 18:17 = 1 or 2 alone, Apple's), 31 skip boxes (Metal's).
+ * opaque there, its query sets both. The Header: the flags << 1 (skip
+ * triangles in 4:3, which the quad program reads too), bit 8 (the
+ * barycentrics), the forced opacity, 18:17 the ray's opacity cull alone
+ * (1 opaque, 2 non-opaque: Metal's cull mode there, which the box program
+ * reads as Apple's does, so a box keeps it under skip triangles), 31 skip
+ * boxes (Metal's).
  */
 static void
 rq_unit_flags(nir_builder *b, nir_def *flags, nir_def **header, nir_def **u53)
@@ -1250,10 +1252,8 @@ rq_unit_flags(nir_builder *b, nir_def *flags, nir_def **header, nir_def **u53)
    nir_def *noopq = nir_test_mask(b, flags, SpvRayFlagsNoOpaqueKHRMask);
    nir_def *skip = nir_test_mask(b, flags, SpvRayFlagsSkipTrianglesKHRMask);
    nir_def *skip_boxes = nir_test_mask(b, flags, SpvRayFlagsSkipAABBsKHRMask);
-   nir_def *cullopq = nir_ior(
-      b, nir_test_mask(b, flags, SpvRayFlagsCullOpaqueKHRMask), skip);
-   nir_def *cullno = nir_ior(
-      b, nir_test_mask(b, flags, SpvRayFlagsCullNoOpaqueKHRMask), skip);
+   nir_def *cullopq = nir_test_mask(b, flags, SpvRayFlagsCullOpaqueKHRMask);
+   nir_def *cullno = nir_test_mask(b, flags, SpvRayFlagsCullNoOpaqueKHRMask);
 
    /* the single opacity culls are the programs' (the Header's 17 and 18):
     * with bit 0 the unit takes every triangle as opaque, and bit 2 then
