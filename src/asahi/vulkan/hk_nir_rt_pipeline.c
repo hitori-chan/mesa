@@ -557,7 +557,7 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
 
    if (!c->rq) {
       c->rq = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
-                                        "trace.query");
+                                        HK_RT_TRACE_QUERY_NAME);
       c->rq->data.ray_query = true;
       c->aabb_kind =
          nir_local_variable_create(b->impl, glsl_uint_type(), "trace.aabb_kind");
