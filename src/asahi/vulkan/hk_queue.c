@@ -21,6 +21,7 @@
 #include "agx_bg_eot.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "agx_esl.h"
 #include "agx_pack.h"
 #include "decode.h"
 #include "hk_cmd_buffer.h"
@@ -39,6 +40,28 @@
 #include "layout.h"
 #include "vk_drm_syncobj.h"
 #include "vk_sync.h"
+
+/* The ray unit's state for a command (or a render stage) whose programs that
+ * issue the unit's walk hold at most stack bytes a thread of thread-private
+ * stack: the device's, with that stack for the kernel to size the compute or
+ * render pool by, as Metal sizes a pass's pool for its kernel's stack
+ * (SpillInfoGen3::checkSpillParamsForCompute, AGXMetalG15X_M1_272
+ * 0x24c077094). The stacks share the pool with the unit's SCS: with the pool
+ * sized for the SCS alone, rqbench's query on the unit took 1.3-2.6 ms with
+ * no stack and 11-18 with 1 KiB at 2^20 rays, the shader walk unmoved
+ * (hwrt-cp77-q, #773). Without DRM_ASAHI_FEATURE_RAY_QUERY_STACK the field
+ * stays 0, and the kernel sizes the pool as before.
+ */
+static struct drm_asahi_cmd_compute_ray_query
+hk_ray_unit_state_for(struct hk_device *dev, uint32_t stack)
+{
+   struct drm_asahi_cmd_compute_ray_query q = dev->ray_unit.state;
+
+   if (dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY_STACK)
+      q.thread_stack = MIN2(stack, AGX_ESL_MAX_STACK_B);
+
+   return q;
+}
 
 /*
  * We need to specially handle submits with no control streams. The kernel
@@ -1014,8 +1037,11 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             queue->vertex_stores = false;
             queue->compute_pending |= !cs->post_gfx;
             util_dynarray_append(&payload, cmd);
-            if (ray_unit)
-               util_dynarray_append(&payload, dev->ray_unit.state);
+            if (ray_unit) {
+               struct drm_asahi_cmd_compute_ray_query rq =
+                  hk_ray_unit_state_for(dev, cs->ray_unit_stack);
+               util_dynarray_append(&payload, rq);
+            }
             nr_cdm++;
          } else {
             assert(cs->type == HK_CS_VDM);
@@ -1044,10 +1070,16 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                /* every stage takes the device's one state: the same table,
                 * programs and SCS layout as compute
                 */
-               if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_VERTEX)
-                  util_dynarray_append(&payload, dev->ray_unit.state);
-               if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT)
-                  util_dynarray_append(&payload, dev->ray_unit.state);
+               if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_VERTEX) {
+                  struct drm_asahi_cmd_compute_ray_query rq =
+                     hk_ray_unit_state_for(dev, cs->ray_unit_vs_stack);
+                  util_dynarray_append(&payload, rq);
+               }
+               if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT) {
+                  struct drm_asahi_cmd_compute_ray_query rq =
+                     hk_ray_unit_state_for(dev, cs->ray_unit_fs_stack);
+                  util_dynarray_append(&payload, rq);
+               }
             }
 
             nr_vdm++;

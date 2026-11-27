@@ -228,6 +228,14 @@ enum drm_asahi_feature {
 	 * DRM_ASAHI_FEATURE_RAY_QUERY).
 	 */
 	DRM_ASAHI_FEATURE_RENDER_RAY_QUERY = (1UL) << 3,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_RAY_QUERY_STACK: struct
+	 * drm_asahi_cmd_compute_ray_query's @thread_stack may be set (with
+	 * DRM_ASAHI_FEATURE_RAY_QUERY): the kernel sizes the pool for the
+	 * programs' thread-private stacks too.
+	 */
+	DRM_ASAHI_FEATURE_RAY_QUERY_STACK = (1UL) << 4,
 };
 
 /**
@@ -1290,7 +1298,8 @@ struct drm_asahi_cmd_compute {
  * passes in its compute command, in its order. The ray unit takes its
  * per-ray storage (SCS) and the driver programs' stacks from the queue's
  * compute pool, per GPU core: the kernel sizes the pool from @scs_pages,
- * @scs_list_pages and @stack_pages. It refuses a command whose values it does
+ * @scs_list_pages and @stack_pages, and for the programs' own stacks from
+ * @thread_stack, which share the pool. It refuses a command whose values it does
  * not take (EINVAL) or whose pool it cannot make (ENOMEM). Every address is a
  * VA in the queue's VM, outside its kernel range.
  */
@@ -1339,8 +1348,15 @@ struct drm_asahi_cmd_compute_ray_query {
 	/** @depth: The traversal depth: a multiple of 8, at least 8. */
 	__u32 depth;
 
-	/** @pad: MBZ */
-	__u32 pad;
+	/**
+	 * @thread_stack: The largest thread-private stack, in bytes a thread,
+	 * of the programs of the command (or of the render stage) that issue
+	 * the unit's walk, at most 16364 (a specTPR's 4091 words less its 4).
+	 * The kernel adds to the pool every core's 96 simdgroups' pages of it,
+	 * clamped to the largest ray-query pool. 0 adds none. MBZ without
+	 * DRM_ASAHI_FEATURE_RAY_QUERY_STACK.
+	 */
+	__u32 thread_stack;
 };
 
 /**
