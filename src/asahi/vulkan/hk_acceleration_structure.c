@@ -102,10 +102,12 @@ hk_hwrt(const struct hk_device *dev)
 /* The BVH heap: 16-byte entries {tree VA, 0}, as Metal's (its
  * bvh_state_words_heap, spec agx-g15c/ray-tracing.md, The uniforms), slot 0
  * unused as Metal's. The push's update_bvh takes the slot as a 16-bit
- * immediate or a register; 65536 slots is ours, not Metal's limit (not
- * known).
+ * immediate or a register; ours passes the instance leaf's 32-bit word in a
+ * register, which reaches slots past 16 bits (a structure at slot 65536
+ * walked). 131072 slots, 2 MiB: a structure and its 65536 bottom levels, as
+ * dEQP-VK's largest builds make; ours, not Metal's limit (not known).
  */
-#define HK_RAY_HEAP_SLOTS 65536
+#define HK_RAY_HEAP_SLOTS 131072
 
 struct hk_acceleration_structure {
    struct vk_acceleration_structure vk;
@@ -392,6 +394,23 @@ hk_init_scratch(VkCommandBuffer commandBuffer,
    }
 }
 
+/* The levels a tree of n leaves can take (encode_g15.comp): a node opens the
+ * binary tree until it has eight children or only leaves, so one over at most
+ * eight leaves holds them all, and one over more has eight children, each
+ * over a leaf at least (the common builder's inner nodes have two children
+ * over its active leaves), the largest over n - 7 at most. Each level is a
+ * dispatch and a barrier, and every barrier starts the next dispatch in a
+ * new control stream (64 KiB of the command pool): the 24 levels for a
+ * one-triangle structure cost 1.6 MiB of command memory, held until the
+ * command buffer is reset.
+ */
+static uint32_t
+hk_g15_levels(uint32_t leaves)
+{
+   uint32_t n = MAX2(leaves, 8);
+   return MIN2(HK_G15_MAX_LEVELS, 1 + DIV_ROUND_UP(n - 8, HK_G15_FANOUT - 1));
+}
+
 static void
 hk_encode_g15(VkCommandBuffer commandBuffer,
               struct vk_acceleration_structure_build_state *states,
@@ -424,9 +443,15 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
                          pipeline);
 
    /* Every build's level, then a barrier: a level's tasks and its indirect
-    * dispatch are the previous level's writes
+    * dispatch are the previous level's writes; the levels the largest build
+    * can take, then the last pass (level HK_G15_MAX_LEVELS)
     */
-   for (uint32_t level = 0; level <= HK_G15_MAX_LEVELS; level++) {
+   uint32_t levels = 1;
+   for (uint32_t i = 0; i < build_count; i++)
+      levels = MAX2(levels, hk_g15_levels(states[i].leaf_node_count));
+
+   for (uint32_t l = 0; l <= levels; l++) {
+      uint32_t level = l == levels ? HK_G15_MAX_LEVELS : l;
       for (uint32_t i = 0; i < build_count; i++) {
          const struct vk_acceleration_structure_build_state *state = &states[i];
          VK_FROM_HANDLE(vk_acceleration_structure, dst,
