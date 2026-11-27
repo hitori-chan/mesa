@@ -374,6 +374,36 @@ ray_query_buf_size(unsigned queries)
    return MIN2((per_query_B - 216) / 32, 8);
 }
 
+/* One entry when the query is the invocation's only one, a ray-tracing
+ * pipeline's trace (HK_RT_TRACE_QUERY_NAME) included: each candidate goes
+ * to its any-hit shader, or back to the shader's proceed loop, while the
+ * walk waits in the unit, in the walk's order, so an accepted one commits in
+ * the record before the walk resumes and the unit culls past it, as the
+ * shader walk does and as Metal's intersection functions, which the unit
+ * starts at each leaf, commit at once (AGCLLVMUserIntersectionShader's
+ * serial loop). Eight entries defer every candidate to the walk's end or a
+ * full buffer, with no accept to prune by meanwhile, and put the buffer
+ * (272 B) in the thread's stack: the samples' kernels on the unit ran 1.2-4.6
+ * times as fast with one entry, their stacks 0-172 B against 272-416, also
+ * where no leaf is handed back (raytracingshadows 4.6, raytracingbasic 1.6:
+ * hwrt-pipe2-q, #771). A stack of 1 KiB took rqbench's query on the unit
+ * from 1.3-2.6 ms to 11-18 at 2^20 rays, the walk's unmoved (hwrt-cp77-q,
+ * #773). With another query in the shader (an any-hit's or an intersection
+ * shader's own, under a trace; several of the shader's, interleaved), that
+ * one would issue on the slot while this walk waits there, and the walk
+ * would be lost: such shaders keep the buffer, so their walks wait in the
+ * unit only when it is full (at one entry for every query, dEQP-VK.ray_query's
+ * 14 builtin.rayqueryterminate cases, eight queries proceeding in turn, fail,
+ * the passing query's walk lost by inference: the 448 terminated walks are
+ * drained, none left; hwrt-cp77-q, #773). A terminate drains the walk
+ * (rq_unit_abandon).
+ */
+static unsigned
+ray_query_var_buf_size(unsigned queries, unsigned buf_size)
+{
+   return queries == 1 ? 1 : buf_size;
+}
+
 static void
 lower_ray_query(nir_shader *shader, nir_variable *ray_query,
                 unsigned stack_size, struct hash_table *ht,
@@ -1566,12 +1596,55 @@ hk_nir_g15_positions(nir_builder *b, nir_def *addr, unsigned column)
    return rq_unit_positions(b, addr, column);
 }
 
+/* A walk the shader leaves while it waits on a hand-back, ended in the unit:
+ * both copies' tmax below any entry, so that every node and leaf the walk has
+ * left fails its test, and the walk resumed until the unit answers without a
+ * hand-back (at most 64 times: the unit's own requests). The committed hit is
+ * already the query's (rq_unit_read_committed, the confirms), and nothing
+ * reads the record after. Left suspended, the walk was still in the unit when
+ * the invocation's next query issued on the slot: at one entry, each of
+ * traversal_control.ahit_terminate_ray's 36 terminated walks is drained, none
+ * left (36 left without the drain; hwrt-cp77-q, #773).
+ * Metal's abort only marks its query done (agx.intersection_query.abort):
+ * its walk waits in the unit only when its candidates fill their segment.
+ */
+static void
+rq_unit_drain(nir_builder *b, const struct rq_unit_at *u)
+{
+   nir_def *below = nir_imm_float(b, -FLT_MAX);
+   rq_scs_store(b, below, u->ray, 0x18);
+   rq_scs_store(b, below, nir_iadd_imm(b, u->ray, HK_RAY_OBJECT), 0x18);
+
+   nir_variable *n =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_drain");
+   nir_store_var(b, n, nir_imm_int(b, 0), 1);
+   nir_push_loop(b);
+   {
+      nir_def *w = rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
+      nir_def *i = nir_load_var(b, n);
+      nir_break_if(b, nir_ior(b, nir_inot(b, nir_test_mask(b, w, 1u << 30)),
+                              nir_uge_imm(b, i, 64)));
+      nir_store_var(b, n, nir_iadd_imm(b, i, 1), 1);
+      rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u->rec8, HK_RAY_HB_META);
+      rq_scs_store(b, nir_iand_imm(b, w, ~(1u << 30)), u->rec8,
+                   HK_RAY_COMMITTED + 4);
+      nir_continue_ray_agx(b, u->slot);
+   }
+   nir_pop_loop(b, NULL);
+}
+
 /* The shader leaves a walk (terminate, or accept-first after a confirm):
- * no release, as Metal's abort
+ * no release, as Metal's abort; a walk that waits on a hand-back drained
  */
 static void
 rq_unit_abandon(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 {
+   nir_push_if(b, rq_unit_ours(b, index, vars));
+   {
+      struct rq_unit_at u = rq_unit_at(b);
+      rq_unit_drain(b, &u);
+   }
+   nir_pop_if(b, NULL);
    rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_DONE), 0x1);
 }
 
@@ -1960,7 +2033,8 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
       if (!var->data.ray_query)
          continue;
 
-      lower_ray_query(shader, var, stack_size, query_ht, epoch, buf_size);
+      lower_ray_query(shader, var, stack_size, query_ht, epoch,
+                      ray_query_var_buf_size(queries, buf_size));
 
       progress = true;
    }
@@ -1976,7 +2050,7 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
             continue;
 
          lower_ray_query(shader, var, stack_size, query_ht, epoch,
-                         buf_size);
+                         ray_query_var_buf_size(queries, buf_size));
 
          progress = true;
       }
