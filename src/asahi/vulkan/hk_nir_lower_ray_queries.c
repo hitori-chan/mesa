@@ -374,26 +374,34 @@ ray_query_buf_size(unsigned queries)
    return MIN2((per_query_B - 216) / 32, 8);
 }
 
-/* A ray-tracing pipeline's trace (HK_RT_TRACE_QUERY_NAME) takes one entry:
- * each candidate goes to its any-hit shader while the walk waits in the
- * unit, in the walk's order, so an accepted one commits in the record before
- * the walk resumes and the unit culls past it, as the shader walk does and
- * as Metal's intersection functions, which the unit starts at each leaf,
- * commit at once (AGCLLVMUserIntersectionShader's serial loop). Eight
- * entries defer every any-hit to the walk's end or a full buffer, with no
- * accept to prune by meanwhile, and put the buffer (272 B) in the thread's
- * stack: the samples' kernels on the unit ran 1.2-4.6 times as fast with one
- * entry, their stacks 0-172 B against 272-416, also where no leaf is handed
- * back (raytracingshadows 4.6, raytracingbasic 1.6: hwrt-pipe2-q, #771,
- * 2026-11-27). Its terminate drains the walk (rq_unit_abandon).
+/* One entry when the query is the invocation's only one, a ray-tracing
+ * pipeline's trace (HK_RT_TRACE_QUERY_NAME) included: each candidate goes
+ * to its any-hit shader, or back to the shader's proceed loop, while the
+ * walk waits in the unit, in the walk's order, so an accepted one commits in
+ * the record before the walk resumes and the unit culls past it, as the
+ * shader walk does and as Metal's intersection functions, which the unit
+ * starts at each leaf, commit at once (AGCLLVMUserIntersectionShader's
+ * serial loop). Eight entries defer every candidate to the walk's end or a
+ * full buffer, with no accept to prune by meanwhile, and put the buffer
+ * (272 B) in the thread's stack: the samples' kernels on the unit ran 1.2-4.6
+ * times as fast with one entry, their stacks 0-172 B against 272-416, also
+ * where no leaf is handed back (raytracingshadows 4.6, raytracingbasic 1.6:
+ * hwrt-pipe2-q, #771). A stack of 1 KiB took rqbench's query on the unit
+ * from 1.3-2.6 ms to 11-18 at 2^20 rays, the walk's unmoved (hwrt-cp77-q,
+ * #773). With another query in the shader (an any-hit's or an intersection
+ * shader's own, under a trace; several of the shader's, interleaved), that
+ * one would issue on the slot while this walk waits there, and the walk
+ * would be lost: such shaders keep the buffer, so their walks wait in the
+ * unit only when it is full (at one entry for every query, dEQP-VK.ray_query's
+ * 14 builtin.rayqueryterminate cases, eight queries proceeding in turn, fail,
+ * the passing query's walk lost by inference: the 448 terminated walks are
+ * drained, none left; hwrt-cp77-q, #773). A terminate drains the walk
+ * (rq_unit_abandon).
  */
 static unsigned
-ray_query_var_buf_size(const nir_variable *var, unsigned buf_size)
+ray_query_var_buf_size(unsigned queries, unsigned buf_size)
 {
-   if (var->name && !strcmp(var->name, HK_RT_TRACE_QUERY_NAME))
-      return 1;
-
-   return buf_size;
+   return queries == 1 ? 1 : buf_size;
 }
 
 static void
@@ -1593,10 +1601,10 @@ hk_nir_g15_positions(nir_builder *b, nir_def *addr, unsigned column)
  * left fails its test, and the walk resumed until the unit answers without a
  * hand-back (at most 64 times: the unit's own requests). The committed hit is
  * already the query's (rq_unit_read_committed, the confirms), and nothing
- * reads the record after. Left suspended, the walk was in the unit when the
- * invocation's next query issued on the slot: with one buffer entry, where
- * every any-hit terminate leaves it so, dEQP-VK.ray_query's 14
- * builtin.rayqueryterminate cases failed (hwrt-pipe2-q, #771, HK_HWRT_BUF=1).
+ * reads the record after. Left suspended, the walk was still in the unit when
+ * the invocation's next query issued on the slot: at one entry, each of
+ * traversal_control.ahit_terminate_ray's 36 terminated walks is drained, none
+ * left (36 left without the drain; hwrt-cp77-q, #773).
  * Metal's abort only marks its query done (agx.intersection_query.abort):
  * its walk waits in the unit only when its candidates fill their segment.
  */
@@ -2026,7 +2034,7 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
          continue;
 
       lower_ray_query(shader, var, stack_size, query_ht, epoch,
-                      ray_query_var_buf_size(var, buf_size));
+                      ray_query_var_buf_size(queries, buf_size));
 
       progress = true;
    }
@@ -2042,7 +2050,7 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
             continue;
 
          lower_ray_query(shader, var, stack_size, query_ht, epoch,
-                         ray_query_var_buf_size(var, buf_size));
+                         ray_query_var_buf_size(queries, buf_size));
 
          progress = true;
       }
