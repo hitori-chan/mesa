@@ -59,7 +59,8 @@ static const struct drm_asahi_params_global params_g15c = {
    /* fault_control 0xb, the kernel's default: robust loads take the
     * soft-fault path, as on the Mac */
    .features = DRM_ASAHI_FEATURE_SOFT_FAULTS | DRM_ASAHI_FEATURE_RAY_QUERY |
-               DRM_ASAHI_FEATURE_RENDER_RAY_QUERY,
+               DRM_ASAHI_FEATURE_RENDER_RAY_QUERY |
+               DRM_ASAHI_FEATURE_RAY_QUERY_STACK,
 };
 
 struct asahi_bind {
