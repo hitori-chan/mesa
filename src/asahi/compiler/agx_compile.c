@@ -63,6 +63,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"oldbody",   AGX_DBG_OLDBODY,   "(a + #b) * #c as fadd and fmul, not one fma; G15: a sample's coordinates moved into its crs, not written there by the perspective multiply"},
    {"oldcovword", AGX_DBG_OLDCOVWORD, "G15: coverage words built for an unknown sample count, and no Honeykrisp main shader built for its pipeline's one sample"},
    {"nospectex", AGX_DBG_NOSPECTEX, "G15: a loop's branches keep their samples, not run where the branch would not"},
+   {"oldspill",  AGX_DBG_OLDSPILL,  "The spiller fills a loop header's registers by next use alone, values live through the loop included"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
