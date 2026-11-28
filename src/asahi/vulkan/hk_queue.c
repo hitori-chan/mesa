@@ -1122,6 +1122,11 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                fprintf(tr_passlog, ",other*%u", cs->stats.tr_k_other);
             if (cs->post_gfx)
                fprintf(tr_passlog, " post");
+            /* [tr] the streams merged into this one (none under
+             * AGX_MESA_DEBUG=nomerge)
+             */
+            if (cs->type == HK_CS_CDM && cs->stats.merged)
+               fprintf(tr_passlog, " merged=%u", cs->stats.merged);
             if (tr_ts)
                fprintf(tr_passlog, " ts=%u", tr_slot);
             fputc('\n', tr_passlog);
