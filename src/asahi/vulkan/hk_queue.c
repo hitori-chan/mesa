@@ -1127,6 +1127,11 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
              */
             if (cs->type == HK_CS_CDM && cs->stats.merged)
                fprintf(tr_passlog, " merged=%u", cs->stats.merged);
+            /* [tr] the barriers in a compute stream: one after every launch
+             * under HK_PERFTEST=cdmserial
+             */
+            if (cs->type == HK_CS_CDM)
+               fprintf(tr_passlog, " fl=%u", cs->stats.flushes);
             if (tr_ts)
                fprintf(tr_passlog, " ts=%u", tr_slot);
             fputc('\n', tr_passlog);
