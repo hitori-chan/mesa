@@ -4909,10 +4909,12 @@ agx_nir_hoist_tile_loads_g15(nir_shader *s)
    return any;
 }
 
-/* Whether agx_nir_speculate_tex_chains changed the program */
+/* Whether agx_nir_speculate_tex_chains (where spec_chains) changed the
+ * program */
 static bool
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
-                 uint8_t *ts_count, uint8_t *ss_count, bool g15)
+                 uint8_t *ts_count, uint8_t *ss_count, bool g15,
+                 bool spec_chains)
 {
    bool spec = false;
 
@@ -5140,7 +5142,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
    /* G15: a dependent sample issued before the one it selects on
     * (agx_nir_speculate_tex.c), on the selects' final form; the packer keeps
     * it in flight across the check's branch (agx_insert_waits) */
-   if (g15 && !(agx_compiler_debug & AGX_DBG_NOSPECCHAIN) &&
+   if (g15 && spec_chains && !(agx_compiler_debug & AGX_DBG_NOSPECCHAIN) &&
        (nir->info.stage == MESA_SHADER_FRAGMENT ||
         mesa_shader_stage_is_compute(nir->info.stage))) {
       NIR_PASS(spec, nir, agx_nir_speculate_tex_chains);
@@ -5948,7 +5950,8 @@ lower_printf_buffer(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
 
 static void
 agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
-                            struct agx_shader_part *out, bool no_preamble)
+                            struct agx_shader_part *out, bool no_preamble,
+                            bool spec_chains)
 {
    agx_compiler_debug = agx_get_compiler_debug();
    struct agx_shader_info *info = &out->info;
@@ -6082,7 +6085,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,
       (!preamble || !key->promote_textures) ? NULL : &info->texture_state_count,
       (!preamble || !key->promote_textures) ? NULL : &info->sampler_state_count,
-      key->dev.gpu_generation >= 15);
+      key->dev.gpu_generation >= 15, spec_chains);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->dev.gpu_generation >= 15 && agx_one_sample_g15(key)) {
@@ -6137,11 +6140,6 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
          agx3_stop_offset((uint8_t *)binary.data + info->preamble_offset,
                           binary.size - info->preamble_offset);
       info->preamble_size = MAX2(stop, 0);
-   }
-
-   if (agx_should_dump(nir, AGX_DBG_SHADERDB)) {
-      agx2_stats_fprintf(stderr, _mesa_shader_stage_to_abbrev(nir->info.stage),
-                         &out->info.stats);
    }
 
    info->stage = nir->info.stage;
@@ -6244,10 +6242,39 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
    if (key->dev.gpu_generation >= 15 && !key->secondary)
       copy = nir_shader_clone(NULL, nir);
 
-   agx_compile_shader_nir_impl(nir, key, out, false);
+   agx_compile_shader_nir_impl(nir, key, out, false, true);
 
-   if (out->info.preamble_too_big)
-      agx_compile_shader_nir_impl(copy, key, out, true);
+   const struct agx2_stats *st = &out->info.stats;
+   unsigned max_threads = agx_occupancy_for_register_count(0).max_threads;
+
+   if (out->info.preamble_too_big) {
+      agx_compile_shader_nir_impl(copy, key, out, true, true);
+   } else if (copy && out->info.spec_tex_chains &&
+              (st->threads < max_threads || st->spills || st->fills)) {
+      /* G15: the clones' registers (agx_nir_speculate_tex_chains) may cost
+       * threads or spills: the program without them where it has more threads
+       * or spills less
+       */
+      struct agx_shader_part alt;
+      agx_compile_shader_nir_impl(copy, key, &alt, false, false);
+      const struct agx2_stats *at = &alt.info.stats;
+
+      if (!alt.info.preamble_too_big &&
+          (at->threads > st->threads ||
+           (at->threads == st->threads &&
+            at->spills + at->fills < st->spills + st->fills))) {
+         free(out->binary);
+         *out = alt;
+      } else {
+         free(alt.binary);
+      }
+   }
+
+   /* The program kept's */
+   if (agx_should_dump(nir, AGX_DBG_SHADERDB)) {
+      agx2_stats_fprintf(stderr, _mesa_shader_stage_to_abbrev(nir->info.stage),
+                         &out->info.stats);
+   }
 
    ralloc_free(copy);
 }
