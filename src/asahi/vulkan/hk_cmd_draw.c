@@ -5160,6 +5160,10 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
                cs->stats.tr_fs[k].instrs = tr_main->b.info.stats.instrs;
                cs->stats.tr_fs[k].size = tr_main->b.info.stats.code_size;
                cs->stats.tr_fs[k].threads = tr_main->b.info.stats.threads;
+               cs->stats.tr_fs[k].gprs = tr_main->b.info.stats.gprs;
+               cs->stats.tr_fs[k].alu = tr_main->b.info.stats.alu;
+               cs->stats.tr_fs[k].spills = tr_main->b.info.stats.spills +
+                                           tr_main->b.info.stats.fills;
             }
             if (cs->stats.tr_fs[k].key == tr_main) {
                cs->stats.tr_fs[k].draws++;

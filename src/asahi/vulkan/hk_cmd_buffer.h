@@ -598,9 +598,20 @@ struct hk_cs {
        */
       struct {
          const void *key;
-         uint32_t draws, instrs, size, threads;
+         uint32_t draws, instrs, size, threads, gprs, alu, spills;
       } tr_fs[8];
       uint32_t tr_fs_other;
+      /* [tr] HK_TR_PASSLOG: the compute stream's shaders with their
+       * dispatches and the invocations of the direct ones, the first eight
+       * met; the dispatches of any other in tr_cs_other
+       */
+      struct {
+         const void *key;
+         uint32_t n, indirect, instrs, size, threads, gprs, alu, spills,
+            scratch, wg;
+         uint64_t inv;
+      } tr_cs[8];
+      uint32_t tr_cs_other;
       /* [tr] HK_TR_PASSLOG: the stream's libagx kernels by launches, the
        * first eight met; the launches of any other in tr_k_other
        */
