@@ -349,6 +349,23 @@ make_spec(struct spec *s, nir_def *def, nir_def *path)
    return res;
 }
 
+/* A filtered sample: its coordinates wrap or clamp by the sampler's modes, so a
+ * clone's made-up ones read inside the texture (a fetch's would not) */
+static bool
+can_speculate(const nir_tex_instr *tex)
+{
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+   case nir_texop_txd:
+   case nir_texop_tg4:
+      return tex->sampler_dim != GLSL_SAMPLER_DIM_BUF;
+   default:
+      return false;
+   }
+}
+
 static bool
 is_sample(const nir_tex_instr *tex)
 {
@@ -578,6 +595,9 @@ static bool
 speculate(nir_shader *shader, nir_tex_instr *t2, struct set *results,
           struct hash_table *redo_ifs)
 {
+   if (!can_speculate(t2))
+      return false;
+
    nir_def *r1 = find_r1(t2, results);
    if (!r1)
       return false;

@@ -226,7 +226,9 @@ agx_insert_waits_cfg(agx_context *ctx)
 void
 agx_insert_waits(agx_context *ctx)
 {
-   if (ctx->key->dev.gpu_generation >= 15 &&
+   /* Only where a sample is issued before a check's branch to stay in flight
+    * across it: elsewhere the waits stay at each block's end */
+   if (ctx->key->dev.gpu_generation >= 15 && ctx->out->spec_tex_chains &&
        !(agx_compiler_debug & (AGX_DBG_WAIT | AGX_DBG_BLOCKWAITS))) {
       agx_insert_waits_cfg(ctx);
       return;

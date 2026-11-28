@@ -4909,10 +4909,13 @@ agx_nir_hoist_tile_loads_g15(nir_shader *s)
    return any;
 }
 
-static void
+/* Whether agx_nir_speculate_tex_chains changed the program */
+static bool
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                  uint8_t *ts_count, uint8_t *ss_count, bool g15)
 {
+   bool spec = false;
+
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
 
@@ -5140,7 +5143,6 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
    if (g15 && !(agx_compiler_debug & AGX_DBG_NOSPECCHAIN) &&
        (nir->info.stage == MESA_SHADER_FRAGMENT ||
         mesa_shader_stage_is_compute(nir->info.stage))) {
-      bool spec = false;
       NIR_PASS(spec, nir, agx_nir_speculate_tex_chains);
 
       if (spec) {
@@ -5175,6 +5177,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       NIR_PASS(progress, nir, nir_opt_dce);
       progress = false;
    } while (progress);
+
+   return spec;
 }
 
 /*
@@ -6074,7 +6078,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
 
    info->push_count = key->reserved_preamble;
    bool preamble = !key->secondary && !no_preamble;
-   agx_optimize_nir(
+   info->spec_tex_chains = agx_optimize_nir(
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,
       (!preamble || !key->promote_textures) ? NULL : &info->texture_state_count,
       (!preamble || !key->promote_textures) ? NULL : &info->sampler_state_count,

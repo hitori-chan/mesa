@@ -170,6 +170,11 @@ struct agx_shader_info {
    bool has_preamble;
    unsigned preamble_offset, main_offset;
 
+   /* G15: a sample issued before the one its coordinates select on
+    * (agx_nir_speculate_tex_chains): the waits carry across blocks
+    */
+   bool spec_tex_chains;
+
    /* G15: the preamble's bytes before its stop, which the entry program
     * copies (lib/agx_esl.c), 0 to find them there
     */
