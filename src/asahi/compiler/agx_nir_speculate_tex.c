@@ -122,10 +122,11 @@ avail_src_cb(nir_src *src, void *data)
    return make_avail(data, src->ssa) != NULL;
 }
 
+/* A clone's source, before the clone is inserted */
 static bool
 rewrite_avail_cb(nir_src *src, void *data)
 {
-   nir_src_rewrite(src, make_avail(data, src->ssa));
+   *src = nir_src_for_ssa(make_avail(data, src->ssa));
    return true;
 }
 
@@ -213,7 +214,10 @@ make_spec(struct spec *s, nir_def *def)
 
       arm.src = nir_src_for_ssa(a);
       res = nir_mov_alu(&s->b, arm, alu->def.num_components);
-      util_dynarray_append(&s->added, nir_def_instr(res));
+
+      /* The arm itself when it needs no swizzle */
+      if (res != a)
+         util_dynarray_append(&s->added, nir_def_instr(res));
    } else {
       nir_def *srcs[NIR_MAX_VEC_COMPONENTS];
       unsigned n = nir_op_infos[alu->op].num_inputs;
@@ -228,7 +232,7 @@ make_spec(struct spec *s, nir_def *def)
       nir_alu_instr *clone =
          nir_instr_as_alu(nir_instr_clone(s->shader, &alu->instr));
       for (unsigned i = 0; i < n; ++i)
-         nir_src_rewrite(&clone->src[i].src, srcs[i]);
+         clone->src[i].src = nir_src_for_ssa(srcs[i]);
 
       insert(s, &clone->instr);
       res = &clone->def;
@@ -458,7 +462,7 @@ speculate(nir_shader *shader, nir_tex_instr *t2, struct set *results,
       nir_tex_instr *t2s =
          nir_instr_as_tex(nir_instr_clone(shader, &t2->instr));
       for (unsigned i = 0; i < t2->num_srcs; ++i)
-         nir_src_rewrite(&t2s->src[i].src, srcs[i]);
+         t2s->src[i].src = nir_src_for_ssa(srcs[i]);
 
       nir_builder_instr_insert(&s.b, &t2s->instr);
 
