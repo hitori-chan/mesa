@@ -532,9 +532,32 @@ check_in_bounds(nir_builder *b, nir_intrinsic_instr *intr)
 
    /* TODO: handle also the iadd(amul) pattern, this is important */
 
-   /* Otherwise bounds check in bytes */
-   nir_def *sat_offset = nir_umin_imm(b, offset, UINT32_MAX - (load_size - 1));
-   return nir_ult(b, nir_iadd_imm(b, sat_offset, load_size - 1), bound);
+   /* Otherwise bounds check in bytes: offset + load_size - 1 < bound without
+    * the sum wrapping is offset < bound - (load_size - 1), and no offset where
+    * bound < load_size - 1. The limit is the buffer's (CSE, or the preamble),
+    * where a clamp and an add were each load's. */
+   unsigned k = load_size - 1;
+   nir_def *lim = bound;
+   if (k) {
+      lim = nir_bcsel(b, nir_uge_imm(b, bound, k), nir_iadd_imm(b, bound, -k),
+                      nir_imm_int(b, 0));
+   }
+
+   return nir_ult(b, offset, lim);
+}
+
+/* A bounded load's address, out of bounds the zero page: selected once its
+ * base and offset are summed, two selects (one 64-bit), where the base's two
+ * and the offset's one each took one, or a vector's checks one a word. For an
+ * offset the load cannot take (not an array element, amul, nor a constant
+ * within the zero page), which costs the sum anyway: Cyberpunk 2077's light
+ * loops load scalar storage words at byte offsets and vec4 constant rows at
+ * dynamic ones. */
+static nir_def *
+select_address(nir_builder *b, nir_def *valid, nir_def *base, nir_def *offset)
+{
+   return nir_bcsel(b, valid, nir_iadd(b, base, nir_u2u64(b, offset)),
+                    nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
 }
 
 static nir_def *
@@ -584,10 +607,28 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
    nir_def *base = intr->src[0].ssa;
    nir_def *offset = intr->src[1].ssa;
 
-   /* Bounds check compatibly with the hardware address mode */
+   /* Bounds check compatibly with the hardware address mode: an amul (or a
+    * sum with one) the load takes as its index, a constant within the zero
+    * page as its immediate; any other offset costs a 64-bit sum, so the sum is
+    * selected */
    nir_def *valid = check_in_bounds(b, intr);
-   base = nir_bcsel(b, valid, base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
-   offset = bound_offset(b, valid, nir_scalar_resolved(offset, 0));
+   nir_scalar offs = nir_scalar_resolved(offset, 0);
+   bool folds = is_op(offs, nir_op_amul) ||
+                (is_op(offs, nir_op_iadd) &&
+                 (is_op(nir_scalar_chase_alu_src(offs, 0), nir_op_amul) ||
+                  is_op(nir_scalar_chase_alu_src(offs, 1), nir_op_amul))) ||
+                (nir_scalar_is_const(offs) &&
+                 (nir_scalar_as_uint(offs) + 16) < AGX_ZERO_PAGE_SIZE);
+   nir_def *addr;
+
+   if (folds) {
+      base =
+         nir_bcsel(b, valid, base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+      offset = bound_offset(b, valid, offs);
+      addr = nir_iadd(b, base, nir_u2u64(b, offset));
+   } else {
+      addr = select_address(b, valid, base, offset);
+   }
 
    enum gl_access_qualifier access = nir_intrinsic_access(intr);
 
@@ -596,8 +637,7 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
    }
 
    nir_def *val = nir_load_global(
-      b, intr->def.num_components, intr->def.bit_size,
-      nir_iadd(b, base, nir_u2u64(b, offset)),
+      b, intr->def.num_components, intr->def.bit_size, addr,
       .align_mul = nir_intrinsic_align_mul(intr),
       .align_offset = nir_intrinsic_align_offset(intr), .access = access);
 
@@ -726,6 +766,17 @@ hk_ubo_count_granules(nir_shader *nir, struct hk_ubo_lower *ctx)
    }
 }
 
+/* A uniform buffer's range rounded up to the 64-B granule its checks use
+ * (robustUniformBufferAccessSizeAlignment); a range that would wrap stays */
+static nir_def *
+hk_ubo_rounded(nir_builder *b, nir_def *bound)
+{
+   nir_def *rounded =
+      nir_iand_imm(b, nir_iadd_imm(b, bound, HK_MIN_UBO_ALIGNMENT - 1),
+                   ~(HK_MIN_UBO_ALIGNMENT - 1));
+   return nir_umax(b, rounded, bound);
+}
+
 static bool
 lower_load_global_constant_offset_instr(nir_builder *b,
                                         nir_intrinsic_instr *intrin, void *data)
@@ -776,13 +827,31 @@ lower_load_global_constant_offset_instr(nir_builder *b,
                             nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
    }
 
+   /* A dynamic offset that is not an array element's: a vector of three words
+    * read or more selects its address, two selects for its one check, where
+    * each word read took one */
+   nir_scalar offs_s = nir_scalar_resolved(offset, 0);
+   bool select_addr =
+      bound && !select_base && !nir_scalar_is_const(offs_s) &&
+      !is_op(offs_s, nir_op_amul) && bit_size == 32 &&
+      util_bitcount(nir_def_components_read(&intrin->def)) >= 3;
+
+   nir_def *addr;
+   if (select_addr) {
+      nir_def *end = nir_iadd_imm(b, offset, load_size);
+      nir_def *valid = nir_uge(b, hk_ubo_rounded(b, bound), end);
+      addr = select_address(b, valid, base_addr, offset);
+   } else {
+      addr = nir_iadd(b, base_addr, nir_u2u64(b, offset));
+   }
+
    nir_def *val = nir_load_global_constant(
-      b, intrin->def.num_components, intrin->def.bit_size,
-      nir_iadd(b, base_addr, nir_u2u64(b, offset)), .align_mul = align_mul,
-      .align_offset = align_offset, .access = nir_intrinsic_access(intrin));
+      b, intrin->def.num_components, intrin->def.bit_size, addr,
+      .align_mul = align_mul, .align_offset = align_offset,
+      .access = nir_intrinsic_access(intrin));
 
    if (intrin->intrinsic == nir_intrinsic_load_global_constant_bounded &&
-       !select_base) {
+       !select_base && !select_addr) {
       nir_scalar offs = nir_scalar_resolved(offset, 0);
       if (nir_scalar_is_const(offs)) {
          /* The last byte loaded */
@@ -820,10 +889,7 @@ lower_load_global_constant_offset_instr(nir_builder *b,
           * vectorizer merged then reads what its components did. Once a
           * buffer after CSE; a range that would wrap stays as it is.
           */
-         nir_def *rounded = nir_iand_imm(
-            b, nir_iadd_imm(b, bound, HK_MIN_UBO_ALIGNMENT - 1),
-            ~(HK_MIN_UBO_ALIGNMENT - 1));
-         rounded = nir_umax(b, rounded, bound);
+         nir_def *rounded = hk_ubo_rounded(b, bound);
 
          /* An element of an array, amul(x, stride) as check_in_bounds',
           * checks its index: x * stride + load_size <= R, amul not wrapping,
