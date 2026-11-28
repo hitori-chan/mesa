@@ -63,6 +63,8 @@ static const struct debug_named_value agx_debug_options[] = {
    {"oldbody",   AGX_DBG_OLDBODY,   "(a + #b) * #c as fadd and fmul, not one fma; G15: a sample's coordinates moved into its crs, not written there by the perspective multiply"},
    {"oldcovword", AGX_DBG_OLDCOVWORD, "G15: coverage words built for an unknown sample count, and no Honeykrisp main shader built for its pipeline's one sample"},
    {"nospectex", AGX_DBG_NOSPECTEX, "G15: a loop's branches keep their samples, not run where the branch would not"},
+   {"nospecchain", AGX_DBG_NOSPECCHAIN, "G15: a sample whose coordinates select on the last one's result waits for it, not issued before it and checked"},
+   {"blockwaits", AGX_DBG_BLOCKWAITS, "G15: wait for every result at a block's end, not carry it into the blocks after"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -5131,6 +5133,22 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
    NIR_PASS(_, nir, nir_opt_cse);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+
+   /* G15: a dependent sample issued before the one it selects on
+    * (agx_nir_speculate_tex.c), on the selects' final form; the packer keeps
+    * it in flight across the check's branch (agx_insert_waits) */
+   if (g15 && !(agx_compiler_debug & AGX_DBG_NOSPECCHAIN) &&
+       (nir->info.stage == MESA_SHADER_FRAGMENT ||
+        mesa_shader_stage_is_compute(nir->info.stage))) {
+      bool spec = false;
+      NIR_PASS(spec, nir, agx_nir_speculate_tex_chains);
+
+      if (spec) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
 
    /* Cleanup optimizations */
    nir_move_options move_all = nir_move_const_undef | nir_move_load_ubo |
