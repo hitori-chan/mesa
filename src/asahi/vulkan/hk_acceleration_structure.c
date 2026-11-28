@@ -4,11 +4,13 @@
 
 /* Acceleration structures: Mesa's common builder (vk_acceleration_structure.c)
  * writes its intermediate tree, encode.comp turns it into Honeykrisp's
- * (bvh/hk_bvh_defines.h), which hk_nir_ray_tracing.c walks. With
- * ASAHI_MESA_DEBUG=hwrt, encode_g15.comp writes G15's ray-intersection format
- * instead (bvh/hk_bvh_g15.h), which nothing walks yet; copy_g15.comp copies
- * them, and their serialization is not done. Under hwrt each structure takes
- * a slot in the device's BVH heap when it is made (hk_ray_heap_bind).
+ * (bvh/hk_bvh_defines.h), which hk_nir_ray_tracing.c walks. Under hwrt (on
+ * G15 by default with the kernel's ray-unit features, agx_open_device;
+ * ASAHI_MESA_DEBUG=nohwrt keeps Honeykrisp's), encode_g15.comp writes G15's
+ * ray-intersection format instead (bvh/hk_bvh_g15.h), which the ray unit
+ * walks; copy_g15.comp copies them, and their serialization is not done.
+ * Under hwrt each structure takes a slot in the device's BVH heap when it is
+ * made (hk_ray_heap_bind).
  */
 
 #include "asahi/compiler/agx_compile.h"
