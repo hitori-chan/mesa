@@ -944,6 +944,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    static struct agx_bo *tr_ts_bo;
    static uint64_t *tr_ts_map;
    static uint32_t tr_ts_handle, tr_ts_w, tr_ts_r;
+   /* the slots whose end the application's timestamp takes: finished at their
+    * start, their end printed 0
+    */
+   static uint8_t tr_ts_open[TR_TS_SLOTS];
    static FILE *tr_tslog;
    if (unlikely(!p_atomic_read(&tr_passlog_init))) {
       simple_mtx_lock(&tr_mtx);
@@ -995,12 +999,13 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       uint32_t w = p_atomic_read(&tr_ts_w);
       while (tr_ts_r != w) {
          uint64_t *t = tr_ts_map + (tr_ts_r % TR_TS_SLOTS) * 4;
-         if (t[3]) {
+         bool open = tr_ts_open[tr_ts_r % TR_TS_SLOTS];
+         if (t[3] || (open && t[2])) {
             fprintf(tr_tslog, "%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
                     tr_ts_r, t[0] ? agx_gpu_timestamp_to_ns(&dev->dev, t[0]) : 0,
                     t[1] ? agx_gpu_timestamp_to_ns(&dev->dev, t[1]) : 0,
                     agx_gpu_timestamp_to_ns(&dev->dev, t[2]),
-                    agx_gpu_timestamp_to_ns(&dev->dev, t[3]));
+                    t[3] ? agx_gpu_timestamp_to_ns(&dev->dev, t[3]) : 0);
          } else if (w - tr_ts_r < TR_TS_SLOTS / 2) {
             break;
          }
@@ -1008,6 +1013,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
           * the firmware writes its last word
           */
          memset(t, 0, 4 * sizeof(uint64_t));
+         tr_ts_open[tr_ts_r % TR_TS_SLOTS] = 0;
          p_atomic_set(&tr_ts_r, tr_ts_r + 1);
       }
       fflush(tr_tslog);
@@ -1035,14 +1041,18 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          (struct hk_cmd_buffer *)submit->command_buffers[i];
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
-         /* [tr] HK_TR_PASSTS: not a render the application timestamps itself,
-          * nor one the ring has no free slot for.
+         /* [tr] HK_TR_PASSTS: not one the ring has no free slot for. One the
+          * application timestamps itself (its end the application's) is
+          * open: its other times only, its end printed 0.
           */
-         bool tr_ts = unlikely(tr_ts_bo) && !cs->timestamp.end.handle &&
+         bool tr_ts = unlikely(tr_ts_bo) &&
                       (cs->type == HK_CS_VDM || cs->stats.cmds) &&
                       p_atomic_read(&tr_ts_w) - p_atomic_read(&tr_ts_r) <
                          TR_TS_SLOTS;
+         bool tr_open = tr_ts && cs->timestamp.end.handle;
          uint32_t tr_slot = tr_ts ? p_atomic_inc_return(&tr_ts_w) - 1 : 0;
+         if (tr_open)
+            tr_ts_open[tr_slot % TR_TS_SLOTS] = 1;
 
          /* [tr] HK_TR_PASSLOG */
          if (unlikely(tr_passlog)) {
@@ -1173,8 +1183,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                uint32_t off = (tr_slot % TR_TS_SLOTS) * 4 * sizeof(uint64_t);
                cmd.ts.start.handle = tr_ts_handle;
                cmd.ts.start.offset = off + 16;
-               cmd.ts.end.handle = tr_ts_handle;
-               cmd.ts.end.offset = off + 24;
+               if (!tr_open) {
+                  cmd.ts.end.handle = tr_ts_handle;
+                  cmd.ts.end.offset = off + 24;
+               }
             }
 
             /* A wait for the render before it, across kinds, lasts until the
@@ -1215,8 +1227,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                cmd.ts_vtx.end.offset = off + 8;
                cmd.ts_frag.start.handle = tr_ts_handle;
                cmd.ts_frag.start.offset = off + 16;
-               cmd.ts_frag.end.handle = tr_ts_handle;
-               cmd.ts_frag.end.offset = off + 24;
+               if (!tr_open) {
+                  cmd.ts_frag.end.handle = tr_ts_handle;
+                  cmd.ts_frag.end.offset = off + 24;
+               }
             }
 
             if (g15_barrier_retire(dev))
