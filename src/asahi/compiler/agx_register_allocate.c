@@ -231,11 +231,33 @@ agx_split_width(const agx_instr *I)
  * classes. Becuase we allocate in SSA, this calculation is exact in
  * linear-time. Depends on liveness information.
  */
+/* [tr] AGX_TR_DEMAND=N: for a demand of N halves or more, the peak's program
+ * point and the values live there with their definitions, and each block's
+ * peak (bit 0 of AGX_TR_DEMAND_MODE: the blocks too) */
+DEBUG_GET_ONCE_NUM_OPTION(agx_tr_demand, "AGX_TR_DEMAND", 0)
+DEBUG_GET_ONCE_NUM_OPTION(agx_tr_demand_mode, "AGX_TR_DEMAND_MODE", 0)
+
 static unsigned
 agx_calc_register_demand(agx_context *ctx, bool remat)
 {
    /* Print detailed demand calculation, helpful to debug spilling */
    bool debug = false;
+   unsigned tr = debug_get_option_agx_tr_demand();
+   BITSET_WORD *tr_live = NULL, *tr_peak = NULL;
+   agx_instr **tr_def = NULL;
+   agx_instr *tr_at = NULL;
+   agx_block *tr_at_block = NULL;
+   unsigned *tr_kills = NULL, tr_nkills = 0, tr_block_max = 0;
+   if (tr) {
+      tr_live = BITSET_CALLOC(ctx->alloc);
+      tr_peak = BITSET_CALLOC(ctx->alloc);
+      tr_def = calloc(ctx->alloc, sizeof(agx_instr *));
+      tr_kills = calloc(ctx->alloc, sizeof(unsigned));
+      agx_foreach_instr_global(ctx, I) {
+         agx_foreach_ssa_dest(I, d)
+            tr_def[I->dest[d].value] = I;
+      }
+   }
 
    if (debug) {
       agx_print_shader(ctx, stdout);
@@ -265,13 +287,29 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
    agx_foreach_block(ctx, block) {
       unsigned demand = reserved_size(ctx);
 
+      if (tr) {
+         memset(tr_live, 0, BITSET_BYTES(ctx->alloc));
+         tr_nkills = 0;
+         tr_block_max = 0;
+      }
+
       /* Everything live-in */
       U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
-         if (classes[i] == RA_GPR)
+         if (classes[i] == RA_GPR) {
             demand += widths[i];
+            if (tr)
+               BITSET_SET(tr_live, i);
+         }
+      }
+
+      if (tr && demand > max_demand) {
+         memcpy(tr_peak, tr_live, BITSET_BYTES(ctx->alloc));
+         tr_at = NULL;
+         tr_at_block = block;
       }
 
       max_demand = MAX2(demand, max_demand);
+      tr_block_max = demand;
 
       /* To handle late-kill sources, this counter tracks the number of
        * registers to be freed after 1 extra instruction.
@@ -308,6 +346,23 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
          /* Handle late-kill registers from last instruction */
          demand -= late_kill_count;
          late_kill_count = 0;
+
+         if (tr) {
+            for (unsigned k = 0; k < tr_nkills; ++k)
+               BITSET_CLEAR(tr_live, tr_kills[k]);
+            tr_nkills = 0;
+
+            agx_foreach_src(I, s) {
+               if (I->src[s].kill && I->src[s].type == AGX_INDEX_NORMAL &&
+                   ra_class_for_index(I->src[s]) == RA_GPR)
+                  tr_kills[tr_nkills++] = I->src[s].value;
+            }
+
+            agx_foreach_ssa_dest(I, d) {
+               if (ra_class_for_index(I->dest[d]) == RA_GPR)
+                  BITSET_SET(tr_live, I->dest[d].value);
+            }
+         }
 
          /* Late-kill sources the first time we see them. This simplifies RA. We
           * could optimize to early-kill in some situations if we wanted.
@@ -347,10 +402,47 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
             late_kill_count += (pot_width - real_width);
          }
 
+         if (tr && demand > max_demand) {
+            memcpy(tr_peak, tr_live, BITSET_BYTES(ctx->alloc));
+            tr_at = I;
+            tr_at_block = block;
+         }
+
          max_demand = MAX2(demand, max_demand);
+         tr_block_max = MAX2(tr_block_max, demand);
       }
 
       demand -= late_kill_count;
+
+      if (tr && (debug_get_option_agx_tr_demand_mode() & 1))
+         fprintf(stderr, "[tr] demand block%u%s %u\n", block->index,
+                 block->loop_header ? " loop" : "", tr_block_max);
+   }
+
+   if (tr && max_demand >= tr) {
+      fprintf(stderr, "[tr] demand %u%s%s at block%u: ", max_demand,
+              ctx->is_preamble ? " preamble" : "", remat ? " remat" : "",
+              tr_at_block ? tr_at_block->index : ~0u);
+      if (tr_at)
+         agx_print_instr(tr_at, stderr);
+      else
+         fprintf(stderr, "(entry)\n");
+
+      unsigned v;
+      BITSET_FOREACH_SET(v, tr_peak, ctx->alloc) {
+         fprintf(stderr, "[tr] live %u w%u: ", v, widths[v]);
+         if (tr_def[v])
+            agx_print_instr(tr_def[v], stderr);
+         else
+            fprintf(stderr, "?\n");
+      }
+   }
+
+   if (tr) {
+      free(tr_live);
+      free(tr_peak);
+      free(tr_def);
+      free(tr_kills);
    }
 
    free(widths);
