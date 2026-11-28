@@ -41,6 +41,7 @@ enum agx_compiler_dbg {
    AGX_DBG_OLDBODY     = BITFIELD_BIT(24),
    AGX_DBG_OLDCOVWORD  = BITFIELD_BIT(25),
    AGX_DBG_NOSPECTEX   = BITFIELD_BIT(26),
+   AGX_DBG_OLDSPILL    = BITFIELD_BIT(27),
 };
 /* clang-format on */
 
