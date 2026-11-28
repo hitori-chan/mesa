@@ -6,6 +6,7 @@
  */
 #include "hk_physical_device.h"
 
+#include "util/u_debug.h"
 #include "asahi/compiler/agx_nir_texture.h"
 #include "asahi/lib/agx_device.h"
 #include "asahi/lib/agx_nir_lower_vbo.h"
@@ -1479,12 +1480,37 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 
+   /* One graphics queue: the draws that take the geometry heap run in order on
+    * it alone (hk_device::heap). It keeps the sparse binds, which hk makes at
+    * submission (hk_queue_submit_bind_sparse_memory).
+    */
    pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
       .queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
                      VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT,
 
       .queue_count = 1,
    };
+
+   /* A compute family beside the graphics queue, as macOS's Direct3D 12
+    * runtime runs one compute queue beside 3D: each queue a kernel queue of
+    * its own, whose compute jobs the firmware runs beside the graphics
+    * queue's renders. vkd3d-proton gives Direct3D 12's compute and copy
+    * queues a family with compute and no graphics, each to its least used
+    * queue. One queue by default (HK_COMPUTE_QUEUES, 0 for none, at most 4):
+    * four stopped the GPU in Cyberpunk 2077 (spec/agx-g15c/stalls.md); one,
+    * with a command-less submission's waits kept (queue_submit_empty) and the
+    * kernel's in-syncs unwrapped (asahi/g15_in_unwrap), gives its raster
+    * +0.3 % and 1.1 % fewer joules a frame, the kernel keeping a ray query
+    * alone among a process's compute (asahi/g15_cl_order 2).
+    */
+   unsigned compute_queues = CLAMP(debug_get_num_option("HK_COMPUTE_QUEUES", 1),
+                                   0, HK_COMPUTE_QUEUES);
+   if (compute_queues) {
+      pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
+         .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         .queue_count = compute_queues,
+      };
+   }
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
    unsigned st_idx = 0;
@@ -1654,6 +1680,16 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
             prio->priorityCount = ARRAY_SIZE(hk_global_queue_priorities);
             memcpy(&prio->priorities, hk_global_queue_priorities,
                    sizeof(hk_global_queue_priorities));
+         }
+
+         /* An image is the same on every queue: hk keeps no state of a
+          * family's in it, and makes nothing of an ownership transfer.
+          */
+         VkQueueFamilyOwnershipTransferPropertiesKHR *own = vk_find_struct(
+            p->pNext, QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR);
+         if (own) {
+            own->optimalImageTransferToQueueFamilies =
+               BITFIELD_MASK(pdev->queue_family_count);
          }
       }
    }
