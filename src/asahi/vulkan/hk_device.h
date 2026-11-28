@@ -97,8 +97,9 @@ struct hk_device {
 
    /* Heap used for GPU-side memory allocation for geometry/tessellation.
     *
-    * Control streams accessing the heap must be serialized. This is not
-    * expected to be a legitimate problem. If it is, we can rework later.
+    * Control streams accessing the heap must be serialized: only draws take
+    * it, and the graphics family has one queue (hk_physical_device.c), whose
+    * commands run in order.
     */
    struct agx_bo *heap;
    util_once_flag heap_init_once;
