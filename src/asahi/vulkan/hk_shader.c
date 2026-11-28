@@ -551,6 +551,29 @@ check_in_bounds(nir_builder *b, nir_intrinsic_instr *intr)
    return nir_ult(b, offset, lim);
 }
 
+/* Whether an offset holds a scaled index the load may take (an amul, a shift
+ * or a multiply by a constant, or a sum with one): its address is then folded
+ * into the load (agx_nir_lower_address), so selecting the summed address would
+ * cost the sum and a 64-bit register a load */
+static bool
+offset_has_index(nir_scalar s, unsigned depth)
+{
+   if (!nir_scalar_is_alu(s) || depth > 4)
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_amul:
+   case nir_op_imul:
+   case nir_op_ishl:
+      return true;
+   case nir_op_iadd:
+      return offset_has_index(nir_scalar_chase_alu_src(s, 0), depth + 1) ||
+             offset_has_index(nir_scalar_chase_alu_src(s, 1), depth + 1);
+   default:
+      return false;
+   }
+}
+
 /* A bounded load's address, out of bounds the zero page: selected once its
  * base and offset are summed, two selects (one 64-bit), where the base's two
  * and the offset's one each took one, or a vector's checks one a word. For an
@@ -838,7 +861,7 @@ lower_load_global_constant_offset_instr(nir_builder *b,
    nir_scalar offs_s = nir_scalar_resolved(offset, 0);
    bool select_addr =
       bound && !select_base && !nir_scalar_is_const(offs_s) &&
-      !is_op(offs_s, nir_op_amul) && bit_size == 32 &&
+      !offset_has_index(offs_s, 0) && bit_size == 32 &&
       util_bitcount(nir_def_components_read(&intrin->def)) >= 3 &&
       !(debug_get_num_option("HK_TR_ROBUST", 0) & 4);
 

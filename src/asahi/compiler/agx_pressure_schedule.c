@@ -428,26 +428,10 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
    if (ctx->key->is_helper || max > AGX_G15_MAX_HALFREGS)
       return -1;
 
-   /* The allocator starts past the reserved texture base pairs (r0-r7), so
-    * the occupancy's registers hold that much less: without it a fragment
-    * shader whose bases had left registers issued its samples early to 127
-    * halves, 832 threads, where it took 95 and 1024 (Cyberpunk 2077's
-    * f6ee6928c6fddff9) */
-   signed reserved = ctx->g15_tex_base ? AGX_G15_TEX_BASE_REG + 8 : 0;
    signed regs =
-      agx_occupancy_for_register_count(ALIGN_POT(MAX2(max + reserved, 1), 8))
-         .max_registers -
-      reserved;
+      agx_occupancy_for_register_count(ALIGN_POT(MAX2(max, 1), 8)).max_registers;
    signed slack = debug_get_option_agx_g15_tex_slack();
-   if (getenv("AGX_TR_BUDGET")) {
-      signed old = MIN3((signed)agx_occupancy_for_register_count(ALIGN_POT(MAX2(max, 1), 8)).max_registers,
-                        AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
-      fprintf(stderr, "[tr] budget: max %d reserved %d old %d new %d\n", max, reserved, old,
-              MIN3(regs, AGX_G15_MAX_HALFREGS - reserved, max + slack + 16) - 16);
-      if (atoi(getenv("AGX_TR_BUDGET")) == 1)
-         return old;
-   }
-   return MIN3(regs, AGX_G15_MAX_HALFREGS - reserved, max + slack + 16) - 16;
+   return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 }
 
 void
