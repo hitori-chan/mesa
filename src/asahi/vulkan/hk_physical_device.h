@@ -22,6 +22,9 @@ struct hk_queue_family {
    uint32_t queue_count;
 };
 
+/* The compute family's queues: as many as vkd3d-proton takes of a family */
+#define HK_COMPUTE_QUEUES 4
+
 struct hk_memory_heap {
    uint64_t size;
    uint64_t used;
