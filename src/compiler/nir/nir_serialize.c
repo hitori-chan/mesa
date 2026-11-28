@@ -561,9 +561,9 @@ union packed_instr {
    } deref_var;
    struct {
       unsigned instr_type : 4;
-      unsigned intrinsic : 10;
+      unsigned intrinsic : 11;
       unsigned const_indices_encoding : 2;
-      unsigned packed_const_indices : 8;
+      unsigned packed_const_indices : 7;
       unsigned def : 8;
    } intrinsic;
    struct {
@@ -1052,11 +1052,11 @@ read_deref(read_ctx *ctx, union packed_instr header)
 static void
 write_intrinsic(write_ctx *ctx, const nir_intrinsic_instr *intrin)
 {
-   /* 10 bits for nir_intrinsic_op */
-   STATIC_ASSERT(nir_num_intrinsics <= 1024);
+   /* 11 bits for nir_intrinsic_op */
+   STATIC_ASSERT(nir_num_intrinsics <= 2048);
    unsigned num_srcs = nir_intrinsic_infos[intrin->intrinsic].num_srcs;
    unsigned num_index_slots = nir_intrinsic_infos[intrin->intrinsic].num_index_slots;
-   assert(intrin->intrinsic < 1024);
+   assert(intrin->intrinsic < 2048);
 
    union packed_instr header;
    header.u32 = 0;
@@ -1072,11 +1072,11 @@ write_intrinsic(write_ctx *ctx, const nir_intrinsic_instr *intrin)
          max_bits = MAX2(max_bits, max);
       }
 
-      if (max_bits * num_index_slots <= 8) {
+      if (max_bits * num_index_slots <= 7) {
          header.intrinsic.const_indices_encoding = const_indices_all_combined;
 
-         /* Pack all const indices into 8 bits. */
-         unsigned bit_size = 8 / num_index_slots;
+         /* Pack all const indices into 7 bits. */
+         unsigned bit_size = 7 / num_index_slots;
          for (unsigned i = 0; i < num_index_slots; i++) {
             header.intrinsic.packed_const_indices |=
                intrin->const_index[i] << (i * bit_size);
@@ -1148,7 +1148,7 @@ read_intrinsic(read_ctx *ctx, union packed_instr header)
    if (num_index_slots) {
       switch (header.intrinsic.const_indices_encoding) {
       case const_indices_all_combined: {
-         unsigned bit_size = 8 / num_index_slots;
+         unsigned bit_size = 7 / num_index_slots;
          unsigned bit_mask = u_bit_consecutive(0, bit_size);
          for (unsigned i = 0; i < num_index_slots; i++) {
             intrin->const_index[i] =
