@@ -537,6 +537,11 @@ check_in_bounds(nir_builder *b, nir_intrinsic_instr *intr)
     * bound < load_size - 1. The limit is the buffer's (CSE, or the preamble),
     * where a clamp and an add were each load's. */
    unsigned k = load_size - 1;
+   if (debug_get_num_option("HK_TR_ROBUST", 0) & 1) {
+      nir_def *sat_offset = nir_umin_imm(b, offset, UINT32_MAX - k);
+      return nir_ult(b, nir_iadd_imm(b, sat_offset, k), bound);
+   }
+
    nir_def *lim = bound;
    if (k) {
       lim = nir_bcsel(b, nir_uge_imm(b, bound, k), nir_iadd_imm(b, bound, -k),
@@ -621,7 +626,7 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
                  (nir_scalar_as_uint(offs) + 16) < AGX_ZERO_PAGE_SIZE);
    nir_def *addr;
 
-   if (folds) {
+   if (folds || (debug_get_num_option("HK_TR_ROBUST", 0) & 2)) {
       base =
          nir_bcsel(b, valid, base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
       offset = bound_offset(b, valid, offs);
@@ -834,7 +839,8 @@ lower_load_global_constant_offset_instr(nir_builder *b,
    bool select_addr =
       bound && !select_base && !nir_scalar_is_const(offs_s) &&
       !is_op(offs_s, nir_op_amul) && bit_size == 32 &&
-      util_bitcount(nir_def_components_read(&intrin->def)) >= 3;
+      util_bitcount(nir_def_components_read(&intrin->def)) >= 3 &&
+      !(debug_get_num_option("HK_TR_ROBUST", 0) & 4);
 
    nir_def *addr;
    if (select_addr) {
