@@ -439,6 +439,14 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
          .max_registers -
       reserved;
    signed slack = debug_get_option_agx_g15_tex_slack();
+   if (getenv("AGX_TR_BUDGET")) {
+      signed old = MIN3((signed)agx_occupancy_for_register_count(ALIGN_POT(MAX2(max, 1), 8)).max_registers,
+                        AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
+      fprintf(stderr, "[tr] budget: max %d reserved %d old %d new %d\n", max, reserved, old,
+              MIN3(regs, AGX_G15_MAX_HALFREGS - reserved, max + slack + 16) - 16);
+      if (atoi(getenv("AGX_TR_BUDGET")) == 1)
+         return old;
+   }
    return MIN3(regs, AGX_G15_MAX_HALFREGS - reserved, max + slack + 16) - 16;
 }
 
