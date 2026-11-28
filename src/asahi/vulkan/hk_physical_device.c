@@ -1615,11 +1615,16 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 
+   /* WIP: HK_QUEUES=N (1-4, default 1) queues in the family, each its own
+    * kernel queue: vkd3d-proton maps each D3D12 queue to the family's least
+    * used VkQueue (up to 4 a family), so its compute queue gets one of its own
+    * and the firmware may run it beside the graphics queue's renders.
+    */
    pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
       .queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
                      VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT,
 
-      .queue_count = 1,
+      .queue_count = CLAMP(debug_get_num_option("HK_QUEUES", 1), 1, 4),
    };
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
