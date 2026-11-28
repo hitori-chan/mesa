@@ -60,7 +60,7 @@ feeds_one_minmax(nir_def *def)
    if (nir_src_is_if(use))
       return false;
 
-   nir_instr *instr = nir_src_parent_instr(use);
+   nir_instr *instr = nir_src_use_instr(use);
    if (instr->type != nir_instr_type_alu)
       return false;
 
