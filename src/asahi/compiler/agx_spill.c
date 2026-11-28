@@ -10,6 +10,7 @@
 #include "util/ralloc.h"
 #include "util/sparse_bitset.h"
 #include "util/u_dynarray.h"
+#include "util/u_debug.h"
 #include "util/u_qsort.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
@@ -305,9 +306,30 @@ remat_to(agx_builder *b, agx_index dst, struct spill_ctx *ctx, unsigned node)
    }
 }
 
+/* [tr] AGX_TR_SPILL=1: each spill and fill, its block and the value's
+ * definition */
+DEBUG_GET_ONCE_BOOL_OPTION(agx_tr_spill, "AGX_TR_SPILL", false)
+static agx_instr **tr_spill_def;
+
+static void
+tr_spill(struct spill_ctx *ctx, const char *what, unsigned node)
+{
+   if (!tr_spill_def || ctx->shader->is_preamble)
+      return;
+
+   fprintf(stderr, "[tr] %s b%u%s v%u: ", what, ctx->block->index,
+           ctx->block->loop_header ? "L" : "", node);
+   if (tr_spill_def[node])
+      agx_print_instr(tr_spill_def[node], stderr);
+   else
+      fprintf(stderr, "?\n");
+}
+
 static void
 insert_spill(agx_builder *b, struct spill_ctx *ctx, unsigned node)
 {
+   tr_spill(ctx, ctx->remat[node] ? "spill-remat" : "spill", node);
+
    if (!ctx->remat[node]) {
       assert(!ctx->remat_only && "must have remat something");
 
@@ -327,6 +349,8 @@ insert_reload(struct spill_ctx *ctx, agx_block *block, agx_cursor cursor,
 {
    agx_builder b = agx_init_builder(ctx->shader, cursor);
    agx_index idx = reconstruct_index(ctx, node);
+
+   tr_spill(ctx, ctx->remat[node] ? "remat" : "fill", node);
 
    /* Reloading breaks SSA, but agx_repair_ssa will repair */
    if (ctx->remat[node]) {
@@ -964,6 +988,12 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
          through_free = (signed)ctx->k - own;
       else
          loop_aware = false;
+
+      if (tr_spill_def && !ctx->shader->is_preamble) {
+         fprintf(stderr, "[tr] loop b%u..b%u max %u through %u k %u free %d\n",
+                 block->index, latch, loop_max, through, ctx->k,
+                 through_free == INT32_MAX ? -1 : through_free);
+      }
    }
 
    /* Take as much as we can: first what the loop uses, then what lives
@@ -1296,9 +1326,17 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    enum agx_size *sizes = rzalloc_array(memctx, enum agx_size, ctx->alloc);
    agx_instr **remat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
 
+   if (debug_get_option_agx_tr_spill())
+      tr_spill_def = rzalloc_array(memctx, agx_instr *, ctx->alloc);
+
    agx_foreach_instr_global(ctx, I) {
       if (can_remat(I))
          remat[I->dest[0].value] = I;
+
+      if (tr_spill_def) {
+         agx_foreach_ssa_dest(I, d)
+            tr_spill_def[I->dest[d].value] = I;
+      }
 
       /* Measure vectors */
       agx_foreach_ssa_dest(I, d) {
@@ -1374,6 +1412,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    }
 
    ralloc_free(memctx);
+   tr_spill_def = NULL;
 
    /* Spilling breaks SSA, so we need to repair before validating */
    agx_repair_ssa(ctx);
