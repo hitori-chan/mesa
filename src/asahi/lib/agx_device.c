@@ -84,7 +84,8 @@ static const struct debug_named_value agx_debug_options[] = {
    {"ix",        AGX_DBG_IX,       "Offer interchange for 10-bit RGB too (GL)"},
    {"nocompresscopy", AGX_DBG_NOCOMPRESSCOPY, "Leave an image a copy writes uncompressed on G15 unless it is a render target (Vulkan)"},
    {"rtdispatch", AGX_DBG_RTDISPATCH, "Run every ray-tracing pipeline through the dispatcher loop, recursion's (a test of it)"},
-   {"hwrt",      AGX_DBG_HWRT,     "Walk ray queries on G15's ray unit, over its own BVH (Vulkan)"},
+   {"hwrt",      AGX_DBG_HWRT,     "Walk ray queries on G15's ray unit, over its own BVH, also on a kernel without its default's features (Vulkan)"},
+   {"nohwrt",    AGX_DBG_NOHWRT,   "Walk ray queries in shader code where G15's ray unit is the default (Vulkan)"},
    {"bodumpverbose", AGX_DBG_BODUMPVERBOSE,   "Include extra info with dumps"},
    DEBUG_NAMED_VALUE_END
 };
@@ -586,6 +587,22 @@ agx_open_device(void *memctx, struct agx_device *dev)
             dev->params.gpu_generation - 12, variant,
             dev->params.gpu_generation, dev->params.gpu_variant,
             dev->params.gpu_revision + 0xA0);
+
+   /* G15's ray unit walks ray queries and the pipelines' traces by default
+    * (hwrt, Vulkan) on a kernel that carries its state on compute and render
+    * commands and sizes the pool for the unit kernels' stacks; nohwrt keeps
+    * the shader walk. hwrt asks for the unit on a kernel without them: its
+    * render stages' queries miss without the render state, and its pool is
+    * the SCS's alone without the stacks'.
+    */
+   const uint64_t ray_unit = DRM_ASAHI_FEATURE_RAY_QUERY |
+                             DRM_ASAHI_FEATURE_RENDER_RAY_QUERY |
+                             DRM_ASAHI_FEATURE_RAY_QUERY_STACK;
+   if (dev->debug & AGX_DBG_NOHWRT)
+      dev->debug &= ~AGX_DBG_HWRT;
+   else if (dev->params.gpu_generation >= 15 &&
+            (dev->params.features & ray_unit) == ray_unit)
+      dev->debug |= AGX_DBG_HWRT;
 
    /* We need a large chunk of VA space carved out for robustness. Hardware
     * loads can shift an i32 by up to 2, for a total shift of 4. If the base
