@@ -49,6 +49,11 @@ struct visit {
    nir_def *def, *path;
 };
 
+struct conj {
+   nir_def *path, *c, *r;
+   bool inv;
+};
+
 struct spec {
    nir_shader *shader;
    nir_def *r1;
@@ -64,6 +69,8 @@ struct spec {
    /* The values reached on no select's arm: T2's sources and above */
    struct set *top;
    struct util_dynarray visits;
+   struct util_dynarray conjs;
+   struct util_dynarray terms;
    struct util_dynarray added;
    nir_def *miss;
    unsigned budget;
@@ -204,22 +211,38 @@ cond_at_t2(struct spec *s, nir_alu_instr *alu)
 static nir_def *
 path_and(struct spec *s, nir_def *path, nir_def *c, bool inv)
 {
-   if (inv) {
-      c = nir_inot(&s->b2, c);
-      added(s, c);
+   util_dynarray_foreach(&s->conjs, struct conj, j) {
+      if (j->path == path && j->c == c && j->inv == inv)
+         return j->r;
    }
 
-   if (!path)
-      return c;
+   nir_def *r = c;
 
-   nir_def *r = nir_iand(&s->b2, path, c);
-   added(s, r);
+   if (inv) {
+      r = nir_inot(&s->b2, r);
+      added(s, r);
+   }
+
+   if (path) {
+      r = nir_iand(&s->b2, path, r);
+      added(s, r);
+   }
+
+   struct conj j = {path, c, r, inv};
+   util_dynarray_append(&s->conjs, j);
    return r;
 }
 
 static void
 add_miss(struct spec *s, nir_def *term)
 {
+   util_dynarray_foreach(&s->terms, nir_def *, t) {
+      if (*t == term)
+         return;
+   }
+
+   util_dynarray_append(&s->terms, term);
+
    if (s->miss) {
       s->miss = nir_ior(&s->b2, s->miss, term);
       added(s, s->miss);
@@ -598,6 +621,8 @@ speculate(nir_shader *shader, nir_tex_instr *t2, struct set *results,
    };
    util_dynarray_init(&s.added, NULL);
    util_dynarray_init(&s.visits, NULL);
+   util_dynarray_init(&s.conjs, NULL);
+   util_dynarray_init(&s.terms, NULL);
 
    nir_def *srcs[16];
    bool any_dep = false, ok = t2->num_srcs <= 16;
@@ -688,6 +713,8 @@ speculate(nir_shader *shader, nir_tex_instr *t2, struct set *results,
 
    util_dynarray_fini(&s.added);
    util_dynarray_fini(&s.visits);
+   util_dynarray_fini(&s.conjs);
+   util_dynarray_fini(&s.terms);
    _mesa_set_destroy(s.top, NULL);
    _mesa_hash_table_destroy(s.dep, NULL);
    _mesa_hash_table_destroy(s.spec, NULL);

@@ -54,7 +54,7 @@ agx_insert_waits_trivial(agx_context *ctx, agx_block *block)
  */
 static void
 agx_insert_waits_block(agx_context *ctx, agx_block *block, struct slot *slots,
-                       bool wait_at_end)
+                       bool wait_at_end, bool reuse_waited)
 {
    agx_foreach_instr_in_block_safe(block, I) {
       uint8_t wait_mask = 0;
@@ -94,8 +94,12 @@ agx_insert_waits_block(agx_context *ctx, agx_block *block, struct slot *slots,
          }
       }
 
-      /* Try to assign a free slot */
-      if (instr_is_async(I)) {
+      /* Try to assign a free slot. G15: one its own wait frees first, so that
+       * a sample redone in a branch arrives in the slot of the one it
+       * replaces, which the reader after the branch waits for alone */
+      if (instr_is_async(I) && reuse_waited && wait_mask) {
+         I->scoreboard = ffs(wait_mask) - 1;
+      } else if (instr_is_async(I)) {
          for (unsigned slot = 0; slot < 2; ++slot) {
             if (slots[slot].nr_pending == 0) {
                I->scoreboard = slot;
@@ -154,7 +158,7 @@ static void
 agx_insert_waits_local(agx_context *ctx, agx_block *block)
 {
    struct slot slots[2] = {0};
-   agx_insert_waits_block(ctx, block, slots, true);
+   agx_insert_waits_block(ctx, block, slots, true, false);
 }
 
 /*
@@ -204,7 +208,7 @@ agx_insert_waits_cfg(agx_context *ctx)
             back |= order[succ->index] <= order[block->index];
       }
 
-      agx_insert_waits_block(ctx, block, slots, back);
+      agx_insert_waits_block(ctx, block, slots, back, true);
       memcpy(out[block->index], slots, sizeof(slots));
       prev = block;
    }
