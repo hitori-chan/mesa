@@ -21,6 +21,7 @@
  * IN THE SOFTWARE.
  */
 
+#include <stdlib.h>
 #include "util/set.h"
 #include "nir.h"
 #include "nir_builder.h"
@@ -531,7 +532,9 @@ replace_for_block(nir_builder *b, opt_preamble_ctx *ctx,
           * phis. From before them, those stores stayed at the end of the
           * preamble and their phis live through all of it.
           */
-         b->cursor = nir_after_block(merge);
+         /* [tr] NIR_TR_PREAMBLE_OLD=1: the cursor left before the stores */
+         if (!getenv("NIR_TR_PREAMBLE_OLD"))
+            b->cursor = nir_after_block(merge);
 
          _mesa_hash_table_insert(remap_table, &phi->def, repl);
       } else {
