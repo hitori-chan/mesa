@@ -1350,6 +1350,12 @@ hk_heap(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   /* The heap's users run on the one graphics queue (hk_device::heap) */
+   assert(hk_device_physical(dev)
+             ->queue_families[cmd->vk.pool->queue_family_index]
+             .queue_flags &
+          VK_QUEUE_GRAPHICS_BIT);
+
    util_call_once_data(&dev->heap_init_once, hk_init_heap, cmd);
 
    /* We need to free all allocations after each command buffer execution */
