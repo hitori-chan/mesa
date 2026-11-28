@@ -37,16 +37,18 @@ hk_hwrt_cand(void)
    return cand;
 }
 
-/* HK_HWRT_PIPE=1: ray-tracing pipelines' traces as ray queries
- * (hk_nir_ray_tracing.h)
+/* Ray-tracing pipelines' traces as ray queries under hwrt, HK_HWRT_PIPE
+ * set the choice (hk_nir_ray_tracing.h)
  */
 bool
-hk_hwrt_pipe(void)
+hk_hwrt_pipe(bool hwrt)
 {
-   static int pipe = -1;
-   if (pipe < 0)
-      pipe = os_get_option("HK_HWRT_PIPE") && atoi(os_get_option("HK_HWRT_PIPE"));
-   return pipe;
+   static int pipe = -2;
+   if (pipe == -2) {
+      const char *v = os_get_option("HK_HWRT_PIPE");
+      pipe = v ? !!atoi(v) : -1;
+   }
+   return pipe < 0 ? hwrt : pipe;
 }
 
 /* HK_HWRT_ELECT=1 (hk_nir_ray_tracing.h) */
