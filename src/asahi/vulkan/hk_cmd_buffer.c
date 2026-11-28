@@ -1339,14 +1339,19 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
          if (cs->stats.tr_k[k].idx == idx)
             break;
       }
-      if (k < cs->stats.tr_k_used) {
-         cs->stats.tr_k[k].n++;
-      } else if (k < ARRAY_SIZE(cs->stats.tr_k)) {
-         cs->stats.tr_k[k].idx = idx;
-         cs->stats.tr_k[k].n = 1;
-         cs->stats.tr_k_used++;
-      } else {
+      if (k == ARRAY_SIZE(cs->stats.tr_k)) {
          cs->stats.tr_k_other++;
+      } else {
+         if (k == cs->stats.tr_k_used) {
+            cs->stats.tr_k[k].idx = idx;
+            cs->stats.tr_k[k].n = 0;
+            cs->stats.tr_k[k].threads = 0;
+            cs->stats.tr_k_used++;
+         }
+         cs->stats.tr_k[k].n++;
+         if (!agx_is_indirect(grid))
+            cs->stats.tr_k[k].threads +=
+               (uint64_t)grid.count[0] * grid.count[1] * grid.count[2];
       }
    }
 
