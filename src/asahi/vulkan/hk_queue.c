@@ -1101,10 +1101,13 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             }
             if (cs->stats.tr_cs_other)
                fprintf(tr_passlog, ",other*%u", cs->stats.tr_cs_other);
-            /* [tr] the libagx kernels: index*launches; post: a post_gfx stream */
+            /* [tr] the libagx kernels: index*launches:threads of the direct
+             * ones; post: a post_gfx stream
+             */
             for (unsigned k = 0; k < cs->stats.tr_k_used; ++k)
-               fprintf(tr_passlog, "%s%u*%u", k ? "," : " k=",
-                       cs->stats.tr_k[k].idx, cs->stats.tr_k[k].n);
+               fprintf(tr_passlog, "%s%u*%u:%" PRIu64, k ? "," : " k=",
+                       cs->stats.tr_k[k].idx, cs->stats.tr_k[k].n,
+                       cs->stats.tr_k[k].threads);
             if (cs->stats.tr_k_other)
                fprintf(tr_passlog, ",other*%u", cs->stats.tr_k_other);
             if (cs->post_gfx)
