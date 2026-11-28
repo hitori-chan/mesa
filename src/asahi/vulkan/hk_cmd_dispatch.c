@@ -23,6 +23,10 @@
 #include "pool.h"
 
 #include <stdlib.h>
+#include <string.h>
+#include "util/simple_mtx.h"
+#include "util/u_atomic.h"
+#include "util/u_debug.h"
 
 void
 hk_cmd_buffer_begin_compute(struct hk_cmd_buffer *cmd,
@@ -92,6 +96,56 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size);
 }
 
+/* [tr] HK_TR_PASSTS with HK_TR_PASSLOG: the ring of indirect grids' copies,
+ * made at the first indirect dispatch recorded; slot 0 is never handed out, a
+ * slot zeroed as it is taken (a copy that never ran reads 0 0 0).
+ */
+static struct agx_bo *tr_grid_bo;
+static uint32_t *tr_grid_map;
+static uint32_t tr_grid_w;
+static int tr_grid_on = -1;
+static simple_mtx_t tr_grid_mtx = SIMPLE_MTX_INITIALIZER;
+
+uint32_t
+hk_tr_grid_take(struct hk_device *dev, uint64_t *va)
+{
+   if (likely(p_atomic_read(&tr_grid_on) == 0))
+      return 0;
+
+   if (unlikely(p_atomic_read(&tr_grid_on) < 0)) {
+      simple_mtx_lock(&tr_grid_mtx);
+      if (tr_grid_on < 0) {
+         if (getenv("HK_TR_PASSLOG") &&
+             debug_get_bool_option("HK_TR_PASSTS", false)) {
+            tr_grid_bo = agx_bo_create(&dev->dev, HK_TR_GRID_SLOTS * 16, 0,
+                                       AGX_BO_WRITEBACK | AGX_BO_SHARED,
+                                       "[tr] indirect grids");
+            tr_grid_map = tr_grid_bo ? agx_bo_map(tr_grid_bo) : NULL;
+            if (tr_grid_map)
+               memset(tr_grid_map, 0, HK_TR_GRID_SLOTS * 16);
+         }
+         p_atomic_set(&tr_grid_on, tr_grid_map != NULL);
+      }
+      simple_mtx_unlock(&tr_grid_mtx);
+      if (!tr_grid_on)
+         return 0;
+   }
+
+   uint32_t slot;
+   do {
+      slot = p_atomic_inc_return(&tr_grid_w) % HK_TR_GRID_SLOTS;
+   } while (slot == 0);
+   memset(tr_grid_map + slot * 4, 0, 16);
+   *va = tr_grid_bo->va->addr + slot * 16;
+   return slot;
+}
+
+const uint32_t *
+hk_tr_grid_map(void)
+{
+   return p_atomic_read(&tr_grid_on) > 0 ? tr_grid_map : NULL;
+}
+
 /* A direct grid counts workgroups, unless in_threads: invocations, the last
  * workgroup of each dimension partial.
  */
@@ -154,6 +208,17 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
          else
             cs->stats.tr_cs[k].inv += (uint64_t)grid.count[0] *
                                       grid.count[1] * grid.count[2];
+         /* the first indirect dispatch's group counts, copied after it in
+          * the same stream
+          */
+         if (agx_is_indirect(grid) && !cs->stats.tr_cs[k].grid) {
+            uint64_t va;
+            uint32_t slot = hk_tr_grid_take(hk_cmd_buffer_device(cmd), &va);
+            if (slot) {
+               hk_cmd_copy(cmd, va, grid.ptr, 3 * sizeof(uint32_t));
+               cs->stats.tr_cs[k].grid = slot + 1;
+            }
+         }
          break;
       }
    }

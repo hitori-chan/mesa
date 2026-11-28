@@ -948,6 +948,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
     * start, their end printed 0
     */
    static uint8_t tr_ts_open[TR_TS_SLOTS];
+   /* each slot's compute stream's grid copies (hk_tr_grid_take's slot + 1),
+    * by its cs= entry
+    */
+   static uint32_t tr_ts_grid[TR_TS_SLOTS][8];
    static FILE *tr_tslog;
    if (unlikely(!p_atomic_read(&tr_passlog_init))) {
       simple_mtx_lock(&tr_mtx);
@@ -1006,6 +1010,18 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                     t[1] ? agx_gpu_timestamp_to_ns(&dev->dev, t[1]) : 0,
                     agx_gpu_timestamp_to_ns(&dev->dev, t[2]),
                     t[3] ? agx_gpu_timestamp_to_ns(&dev->dev, t[3]) : 0);
+            /* the indirect grids, once the stream has ended (an open slot's
+             * end is not known): g SLOT ENTRY X Y Z, in workgroups
+             */
+            const uint32_t *gm = hk_tr_grid_map();
+            for (unsigned k = 0; k < 8 && gm && t[3]; ++k) {
+               uint32_t g = tr_ts_grid[tr_ts_r % TR_TS_SLOTS][k];
+               if (g) {
+                  const uint32_t *v = gm + ((g - 1) % HK_TR_GRID_SLOTS) * 4;
+                  fprintf(tr_tslog, "g %u %u %u %u %u\n", tr_ts_r, k, v[0],
+                          v[1], v[2]);
+               }
+            }
          } else if (w - tr_ts_r < TR_TS_SLOTS / 2) {
             break;
          }
@@ -1014,6 +1030,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
           */
          memset(t, 0, 4 * sizeof(uint64_t));
          tr_ts_open[tr_ts_r % TR_TS_SLOTS] = 0;
+         memset(tr_ts_grid[tr_ts_r % TR_TS_SLOTS], 0,
+                sizeof(tr_ts_grid[0]));
          p_atomic_set(&tr_ts_r, tr_ts_r + 1);
       }
       fflush(tr_tslog);
@@ -1053,6 +1071,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          uint32_t tr_slot = tr_ts ? p_atomic_inc_return(&tr_ts_w) - 1 : 0;
          if (tr_open)
             tr_ts_open[tr_slot % TR_TS_SLOTS] = 1;
+         if (tr_ts && cs->type == HK_CS_CDM) {
+            for (unsigned k = 0; k < 8; ++k)
+               tr_ts_grid[tr_slot % TR_TS_SLOTS][k] = cs->stats.tr_cs[k].grid;
+         }
 
          /* [tr] HK_TR_PASSLOG */
          if (unlikely(tr_passlog)) {

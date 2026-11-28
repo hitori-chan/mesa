@@ -610,6 +610,8 @@ struct hk_cs {
          uint32_t n, indirect, instrs, size, threads, gprs, alu, spills,
             scratch, wg;
          uint64_t inv;
+         /* the first indirect dispatch's grid copy: its slot + 1, or 0 */
+         uint32_t grid;
       } tr_cs[8];
       uint32_t tr_cs_other;
       /* [tr] HK_TR_PASSLOG: the stream's libagx kernels by launches and
@@ -1205,6 +1207,14 @@ void hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
                    VkPipelineBindPoint bind_point);
 void hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
                  VkPipelineBindPoint bind_point);
+/* [tr] HK_TR_PASSTS: an indirect dispatch's group counts, copied on the GPU
+ * after it into a slot of a trace ring (HK_TR_GRID_SLOTS of 16 B) the pass
+ * log's drain reads once the stream has finished.
+ */
+enum { HK_TR_GRID_SLOTS = 1 << 16 };
+uint32_t hk_tr_grid_take(struct hk_device *dev, uint64_t *va);
+const uint32_t *hk_tr_grid_map(void);
+
 void hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src,
                  size_t size);
 void hk_cmd_fill(struct hk_cmd_buffer *cmd, uint64_t addr, size_t range,
