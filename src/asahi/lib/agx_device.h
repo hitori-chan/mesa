@@ -56,6 +56,7 @@ enum agx_dbg {
    AGX_DBG_NOCOMPRESSCOPY = BITFIELD_BIT(28),
    AGX_DBG_RTDISPATCH = BITFIELD_BIT(29),
    AGX_DBG_HWRT = BITFIELD_BIT(30),
+   AGX_DBG_NOHWRT = BITFIELD_BIT(31),
 };
 
 /* How many power-of-two levels in the BO cache do we want? 2^14 minimum chosen
