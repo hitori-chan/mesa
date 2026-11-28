@@ -520,11 +520,18 @@ replace_for_block(nir_builder *b, opt_preamble_ctx *ctx,
          then_def = _mesa_hash_table_search(remap_table, then_def)->data;
          else_def = _mesa_hash_table_search(remap_table, else_def)->data;
 
-         b->cursor =
-            nir_before_block_after_phis(nir_cursor_current_block(b->cursor));
+         nir_block *merge = nir_cursor_current_block(b->cursor);
+         b->cursor = nir_before_block_after_phis(merge);
 
          nir_def *repl = nir_if_phi(b, then_def, else_def);
          clone = nir_def_instr(repl);
+
+         /* Back to the end of the block, where the replay appends: the phi's
+          * store and what follows go after the stores of the block's earlier
+          * phis. From before them, those stores stayed at the end of the
+          * preamble and their phis live through all of it.
+          */
+         b->cursor = nir_after_block(merge);
 
          _mesa_hash_table_insert(remap_table, &phi->def, repl);
       } else {
