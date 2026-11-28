@@ -537,11 +537,6 @@ check_in_bounds(nir_builder *b, nir_intrinsic_instr *intr)
     * bound < load_size - 1. The limit is the buffer's (CSE, or the preamble),
     * where a clamp and an add were each load's. */
    unsigned k = load_size - 1;
-   if (debug_get_num_option("HK_TR_ROBUST", 0) & 1) {
-      nir_def *sat_offset = nir_umin_imm(b, offset, UINT32_MAX - k);
-      return nir_ult(b, nir_iadd_imm(b, sat_offset, k), bound);
-   }
-
    nir_def *lim = bound;
    if (k) {
       lim = nir_bcsel(b, nir_uge_imm(b, bound, k), nir_iadd_imm(b, bound, -k),
@@ -549,19 +544,6 @@ check_in_bounds(nir_builder *b, nir_intrinsic_instr *intr)
    }
 
    return nir_ult(b, offset, lim);
-}
-
-/* A bounded load's address, out of bounds the zero page: selected once its
- * base and offset are summed, two selects (one 64-bit), where the base's two
- * and the offset's one each took one. For an offset the load cannot take (not
- * an array element, amul, nor a constant within the zero page), which costs
- * the sum anyway: Cyberpunk 2077's light loops load storage words at byte
- * offsets. */
-static nir_def *
-select_address(nir_builder *b, nir_def *valid, nir_def *base, nir_def *offset)
-{
-   return nir_bcsel(b, valid, nir_iadd(b, base, nir_u2u64(b, offset)),
-                    nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
 }
 
 static nir_def *
@@ -611,28 +593,10 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
    nir_def *base = intr->src[0].ssa;
    nir_def *offset = intr->src[1].ssa;
 
-   /* Bounds check compatibly with the hardware address mode: an amul (or a
-    * sum with one) the load takes as its index, a constant within the zero
-    * page as its immediate; any other offset costs a 64-bit sum, so the sum is
-    * selected */
+   /* Bounds check compatibly with the hardware address mode */
    nir_def *valid = check_in_bounds(b, intr);
-   nir_scalar offs = nir_scalar_resolved(offset, 0);
-   bool folds = is_op(offs, nir_op_amul) ||
-                (is_op(offs, nir_op_iadd) &&
-                 (is_op(nir_scalar_chase_alu_src(offs, 0), nir_op_amul) ||
-                  is_op(nir_scalar_chase_alu_src(offs, 1), nir_op_amul))) ||
-                (nir_scalar_is_const(offs) &&
-                 (nir_scalar_as_uint(offs) + 16) < AGX_ZERO_PAGE_SIZE);
-   nir_def *addr;
-
-   if (folds || (debug_get_num_option("HK_TR_ROBUST", 0) & 2)) {
-      base =
-         nir_bcsel(b, valid, base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
-      offset = bound_offset(b, valid, offs);
-      addr = nir_iadd(b, base, nir_u2u64(b, offset));
-   } else {
-      addr = select_address(b, valid, base, offset);
-   }
+   base = nir_bcsel(b, valid, base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+   offset = bound_offset(b, valid, nir_scalar_resolved(offset, 0));
 
    enum gl_access_qualifier access = nir_intrinsic_access(intr);
 
@@ -641,7 +605,8 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
    }
 
    nir_def *val = nir_load_global(
-      b, intr->def.num_components, intr->def.bit_size, addr,
+      b, intr->def.num_components, intr->def.bit_size,
+      nir_iadd(b, base, nir_u2u64(b, offset)),
       .align_mul = nir_intrinsic_align_mul(intr),
       .align_offset = nir_intrinsic_align_offset(intr), .access = access);
 
