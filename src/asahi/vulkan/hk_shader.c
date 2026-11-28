@@ -143,9 +143,11 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
     * the three is a 64-bit tag XORed in, no tag in the key when it is off. */
    const uint64_t rq_unit =
       !!(pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY);
+   const bool hwrt = pdev->dev.params.gpu_generation >= 15 &&
+                     (pdev->dev.debug & AGX_DBG_HWRT);
    const uint64_t rq_knobs = (rq_unit ? 0x9e3779b97f4a7c15ull : 0) ^
                              (hk_hwrt_cand() ? 0xc2b2ae3d27d4eb4full : 0) ^
-                             (hk_hwrt_pipe() ? 0x165667b19e3779f9ull : 0);
+                             (hk_hwrt_pipe(hwrt) ? 0x165667b19e3779f9ull : 0);
 
    return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
            (perf_key << 56) | (((cdbg >> 24) & 1) << 60) |
