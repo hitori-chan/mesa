@@ -193,6 +193,17 @@ agx_lower_uniform_sources(agx_context *ctx)
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
 
          agx_foreach_src(I, s) {
+            /* G15: a texture's table base pair the instruction cannot name
+             * moves to its reserved pair after RA (agx_lower_g15_tex_base) */
+            if (ctx->key->dev.gpu_generation >= 15 && ctx->g15_tex_base &&
+                !ctx->is_preamble &&
+                (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                 I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                 I->op == AGX_OPCODE_IMAGE_LOAD) &&
+                (s == 2 || s == 6) && I->src[s].type == AGX_INDEX_UNIFORM &&
+                I->src[s].size == AGX_SIZE_64)
+               continue;
+
             /* G15's block write takes its descriptor's address in a uniform
              * pair (its 7-bit field reaches the low half only) */
             if (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE && s == 0 &&
