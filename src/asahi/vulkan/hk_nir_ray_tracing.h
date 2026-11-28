@@ -146,13 +146,13 @@ nir_def *hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d,
  */
 bool hk_hwrt_cand(void);
 
-/* HK_HWRT_PIPE=1: a ray-tracing pipeline's traces as ray queries
- * (hk_nir_rt_pipeline.c), so G15's ray unit walks them under hwrt; without
- * hwrt the ray query's software walk (a control). Not the default: the
- * unit's walk has not run a pipeline. Under hwrt without it a trace misses,
- * since the software walk cannot read G15's format.
+/* A ray-tracing pipeline's traces as ray queries (hk_nir_rt_pipeline.c),
+ * which G15's ray unit walks: under hwrt (hwrt true) unless HK_HWRT_PIPE=0,
+ * where a trace misses, since the software walk cannot read G15's format;
+ * without hwrt only with HK_HWRT_PIPE=1, on the ray query's software walk
+ * (a control).
  */
-bool hk_hwrt_pipe(void);
+bool hk_hwrt_pipe(bool hwrt);
 
 /* HK_HWRT_ELECT=1: one lane a SIMD group writes the unit's DriverParameters
  * and clique words (hk_nir_lower_ray_queries.c, rq_unit_params). Not in the
@@ -240,9 +240,9 @@ struct hk_rt_kernel_info {
    bool skip_aabbs;
 
    /* How a trace walks: hk's software walk over its own BVH; as a ray
-    * query, lowered with the kernel's other queries (HK_HWRT_PIPE: on G15's
-    * ray unit under hwrt); or not at all, a miss (hwrt without
-    * HK_HWRT_PIPE: no software walk reads G15's format)
+    * query, lowered with the kernel's other queries (hk_hwrt_pipe: on G15's
+    * ray unit under hwrt); or not at all, a miss (hwrt with HK_HWRT_PIPE=0:
+    * no software walk reads G15's format)
     */
    enum hk_rt_trace {
       HK_RT_TRACE_WALK,
