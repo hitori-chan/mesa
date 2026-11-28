@@ -13,6 +13,7 @@
 #include "util/u_qsort.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 #include "agx_opcodes.h"
 
 /*
@@ -839,10 +840,63 @@ min_algorithm(struct spill_ctx *ctx)
 }
 
 /*
- * TODO: Implement section 4.2 of the paper.
+ * The highest register demand in a block, as agx_calc_register_demand counts
+ * it (sources killed after the instruction, vectors rounded up to a power of
+ * two) in the spiller's units, without the registers RA reserves: what limit()
+ * would have to evict there with nothing spilled.
+ */
+static unsigned
+block_max_demand(struct spill_ctx *ctx, agx_block *block)
+{
+   unsigned demand = 0, late_kill = 0;
+
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_in, v)
+      demand += node_size(ctx, v);
+
+   unsigned max = demand;
+
+   agx_foreach_instr_in_block(block, I) {
+      /* Phis are in the live-in set already */
+      if (I->op == AGX_OPCODE_PHI)
+         continue;
+
+      demand -= late_kill;
+      late_kill = 0;
+
+      agx_foreach_ssa_src(I, s) {
+         if (!I->src[s].kill)
+            continue;
+
+         bool dupe = false;
+         for (unsigned i = 0; i < s; ++i)
+            dupe |= agx_is_equiv(I->src[i], I->src[s]);
+
+         if (!dupe)
+            late_kill += node_size(ctx, I->src[s].value);
+      }
+
+      agx_foreach_ssa_dest(I, d)
+         demand += node_size(ctx, I->dest[d].value);
+
+      max = MAX2(max, demand);
+   }
+
+   return max;
+}
+
+/*
+ * W_entry of a loop header, section 4.2 of the paper. The live-in values the
+ * loop uses come first, by next-use distance. A value live through the loop
+ * and not used in it keeps a register only where the loop's own peak leaves
+ * one free: else it would be evicted inside the loop and, being in W_entry,
+ * reloaded along the back edge at every iteration, and spilled again on each
+ * path into a block that expects it spilled. Left out, it is spilled once on
+ * the way into the loop and reloaded after it. A loop whose own values
+ * overflow the file spills inside however many are left out: its header
+ * keeps the values by next use alone.
  *
- * For now, we implement the simpler heuristic in Hack's thesis: sort
- * the live-in set (+ destinations of phis) by next-use distance.
+ * The loop is its header and the blocks up to the last one branching back to
+ * it: emit_loop places them consecutively, its break block after them.
  */
 static ATTRIBUTE_NOINLINE void
 compute_w_entry_loop_header(struct spill_ctx *ctx)
@@ -864,18 +918,80 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    /* Sort by next-use distance */
    util_qsort_r(candidates, j, sizeof(struct candidate), cmp_dist, ctx);
 
-   /* Take as much as we can */
-   for (unsigned i = 0; i < j; ++i) {
-      unsigned node = candidates[i].node;
-      unsigned comps = node_size(ctx, node);
+   /* Remat-only spilling evicts nothing it cannot rematerialize: take as much
+    * as we can, by next-use distance alone.
+    */
+   bool loop_aware = !ctx->remat_only &&
+                     !(agx_compiler_debug & AGX_DBG_OLDSPILL);
+   BITSET_WORD *used = NULL;
+   signed through_free = INT32_MAX;
 
-      if ((ctx->nW + comps) <= ctx->k) {
-         insert_W(ctx, node);
-         sb->W_entry[sb->nW_entry++] = node;
+   if (loop_aware) {
+      unsigned latch = block->index;
+      agx_foreach_predecessor(block, pred) {
+         latch = MAX2(latch, (*pred)->index);
+      }
+
+      used = BITSET_CALLOC(ctx->n);
+      unsigned loop_max = 0;
+
+      list_for_each_entry_from(agx_block, b, block, &ctx->shader->blocks,
+                               link) {
+         if (b->index > latch)
+            break;
+
+         loop_max = MAX2(loop_max, block_max_demand(ctx, b));
+
+         agx_foreach_instr_in_block(b, I) {
+            agx_foreach_ssa_src(I, s)
+               BITSET_SET(used, I->src[s].value);
+         }
+      }
+
+      unsigned through = 0;
+      for (unsigned i = 0; i < j; ++i) {
+         if (!BITSET_TEST(used, candidates[i].node))
+            through += node_size(ctx, candidates[i].node);
+      }
+
+      /* What the loop's peak leaves of the register file with every value
+       * live through it spilled. A loop whose own values overflow the file
+       * spills inside whatever the header keeps: there the header keeps the
+       * values by next use alone, as before.
+       */
+      signed own = (signed)loop_max - (signed)through;
+      if (own <= (signed)ctx->k)
+         through_free = (signed)ctx->k - own;
+      else
+         loop_aware = false;
+   }
+
+   /* Take as much as we can: first what the loop uses, then what lives
+    * through it, as far as the loop leaves room for it.
+    */
+   for (unsigned pass = 0; pass < (loop_aware ? 2 : 1); ++pass) {
+      for (unsigned i = 0; i < j; ++i) {
+         unsigned node = candidates[i].node;
+         unsigned comps = node_size(ctx, node);
+
+         if (loop_aware && BITSET_TEST(used, node) != (pass == 0))
+            continue;
+
+         if (pass == 1 && (signed)comps > through_free)
+            continue;
+
+         if ((ctx->nW + comps) <= ctx->k) {
+            insert_W(ctx, node);
+            sb->W_entry[sb->nW_entry++] = node;
+
+            if (pass == 1)
+               through_free -= comps;
+         }
       }
    }
 
    assert(ctx->nW <= ctx->k);
+   free(used);
    free(candidates);
 }
 
