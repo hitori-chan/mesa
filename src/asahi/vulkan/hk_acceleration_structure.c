@@ -168,7 +168,7 @@ hk_init_scratch(VkCommandBuffer commandBuffer,
                   state->build_info->scratchData.deviceAddress +
                      state->scratch.header_offset,
                   hk_pool_upload(cmd, &header, sizeof(header), 4),
-                  sizeof(header));
+                  sizeof(header), AGX_BARRIER_ALL);
    }
 }
 
@@ -229,7 +229,7 @@ hk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   hk_cmd_fill(cmd, addr, size, data);
+   hk_cmd_fill(cmd, addr, size, data, AGX_BARRIER_ALL);
 }
 
 static const struct vk_acceleration_structure_build_ops hk_build_ops = {
