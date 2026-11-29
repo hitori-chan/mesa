@@ -583,6 +583,12 @@ struct hk_cs {
     */
    bool post_gfx;
 
+   /* G15 CDM: a launch since the last barrier. Launches between Vulkan's
+    * barriers run unordered (as Metal's concurrent encoder's); a stream's end
+    * and an ordered launch after them emit the barrier (hk_cdm_order).
+    */
+   bool cdm_unordered;
+
    /* Statistics */
    struct {
       uint32_t calls, cmds, flushes, merged;
@@ -631,6 +637,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    assert(a->type == HK_CS_CDM && b->type == HK_CS_CDM);
    assert(a->cmd == b->cmd);
    assert(!a->timestamp.end.handle);
+   assert(!a->cdm_unordered && "a stream ends ordered (hk_cdm_order)");
 
    agx_cdm_jump(a->current, b->addr);
    a->current = b->current;
@@ -645,6 +652,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->cr.wait_stores |= b->cr.wait_stores;
    a->cr.wait_cdm_ts |= b->cr.wait_cdm_ts;
    a->post_gfx &= b->post_gfx;
+   a->cdm_unordered = b->cdm_unordered;
 
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;
@@ -935,6 +943,7 @@ hk_cs_destroy(struct hk_cs *cs)
 
 void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_dispatch_timestamp_nop(struct hk_cmd_buffer *cmd);
+void hk_cdm_order(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 static void
 hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
@@ -959,6 +968,11 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
       if (cs->imm_writes.size) {
          hk_dispatch_imm_writes(cmd, cs);
       }
+
+      /* What reads this stream's writes follows a barrier, also when a merge
+       * makes it a later stream's start (merge_control_streams)
+       */
+      hk_cdm_order(cmd, cs);
    }
 
    *ptr = NULL;
@@ -1127,10 +1141,13 @@ void hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
                    VkPipelineBindPoint bind_point);
 void hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
                  VkPipelineBindPoint bind_point);
+/* barrier: AGX_BARRIER_ALL for hk's own chained copies and fills,
+ * AGX_BARRIER_NONE for the application's transfers (hk_transfer_barrier)
+ */
 void hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src,
-                 size_t size);
+                 size_t size, enum agx_barrier barrier);
 void hk_cmd_fill(struct hk_cmd_buffer *cmd, uint64_t addr, size_t range,
-                 uint32_t data);
+                 uint32_t data, enum agx_barrier barrier);
 void hk_zero_initialized_transitions(struct hk_cmd_buffer *cmd,
                                      const VkDependencyInfo *info);
 void hk_cmd_dispatch_dgc(struct hk_cmd_buffer *cmd, uint64_t addr);
@@ -1174,20 +1191,25 @@ void hk_usc_upload_spilled_rt_descs(struct agx_usc_builder *b,
 
 void hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs);
 
+/* An ordered launch runs after every launch before it in its stream and
+ * before every one after it: hk's own chained kernels. An unordered one (an
+ * application's dispatch or transfer) is ordered only by Vulkan's barriers,
+ * which end the stream.
+ */
 void hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
                                  struct agx_cdm_launch_word_0_packed launch,
                                  uint32_t usc, struct agx_grid grid,
-                                 struct agx_workgroup local_size);
+                                 struct agx_workgroup local_size, bool ordered);
 
 void hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
                           struct agx_shader_info *info, uint32_t usc,
-                          struct agx_grid grid,
-                          struct agx_workgroup local_size);
+                          struct agx_grid grid, struct agx_workgroup local_size,
+                          bool ordered);
 
 static inline void
 hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_shader *s, struct agx_grid grid,
-                            struct agx_workgroup local_size)
+                            struct agx_workgroup local_size, bool ordered)
 {
    if (agx_is_shader_empty(&s->b))
       return;
@@ -1196,7 +1218,7 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint32_t usc = hk_upload_usc_words(cmd, s, s->only_linked);
 
    hk_reserve_scratch(cmd, cs, s);
-   hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size);
+   hk_dispatch_with_usc(dev, cs, &s->b.info, usc, grid, local_size, ordered);
 }
 
 void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,

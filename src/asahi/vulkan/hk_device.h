@@ -167,6 +167,7 @@ enum hk_perftest {
    HK_PERF_SWMESH = BITFIELD_BIT(20),
    /* Not an option: on G15 unless swmesh is set */
    HK_PERF_HWMESH = BITFIELD_BIT(21),
+   HK_PERF_CDMSERIAL = BITFIELD_BIT(22),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
