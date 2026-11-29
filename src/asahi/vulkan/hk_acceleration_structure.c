@@ -205,7 +205,8 @@ hk_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   hk_cmd_copy(cmd, addr, hk_pool_upload(cmd, data, size, 4), size);
+   hk_cmd_copy(cmd, addr, hk_pool_upload(cmd, data, size, 4), size,
+               AGX_BARRIER_ALL);
 }
 
 /* hk_cmd_copy's dispatch is a compute one: the pipeline barrier the builder
@@ -222,7 +223,7 @@ hk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   hk_cmd_fill(cmd, addr, size, data);
+   hk_cmd_fill(cmd, addr, size, data, AGX_BARRIER_ALL);
 }
 
 static const struct vk_acceleration_structure_build_ops hk_build_ops = {

@@ -1354,8 +1354,11 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       usc = agx_usc_addr(&dev->dev, t.gpu);
    }
 
+   /* AGX_BARRIER_NONE: an application's transfer, or launches that only the
+    * render after the stream reads (the robust index draws)
+    */
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch, usc, grid,
-                               prog->b.workgroup);
+                               prog->b.workgroup, barrier & AGX_BARRIER_ALL);
 }
 
 void
