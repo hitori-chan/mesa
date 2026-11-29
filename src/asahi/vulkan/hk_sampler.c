@@ -145,8 +145,13 @@ pack_sampler(const struct hk_physical_device *pdev,
              bool workaround_rgba4, struct agx_sampler_packed *out)
 {
    agx_pack(out, SAMPLER, cfg) {
-      cfg.minimum_lod = info->minLod;
-      cfg.maximum_lod = info->maxLod;
+      /* A minimum LOD above 0 must stay above 0 (agx_round_min_lod), and the
+       * maximum must not fall below it
+       */
+      float min_lod = agx_round_min_lod(info->minLod);
+
+      cfg.minimum_lod = min_lod;
+      cfg.maximum_lod = MAX2(info->maxLod, min_lod);
       cfg.magnify = translate_filter(info->magFilter);
       cfg.minify = translate_filter(info->minFilter);
       cfg.mip_filter = translate_mipfilter(info->mipmapMode);
