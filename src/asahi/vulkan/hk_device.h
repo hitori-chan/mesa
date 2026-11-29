@@ -147,10 +147,21 @@ void hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc);
 static inline struct agx_scratch *
 hk_device_scratch(struct hk_device *dev, mesa_shader_stage stage)
 {
+   /* One base for the whole vertex pipeline: the render job's helper takes
+    * the vs pool's (hk_queue.c), whatever the stage, so every vertex-family
+    * stage allocates from it. A tessellation evaluation shader's ray-query
+    * walk allocates from the cs pool and reads the walk's state back from
+    * the vs pool's (zero), as the dEQP ray_query builtin tese cases saw.
+    */
    switch (stage) {
    case MESA_SHADER_FRAGMENT:
       return &dev->scratch.fs;
    case MESA_SHADER_VERTEX:
+   case MESA_SHADER_TESS_CTRL:
+   case MESA_SHADER_TESS_EVAL:
+   case MESA_SHADER_GEOMETRY:
+   case MESA_SHADER_TASK:
+   case MESA_SHADER_MESH:
       return &dev->scratch.vs;
    default:
       return &dev->scratch.cs;
