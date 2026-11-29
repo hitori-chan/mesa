@@ -2044,7 +2044,7 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                             vs->info.stage == MESA_SHADER_VERTEX
                                                ? gfx->linked[MESA_SHADER_VERTEX]
                                                : vs->only_linked),
-                        grid_vs, wg);
+                        grid_vs, wg, true);
 
    /* Transform feedback and various queries require extra dispatching,
     * determine if we need that here.
@@ -2063,7 +2063,7 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       /* If we need counts, launch the count shader and prefix sum the results. */
       if (count_words) {
          perf_debug(dev, "Geometry shader count");
-         hk_dispatch_with_local_size(cmd, cs, count, grid_gs, wg);
+         hk_dispatch_with_local_size(cmd, cs, count, grid_gs, wg, true);
       }
 
       if (count->info.gs.prefix_sum) {
@@ -2075,11 +2075,11 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       /* Transform feedback / query program */
       perf_debug(dev, "Transform feedback / geometry query");
       hk_dispatch_with_local_size(cmd, cs, pre_gs, agx_1d(1),
-                                  agx_workgroup(1, 1, 1));
+                                  agx_workgroup(1, 1, 1), true);
    }
 
    /* Pre-rast geometry shader */
-   hk_dispatch_with_local_size(cmd, cs, main, grid_gs, wg);
+   hk_dispatch_with_local_size(cmd, cs, main, grid_gs, wg, true);
 
    if (poly_gs_indexed(count->info.gs.shape)) {
       enum agx_index_size index_size =
@@ -2180,11 +2180,12 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_dispatch_with_usc(
       dev, cs, &vs->b.info,
       hk_upload_usc_words(cmd, vs, gfx->linked[MESA_SHADER_VERTEX]), grid_vs,
-      agx_workgroup(64, 1, 1));
+      agx_workgroup(64, 1, 1), true);
 
    hk_dispatch_with_usc(
       dev, cs, &tcs->b.info, hk_upload_usc_words(cmd, tcs, tcs->only_linked),
-      grid_tcs, agx_workgroup(tcs->info.tess.tcs_output_patch_size, 1, 1));
+      grid_tcs, agx_workgroup(tcs->info.tess.tcs_output_patch_size, 1, 1),
+      true);
 
    /* The hardware tessellator takes the levels the TCS wrote: the draw is
     * hk_vdm_tessellate's.
@@ -4198,8 +4199,10 @@ hk_robust_batch_flush(struct hk_cmd_buffer *cmd)
    if (!table)
       return;
 
-   libagx_draw_robust_index_multi(cmd, agx_1d(32 * n),
-                                  AGX_BARRIER_ALL | AGX_PREGFX, table,
+   /* Each draw's own words and heap memory, read by the render alone: no
+    * barrier between them (hk_dispatch_with_usc_launch)
+    */
+   libagx_draw_robust_index_multi(cmd, agx_1d(32 * n), AGX_PREGFX, table,
                                   hk_heap(cmd), b->index_buffer,
                                   b->index_buffer_range_B, b->restart,
                                   b->topology, dev->dev.chip, b->index_size);
@@ -5192,10 +5195,9 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
             hk_robust_batch_add(cmd, target, draw, topology);
          } else {
             libagx_draw_robust_index(
-               cmd, agx_1d(32), AGX_BARRIER_ALL | AGX_PREGFX, target,
-               hk_heap(cmd), draw.b.ptr, draw.index_buffer,
-               draw.index_buffer_range_B, draw.restart, topology,
-               dev->dev.chip, draw.index_size);
+               cmd, agx_1d(32), AGX_PREGFX, target, hk_heap(cmd), draw.b.ptr,
+               draw.index_buffer, draw.index_buffer_range_B, draw.restart,
+               topology, dev->dev.chip, draw.index_size);
          }
       } else if (dgc_index && !adj) {
          size_t size_B = libagx_dgc_vdm_size(dev->dev.chip, draw.restart);
@@ -5945,7 +5947,7 @@ hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_grid grid)
             cmd, ccs, ts,
             agx_grid_indirect_local(
                params + offsetof(struct poly_mesh_params, task_grid)),
-            agx_workgroup(wg[0], wg[1], wg[2]));
+            agx_workgroup(wg[0], wg[1], wg[2]), true);
 
          hk_mesh_workgroup(main, wg);
          libagx_mesh_setup_from_task(
@@ -5959,7 +5961,7 @@ hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_grid grid)
          cmd, ccs, main,
          agx_grid_indirect_local(params +
                                  offsetof(struct poly_mesh_params, mesh_grid)),
-         agx_workgroup(wg[0], wg[1], wg[2]));
+         agx_workgroup(wg[0], wg[1], wg[2]), true);
 
       hk_mesh_queries(cmd, params, ts != NULL, info);
 

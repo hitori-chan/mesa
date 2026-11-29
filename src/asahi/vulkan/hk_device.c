@@ -59,6 +59,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"nolowercache", HK_PERF_NOLOWERCACHE, "Lower every stage, not a result kept for the same input"},
    {"synccompile", HK_PERF_SYNCCOMPILE, "Compile a pipeline's stages before its creation returns"},
    {"swmesh",    HK_PERF_SWMESH,   "G15: run every mesh draw as compute, none in the mesh hardware"},
+   {"cdmserial", HK_PERF_CDMSERIAL, "G15: a barrier after every compute launch, as Metal's serial encoder"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

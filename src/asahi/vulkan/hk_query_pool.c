@@ -432,7 +432,7 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
 
       hk_cmd_copy(cmd, hk_query_report_addr(dev, pool, query),
                   vk_acceleration_structure_get_va(accel) + field,
-                  sizeof(uint64_t));
+                  sizeof(uint64_t), AGX_BARRIER_ALL);
       hk_queue_write(cmd, hk_query_available_addr(pool, query), 1, false);
    }
 }
