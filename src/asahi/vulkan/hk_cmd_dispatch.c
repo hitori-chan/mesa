@@ -53,13 +53,35 @@ hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
    cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
 
    cs->stats.flushes++;
+   cs->cdm_unordered = false;
 }
 
+/* The barrier after the unordered launches since the last one, if any */
+void
+hk_cdm_order(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   if (!cs->cdm_unordered)
+      return;
+
+   hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
+   hk_cdm_cache_flush(hk_cmd_buffer_device(cmd), cs);
+}
+
+/*
+ * G15: Metal emits the barrier after every dispatch of a serial encoder alone.
+ * A concurrent encoder's dispatches get none, and its memoryBarrierWithScope:
+ * and memoryBarrierWithResources: emit the serial one, whatever the scope
+ * (AGXMetalG15X_M1_272: performEnqueueKernel 0x24be9cdbc, encodeBarrier
+ * 0x24be97820, 0x24bf0361c, 0x24bf036e4). Vulkan orders dispatches only at
+ * the application's barriers, which end the stream (hk_cdm_order): an
+ * unordered launch gets none. HK_PERFTEST=cdmserial keeps one after every
+ * launch; G13 and G14 keep it always.
+ */
 void
 hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
                             struct agx_cdm_launch_word_0_packed launch,
                             uint32_t usc, struct agx_grid grid,
-                            struct agx_workgroup wg)
+                            struct agx_workgroup wg, bool ordered)
 {
    hk_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
    cs->stats.cmds++;
@@ -69,16 +91,25 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
       return;
    }
 
+   ordered |= dev->dev.params.gpu_generation < 15 || HK_PERF(dev, CDMSERIAL);
+
+   if (ordered && cs->cdm_unordered)
+      hk_cdm_cache_flush(dev, cs);
+
    cs->current = agx_cdm_launch(cs->current, dev->dev.chip, grid, wg, launch,
                                 dev->dev.shader_base, usc);
 
-   hk_cdm_cache_flush(dev, cs);
+   if (ordered)
+      hk_cdm_cache_flush(dev, cs);
+   else
+      cs->cdm_unordered = true;
 }
 
 void
 hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
                      struct agx_shader_info *info, uint32_t usc,
-                     struct agx_grid grid, struct agx_workgroup local_size)
+                     struct agx_grid grid, struct agx_workgroup local_size,
+                     bool ordered)
 {
    struct agx_cdm_launch_word_0_packed launch;
    agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
@@ -89,7 +120,7 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
 
-   hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size);
+   hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size, ordered);
 }
 
 /* A direct grid counts workgroups, unless in_threads: invocations, the last
@@ -127,7 +158,8 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
       grid.count[2] *= local_size.z;
    }
 
-   hk_dispatch_with_local_size(cmd, cs, s, grid, local_size);
+   /* vk_meta's dispatches keep their order: its operations are hk's own */
+   hk_dispatch_with_local_size(cmd, cs, s, grid, local_size, cmd->in_meta);
    cs->stats.calls++;
 }
 
@@ -274,7 +306,7 @@ trace_rays(struct hk_cmd_buffer *cmd, uint64_t params, struct agx_grid grid)
       agx_workgroup(s->b.info.workgroup_size[0], s->b.info.workgroup_size[1],
                     s->b.info.workgroup_size[2]);
 
-   hk_dispatch_with_local_size(cmd, cs, s, grid, local_size);
+   hk_dispatch_with_local_size(cmd, cs, s, grid, local_size, true);
    cs->stats.calls++;
 }
 
@@ -321,7 +353,7 @@ indirect_rt_grid(struct hk_cmd_buffer *cmd, uint64_t size)
    };
 
    uint64_t addr = hk_pool_upload(cmd, grid, sizeof(grid), 16);
-   hk_cmd_copy(cmd, addr, size, 3 * sizeof(uint32_t));
+   hk_cmd_copy(cmd, addr, size, 3 * sizeof(uint32_t), AGX_BARRIER_ALL);
 
    return agx_grid_indirect_local(addr);
 }
@@ -368,7 +400,7 @@ hk_CmdTraceRaysIndirectKHR(
       pHitShaderBindingTable, pCallableShaderBindingTable, 0, 0, 0);
 
    hk_cmd_copy(cmd, params + offsetof(VkTraceRaysIndirectCommand2KHR, width),
-               indirectDeviceAddress, 3 * sizeof(uint32_t));
+               indirectDeviceAddress, 3 * sizeof(uint32_t), AGX_BARRIER_ALL);
 
    trace_rays(cmd, params, indirect_rt_grid(cmd, indirectDeviceAddress));
 }
