@@ -630,6 +630,41 @@ agx_optimizer_zext64(agx_instr **defs, agx_instr *I)
    }
 }
 
+/*
+ * G15: a texture's table base (sources 2 and 6) that is a uniform pair the
+ * instruction cannot name stays that uniform, through the moves a 64-bit
+ * load_preamble is emitted as: agx_lower_g15_tex_base moves it to its reserved
+ * pair after RA, once while the pair holds it, where a register copy of it
+ * lived through the block and was moved again before each texture.
+ */
+static void
+agx_optimizer_g15_tex_base(agx_instr **defs, agx_instr *I)
+{
+   const unsigned srcs[2] = {2, 6};
+
+   for (unsigned i = 0; i < 2; ++i) {
+      agx_index src = I->src[srcs[i]];
+      if (src.type != AGX_INDEX_NORMAL || src.size != AGX_SIZE_64)
+         continue;
+
+      agx_instr *def = defs[src.value];
+      while (def && def->op == AGX_OPCODE_MOV &&
+             def->src[0].type == AGX_INDEX_NORMAL &&
+             def->src[0].size == AGX_SIZE_64)
+         def = defs[def->src[0].value];
+
+      if (!def || def->op != AGX_OPCODE_MOV)
+         continue;
+
+      agx_index u = def->src[0];
+      if (u.type != AGX_INDEX_UNIFORM || u.size != AGX_SIZE_64 || u.neg ||
+          u.abs || ((u.value & 3) == 0 && u.value < 64))
+         continue;
+
+      I->src[srcs[i]] = u;
+   }
+}
+
 void
 agx_optimizer_forward(agx_context *ctx)
 {
@@ -668,6 +703,12 @@ agx_optimizer_forward(agx_context *ctx)
          agx_optimizer_ballot(ctx, defs, I);
       } else if (I->op == AGX_OPCODE_BITOP) {
          agx_optimizer_bitop(defs, I);
+      } else if (g15 && ctx->g15_tex_base && !ctx->is_preamble &&
+                 (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                  I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                  I->op == AGX_OPCODE_IMAGE_LOAD) &&
+                 !(agx_compiler_debug & AGX_DBG_OLDTEXBASE)) {
+         agx_optimizer_g15_tex_base(defs, I);
       } else if (I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) {
          agx_optimizer_signext(defs, I);
 
