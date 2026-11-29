@@ -13,6 +13,7 @@
 
 #ifndef __OPENCL_VERSION__
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include "util/half_float.h"
 #endif
@@ -52,6 +53,24 @@ __gen_unpack_lod(CONST uint32_t *restrict cl, uint32_t start, uint32_t end)
 {
    return ((float)__gen_unpack_uint(cl, start, end)) / (1 << 6);
 }
+
+/*
+ * A minimum LOD above zero forces minification (the LOD is clamped to it, so it
+ * is above zero for any sample, including one without derivatives, whose LOD
+ * is the explicit 0 that Vulkan's compute shaders sample with). Truncating it
+ * to the field's 1/64 turns 0.01 into 0, and the hardware magnifies. Round to
+ * the nearest 1/64, but not down to 0 for a positive one.
+ */
+#ifndef __OPENCL_VERSION__
+static inline float
+agx_round_min_lod(float f)
+{
+   if (!(f > 0.0f))
+      return 0.0f;
+
+   return fmaxf(rintf(fminf(f, 14.0f) * (1 << 6)), 1.0f) / (1 << 6);
+}
+#endif
 
 static inline uint64_t
 __gen_unpack_sint(CONST uint32_t *restrict cl, uint32_t start, uint32_t end)
