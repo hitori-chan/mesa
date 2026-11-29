@@ -531,9 +531,18 @@ check_in_bounds(nir_builder *b, nir_intrinsic_instr *intr)
 
    /* TODO: handle also the iadd(amul) pattern, this is important */
 
-   /* Otherwise bounds check in bytes */
-   nir_def *sat_offset = nir_umin_imm(b, offset, UINT32_MAX - (load_size - 1));
-   return nir_ult(b, nir_iadd_imm(b, sat_offset, load_size - 1), bound);
+   /* Otherwise bounds check in bytes: offset + load_size - 1 < bound without
+    * the sum wrapping is offset < bound - (load_size - 1), and no offset where
+    * bound < load_size - 1. The limit is the buffer's (CSE, or the preamble),
+    * where a clamp and an add were each load's. */
+   unsigned k = load_size - 1;
+   nir_def *lim = bound;
+   if (k) {
+      lim = nir_bcsel(b, nir_uge_imm(b, bound, k), nir_iadd_imm(b, bound, -k),
+                      nir_imm_int(b, 0));
+   }
+
+   return nir_ult(b, offset, lim);
 }
 
 static nir_def *
