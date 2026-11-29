@@ -62,6 +62,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"nodfdx",    AGX_DBG_NODFDX,    "G15: derivatives as quad swaps and subtractions, not dfdx and dfdy"},
    {"oldbody",   AGX_DBG_OLDBODY,   "(a + #b) * #c as fadd and fmul, not one fma; G15: a sample's coordinates moved into its crs, not written there by the perspective multiply"},
    {"nospectex", AGX_DBG_NOSPECTEX, "G15: a loop's branches keep their samples, not run where the branch would not"},
+   {"oldzext",   AGX_DBG_OLDZEXT,   "A 64-bit add of a zero-extended 32-bit value takes it as a register pair, not as a zero-extended source"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

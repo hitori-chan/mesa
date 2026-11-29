@@ -7,6 +7,7 @@
 #include "util/macros.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 #include "agx_opcodes.h"
 
 /* AGX peephole optimizer responsible for instruction combining. It operates in
@@ -589,6 +590,46 @@ agx_optimizer_signext(agx_instr **defs, agx_instr *I)
    }
 }
 
+/*
+ * A 64-bit add of a 32-bit value widened by a collect with a zero high half
+ * (NIR's u2u64, lowered to pack_64_2x32_split(x, 0)) adds the value itself,
+ * zero-extended (abs), as copyprop does for a widening mov: the collect cost
+ * two moves into a register pair. Robust buffer loads whose byte offset does
+ * not fold into the load take base + u2u64(offset) each (Cyberpunk 2077's
+ * 2 x 3040x1920 compute shader: 101 such adds, 3134 instructions).
+ */
+static void
+agx_optimizer_zext64(agx_instr **defs, agx_instr *I)
+{
+   if (I->dest[0].size != AGX_SIZE_64)
+      return;
+
+   agx_foreach_ssa_src(I, s) {
+      agx_index src = I->src[s];
+      agx_instr *def = defs[src.value];
+
+      if (src.neg || src.abs || src.size != AGX_SIZE_64 || def == NULL ||
+          def->op != AGX_OPCODE_COLLECT || def->nr_srcs != 2)
+         continue;
+
+      agx_index lo = def->src[0], hi = def->src[1];
+      if (lo.size != AGX_SIZE_32 || lo.neg || lo.abs ||
+          (lo.type != AGX_INDEX_NORMAL && lo.type != AGX_INDEX_UNIFORM))
+         continue;
+
+      bool zero = hi.type == AGX_INDEX_IMMEDIATE && hi.value == 0;
+      if (hi.type == AGX_INDEX_NORMAL && defs[hi.value] &&
+          defs[hi.value]->op == AGX_OPCODE_MOV_IMM && defs[hi.value]->imm == 0)
+         zero = true;
+
+      if (!zero)
+         continue;
+
+      agx_replace_src(I, s, lo);
+      I->src[s].abs = true;
+   }
+}
+
 void
 agx_optimizer_forward(agx_context *ctx)
 {
@@ -629,6 +670,10 @@ agx_optimizer_forward(agx_context *ctx)
          agx_optimizer_bitop(defs, I);
       } else if (I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) {
          agx_optimizer_signext(defs, I);
+
+         if (I->op == AGX_OPCODE_IADD &&
+             !(agx_compiler_debug & AGX_DBG_OLDZEXT))
+            agx_optimizer_zext64(defs, I);
       }
    }
 
