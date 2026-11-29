@@ -1671,8 +1671,20 @@ agx_ra(agx_context *ctx)
     * shader is compiled again without one (agx_compile_shader_nir)
     */
    if (g15 && spilling && !can_spill && ctx->is_preamble) {
-      ctx->ra_failed = true;
-      return;
+      /* Unless its constants, rematerialized at their uses, bring it under:
+       * Cyberpunk 2077's preambles hold their loads' offsets (CSE'd
+       * mov_imms) across hundreds of loads, and lost their preamble, so their
+       * main programs spilled, for a few halves over
+       */
+      unsigned remat_demand = agx_calc_register_demand(ctx, true);
+
+      if (remat_demand + 6 > max_possible_regs) {
+         ctx->ra_failed = true;
+         return;
+      }
+
+      spilling = false;
+      remat = true;
    }
 
    if (spilling || remat) {
