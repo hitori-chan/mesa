@@ -66,6 +66,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"nospectex", AGX_DBG_NOSPECTEX, "G15: a loop's branches keep their samples, not run where the branch would not"},
    {"oldspill",  AGX_DBG_OLDSPILL,  "The spiller fills a loop header's registers by next use alone, values live through the loop included"},
    {"oldzext",   AGX_DBG_OLDZEXT,   "A 64-bit add of a zero-extended 32-bit value takes it as a register pair, not as a zero-extended source"},
+   {"oldtexbase", AGX_DBG_OLDTEXBASE, "G15: a texture's table bases moved to their reserved pairs before each texture, from registers, not once while the pairs hold them"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -2187,27 +2188,78 @@ agx_translate_sampler_g15(agx_builder *b, nir_src *handle, agx_index *base)
 static void
 agx_lower_g15_tex_base(agx_context *ctx)
 {
-   agx_foreach_instr_global(ctx, I) {
-      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
-          I->op != AGX_OPCODE_TEXTURE_LOAD && I->op != AGX_OPCODE_IMAGE_LOAD)
-         continue;
+   /* The uniform pair each reserved pair holds at a block's end (null where
+    * not known). Nothing else writes the reserved pairs and a uniform keeps
+    * its value through the main program, so a pair that holds a texture's
+    * uniform base on every path to it is not written again: a loop of eight
+    * fetches of one table moved its two bases before each fetch. A back
+    * edge's state is not known at the loop's header, so the first texture of
+    * each iteration moves them; a base in registers moves every time. */
+   agx_index *held = calloc(2 * ctx->num_blocks, sizeof(agx_index));
+   BITSET_WORD *done = BITSET_CALLOC(ctx->num_blocks);
 
-      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-      const unsigned srcs[2] = {2, 6};
+   agx_foreach_block(ctx, block) {
+      agx_index cur[2] = {agx_null(), agx_null()};
+      bool first = true;
 
-      for (unsigned i = 0; i < 2; ++i) {
-         agx_index base = I->src[srcs[i]];
-         if (base.type != AGX_INDEX_REGISTER &&
-             (base.type != AGX_INDEX_UNIFORM ||
-              ((base.value & 3) == 0 && base.value < 64)))
+      agx_foreach_predecessor(block, pred) {
+         for (unsigned i = 0; i < 2; ++i) {
+            agx_index h = BITSET_TEST(done, (*pred)->index)
+                             ? held[2 * (*pred)->index + i]
+                             : agx_null();
+
+            if (first)
+               cur[i] = h;
+            else if (!agx_is_equiv(cur[i], h) || cur[i].size != h.size)
+               cur[i] = agx_null();
+         }
+
+         first = false;
+      }
+
+      agx_foreach_instr_in_block(block, I) {
+         /* a preamble's uniform store changes what a held pair would hold */
+         if (I->op == AGX_OPCODE_UNIFORM_STORE)
+            cur[0] = cur[1] = agx_null();
+
+         if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->op != AGX_OPCODE_TEXTURE_LOAD &&
+             I->op != AGX_OPCODE_IMAGE_LOAD)
             continue;
 
-         agx_index pair =
-            agx_register(AGX_G15_TEX_BASE_REG + 4 * i, AGX_SIZE_64);
-         agx_mov_to(&b, pair, base);
-         I->src[srcs[i]] = pair;
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         const unsigned srcs[2] = {2, 6};
+
+         for (unsigned i = 0; i < 2; ++i) {
+            agx_index base = I->src[srcs[i]];
+
+            /* a pair the instruction names (below u32) is read in place */
+            if (base.type != AGX_INDEX_REGISTER &&
+                (base.type != AGX_INDEX_UNIFORM ||
+                 ((base.value & 3) == 0 && base.value < 64)))
+               continue;
+
+            agx_index pair =
+               agx_register(AGX_G15_TEX_BASE_REG + 4 * i, AGX_SIZE_64);
+
+            bool uniform = base.type == AGX_INDEX_UNIFORM;
+            if (!(uniform && agx_is_equiv(cur[i], base) &&
+                  cur[i].size == base.size) ||
+                (agx_compiler_debug & AGX_DBG_OLDTEXBASE))
+               agx_mov_to(&b, pair, base);
+
+            cur[i] = uniform ? base : agx_null();
+            I->src[srcs[i]] = pair;
+         }
       }
+
+      held[2 * block->index] = cur[0];
+      held[2 * block->index + 1] = cur[1];
+      BITSET_SET(done, block->index);
    }
+
+   free(held);
+   free(done);
 }
 
 /* G15: a preload inside the reserved pairs (a vertex shader's IDs, r4 to r6
