@@ -1602,8 +1602,20 @@ agx_ra(agx_context *ctx)
     * shader is compiled again without one (agx_compile_shader_nir)
     */
    if (g15 && spilling && !can_spill && ctx->is_preamble) {
-      ctx->ra_failed = true;
-      return;
+      /* Unless its constants, rematerialized at their uses, bring it under:
+       * Cyberpunk 2077's preambles hold their loads' offsets (CSE'd
+       * mov_imms) across hundreds of loads, and lost their preamble, so their
+       * main programs spilled, for a few halves over
+       */
+      unsigned remat_demand = agx_calc_register_demand(ctx, true);
+
+      if (remat_demand + 6 > max_possible_regs) {
+         ctx->ra_failed = true;
+         return;
+      }
+
+      spilling = false;
+      remat = true;
    }
 
    unsigned num_spill_slots = (spilling ? effective_demand : 0);
@@ -1617,6 +1629,16 @@ agx_ra(agx_context *ctx)
       /* After spilling, recalculate liveness and demand */
       agx_compute_liveness(ctx);
       effective_demand = agx_calc_register_demand(ctx, false);
+
+      /* G15: the estimate above leaves 6 halves for a use's constants, and a
+       * 64-bit use's take up to 12 (KHR-GL46.gpu_shader_fp64's preambles
+       * under AGX_G15_IF_LIMIT=8). A preamble still over is dropped too.
+       */
+      if (g15 && !can_spill && ctx->is_preamble &&
+          effective_demand > max_possible_regs) {
+         ctx->ra_failed = true;
+         return;
+      }
 
       /* The resulting program can now be assigned registers */
       assert(effective_demand <= max_possible_regs && "spiller post-condition");
