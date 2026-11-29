@@ -38,42 +38,82 @@ poly_tcs_output_stride(const nir_shader *nir)
                               poly_tcs_per_vertex_outputs(nir));
 }
 
+static bool
+is_tess_level(gl_varying_slot location)
+{
+   return location == VARYING_SLOT_TESS_LEVEL_OUTER ||
+          location == VARYING_SLOT_TESS_LEVEL_INNER;
+}
+
+/*
+ * The slot of a TCS output that poly_tcs_out_offs_el is asked for. An output
+ * counts its offset in slots, so the slot is the location plus the offset.
+ *
+ * The tessellation levels are compact arrays (compact_arrays in
+ * agx_nir_options): their elements are floats packed into one slot, outer[4]
+ * and inner[2]. nir_lower_io gives a constant index as a component of slot
+ * offset 0, and an indirect one as the element's index in the offset (with
+ * num_slots, the array's length), so the offset counts floats and is no slot:
+ * the slot stays the array's, and tess_io_offset gives the float's place.
+ */
+static nir_def *
+tess_io_slot(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   gl_varying_slot location = nir_intrinsic_io_semantics(intr).location;
+   if (is_tess_level(location))
+      return nir_imm_int(b, location);
+
+   nir_src *offset_src = nir_get_io_offset_src(intr);
+   nir_def *offset = offset_src ? offset_src->ssa : nir_imm_int(b, 0);
+   return nir_iadd_imm(b, offset, location);
+}
+
+/* The bytes from the start of the slot's address to the output's own */
+static nir_def *
+tess_io_offset(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   unsigned component =
+      nir_intrinsic_has_component(intr) ? nir_intrinsic_component(intr) : 0;
+
+   if (is_tess_level(nir_intrinsic_io_semantics(intr).location)) {
+      nir_src *offset_src = nir_get_io_offset_src(intr);
+      if (offset_src && !nir_src_is_const(*offset_src)) {
+         nir_def *offset = nir_u2u64(b, offset_src->ssa);
+         return nir_iadd_imm(b, nir_imul_imm(b, offset, 4), component * 4);
+      }
+
+      unsigned element = offset_src ? nir_src_as_uint(*offset_src) : 0;
+      return nir_imm_int64(b, (element + component) * 4);
+   }
+
+   return nir_imm_int64(b, component * 4);
+}
+
 static nir_def *
 tcs_out_addr(nir_builder *b, nir_intrinsic_instr *intr, nir_def *vertex_id)
 {
-   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-
-   nir_def *offset = nir_get_io_offset_src(intr)->ssa;
    nir_def *addr = poly_tcs_out_address(
       b, nir_load_tess_param_buffer_poly(b), tcs_unrolled_id(b), vertex_id,
-      nir_iadd_imm(b, offset, sem.location),
+      tess_io_slot(b, intr),
       nir_imm_int(b, util_last_bit(b->shader->info.patch_outputs_written)),
       nir_imm_int(b, b->shader->info.tess.tcs_vertices_out),
       nir_imm_int64(b, poly_tcs_per_vertex_outputs(b->shader)));
 
-   addr = nir_iadd_imm(b, addr, nir_intrinsic_component(intr) * 4);
-
-   return addr;
+   return nir_iadd(b, addr, tess_io_offset(b, intr));
 }
 
 static nir_def *
 lower_tes_load(nir_builder *b, nir_intrinsic_instr *intr)
 {
-   gl_varying_slot location = nir_intrinsic_io_semantics(intr).location;
-   nir_src *offset_src = nir_get_io_offset_src(intr);
-
    nir_def *vertex = nir_imm_int(b, 0);
-   nir_def *offset = offset_src ? offset_src->ssa : nir_imm_int(b, 0);
 
    if (intr->intrinsic == nir_intrinsic_load_per_vertex_input)
       vertex = intr->src[0].ssa;
 
    nir_def *addr = poly_tes_in_address(b, nir_load_tess_param_buffer_poly(b),
                                        nir_load_vertex_id(b), vertex,
-                                       nir_iadd_imm(b, offset, location));
-
-   if (nir_intrinsic_has_component(intr))
-      addr = nir_iadd_imm(b, addr, nir_intrinsic_component(intr) * 4);
+                                       tess_io_slot(b, intr));
+   addr = nir_iadd(b, addr, tess_io_offset(b, intr));
 
    return nir_load_global_constant(b, intr->def.num_components,
                                    intr->def.bit_size, addr, .align_mul = 4);
@@ -243,9 +283,9 @@ lower_tcs_hw_factor(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *inner =
       nir_imm_int(b, location == VARYING_SLOT_TESS_LEVEL_INNER);
 
-   /* The levels are one slot each: a slot offset is four elements */
-   nir_def *base = nir_imul_imm(b, nir_get_io_offset_src(intr)->ssa, 4);
-   base = nir_iadd_imm(b, base, nir_intrinsic_component(intr));
+   /* The levels are compact arrays: the offset counts floats (tess_io_slot) */
+   nir_def *base = nir_iadd_imm(b, nir_get_io_offset_src(intr)->ssa,
+                                nir_intrinsic_component(intr));
 
    u_foreach_bit(c, nir_intrinsic_write_mask(intr)) {
       poly_tcs_store_hw_factor(b, p, patch, inner, nir_iadd_imm(b, base, c),
@@ -375,21 +415,15 @@ poly_nir_lower_tes(nir_shader *tes, bool to_hw_vs)
 static nir_def *
 lower_tes_hw_load(nir_builder *b, nir_intrinsic_instr *intr)
 {
-   gl_varying_slot location = nir_intrinsic_io_semantics(intr).location;
-   nir_src *offset_src = nir_get_io_offset_src(intr);
-
    nir_def *vertex = nir_imm_int(b, 0);
-   nir_def *offset = offset_src ? offset_src->ssa : nir_imm_int(b, 0);
 
    if (intr->intrinsic == nir_intrinsic_load_per_vertex_input)
       vertex = intr->src[0].ssa;
 
    nir_def *addr = poly_tes_hw_in_address(
       b, nir_load_tess_param_buffer_poly(b), nir_load_primitive_id(b), vertex,
-      nir_iadd_imm(b, offset, location));
-
-   if (nir_intrinsic_has_component(intr))
-      addr = nir_iadd_imm(b, addr, nir_intrinsic_component(intr) * 4);
+      tess_io_slot(b, intr));
+   addr = nir_iadd(b, addr, tess_io_offset(b, intr));
 
    return nir_load_global_constant(b, intr->def.num_components,
                                    intr->def.bit_size, addr, .align_mul = 4);
