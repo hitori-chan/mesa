@@ -1472,8 +1472,18 @@ hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
 }
 
+/* An application's transfer is ordered by its barriers alone; hk's own,
+ * vk_meta's included, keeps its order (hk_dispatch_with_usc_launch)
+ */
+static enum agx_barrier
+hk_transfer_barrier(struct hk_cmd_buffer *cmd)
+{
+   return cmd->in_meta ? AGX_BARRIER_ALL : AGX_BARRIER_NONE;
+}
+
 void
-hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
+hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size,
+            enum agx_barrier barrier)
 {
    /* Use vectorized copies for as much of the buffer as possible. This requires
     * that dst, src, and size are all properly aligned. Failing to check for
@@ -1483,7 +1493,7 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
       unsigned uint4s = size / 16;
       unsigned bytes = uint4s * 16;
 
-      libagx_copy_uint4(cmd, agx_1d(uint4s), AGX_BARRIER_ALL, dst, src);
+      libagx_copy_uint4(cmd, agx_1d(uint4s), barrier, dst, src);
 
       dst += bytes;
       src += bytes;
@@ -1491,7 +1501,7 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
    }
 
    if (size) {
-      libagx_copy_uchar(cmd, agx_1d(size), AGX_BARRIER_ALL, dst, src);
+      libagx_copy_uchar(cmd, agx_1d(size), barrier, dst, src);
    }
 }
 
@@ -1507,7 +1517,7 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
       uint64_t src = hk_buffer_address_ro(src_buffer, region->srcOffset);
       uint64_t dst = vk_meta_buffer_address(&dev->vk, info->dstBuffer,
                                             region->dstOffset, region->size);
-      hk_cmd_copy(cmd, dst, src, region->size);
+      hk_cmd_copy(cmd, dst, src, region->size, hk_transfer_barrier(cmd));
    }
 }
 
@@ -1606,13 +1616,13 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
 void
 hk_cmd_fill(struct hk_cmd_buffer *cmd, uint64_t addr, size_t range,
-            uint32_t data)
+            uint32_t data, enum agx_barrier barrier)
 {
    if (util_is_aligned(addr, 16) && util_is_aligned(range, 16)) {
-      libagx_fill_uint4(cmd, agx_2d(range / 16, 1), AGX_BARRIER_ALL, addr, 0,
-                        data, data, data, data);
+      libagx_fill_uint4(cmd, agx_2d(range / 16, 1), barrier, addr, 0, data,
+                        data, data, data);
    } else {
-      libagx_fill(cmd, agx_1d(range / 4), AGX_BARRIER_ALL, addr, data);
+      libagx_fill(cmd, agx_1d(range / 4), barrier, addr, data);
    }
 }
 
@@ -1628,7 +1638,7 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    uint64_t addr =
       vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
 
-   hk_cmd_fill(cmd, addr, range, data);
+   hk_cmd_fill(cmd, addr, range, data, hk_transfer_barrier(cmd));
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1641,9 +1651,9 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
 
-   hk_cmd_copy(cmd,
-               vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange),
-               hk_pool_upload(cmd, pData, range, 4), range);
+   hk_cmd_copy(
+      cmd, vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange),
+      hk_pool_upload(cmd, pData, range, 4), range, hk_transfer_barrier(cmd));
 }
 
 VKAPI_ATTR void VKAPI_CALL
