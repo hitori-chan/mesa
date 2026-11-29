@@ -2157,6 +2157,13 @@ agx_translate_bindless_index(agx_builder *b, nir_src *handle, agx_index *base,
 
    *base = agx_uniform(nir_intrinsic_desc_set(intr), AGX_SIZE_64);
 
+   /* G15's instructions name a table's pair below u32 only: a base past it
+    * (a vertex shader's many uniforms) moves to the reserved pair
+    * (agx_lower_g15_tex_base) */
+   if (b->shader->key->dev.gpu_generation >= 15 &&
+       ((base->value & 3) || base->value >= 64))
+      b->shader->g15_tex_base = true;
+
    /* G15 takes a constant index below 256 as an immediate (its texture
     * instructions index the table by an 8-bit immediate in their short form);
     * a larger one goes in a register, whose low half the instruction reads */
