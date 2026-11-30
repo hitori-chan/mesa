@@ -95,6 +95,9 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_graphics(cmd);
    hk_queue_write(cmd, event->bo->va->addr, VK_EVENT_SET, false);
+
+   /* The host may read it: it follows all the work before */
+   hk_cs_xk(cmd->current_cs.cs, HK_XK_WAIT);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -108,6 +111,7 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_graphics(cmd);
    hk_queue_write(cmd, event->bo->va->addr, VK_EVENT_RESET, false);
+   hk_cs_xk(cmd->current_cs.cs, HK_XK_WAIT);
 }
 
 VKAPI_ATTR void VKAPI_CALL

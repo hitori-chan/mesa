@@ -72,6 +72,9 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
    }
 
    util_dynarray_clear(&cmd->large_bos);
+   util_dynarray_clear(&cmd->xk_deps);
+   cmd->xk_call = 0;
+   cmd->xk_queries = 0;
 }
 
 static void
@@ -81,8 +84,9 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       container_of(vk_cmd_buffer, struct hk_cmd_buffer, vk);
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
 
-   util_dynarray_fini(&cmd->large_bos);
    hk_free_resettable_cmd_buffer(cmd);
+   util_dynarray_fini(&cmd->large_bos);
+   util_dynarray_fini(&cmd->xk_deps);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
 }
@@ -115,6 +119,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    }
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
+   cmd->xk_deps = UTIL_DYNARRAY_INIT;
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
    cmd->vk.dynamic_graphics_state.ms.sample_locations =
@@ -294,17 +299,38 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 static void
 merge_control_streams(struct hk_cmd_buffer *cmd)
 {
-   struct hk_cs *last = NULL;
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   bool xk = hk_xk_on(dev);
+
+   /* G15: a compute stream that need not wait for the render work before it
+    * keeps its own kick when the next one may have to (hk_xk_adds): merged,
+    * it would wait too. One that waits for certain takes the next one in:
+    * the next one's wait would be for the same render.
+    */
+   struct hk_cs *last = NULL, *render = NULL;
+   bool last_waits = false;
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
-      if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
-          !last->timestamp.end.handle) {
+      if (cs->type == HK_CS_VDM) {
+         if (!render)
+            render = cs;
+
+         last = cs;
+         continue;
+      }
+
+      bool waits = xk && hk_xk_sure(cmd, render, cs);
+      render = NULL;
+
+      if (last && last->type == HK_CS_CDM && !last->timestamp.end.handle &&
+          (!xk || last_waits || !hk_xk_adds(cmd, last, cs))) {
 
          hk_cs_merge_cdm(last, cs);
          list_del(&cs->node);
          hk_cs_destroy(cs);
       } else {
          last = cs;
+         last_waits = waits;
       }
    }
 }
@@ -507,6 +533,242 @@ hk_memory_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
 }
 
 /*
+ * G15: the stages only render work runs (hk's compute work for a render
+ * pass's draws runs before the render, which waits for it), the stages only
+ * compute work runs, the transfers (copies run in either kind; a render
+ * runs them only for hk's own operations, vk_meta's), and the bits that name
+ * no stage once expanded: groups, the host, top and bottom of pipe.
+ */
+#define HK_XK_GFX_STAGES                                                       \
+   (VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |                                      \
+    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |                           \
+    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |                                    \
+    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |                      \
+    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |                   \
+    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |                             \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |                              \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |                          \
+    VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |                                  \
+    VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |                                  \
+    VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |                           \
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |             \
+    VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT)
+
+#define HK_XK_CS_STAGES                                                        \
+   (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |                                   \
+    VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |                           \
+    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |                 \
+    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |                  \
+    VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT)
+
+#define HK_XK_XFER_STAGES                                                      \
+   (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |              \
+    VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT)
+
+#define HK_XK_NO_STAGES                                                        \
+   (VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |                                      \
+    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_HOST_BIT |    \
+    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |                                     \
+    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |                                     \
+    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |                                     \
+    VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |                        \
+    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT)
+
+/* The stages each kind's work runs in, as a dependency's source names them */
+static const VkPipelineStageFlags2 hk_xk_src[2] = {
+   [HK_XK_RENDER] = ~(HK_XK_CS_STAGES | HK_XK_NO_STAGES),
+   [HK_XK_COMPUTE] = ~(HK_XK_GFX_STAGES | HK_XK_NO_STAGES),
+};
+
+/* G15: streams wait for the other kind's work only where Vulkan or hk orders
+ * them (HK_PERFTEST=kindserial: every one waits). The kernel signals a
+ * submission's syncs at its own commands' end, so hk_queue_submit signals
+ * them from the queue's timeline, whose points also wait for the ones before:
+ * a native device's syncobjs only.
+ */
+bool
+hk_xk_on(struct hk_device *dev)
+{
+   return dev->dev.params.gpu_generation >= 15 &&
+          !HK_PERF(dev, HOSTBARRIER) && !HK_PERF(dev, KINDSERIAL) &&
+          !dev->dev.is_virtio;
+}
+
+void
+hk_cs_xk_init(struct hk_cmd_buffer *cmd, struct hk_cs *cs, struct hk_cs **ptr)
+{
+   if (cs->type == HK_CS_VDM) {
+      cs->xk_dst = ~(HK_XK_CS_STAGES | HK_XK_NO_STAGES);
+
+      if (!cmd->in_meta)
+         cs->xk_dst &= ~HK_XK_XFER_STAGES;
+   } else {
+      cs->xk_dst = ~(HK_XK_GFX_STAGES | HK_XK_NO_STAGES);
+   }
+
+   /* The work for a render pass's draws (geometry, tessellation, indirect
+    * and robust draws, decompression) follows the renders before, and the
+    * render waits for it. The reports behind a render follow it.
+    */
+   if (ptr == &cmd->current_cs.pre_gfx)
+      cs->xk |= HK_XK_WAIT | HK_XK_ORDER;
+   else if (ptr == &cmd->current_cs.post_gfx)
+      cs->xk |= HK_XK_WAIT;
+
+   if (cmd->xk_queries)
+      cs->xk |= HK_XK_QUERY;
+}
+
+/*
+ * Apply the dependencies to what the next streams wait for. One whose source
+ * names stages that a kind's pending work runs in puts its destination after
+ * that work; one whose source names stages already put after it chains on.
+ * The pairs of one call apply together.
+ */
+void
+hk_xk_deps(struct hk_xk *x, const struct hk_dep *deps, unsigned count)
+{
+   VkPipelineStageFlags2 add[2] = {0, 0};
+
+   for (unsigned i = 0; i < count; ++i) {
+      for (unsigned k = 0; k < 2; ++k) {
+         if (deps[i].src & (x->src[k] | x->need[k]))
+            add[k] |= deps[i].dst;
+      }
+
+      if (i + 1 == count || deps[i + 1].call != deps[i].call) {
+         x->need[HK_XK_RENDER] |= add[HK_XK_RENDER];
+         x->need[HK_XK_COMPUTE] |= add[HK_XK_COMPUTE];
+         add[HK_XK_RENDER] = add[HK_XK_COMPUTE] = 0;
+      }
+   }
+}
+
+/* Why a stream waits for the other kind's work before it, if it does
+ * (enum hk_xk_why) */
+unsigned
+hk_xk_want(const struct hk_xk *x, const struct hk_cs *cs)
+{
+   unsigned k = cs->type == HK_CS_VDM ? HK_XK_COMPUTE : HK_XK_RENDER;
+   unsigned why = 0;
+
+   if (x->need[k] & cs->xk_dst)
+      why |= HK_XK_WHY_DEP;
+   if (cs->xk & HK_XK_WAIT)
+      why |= HK_XK_WHY_HK;
+   if (x->order[k])
+      why |= HK_XK_WHY_ORDER;
+   if ((cs->xk & HK_XK_QUERY) && x->query[k])
+      why |= HK_XK_WHY_QUERY;
+   if (cs->type == HK_CS_CDM && cs->cr.wait_stores)
+      why |= HK_XK_WHY_STORES;
+
+   return why;
+}
+
+/*
+ * Whether the next stream in submission order waits for the other kind's
+ * last command, and so for all of its work before, and what the streams after
+ * it wait for. Without any of that work since a stream of this kind last
+ * waited for it, this one follows it already: but one that reads what a
+ * render reported waits again, for the render's post-process.
+ */
+bool
+hk_xk_stream(struct hk_xk *x, const struct hk_cs *cs)
+{
+   unsigned j = cs->type == HK_CS_VDM ? HK_XK_RENDER : HK_XK_COMPUTE;
+   unsigned k = cs->type == HK_CS_VDM ? HK_XK_COMPUTE : HK_XK_RENDER;
+   bool stores = cs->type == HK_CS_CDM && cs->cr.wait_stores;
+   bool want = hk_xk_want(x, cs) != 0;
+   bool wait = want && (x->src[k] || stores);
+
+   if (want) {
+      x->need[k] = x->src[k] = 0;
+      x->query[k] = x->order[k] = false;
+   }
+
+   x->src[j] |= cs->xk_dst;
+   x->query[j] |= !!(cs->xk & HK_XK_QUERY);
+   x->order[j] |= !!(cs->xk & HK_XK_ORDER);
+   return wait;
+}
+
+/*
+ * Whether a compute stream's own wait could add to the one before it, a
+ * compute stream: only its own flags or a dependency between them from stages
+ * render work may run in into its stages make it wait (merge_control_streams).
+ * One that chains on stages already put after render work would have made the
+ * one before wait too: those stages hold all but the graphics ones.
+ */
+bool
+hk_xk_adds(struct hk_cmd_buffer *cmd, const struct hk_cs *a,
+           const struct hk_cs *b)
+{
+   if ((b->xk & (HK_XK_WAIT | HK_XK_QUERY)) || b->cr.wait_stores)
+      return true;
+
+   const struct hk_dep *deps = util_dynarray_begin(&cmd->xk_deps);
+
+   for (unsigned i = a->xk_deps; i < b->xk_deps; ++i) {
+      if ((deps[i].src & hk_xk_src[HK_XK_RENDER]) && (deps[i].dst & b->xk_dst))
+         return true;
+   }
+
+   return false;
+}
+
+/*
+ * Whether a compute stream waits for the render work before it whatever the
+ * state the command buffer starts in: by its own flags, or by a dependency
+ * from the first render since the compute stream before it into its stages.
+ */
+bool
+hk_xk_sure(struct hk_cmd_buffer *cmd, const struct hk_cs *render,
+           const struct hk_cs *cs)
+{
+   if ((cs->xk & HK_XK_WAIT) || cs->cr.wait_stores)
+      return true;
+
+   if (!render)
+      return false;
+
+   const struct hk_dep *deps = util_dynarray_begin(&cmd->xk_deps);
+
+   for (unsigned i = render->xk_deps; i < cs->xk_deps; ++i) {
+      if ((deps[i].src & render->xk_dst) && (deps[i].dst & cs->xk_dst))
+         return true;
+   }
+
+   return false;
+}
+
+/* G15: a dependency's stage pair, for the queue (hk_xk_deps) */
+static void
+hk_xk_record(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
+             VkPipelineStageFlags2 dst)
+{
+   src = vk_expand_src_stage_flags2(src) & ~HK_XK_NO_STAGES;
+   dst = vk_expand_dst_stage_flags2(dst) & ~HK_XK_NO_STAGES;
+   if (!src || !dst)
+      return;
+
+   /* A call's barriers repeat their stages, an image's each */
+   unsigned n = util_dynarray_num_elements(&cmd->xk_deps, struct hk_dep);
+   if (n) {
+      const struct hk_dep *last =
+         util_dynarray_element(&cmd->xk_deps, struct hk_dep, n - 1);
+
+      if (last->call == cmd->xk_call && last->src == src && last->dst == dst)
+         return;
+   }
+
+   struct hk_dep dep = {.src = src, .dst = dst, .call = cmd->xk_call};
+   util_dynarray_append(&cmd->xk_deps, dep);
+}
+
+/*
  * G15: a dependency from render work to render work keeps the next render's
  * vertex stage behind the previous render's fragment stage, as without
  * DRM_ASAHI_RENDER_OVERLAP_VERTEX every render's is. The fragment stages run
@@ -522,12 +784,14 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
       hk_memory_dependency(cmd, b->srcStageMask, b->dstStageMask,
                            b->srcAccessMask);
+      hk_xk_record(cmd, b->srcStageMask, b->dstStageMask);
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
       hk_memory_dependency(cmd, b->srcStageMask, b->dstStageMask,
                            b->srcAccessMask);
+      hk_xk_record(cmd, b->srcStageMask, b->dstStageMask);
    }
 
    /* An image barrier concerns that image alone, which the next render's
@@ -535,6 +799,7 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
       unsigned chained = hk_chain(cmd, b->srcStageMask, b->dstStageMask);
+      hk_xk_record(cmd, b->srcStageMask, b->dstStageMask);
 
       if (!hk_render_to_render(b->srcStageMask, b->dstStageMask)) {
          if ((b->srcAccessMask & ~HK_READ_ACCESSES) &&
@@ -550,6 +815,8 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
       else
          cmd->vertex_dep_image = true;
    }
+
+   cmd->xk_call++;
 }
 
 VKAPI_ATTR void VKAPI_CALL

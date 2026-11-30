@@ -60,6 +60,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"synccompile", HK_PERF_SYNCCOMPILE, "Compile a pipeline's stages before its creation returns"},
    {"swmesh",    HK_PERF_SWMESH,   "G15: run every mesh draw as compute, none in the mesh hardware"},
    {"cdmserial", HK_PERF_CDMSERIAL, "G15: a barrier after every compute launch, as Metal's serial encoder"},
+   {"kindserial", HK_PERF_KINDSERIAL, "G15: every control stream waits for the other kind's work before it"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

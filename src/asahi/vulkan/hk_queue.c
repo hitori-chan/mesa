@@ -41,6 +41,32 @@
 #include "vk_sync.h"
 
 /*
+ * Signal a submission's syncs from the queue's timeline at its last point: a
+ * point waits for the points before it as well as its own fence.
+ */
+static VkResult
+queue_signal_from_timeline(struct hk_device *dev, struct hk_queue *queue,
+                           struct vk_queue_submit *submit)
+{
+   for (unsigned i = 0; i < submit->signal_count; ++i) {
+      struct vk_sync_signal *signal = &submit->signals[i];
+
+      assert(vk_sync_type_is_drm_syncobj(signal->sync->type));
+      const struct vk_drm_syncobj *syncobj =
+         vk_sync_as_drm_syncobj(signal->sync);
+
+      if (drmSyncobjTransfer(dev->dev.fd, syncobj->syncobj,
+                             signal->signal_value, queue->drm.syncobj,
+                             queue->drm.timeline_value, 0)) {
+         return vk_errorf(dev, VK_ERROR_DEVICE_LOST,
+                          "DRM_IOCTL_SYNCOBJ_TRANSFER failed: %m");
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+/*
  * We need to specially handle submits with no control streams. The kernel
  * can't accept empty submits, but we can end up here in Vulkan for
  * synchronization purposes only. Rather than submit a no-op job (slow),
@@ -66,17 +92,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    /* Transfer the queue timeline into each out fence. They will all be
     * signalled when we reach this point.
     */
-   for (unsigned i = 0; i < submit->signal_count; ++i) {
-      struct vk_sync_signal *signal = &submit->signals[i];
-
-      assert(vk_sync_type_is_drm_syncobj(signal->sync->type));
-      const struct vk_drm_syncobj *syncobj =
-         vk_sync_as_drm_syncobj(signal->sync);
-
-      drmSyncobjTransfer(fd, syncobj->syncobj, signal->signal_value,
-                         queue->drm.syncobj, queue->drm.timeline_value, 0);
-   }
-
+   queue_signal_from_timeline(dev, queue, submit);
    return VK_SUCCESS;
 }
 
@@ -342,7 +358,7 @@ queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
  */
 static VkResult
 queue_submit_looped(struct hk_device *dev, struct drm_asahi_submit *submit,
-                    unsigned command_count, unsigned ring_idx)
+                    unsigned command_count, unsigned ring_idx, bool xk)
 {
    uint8_t *cmdbuf = (uint8_t *)(uintptr_t)submit->cmdbuf;
    uint32_t offs = 0;
@@ -377,8 +393,12 @@ queue_submit_looped(struct hk_device *dev, struct drm_asahi_submit *submit,
              cmd->cmd_type != DRM_ASAHI_CMD_COMPUTE)
             continue;
 
-         cmd->vdm_barrier = vdm_count;
-         cmd->cdm_barrier = cdm_count;
+         /* G15: a command that waits for none of the other kind's work
+          * keeps its NONE (hk_xk_stream) */
+         if (!xk || cmd->vdm_barrier != DRM_ASAHI_BARRIER_NONE)
+            cmd->vdm_barrier = vdm_count;
+         if (!xk || cmd->cdm_barrier != DRM_ASAHI_BARRIER_NONE)
+            cmd->cdm_barrier = cdm_count;
 
          if (cmd->cmd_type == DRM_ASAHI_CMD_RENDER)
             vdm_count++;
@@ -911,6 +931,18 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       .timeline_value = ++queue->drm.timeline_value,
    };
 
+   /* G15: the kernel signals a submission's syncs once its own commands are
+    * done, and those no longer wait for all the work before of the other
+    * kind (hk_xk_stream): the submission signals the queue's timeline alone,
+    * and its syncs follow from there (queue_signal_from_timeline).
+    */
+   bool xk = hk_xk_on(dev);
+   unsigned out_sync_count = submit->signal_count + 1;
+   if (xk) {
+      syncs[wait_count] = syncs[wait_count + submit->signal_count];
+      out_sync_count = 1;
+   }
+
    /* Now setup the command structs */
    struct util_dynarray payload = UTIL_DYNARRAY_INIT;
 
@@ -920,7 +952,21 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       struct hk_cmd_buffer *cmdbuf =
          (struct hk_cmd_buffer *)submit->command_buffers[i];
 
+      /* G15: the command buffer's dependencies, applied in order before the
+       * streams they precede; the last ones carry over to the next */
+      const struct hk_dep *deps = util_dynarray_begin(&cmdbuf->xk_deps);
+      unsigned nr_deps =
+         util_dynarray_num_elements(&cmdbuf->xk_deps, struct hk_dep);
+      unsigned d = 0;
+
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         if (cs->xk_deps > d) {
+            hk_xk_deps(&queue->xk, deps + d, cs->xk_deps - d);
+            d = cs->xk_deps;
+         }
+
+         bool xk_wait = hk_xk_stream(&queue->xk, cs);
+
          /* Barrier on previous command */
          struct drm_asahi_cmd_header header =
             agx_cmd_header(cs->type == HK_CS_CDM, nr_vdm, nr_cdm);
@@ -952,8 +998,15 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          /* A report behind the last render would hold this one back until that
           * render's post-process, and this one cannot read it.
           */
-         if (g15_render && g15_barrier_retire(dev) && !queue->compute_pending)
+         if (xk && !xk_wait) {
+            if (cs->type == HK_CS_CDM)
+               header.vdm_barrier = DRM_ASAHI_BARRIER_NONE;
+            else
+               header.cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+         } else if (!xk && g15_render && g15_barrier_retire(dev) &&
+                    !queue->compute_pending) {
             header.cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+         }
 
          util_dynarray_append(&payload, header);
 
@@ -986,7 +1039,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             if (cs->cr.wait_cdm_ts && dev->dev.params.gpu_generation >= 15)
                cmd.flags |= DRM_ASAHI_COMPUTE_WAIT_STORES;
 
-            queue->vertex_stores = false;
+            /* The vertex stores are waited for once a compute stream waits */
+            if (!xk || xk_wait)
+               queue->vertex_stores = false;
+
             queue->compute_pending |= !cs->post_gfx;
             util_dynarray_append(&payload, cmd);
             nr_cdm++;
@@ -1016,6 +1072,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             nr_vdm++;
          }
       }
+
+      if (nr_deps > d)
+         hk_xk_deps(&queue->xk, deps + d, nr_deps - d);
    }
 
    if (dev->dev.debug & AGX_DBG_TRACE) {
@@ -1029,7 +1088,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       .flags = 0,
       .queue_id = queue->drm.id,
       .in_sync_count = wait_count,
-      .out_sync_count = submit->signal_count + 1,
+      .out_sync_count = out_sync_count,
       .cmdbuf_size = payload.size,
       .syncs = (uint64_t)(uintptr_t)(syncs),
       .cmdbuf = (uint64_t)(uintptr_t)(payload.data),
@@ -1041,10 +1100,14 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          queue_submit_single(dev, &submit_ioctl, queue->drm.virt_ring_idx);
    } else {
       result = queue_submit_looped(dev, &submit_ioctl, command_count,
-                                   queue->drm.virt_ring_idx);
+                                   queue->drm.virt_ring_idx, xk);
    }
 
    util_dynarray_fini(&payload);
+
+   if (xk && result == VK_SUCCESS)
+      result = queue_signal_from_timeline(dev, queue, submit);
+
    return result;
 }
 

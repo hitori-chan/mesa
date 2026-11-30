@@ -20,6 +20,7 @@
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 #include "vk_common_entrypoints.h"
+#include "vk_synchronization.h"
 
 #include "asahi/lib/agx_bo.h"
 #include "asahi/libagx/libagx.h"
@@ -159,6 +160,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    assert(count > 0);
 
    libagx_write_u32s(cmd, agx_1d(count), AGX_BARRIER_ALL | AGX_POSTGFX, params);
+   hk_cs_xk(cs, HK_XK_QUERY);
 }
 
 void
@@ -188,6 +190,8 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
       cmd, after_gfx ? &cmd->current_cs.post_gfx : &cmd->current_cs.cs, true);
    if (!cs)
       return;
+
+   hk_cs_xk(cs, HK_XK_QUERY);
 
    /* TODO: Generalize this mechanism suitably */
    if (after_gfx) {
@@ -235,6 +239,7 @@ emit_zero_queries(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    };
 
    libagx_reset_query_struct(cmd, agx_1d(num_queries), AGX_BARRIER_ALL, info);
+   hk_cs_xk(cmd->current_cs.cs, HK_XK_QUERY);
 }
 
 static void
@@ -470,12 +475,20 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    if (!cs)
       return;
 
+   /* A timestamp follows the work before at its stage: the stream that
+    * takes it waits for the other kind's, but at the top of the pipe */
+   bool ts_wait = vk_expand_src_stage_flags2(stage) &
+                  ~(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+                    VK_PIPELINE_STAGE_2_HOST_BIT);
+   hk_cs_xk(cs, HK_XK_QUERY | (ts_wait ? HK_XK_WAIT : 0));
+
    if (cs->timestamp.end.addr) {
       assert(after_gfx && "compute is handled above");
 
       libagx_copy_timestamp(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
                             report_addr, cs->timestamp.end.addr);
       hk_post_gfx_wait_stores(cmd);
+      hk_cs_xk(cmd->current_cs.post_gfx, HK_XK_QUERY);
    } else {
       cs->timestamp.end = (struct agx_timestamp_req){
          .addr = report_addr,
@@ -571,6 +584,15 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    default:
       UNREACHABLE("Unsupported query type");
    }
+
+   /* G15: the streams of the query's work keep their order with the other
+    * kind's query work (hk_xk_stream) */
+   hk_cs_xk(cmd->current_cs.gfx, HK_XK_QUERY);
+   hk_cs_xk(cmd->current_cs.cs, HK_XK_QUERY);
+   if (!end)
+      cmd->xk_queries++;
+   else if (cmd->xk_queries)
+      cmd->xk_queries--;
 
    /* We need to set available=1 after the graphics work finishes. */
    if (end) {
@@ -760,6 +782,7 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
     * compute stream retires: hk_flush_if_timestamp ended that stream.
     */
    if (cmd->current_cs.cs) {
+      hk_cs_xk(cmd->current_cs.cs, HK_XK_QUERY);
       cmd->current_cs.cs->cr.wait_stores = true;
       cmd->current_cs.cs->cr.wait_cdm_ts |=
          pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;

@@ -242,7 +242,10 @@ hk_zero_initialized_transitions(struct hk_cmd_buffer *cmd,
          filled |= hk_zero_initialized_metadata(cmd, b);
    }
 
-   /* The work after the barrier follows the fills */
-   if (filled)
+   /* The work after the barrier follows the fills, which follow the work
+    * before it as the layout transitions they are */
+   if (filled) {
+      hk_cs_xk(cmd->current_cs.cs, HK_XK_WAIT | HK_XK_ORDER);
       hk_cmd_buffer_end_compute(cmd);
+   }
 }

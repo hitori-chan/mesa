@@ -519,6 +519,20 @@ enum hk_cs_type {
    HK_CS_VDM,
 };
 
+/* G15: what hk orders between a control stream and the other kind's work,
+ * beyond the application's dependencies (hk_xk_stream) */
+enum hk_xk_flags {
+   /* It waits for the other kind's work before it */
+   HK_XK_WAIT = BITFIELD_BIT(0),
+
+   /* The other kind's next stream waits for it */
+   HK_XK_ORDER = BITFIELD_BIT(1),
+
+   /* It does query work (resets, copies, reports, timestamps), which keeps
+    * its order with the other kind's query work */
+   HK_XK_QUERY = BITFIELD_BIT(2),
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -589,6 +603,13 @@ struct hk_cs {
     */
    bool cdm_unordered;
 
+   /* G15: enum hk_xk_flags; the command buffer's dependencies recorded
+    * before the stream began (hk_cmd_buffer::xk_deps); the stages its work
+    * runs in, as a dependency's destination names them */
+   uint8_t xk;
+   uint32_t xk_deps;
+   VkPipelineStageFlags2 xk_dst;
+
    /* Statistics */
    struct {
       uint32_t calls, cmds, flushes, merged;
@@ -654,6 +675,11 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->post_gfx &= b->post_gfx;
    a->cdm_unordered = b->cdm_unordered;
 
+   /* The merged stream waits where the first would (merge_control_streams
+    * merges only where the second's own wait adds nothing) */
+   a->xk |= b->xk;
+   a->xk_dst |= b->xk_dst;
+
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;
    a->stats.flushes += b->stats.flushes;
@@ -711,6 +737,13 @@ struct hk_cmd_buffer {
     * or as an image's (avail_img), since the last render whose vertex stage
     * waited: a barrier from these stages may carry those writes on */
    VkPipelineStageFlags2 avail_mem, avail_img;
+
+   /* G15: the dependencies recorded, in order (struct hk_dep), for the queue
+    * to place each control stream's waits on the other kind's work; the
+    * number of the next dependency call; the queries begun and not ended */
+   struct util_dynarray xk_deps;
+   uint32_t xk_call;
+   uint32_t xk_queries;
 
    struct {
       struct hk_uploader main, usc;
@@ -845,6 +878,39 @@ void hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *info);
 uint32_t hk_default_sample_positions(unsigned nr_samples);
 
+/* G15: why a stream waits for the other kind's work (hk_xk_want) */
+enum hk_xk_why {
+   /* A dependency of the application's, or vk_meta's */
+   HK_XK_WHY_DEP = BITFIELD_BIT(0),
+   /* Its own HK_XK_WAIT */
+   HK_XK_WHY_HK = BITFIELD_BIT(1),
+   /* The other kind's HK_XK_ORDER */
+   HK_XK_WHY_ORDER = BITFIELD_BIT(2),
+   /* Query work of both kinds */
+   HK_XK_WHY_QUERY = BITFIELD_BIT(3),
+   /* It reads what a render reported */
+   HK_XK_WHY_STORES = BITFIELD_BIT(4),
+};
+
+void hk_cs_xk_init(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                   struct hk_cs **ptr);
+bool hk_xk_on(struct hk_device *dev);
+void hk_xk_deps(struct hk_xk *x, const struct hk_dep *deps, unsigned count);
+unsigned hk_xk_want(const struct hk_xk *x, const struct hk_cs *cs);
+bool hk_xk_stream(struct hk_xk *x, const struct hk_cs *cs);
+bool hk_xk_adds(struct hk_cmd_buffer *cmd, const struct hk_cs *a,
+                const struct hk_cs *b);
+bool hk_xk_sure(struct hk_cmd_buffer *cmd, const struct hk_cs *render,
+                const struct hk_cs *cs);
+
+/* G15: hk orders the stream against the other kind's work (hk_xk_flags) */
+static inline void
+hk_cs_xk(struct hk_cs *cs, unsigned flags)
+{
+   if (cs)
+      cs->xk |= flags;
+}
+
 static inline struct hk_cs *
 hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                              bool compute)
@@ -867,7 +933,10 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          .current = root.cpu,
          .end = root.cpu + initial_size,
          .post_gfx = ptr == &cmd->current_cs.post_gfx,
+         .xk_deps = util_dynarray_num_elements(&cmd->xk_deps, struct hk_dep),
       };
+
+      hk_cs_xk_init(cmd, cs, ptr);
 
       list_inithead(&cs->node);
 
