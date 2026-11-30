@@ -598,6 +598,385 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
    return progress;
 }
 
+/*
+ * G15, AGX_G15_TEXOPS=lowpairs: a texture or sampler whose index is a preamble
+ * value (vkd3d-proton's heap indices from root constants) took its index moved
+ * to a register and, for a heap past 65,535 entries, its table base plus the
+ * index's high bits in registers moved to the reserved pairs before each
+ * texture (lower_wide_texture_index_g15): Cyberpunk 2077's hot shaders spend
+ * 8-12 instructions a texture on its operands (cp77-isa). The preamble now
+ * computes each such descriptor's address, the table base plus the index's 32
+ * B entries (the index's low 16 bits on the table base its high bits moved,
+ * as the instruction reads them), into a uniform pair below u32, which the
+ * instruction names with index 0, as Apple's name the driver's pairs with
+ * immediate indices (texture.md). The pairs go first after the pushed
+ * uniforms (the preamble's others move up past them), the most used first,
+ * a texture in a loop counting more; none where the pushed uniforms reach
+ * u30, the uniforms would pass 512 halves or a q5.6 bias (F28's uniform, below
+ * 256) would leave its reach.
+ *
+ * txfss: a fetch's sampler that is the entry after its texture
+ * (hk's sampler_after_texture_g15: the txf sampler of a storage image or texel
+ * buffer, or a sampled image's) is the texture's pair with index 1, as Apple's
+ * kernels fetch with ss 1, the driver's sampler at +0x20 (texture.md).
+ *
+ * The texture unit reads these pairs as the preamble left them; that it sees
+ * the preamble's writes is inferred from Apple's D3DMetal code for this game,
+ * which reads its textures' indices from uniforms its constant program wrote
+ * (macprof), not verified on the hardware: the memory unit's address read of
+ * such a uniform is stale (agx_lower_uniform_sources).
+ */
+struct g15_pair_key {
+   bool wide;
+   /* the table: a pushed descriptor set's uniform, or the wide base's
+    * preamble uniform; the index's preamble uniform */
+   unsigned table, index;
+   float weight;
+   int slot;
+};
+
+struct g15_pair_use {
+   nir_tex_instr *tex;
+   unsigned src;
+   int key;
+   /* the index the instruction names: 0, or 1 for a txfss sampler */
+   unsigned imm;
+};
+
+static unsigned
+g15_loop_depth(nir_instr *instr)
+{
+   unsigned depth = 0;
+   for (nir_cf_node *n = &instr->block->cf_node; n; n = n->parent)
+      depth += n->type == nir_cf_node_loop;
+   return depth;
+}
+
+/* A handle's table and index as preamble uniforms, or false */
+static bool
+g15_pair_handle(nir_def *h, unsigned reserved, struct g15_pair_key *k)
+{
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(h);
+   if (!intr)
+      return false;
+
+   nir_src *idx;
+   if (intr->intrinsic == nir_intrinsic_bindless_image_agx) {
+      idx = &intr->src[0];
+      k->wide = false;
+      k->table = nir_intrinsic_desc_set(intr);
+   } else if (intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+      idx = &intr->src[1];
+      k->wide = false;
+      k->table = nir_intrinsic_desc_set(intr);
+   } else if (intr->intrinsic == nir_intrinsic_bindless_image_base_agx) {
+      nir_intrinsic_instr *base = nir_src_as_intrinsic(intr->src[1]);
+      if (!base || base->intrinsic != nir_intrinsic_load_preamble ||
+          base->def.bit_size != 64 || base->def.num_components != 1 ||
+          nir_intrinsic_preamble_class(base) != nir_preamble_class_general)
+         return false;
+
+      idx = &intr->src[0];
+      k->wide = true;
+      k->table = nir_intrinsic_base(base);
+   } else {
+      return false;
+   }
+
+   /* a pushed table (its pair read in place already, or moved) */
+   if (!k->wide && (k->table & 3 || k->table + 4 > reserved ||
+                    k->table + 4 > 2 * AGX_G15_PUSH_WORDS))
+      return false;
+
+   nir_intrinsic_instr *load = nir_src_as_intrinsic(*idx);
+   if (!load || load->intrinsic != nir_intrinsic_load_preamble ||
+       load->def.num_components != 1 || load->def.bit_size > 32 ||
+       nir_intrinsic_preamble_class(load) != nir_preamble_class_general)
+      return false;
+
+   k->index = nir_intrinsic_base(load);
+   return true;
+}
+
+/* A preamble value at base: its store's source, or a pushed one loaded at the
+ * preamble's start */
+static nir_def *
+g15_pair_value(nir_function_impl *preamble, unsigned base, unsigned bits,
+               unsigned reserved)
+{
+   nir_intrinsic_instr *store = find_store_preamble(preamble, base);
+   if (store)
+      return store->src[0].ssa;
+
+   unsigned halfs = bits / 16;
+   if (base >= reserved || base + MAX2(halfs, 2) > 2 * AGX_G15_PUSH_WORDS)
+      return NULL;
+
+   nir_builder b = nir_builder_at(nir_before_impl(preamble));
+   return nir_load_preamble(&b, 1, bits, .base = base,
+                            .preamble_class = nir_preamble_class_general);
+}
+
+/* s less the constants added to it */
+static nir_scalar
+g15_peel_iadd(nir_scalar s, int64_t *off)
+{
+   *off = 0;
+   while (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
+      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+
+      if (nir_scalar_is_const(y)) {
+         *off += nir_scalar_as_int(y);
+         s = x;
+      } else if (nir_scalar_is_const(x)) {
+         *off += nir_scalar_as_int(x);
+         s = y;
+      } else {
+         break;
+      }
+   }
+
+   return s;
+}
+
+/* A wide base's table: the pushed uniform lower_wide_handle_g15 added the
+ * index's high bits to, or ~0 */
+static unsigned
+g15_wide_table(nir_def *base)
+{
+   nir_alu_instr *add = nir_def_as_alu_or_null(base);
+   if (!add || add->op != nir_op_iadd)
+      return ~0;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_intrinsic_instr *l = nir_src_as_intrinsic(add->src[i].src);
+      if (l && l->intrinsic == nir_intrinsic_load_preamble &&
+          l->def.bit_size == 64)
+         return nir_intrinsic_base(l);
+   }
+
+   return ~0;
+}
+
+/* Whether the sampler key s is the entry after the texture key t */
+static bool
+g15_pair_next(nir_function_impl *preamble, const struct g15_pair_key *t,
+              const struct g15_pair_key *s)
+{
+   if (t->wide != s->wide)
+      return false;
+
+   if (t->wide) {
+      nir_intrinsic_instr *bt = find_store_preamble(preamble, t->table);
+      nir_intrinsic_instr *bs = find_store_preamble(preamble, s->table);
+      if (!bt || !bs || g15_wide_table(bt->src[0].ssa) == ~0u ||
+          g15_wide_table(bt->src[0].ssa) != g15_wide_table(bs->src[0].ssa))
+         return false;
+   } else if (t->table != s->table) {
+      return false;
+   }
+
+   nir_intrinsic_instr *it = find_store_preamble(preamble, t->index);
+   nir_intrinsic_instr *is = find_store_preamble(preamble, s->index);
+   if (!it || !is)
+      return false;
+
+   int64_t ot, os;
+   nir_scalar xt = g15_peel_iadd(nir_get_scalar(it->src[0].ssa, 0), &ot);
+   nir_scalar xs = g15_peel_iadd(nir_get_scalar(is->src[0].ssa, 0), &os);
+   return nir_scalar_equal(xt, xs) && os == ot + 1;
+}
+
+static void
+g15_shift_preamble_uniforms(nir_function_impl *impl, unsigned from,
+                            unsigned by)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if ((intr->intrinsic == nir_intrinsic_load_preamble ||
+              intr->intrinsic == nir_intrinsic_store_preamble) &&
+             nir_intrinsic_preamble_class(intr) == nir_preamble_class_general &&
+             nir_intrinsic_base(intr) >= from)
+            nir_intrinsic_set_base(intr, nir_intrinsic_base(intr) + by);
+      }
+   }
+}
+
+static bool
+agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
+{
+   nir_function_impl *preamble = nir_shader_get_preamble(nir);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   unsigned first = ALIGN_POT(reserved, 4);
+   if (!preamble || first + 4 > 64)
+      return false;
+
+   struct util_dynarray keys, uses;
+   util_dynarray_init(&keys, NULL);
+   util_dynarray_init(&uses, NULL);
+   unsigned q56_max = 0;
+   bool txfss = agx_g15_texops() & AGX_G15_TEXOPS_TXFSS;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         float w = 1.0f + 8.0f * g15_loop_depth(instr);
+
+         if (tex->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56) {
+            int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+            nir_intrinsic_instr *l =
+               bi >= 0 ? nir_src_as_intrinsic(tex->src[bi].src) : NULL;
+            if (l && l->intrinsic == nir_intrinsic_load_preamble)
+               q56_max = MAX2(q56_max, nir_intrinsic_base(l) + 1);
+         }
+
+         for (unsigned i = 0; i < tex->num_srcs; ++i) {
+            if (tex->src[i].src_type != nir_tex_src_texture_handle &&
+                tex->src[i].src_type != nir_tex_src_sampler_handle)
+               continue;
+
+            struct g15_pair_key k = {.slot = -1};
+            if (!g15_pair_handle(tex->src[i].src.ssa, reserved, &k))
+               continue;
+
+            int key = -1;
+            util_dynarray_foreach(&keys, struct g15_pair_key, o) {
+               if (o->wide == k.wide && o->table == k.table &&
+                   o->index == k.index)
+                  key = o - (struct g15_pair_key *)keys.data;
+            }
+
+            if (key < 0) {
+               key = util_dynarray_num_elements(&keys, struct g15_pair_key);
+               util_dynarray_append(&keys, k);
+            }
+
+            util_dynarray_element(&keys, struct g15_pair_key, key)->weight += w;
+            struct g15_pair_use u = {tex, i, key, 0};
+            util_dynarray_append(&uses, u);
+         }
+      }
+   }
+
+   unsigned nkeys = util_dynarray_num_elements(&keys, struct g15_pair_key);
+   struct g15_pair_key *K = keys.data;
+
+   /* txfss: a sampler that is its texture's next entry rides its pair */
+   if (txfss) {
+      util_dynarray_foreach(&uses, struct g15_pair_use, u) {
+         if (u->tex->src[u->src].src_type != nir_tex_src_sampler_handle)
+            continue;
+
+         int ti = nir_tex_instr_src_index(u->tex, nir_tex_src_texture_handle);
+         util_dynarray_foreach(&uses, struct g15_pair_use, t) {
+            if (t->tex == u->tex && (int)t->src == ti &&
+                g15_pair_next(preamble, &K[t->key], &K[u->key])) {
+               K[u->key].weight -= 1.0f + 8.0f * g15_loop_depth(&u->tex->instr);
+               u->key = t->key;
+               u->imm = 1;
+               break;
+            }
+         }
+      }
+   }
+
+   /* how many pairs: below u32, within 512 halves, a q5.6 bias below 256 */
+   unsigned room = (64 - first) / 4;
+   room = MIN2(room, (512 - MIN2(*size, 512)) / 4);
+   if (q56_max > first)
+      room = MIN2(room, (256 - MIN2(q56_max, 256)) / 4);
+
+   /* the most used first */
+   unsigned n = 0;
+   for (; n < room; ++n) {
+      int best = -1;
+      for (unsigned k = 0; k < nkeys; ++k) {
+         if (K[k].slot < 0 && K[k].weight > 0.5f &&
+             (best < 0 || K[k].weight > K[best].weight))
+            best = k;
+      }
+
+      if (best < 0)
+         break;
+
+      K[best].slot = n;
+   }
+
+   /* each pair's address at the preamble's end, where its values reach */
+   nir_metadata_require(preamble, nir_metadata_dominance);
+   nir_block *end = nir_impl_last_block(preamble);
+   nir_def **addr = calloc(MAX2(nkeys, 1), sizeof(nir_def *));
+   unsigned used = 0;
+
+   for (unsigned k = 0; k < nkeys; ++k) {
+      if (K[k].slot < 0)
+         continue;
+
+      /* a wide base the preamble stores, or a pushed table */
+      nir_def *table = g15_pair_value(preamble, K[k].table, 64, reserved);
+      nir_def *index = g15_pair_value(preamble, K[k].index, 32, reserved);
+
+      if (!table || !index || table->bit_size != 64 ||
+          !nir_block_dominates(nir_def_block(table), end) ||
+          !nir_block_dominates(nir_def_block(index), end)) {
+         K[k].slot = -1;
+         continue;
+      }
+
+      nir_builder b = nir_builder_at(nir_after_impl(preamble));
+      nir_def *i = nir_iand_imm(&b, nir_u2u32(&b, index), 0xffff);
+      addr[k] = nir_iadd(&b, table, nir_u2u64(&b, nir_ishl_imm(&b, i, 5)));
+      used = MAX2(used, K[k].slot + 1);
+   }
+
+   bool progress = used > 0;
+   if (progress) {
+      /* the preamble's other values past the pairs */
+      g15_shift_preamble_uniforms(preamble, first, 4 * used);
+      g15_shift_preamble_uniforms(impl, first, 4 * used);
+      *size += 4 * used;
+
+      for (unsigned k = 0; k < nkeys; ++k) {
+         if (K[k].slot < 0 || !addr[k])
+            continue;
+
+         nir_builder b = nir_builder_at(nir_after_impl(preamble));
+         nir_store_preamble(&b, addr[k], .base = first + 4 * K[k].slot,
+                            .preamble_class = nir_preamble_class_general);
+      }
+
+      util_dynarray_foreach(&uses, struct g15_pair_use, u) {
+         struct g15_pair_key *k = &K[u->key];
+         if (k->slot < 0 || !addr[u->key])
+            continue;
+
+         nir_builder b = nir_builder_at(nir_before_instr(&u->tex->instr));
+         nir_def *a =
+            nir_load_preamble(&b, 1, 64, .base = first + 4 * k->slot,
+                              .preamble_class = nir_preamble_class_general);
+         nir_src_rewrite(&u->tex->src[u->src].src,
+                         nir_bindless_image_base_agx(
+                            &b, nir_imm_int(&b, u->imm), a));
+      }
+   }
+
+   free(addr);
+   util_dynarray_fini(&keys);
+   util_dynarray_fini(&uses);
+
+   nir_progress(progress, impl, nir_metadata_control_flow);
+   nir_progress(progress, preamble, nir_metadata_control_flow);
+   return progress;
+}
+
 bool
 agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
 {
@@ -608,10 +987,14 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
       options.can_move_instr_cb = can_move_instr_g15;
    }
 
+   unsigned reserved = sizes[0];
    NIR_PASS(progress, nir, nir_opt_preamble, &options, sizes);
 
    if (g15 && progress)
       NIR_PASS(_, nir, agx_nir_g15_bias_q56, &sizes[0]);
+
+   if (g15 && progress && (agx_g15_texops() & AGX_G15_TEXOPS_LOWPAIRS))
+      NIR_PASS(_, nir, agx_nir_g15_tex_pairs, &sizes[0], reserved);
 
    int16_t heap[512];
    memset(heap, ~0, sizeof(heap));

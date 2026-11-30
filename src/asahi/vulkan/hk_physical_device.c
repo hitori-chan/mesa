@@ -1410,7 +1410,8 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    const uint64_t compiler_flags = hk_physical_device_compiler_flags(pdev);
    _mesa_blake3_update(&blake3_ctx, &compiler_flags, sizeof(compiler_flags));
 
-   /* G15's latency arms change the code too (compiler_flags has no bit left):
+   /* G15's latency and texture operand arms change the code too
+    * (compiler_flags has no bit left):
     * an application's pipeline cache (vkd3d-proton's) and the disk cache never
     * hand one arm's shaders to another. Nothing is hashed when they are unset,
     * so the UUIDs and the disk cache stay those of a build without them. */

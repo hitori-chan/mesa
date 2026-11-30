@@ -63,8 +63,20 @@ enum agx_g15_lat {
    AGX_G15_LAT_GROUPS = BITFIELD_BIT(5),
 };
 
+/* G15's texture operand arms, read once from AGX_G15_TEXOPS (named in
+ * agx_compile.c); unset, the code is as without them. They change the code
+ * too, so agx_g15_latency_key holds them (bits 16 up). */
+enum agx_g15_texops {
+   AGX_G15_TEXOPS_DIRECT    = BITFIELD_BIT(0),
+   AGX_G15_TEXOPS_NOCOLLECT = BITFIELD_BIT(1),
+   AGX_G15_TEXOPS_HOLDBASE  = BITFIELD_BIT(2),
+   AGX_G15_TEXOPS_LOWPAIRS  = BITFIELD_BIT(3),
+   AGX_G15_TEXOPS_TXFSS     = BITFIELD_BIT(4),
+};
+
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
+uint32_t agx_g15_texops(void);
 uint64_t agx_g15_latency_key(void);
 
 #ifdef __cplusplus
