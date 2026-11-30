@@ -206,6 +206,21 @@ struct hk_encode_g15_args {
    uint32_t pad;
 };
 
+/* A build of HK_G15_GROUP_LEAVES leaves or fewer is encoded whole by one
+ * workgroup of HK_G15_GROUP_SIZE invocations, its levels apart by the
+ * workgroup's barriers: every such build of a batch a workgroup of one
+ * dispatch (encode_g15.comp under HK_G15_ONE_GROUP), as Metal builds its
+ * small structures in one dispatch (encodeBuildSmallBVHs). Past it a build
+ * takes a dispatch a level, each after a pipeline barrier.
+ */
+#define HK_G15_GROUP_SIZE   256
+#define HK_G15_GROUP_LEAVES 65536
+
+struct hk_encode_g15_group_args {
+   /* the builds' hk_encode_g15_args, workgroup i's at i */
+   VOID_REF builds;
+};
+
 /* A copy: the structures' addresses, Honeykrisp's headers, and the
  * destination's hk_g15_unit
  */
@@ -221,6 +236,7 @@ struct hk_copy_g15_args {
 TYPE(hk_g15_encode_state, 4);
 TYPE(hk_g15_task, 4);
 TYPE(hk_g15_unit, 8);
+TYPE(hk_encode_g15_args, 8);
 #endif
 
 #endif
