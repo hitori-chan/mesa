@@ -3330,7 +3330,10 @@ a3_tex_nocollect(agx_block *block, agx_instr *I, unsigned slot, unsigned r)
    return true;
 }
 
-/* direct: the last writer of register R, slot's word, writes the cr */
+/* direct: the last writer of register R, slot's word, writes the cr. Not
+ * across a pixel fence: a fragment's crs are written after its wait for 0x200
+ * (agx_emit_tex; before it, neighbouring primitives read each other's
+ * coordinates) */
 static void
 a3_tex_direct(agx_context *ctx, agx_block *block, agx_instr *I, unsigned slot,
               unsigned R, bool direct)
@@ -3340,7 +3343,8 @@ a3_tex_direct(agx_context *ctx, agx_block *block, agx_instr *I, unsigned slot,
 
    for (; &J->link != &block->instructions;
         J = list_entry(J->link.prev, agx_instr, link), ++between) {
-      if (J->op == AGX_OPCODE_WAIT || agx3_cr_count(J))
+      if (J->op == AGX_OPCODE_WAIT || J->op == AGX_OPCODE_WAIT_PIX ||
+          agx3_cr_count(J))
          return;
 
       if (a3_writes_reg(J, R, 2)) {
