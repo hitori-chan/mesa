@@ -479,6 +479,9 @@ typedef struct {
     * registers, not the thread-private stack (agx_lower_spill under
     * AGX_G15_SPILL=st, a3_stack_reg) */
    bool g15_st : 1;
+
+   /* G15: such a fill waits for the spills still in flight (agx3_wait_spills) */
+   bool g15_st_wait : 1;
 } agx_instr;
 
 static inline void
@@ -1131,6 +1134,7 @@ void agx3_assign_groups(agx_context *ctx);
 void agx3_assign_crs(agx_context *ctx);
 void agx3_wait_tile_loads(agx_context *ctx);
 void agx3_fold_waits(agx_context *ctx);
+void agx3_wait_spills(agx_context *ctx);
 void agx3_end_helpers(agx_context *ctx);
 
 #ifndef NDEBUG

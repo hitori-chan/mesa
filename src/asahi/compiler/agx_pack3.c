@@ -1927,7 +1927,8 @@ a3_stack_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
  * get_stack of the register (its full-size CS: `mov st0, ^r3, group 1`, then
  * `get_stack 1, 5, r3, st0, wait 1`). Spills write in A3_SPILL_G, which
  * nothing else uses, and a fill's first get_stack waits for it in its own wait
- * field; a fill delivers in its scoreboard's group (q the same, Apple's usual
+ * field where a spill to its slot may still be in flight (agx3_wait_spills);
+ * a fill delivers in its scoreboard's group (q the same, Apple's usual
  * form), as ldtps does, and keeps the register (no lu: a slot is filled again).
  * One word, or one 16-bit half, an instruction. */
 #define A3_SPILL_G 5
@@ -1978,7 +1979,8 @@ a3_stack_reg(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
          a3_set(a, GET_STACK_DST, a3_reg(a, GET_STACK_DST, r, 0, 0, 0));
          a3_set(a, GET_STACK_SRC,
                 a3_stack_sized(a, GET_STACK_SRC, pos / 2, pos & 1, size));
-         a3_set(a, GET_STACK_WAIT, c == 0 ? BITFIELD_BIT(A3_SPILL_G) : 0);
+         a3_set(a, GET_STACK_WAIT,
+                c == 0 && I->g15_st_wait ? BITFIELD_BIT(A3_SPILL_G) : 0);
       }
 
       a3_emit(a, emission);
@@ -5000,6 +5002,104 @@ agx3_fold_waits(agx_context *ctx)
             agx_remove_instruction(I);
       }
    }
+}
+
+/* The halves of the stack registers a spill or fill names, [*lo, *hi) */
+static void
+a3_st_halves(const agx_instr *I, unsigned *lo, unsigned *hi)
+{
+   bool store = I->op == AGX_OPCODE_STACK_STORE;
+   unsigned step = I->format == AGX_FORMAT_I32 ? 2 : 1;
+
+   *lo = I->src[store ? 1 : 0].value / 2;
+   *hi = *lo + step * util_last_bit(I->mask);
+}
+
+/* A fill through the stack registers reading halves that a spill may still
+ * be writing waits for A3_SPILL_G, and that wait ends every spill before it.
+ * cur holds the halves with a write in flight; with mark, the fills that
+ * must wait are marked. */
+static void
+a3_st_step(agx_instr *I, BITSET_WORD *cur, unsigned n, bool mark)
+{
+   unsigned lo, hi;
+
+   if (!I->g15_st)
+      return;
+
+   a3_st_halves(I, &lo, &hi);
+   assert(hi <= n);
+
+   if (I->op == AGX_OPCODE_STACK_STORE) {
+      BITSET_SET_RANGE(cur, lo, hi - 1);
+   } else if (BITSET_TEST_RANGE(cur, lo, hi - 1)) {
+      if (mark)
+         I->g15_st_wait = true;
+
+      memset(cur, 0, BITSET_WORDS(n) * sizeof(BITSET_WORD));
+   }
+}
+
+/* AGX_G15_SPILL=st: which fills wait for the spills. A spill's write to a
+ * stack register is asynchronous, in A3_SPILL_G; a fill waits for the group
+ * only where a spill to one of its halves reaches it, on some path, with no
+ * such wait between (a forward dataflow over the blocks to a fixed point: a
+ * half is in flight at a block's start if it is at a predecessor's end). A
+ * fill of halves no spill wrote since the last such wait does not wait. */
+void
+agx3_wait_spills(agx_context *ctx)
+{
+   unsigned n = 0;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->g15_st) {
+         unsigned lo, hi;
+         a3_st_halves(I, &lo, &hi);
+         n = MAX2(n, hi);
+      }
+   }
+
+   if (!n)
+      return;
+
+   unsigned words = BITSET_WORDS(n);
+   size_t size = words * sizeof(BITSET_WORD);
+   BITSET_WORD *out = rzalloc_array(ctx, BITSET_WORD, words * ctx->num_blocks);
+   BITSET_WORD *cur = ralloc_array(ctx, BITSET_WORD, words);
+   bool progress, mark = false;
+
+   do {
+      progress = false;
+
+      agx_foreach_block(ctx, block) {
+         memset(cur, 0, size);
+
+         agx_foreach_predecessor(block, pred) {
+            for (unsigned w = 0; w < words; ++w)
+               cur[w] |= out[(*pred)->index * words + w];
+         }
+
+         agx_foreach_instr_in_block(block, I)
+            a3_st_step(I, cur, n, mark);
+
+         BITSET_WORD *o = &out[block->index * words];
+         if (!mark && memcmp(o, cur, size)) {
+            memcpy(o, cur, size);
+            progress = true;
+         }
+      }
+
+      /* At the fixed point, once more to mark the fills */
+      if (!progress && !mark) {
+         mark = true;
+         progress = true;
+      } else if (mark) {
+         progress = false;
+      }
+   } while (progress);
+
+   ralloc_free(cur);
+   ralloc_free(out);
 }
 
 /* Once, whichever thread compiles first: the others wait for the options */
