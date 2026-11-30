@@ -18,6 +18,8 @@
 #include "bvh/hk_bvh_g15.h"
 #include "hk_ray_programs.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -429,11 +431,80 @@ hk_encode_g15_args(struct hk_device *dev,
    };
 }
 
+/* [tr] HK_HWRT_ENCODE=ladder: every build on the ladder, a dispatch a level
+ * (hwrt-r332's encoder: the A/B's unit arm)
+ */
+static bool
+hk_tr_encode_ladder(void)
+{
+   static int ladder = -1;
+   if (ladder < 0) {
+      const char *e = os_get_option("HK_HWRT_ENCODE");
+      ladder = e && !strcmp(e, "ladder");
+   }
+   return ladder;
+}
+
 /* Whether a build is encoded whole by one workgroup (HK_G15_GROUP_LEAVES) */
 static bool
 hk_g15_one_group(const struct vk_acceleration_structure_build_state *state)
 {
+   if (hk_tr_encode_ladder())
+      return false;
    return state->leaf_node_count <= HK_G15_GROUP_LEAVES;
+}
+
+/* [tr] the encoder's batches (vkCmdBuildAccelerationStructuresKHR calls), a
+ * line at the first and every 1,024th: their builds by leaves (24 levels
+ * from 169), those one workgroup encodes, the leaves, and the dispatches and
+ * pipeline barriers the encoder recorded (the state's fills included)
+ */
+static struct {
+   uint64_t batches, builds, group, leaves, dispatches, barriers;
+   uint64_t by_leaves[4];
+} hk_tr_enc;
+
+static void
+hk_tr_encode_count(const struct vk_acceleration_structure_build_state *states,
+                   uint32_t build_count, uint32_t small, uint32_t levels)
+{
+   uint64_t leaves = 0;
+   uint64_t by[4] = {0};
+   for (uint32_t i = 0; i < build_count; i++) {
+      uint32_t n = states[i].leaf_node_count;
+      leaves += n;
+      by[n <= 168 ? 0 : n <= 4096 ? 1 : n <= HK_G15_GROUP_LEAVES ? 2 : 3]++;
+   }
+   uint32_t large = build_count - small;
+   uint64_t dispatches = (small ? 1 : 0) + large * (levels + 2);
+   uint64_t barriers = 1 + (large ? levels + 2 : 0);
+
+   p_atomic_add(&hk_tr_enc.builds, build_count);
+   p_atomic_add(&hk_tr_enc.group, small);
+   p_atomic_add(&hk_tr_enc.leaves, leaves);
+   p_atomic_add(&hk_tr_enc.dispatches, dispatches);
+   p_atomic_add(&hk_tr_enc.barriers, barriers);
+   for (unsigned k = 0; k < 4; k++)
+      p_atomic_add(&hk_tr_enc.by_leaves[k], by[k]);
+   uint64_t b = p_atomic_inc_return(&hk_tr_enc.batches);
+   if (b == 1 || b % 1024 == 0) {
+      fprintf(stderr,
+              "hwrt-build: %.3f s: batches %" PRIu64 ", builds %" PRIu64
+              " (one group %" PRIu64 "; leaves <=168 %" PRIu64
+              ", <=4096 %" PRIu64 ", <=65536 %" PRIu64 ", more %" PRIu64
+              "), leaves %" PRIu64 ", encoder dispatches %" PRIu64
+              ", barriers %" PRIu64 "%s\n",
+              os_time_get_nano() / 1e9, b, p_atomic_read(&hk_tr_enc.builds),
+              p_atomic_read(&hk_tr_enc.group),
+              p_atomic_read(&hk_tr_enc.by_leaves[0]),
+              p_atomic_read(&hk_tr_enc.by_leaves[1]),
+              p_atomic_read(&hk_tr_enc.by_leaves[2]),
+              p_atomic_read(&hk_tr_enc.by_leaves[3]),
+              p_atomic_read(&hk_tr_enc.leaves),
+              p_atomic_read(&hk_tr_enc.dispatches),
+              p_atomic_read(&hk_tr_enc.barriers),
+              hk_tr_encode_ladder() ? " (HK_HWRT_ENCODE=ladder)" : "");
+   }
 }
 
 /* The small builds, one workgroup each in one dispatch: each clears its
@@ -500,6 +571,14 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
    uint32_t small = 0;
    for (uint32_t i = 0; i < build_count; i++)
       small += hk_g15_one_group(&states[i]);
+
+   /* [tr] the ladder's levels, for the count */
+   uint32_t tr_levels = 1;
+   for (uint32_t i = 0; i < build_count; i++) {
+      if (!hk_g15_one_group(&states[i]))
+         tr_levels = MAX2(tr_levels, hk_g15_levels(states[i].leaf_node_count));
+   }
+   hk_tr_encode_count(states, build_count, small, tr_levels);
 
    /* The state aliases the sort buffers the builder's passes used */
    vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
