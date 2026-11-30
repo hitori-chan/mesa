@@ -2311,15 +2311,43 @@ a3_tex_minlod(const agx_instr *I)
           I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN;
 }
 
-/* Whether I's minimum takes a second LOD word, after the one an array's
- * layer and the bias share (libLLVM 32023's pack sequence for a bias and a
- * minimum with a layer in a register, sub_2223DC2DC: the layer at 0, the
- * minimum at 16 of the next word). Its cr is cr4: not verified. */
+/* Whether I is an array's bias and minimum (libLLVM 32023's pack sequence
+ * for them with a layer in a register, sub_2223DC2DC: the layer at 0 and the
+ * minimum at 16 of the word after the bias's). In cr4 the hardware does not
+ * read it (g15mlod-client, build 1); the forms under test: a3_tex_arr_form. */
 static bool
 a3_tex_minlod_word2(const agx_instr *I)
 {
    return I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN &&
           (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_CUBE_ARRAY);
+}
+
+/* An array's bias and minimum, by AGX_G15_MINLOD: the second word in cr4
+ * (word2), cr2 or cr5 with the layer at 0 and the minimum at 16, or in cr4
+ * the minimum at 0 and the bias at 16 (a 2D's word); or one word, cr3, the
+ * layer at 0 and the minimum at 16 as gradients' (on the hardware), with an
+ * automatic LOD (code 3072) or F28's immediate bias 0 (code 391, Apple's
+ * Cyberpunk form with an immediate layer): those drop the bias. */
+enum a3_arr_form {
+   A3_ARR_CR4,
+   A3_ARR_CR2,
+   A3_ARR_CR4L,
+   A3_ARR_CR5,
+   A3_ARR_AUTO,
+   A3_ARR_F28,
+};
+
+static enum a3_arr_form
+a3_tex_arr_form(void)
+{
+   uint32_t m = agx_g15_minlod();
+
+   return (m & AGX_G15_MINLOD_ARR_CR2)    ? A3_ARR_CR2
+          : (m & AGX_G15_MINLOD_ARR_CR4L) ? A3_ARR_CR4L
+          : (m & AGX_G15_MINLOD_ARR_CR5)  ? A3_ARR_CR5
+          : (m & AGX_G15_MINLOD_ARR_AUTO) ? A3_ARR_AUTO
+          : (m & AGX_G15_MINLOD_ARR_F28)  ? A3_ARR_F28
+                                          : A3_ARR_CR4;
 }
 
 /* Whether I takes its LOD or bias through the LOD word: a bias, or a level
@@ -2453,8 +2481,12 @@ a3_tex_crs(const agx_instr *I)
                      (a3_tex_lod_word(I) || a3_tex_offset_in_word(I)) ? 4
                      : I->shadow                                      ? 3
                                                                       : 2);
-   if (a3_tex_minlod_word2(I))
-      n = MAX2(n, 5);
+   if (a3_tex_minlod_word2(I)) {
+      enum a3_arr_form f = a3_tex_arr_form();
+      n = MAX2(n, f == A3_ARR_CR5                       ? 6
+                  : (f == A3_ARR_CR4 || f == A3_ARR_CR4L) ? 5
+                                                          : 4);
+   }
    return MAX2(n, a3_tex_grad_words(I) ? 4 + a3_tex_grad_words(I) : 0);
 }
 
@@ -2513,8 +2545,16 @@ a3_tex_minlod_words(struct a3 *a, const agx_instr *I, unsigned cr,
 
    hi.value += 1;
    if (a3_tex_minlod_word2(I)) {
+      enum a3_arr_form f = a3_tex_arr_form();
+
       if (agx_is_null(layer))
          a3_fail(a, "minimum LOD's second word without a layer");
+
+      /* one word: the layer (pc) at 0, the minimum at 16 */
+      if (f == A3_ARR_AUTO || f == A3_ARR_F28) {
+         a3_tex_pack(a, I, cr + 3, 0xb, hi, agx_null(), pc, emission);
+         return;
+      }
 
       /* the second pack reads the LOD's register and the layer again: no
        * last-use hint before it */
@@ -2522,7 +2562,11 @@ a3_tex_minlod_words(struct a3 *a, const agx_instr *I, unsigned cr,
       if (agx_is_equiv(pc, layer))
          pc.discard = false;
       a3_tex_pack(a, I, cr + 3, 0xa, lo, agx_null(), pc, emission);
-      a3_tex_pack(a, I, cr + 4, 0xb, layer, hi, agx_null(), emission);
+      if (f == A3_ARR_CR4L)
+         a3_tex_pack(a, I, cr + 4, 0x8, hi, lo, agx_null(), emission);
+      else
+         a3_tex_pack(a, I, cr + (f == A3_ARR_CR2 ? 2 : f == A3_ARR_CR5 ? 5 : 4),
+                     0xb, layer, hi, agx_null(), emission);
    } else {
       a3_tex_pack(a, I, cr + 3, 0x8, hi, lo, pc, emission);
    }
@@ -2556,6 +2600,9 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
    bool auto_lod = I->lod_mode == AGX_LOD_MODE_AUTO_LOD;
    bool minlod = a3_tex_minlod(I);
+   enum a3_arr_form arr_form = a3_tex_arr_form();
+   bool arr_one = a3_tex_minlod_word2(I) &&
+                  (arr_form == A3_ARR_AUTO || arr_form == A3_ARR_F28);
    bool grad = I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
                I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN;
    agx_index coords = I->src[0], lod = I->src[1];
@@ -2644,6 +2691,12 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
          if (minlod) {
             if (!load)
                code = a3_tex_code_minlod[I->dim][grad][off_kind][I->shadow];
+            /* the one-word array forms (a3_tex_arr_form): automatic LOD
+             * 3072, F28's immediate bias 391 (the tree, f140 = 2) */
+            if (arr_one)
+               code = off_kind || I->shadow       ? A3_NO_CODE
+                      : arr_form == A3_ARR_AUTO ? 3072
+                                                : 391;
             break;
          }
          FALLTHROUGH;
@@ -2667,6 +2720,9 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
          tmpl = T_TEX_BIASW;
       else if (f28u)
          tmpl = T_TEX_BIASF28;
+      /* F28's immediate 0: the uniform form's template, its index bits 0 */
+      if (arr_one)
+         tmpl = arr_form == A3_ARR_AUTO ? T_TEX_AUTO : T_TEX_BIASF28;
    } else if (gather) {
       /* whatever the stage: a gather reads one level */
       instr =

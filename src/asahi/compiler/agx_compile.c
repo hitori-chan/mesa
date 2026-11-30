@@ -102,6 +102,12 @@ static const struct debug_named_value agx_g15_minlod_options[] = {
    {"word",  AGX_G15_MINLOD_WORD,  "G15: a bias's or gradients' minimum LOD in the LOD word (agx_pack3.c), not computed (lower_tex_min_lod_g15)"},
    {"word2", AGX_G15_MINLOD_WORD2, "G15: an array's bias and minimum LOD, the minimum in a second LOD word"},
    {"hw",    AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_WORD2, "G15: both"},
+   {"a_cr2",   AGX_G15_MINLOD_ARR_CR2,  "G15: an array's bias and minimum, the second word in cr2 (a test)"},
+   {"a_cr4lo", AGX_G15_MINLOD_ARR_CR4L, "G15: an array's bias and minimum, cr4 the minimum at 0 and the bias at 16 (a test)"},
+   {"a_cr5",   AGX_G15_MINLOD_ARR_CR5,  "G15: an array's bias and minimum, the second word in cr5 (a test)"},
+   {"a_txd",   AGX_G15_MINLOD_ARR_TXD,  "G15: an array's bias and minimum as gradients scaled by 2^bias and the hardware's gradient minimum"},
+   {"a_auto",  AGX_G15_MINLOD_ARR_AUTO, "G15: an array's minimum with an automatic LOD, the bias dropped (a test)"},
+   {"a_f28",   AGX_G15_MINLOD_ARR_F28,  "G15: an array's minimum with F28's immediate bias 0, the bias dropped (a test)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -2010,8 +2016,11 @@ g15_minlod_hw(nir_shader *nir, nir_tex_instr *tex)
        (tex->sampler_dim == GLSL_SAMPLER_DIM_3D && off_word))
       return false;
 
+   /* a_auto and a_f28 have no offset's code here */
    if (tex->is_array)
-      return !shadow && (m & AGX_G15_MINLOD_WORD2);
+      return !shadow && (m & AGX_G15_MINLOD_ARR_PACKED) &&
+             (oi < 0 ||
+              !(m & (AGX_G15_MINLOD_ARR_AUTO | AGX_G15_MINLOD_ARR_F28)));
 
    return m & AGX_G15_MINLOD_WORD;
 }
@@ -2036,6 +2045,32 @@ lower_tex_min_lod_g15(nir_builder *b, nir_tex_instr *tex, void *data)
 
    if (g15_minlod_hw(b->shader, tex))
       return false;
+
+   /* An array's bias and minimum (a_txd): the coordinates' derivatives scaled
+    * by 2^bias as gradients, the minimum the hardware's (the gradients' LOD
+    * word, which takes the layer beside it) */
+   if (!grad && tex->is_array && tex->op == nir_texop_txb && pi >= 0 &&
+       ci >= 0 && (agx_g15_minlod() & AGX_G15_MINLOD_ARR_TXD) &&
+       b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+       tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+       nir_tex_instr_src_index(tex, nir_tex_src_comparator) < 0) {
+      b->cursor = nir_before_instr(&tex->instr);
+
+      nir_def *p = nir_steal_tex_src(tex, nir_tex_src_lod_bias_min_agx);
+      nir_def *scale =
+         nir_fexp2(b, nir_f2f32(b, nir_unpack_32_2x16_split_x(b, p)));
+      int ci2 = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
+      nir_def *coord = nir_trim_vector(b, tex->src[ci2].src.ssa, 2);
+
+      tex->op = nir_texop_txd;
+      nir_tex_instr_add_src(tex, nir_tex_src_ddx,
+                            nir_fmul(b, nir_f2f32(b, nir_ddx(b, coord)), scale));
+      nir_tex_instr_add_src(tex, nir_tex_src_ddy,
+                            nir_fmul(b, nir_f2f32(b, nir_ddy(b, coord)), scale));
+      nir_tex_instr_add_src(tex, nir_tex_src_min_lod,
+                            nir_unpack_32_2x16_split_y(b, p));
+      return true;
+   }
 
    if ((grad ? mi : pi) < 0 || ci < 0 || ti < 0 ||
        (!grad && tex->op != nir_texop_tex && tex->op != nir_texop_txb) ||

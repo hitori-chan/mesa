@@ -53,13 +53,29 @@ uint64_t agx_get_compiler_debug(void);
 /* G15's hardware minimum LOD, read once from AGX_G15_MINLOD (named in
  * agx_compile.c): word, the minimum in the LOD word (a bias's and gradients'
  * on 2D, 2D array and 3D textures, but an array's bias); word2, an array's
- * bias and minimum, the minimum in a second word (its cr not verified); hw,
- * both. Unset, lower_tex_min_lod_g15 computes the LOD as before. They change
- * the code too, so agx_g15_latency_key holds them (bits 24 up). */
+ * bias and minimum, the minimum in a second word, cr4 (the hardware does not
+ * read it there: g15mlod-client, build 1); hw, both. The array forms under
+ * test, one at a time: a_cr2, a_cr4lo and a_cr5 the second word elsewhere;
+ * a_txd the bias as gradients' scale and the hardware's gradient minimum;
+ * a_auto and a_f28 one word with the layer and the minimum and the bias
+ * dropped (automatic LOD, F28's immediate 0: right only at bias 0). Unset,
+ * lower_tex_min_lod_g15 computes the LOD as before. They change the code
+ * too, so agx_g15_latency_key holds them (bits 24 up). */
 enum agx_g15_minlod {
-   AGX_G15_MINLOD_WORD  = BITFIELD_BIT(0),
-   AGX_G15_MINLOD_WORD2 = BITFIELD_BIT(1),
+   AGX_G15_MINLOD_WORD     = BITFIELD_BIT(0),
+   AGX_G15_MINLOD_WORD2    = BITFIELD_BIT(1),
+   AGX_G15_MINLOD_ARR_CR2  = BITFIELD_BIT(2),
+   AGX_G15_MINLOD_ARR_CR4L = BITFIELD_BIT(3),
+   AGX_G15_MINLOD_ARR_CR5  = BITFIELD_BIT(4),
+   AGX_G15_MINLOD_ARR_TXD  = BITFIELD_BIT(5),
+   AGX_G15_MINLOD_ARR_AUTO = BITFIELD_BIT(6),
+   AGX_G15_MINLOD_ARR_F28  = BITFIELD_BIT(7),
 };
+
+/* the array forms the packer takes */
+#define AGX_G15_MINLOD_ARR_PACKED                                              \
+   (AGX_G15_MINLOD_WORD2 | AGX_G15_MINLOD_ARR_CR2 | AGX_G15_MINLOD_ARR_CR4L |   \
+    AGX_G15_MINLOD_ARR_CR5 | AGX_G15_MINLOD_ARR_AUTO | AGX_G15_MINLOD_ARR_F28)
 
 uint32_t agx_g15_minlod(void);
 
