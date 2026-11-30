@@ -100,6 +100,7 @@ agx_get_compiler_debug(void)
 /* clang-format off */
 static const struct debug_named_value agx_g15_lat_options[] = {
    {"load",   AGX_G15_LAT_LOAD,   "G15: issue device loads early as textures (agx_pressure_schedule)"},
+   {"xblock", AGX_G15_LAT_XBLOCK, "G15: wait for a load or texture at its first reader in any block, not at each block's end (agx_insert_waits)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

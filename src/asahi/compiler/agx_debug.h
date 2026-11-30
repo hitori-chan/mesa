@@ -54,7 +54,8 @@ uint64_t agx_get_compiler_debug(void);
  * code is as without them. They change the code, so agx_g15_latency_key goes
  * into the drivers' cache keys. */
 enum agx_g15_lat {
-   AGX_G15_LAT_LOAD = BITFIELD_BIT(0),
+   AGX_G15_LAT_LOAD   = BITFIELD_BIT(0),
+   AGX_G15_LAT_XBLOCK = BITFIELD_BIT(1),
 };
 
 uint32_t agx_g15_latency(void);

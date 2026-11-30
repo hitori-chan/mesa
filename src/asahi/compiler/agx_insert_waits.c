@@ -147,12 +147,366 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 }
 
 /*
+ * G15 with AGX_G15_LAT=xblock: waits placed across blocks. The block-end drain
+ * above waits for every load and texture of a block before its successors run,
+ * so a result read in the next block (a loop's loads, a branch's samples) is
+ * waited for where the block ends, often an instruction after the load. Here a
+ * forward dataflow carries the pending registers of each slot and the number
+ * of instructions in flight on it from block to block, and a wait goes only
+ *
+ * - before the first instruction that reads or writes a pending register,
+ * - before a barrier: every instruction of the barrier class (the memory and
+ *   image barriers, the pixel fences, get_sr_barrier), a superset of
+ *   agx_insert_waits_local's two, since the drain left nothing of an earlier
+ *   block in flight at any of them,
+ * - before an asynchronous instruction whose slot is full (AGX_MAX_PENDING),
+ * - before a stop outside the exit block, for every slot (the drain did);
+ *   and at the exit block's logical end, for the slots holding an instruction
+ *   issued in another block, so that what can be in flight at a program's end
+ *   (a part's end, before the next part's code: agx_fast_link's prolog, main
+ *   and epilog, or the sample loop's next pass) is what the drain left: the
+ *   exit block's own, every one of them read there (their results are not
+ *   dead, agx_dce).
+ *
+ * A block's in-state is the union of its predecessors' out-states and the
+ * layout-previous block's (a SIMD group runs both sides of a branch, one
+ * after the other, so the then side's loads are in flight in the else side;
+ * agx3_assign_crs's rule), the slots' counts the maximum; the back edges'
+ * out-states are iterated to a fixed point. The in-states only grow from one
+ * iteration to the next, so the iteration ends (a bounded lattice) whatever the
+ * slot choices do; at the fixed point each block's in-state covers what any
+ * predecessor can bring, and the last iteration's choices, repeated with the
+ * waits inserted, are consistent with it.
+ *
+ * The jumps agx_opt_jmp_none inserts later (a group with no thread active
+ * skips a branch's side) are edges the CFG does not have only for an else: its
+ * jump lands at the else's last block's end (its pop_exec), so the state after
+ * the else instruction joins that block's out-state. An if's jump lands at its
+ * else block, its CFG successor; a break_if's (agx_opt_break_if, from an if
+ * whose then block is a lone break and else block a lone pop_exec, neither of
+ * which gets a wait here) carries the if block's out-state to the loop's
+ * exit, which the break's CFG edge carries already.
+ *
+ * What else relied on the drain:
+ * - a value read in a successor: its first reader there waits (in-state);
+ * - phis: agx_ra lowered them to moves at the predecessors' logical ends
+ *   before this pass, so the moves are readers here; agx_lower_pseudo's swaps
+ *   (xor triples) and moves after this pass read and write the registers the
+ *   swap and move did, at the same place;
+ * - control flow reading a register (if_icmp's condition) is a reader;
+ * - the preamble is a program of its own, with its own exit block;
+ * - prolog and epilog parts: as above, nothing issued outside the exit block is
+ *   in flight at a program's end, and a program starts with nothing pending,
+ *   as with the drain;
+ * - agx_pack3's own waits: agx3_assign_crs tracks the coordinate registers per
+ *   group with its own dataflow from the waits it finds, agx3_wait_tile_loads
+ *   uses group 2 with its own per-block drain, the synchronous loads (ldcf,
+ *   local_load, atomics' results) wait for group 2 at once, and
+ *   agx3_fold_waits folds a wait into the instruction after it wherever it
+ *   stands;
+ * - stack and scratch: fills (stack_load) are tracked as loads; spills
+ *   (stack_store), device stores and atomics deliver in group 0 or 2 on G15
+ *   (a3_mem, a3_stack_mem, a3_atomic), not in the slots' groups 3 and 4, so the
+ *   drain's wait for their slot never waited for them: they take no slot here;
+ * - no calls: the IR has none.
+ *
+ * Slot choice: G15 waits for a whole group, so an instruction joins the slot
+ * whose first pending reader comes latest (an empty slot first), the one
+ * issued into last on a tie; a full slot is waited for first if both are.
+ */
+#define XB_SLOTS     2
+#define XB_LOOKAHEAD 512
+
+struct xb_state {
+   BITSET_WORD writes[XB_SLOTS][BITSET_WORDS(AGX_NUM_REGS)];
+   uint8_t nr[XB_SLOTS];
+
+   /* Slots holding an instruction issued in another block */
+   uint8_t outside;
+};
+
+/* What G15 delivers in the slot's group: the texture reads, the device loads
+ * and the fills */
+static bool
+xb_async(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_STACK_LOAD:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+xb_barrier(const agx_instr *I)
+{
+   return agx_opcodes_info[I->op].schedule_class == AGX_SCHEDULE_CLASS_BARRIER;
+}
+
+static bool
+xb_equal(const struct xb_state *a, const struct xb_state *b)
+{
+   for (unsigned i = 0; i < XB_SLOTS; ++i) {
+      if (a->nr[i] != b->nr[i] ||
+          !BITSET_EQUAL(a->writes[i], b->writes[i]))
+         return false;
+   }
+
+   return a->outside == b->outside;
+}
+
+static void
+xb_union(struct xb_state *d, const struct xb_state *s)
+{
+   for (unsigned i = 0; i < XB_SLOTS; ++i) {
+      BITSET_OR(d->writes[i], d->writes[i], s->writes[i]);
+      d->nr[i] = MAX2(d->nr[i], s->nr[i]);
+   }
+
+   d->outside |= s->outside;
+}
+
+/* Whether I reads or writes a register pending on the slot */
+static bool
+xb_touches(const struct xb_state *st, unsigned slot, const agx_instr *I)
+{
+   if (!st->nr[slot])
+      return false;
+
+   agx_foreach_src(I, s) {
+      if (I->src[s].type == AGX_INDEX_REGISTER &&
+          BITSET_TEST_COUNT(st->writes[slot], I->src[s].value,
+                            agx_index_size_16(I->src[s])))
+         return true;
+   }
+
+   agx_foreach_dest(I, d) {
+      if (I->dest[d].type == AGX_INDEX_REGISTER &&
+          BITSET_TEST_COUNT(st->writes[slot], I->dest[d].value,
+                            agx_index_size_16(I->dest[d])))
+         return true;
+   }
+
+   return false;
+}
+
+static void
+xb_wait(agx_context *ctx, struct xb_state *st, agx_cursor cursor,
+        unsigned slot, bool emit)
+{
+   if (emit) {
+      agx_builder b = agx_init_builder(ctx, cursor);
+      agx_wait(&b, slot);
+   }
+
+   BITSET_ZERO(st->writes[slot]);
+   st->nr[slot] = 0;
+   st->outside &= ~BITFIELD_BIT(slot);
+}
+
+/* The distance to the first instruction after I that needs each slot waited
+ * for, UINT32_MAX for none within the block (or the lookahead) */
+static void
+xb_need(const struct xb_state *st, agx_block *block, agx_instr *I,
+        uint32_t need[XB_SLOTS])
+{
+   unsigned open = 0, d = 0;
+
+   for (unsigned i = 0; i < XB_SLOTS; ++i) {
+      need[i] = UINT32_MAX;
+      if (st->nr[i])
+         open |= BITFIELD_BIT(i);
+   }
+
+   for (agx_instr *J = list_entry(I->link.next, agx_instr, link);
+        open && &J->link != &block->instructions && d < XB_LOOKAHEAD;
+        J = list_entry(J->link.next, agx_instr, link), ++d) {
+      bool all = xb_barrier(J) || J->op == AGX_OPCODE_STOP;
+
+      u_foreach_bit(i, open) {
+         if (all || xb_touches(st, i, J)) {
+            need[i] = d;
+            open &= ~BITFIELD_BIT(i);
+         }
+      }
+   }
+}
+
+static unsigned
+xb_choose(agx_context *ctx, struct xb_state *st, agx_block *block,
+          agx_instr *I, const unsigned last[XB_SLOTS], bool emit)
+{
+   uint32_t need[XB_SLOTS];
+   xb_need(st, block, I, need);
+
+   /* An empty slot first, then the latest reader, then the youngest */
+   uint64_t key[XB_SLOTS];
+   int best = -1;
+
+   for (unsigned i = 0; i < XB_SLOTS; ++i) {
+      key[i] = st->nr[i] ? need[i] : (uint64_t)UINT32_MAX + 1;
+
+      if (st->nr[i] < AGX_MAX_PENDING &&
+          (best < 0 || key[i] > key[best] ||
+           (key[i] == key[best] && last[i] > last[best])))
+         best = i;
+   }
+
+   if (best >= 0)
+      return best;
+
+   /* Both full: wait for the one needed first */
+   unsigned slot = need[1] < need[0] ? 1 : 0;
+   xb_wait(ctx, st, agx_before_instr(I), slot, emit);
+   return slot;
+}
+
+/* The block's transfer: st is its in-state on entry and its out-state on
+ * return. With emit, waits are inserted and slots assigned. An else's state
+ * joins skip[] at its target. */
+static void
+xb_block(agx_context *ctx, agx_block *block, struct xb_state *st,
+         struct xb_state *skip, bool emit)
+{
+   bool exit = block == agx_exit_block(ctx);
+   bool ended = false;
+   unsigned last[XB_SLOTS] = {0}, seq = 0;
+
+   agx_foreach_instr_in_block_safe(block, I) {
+      /* The logical end: the exit block's rule */
+      if (!ended && instr_after_logical_end(I)) {
+         ended = true;
+
+         if (exit) {
+            u_foreach_bit(i, st->outside)
+               xb_wait(ctx, st, agx_before_instr(I), i, emit);
+         }
+      }
+
+      if (I->op == AGX_OPCODE_WAIT) {
+         xb_wait(ctx, st, agx_before_instr(I), I->scoreboard, false);
+         continue;
+      }
+
+      uint8_t wait_mask = 0;
+      bool all = xb_barrier(I) || (I->op == AGX_OPCODE_STOP && !exit);
+
+      for (unsigned i = 0; i < XB_SLOTS; ++i) {
+         if (st->nr[i] && (all || xb_touches(st, i, I)))
+            wait_mask |= BITFIELD_BIT(i);
+      }
+
+      u_foreach_bit(i, wait_mask)
+         xb_wait(ctx, st, agx_before_instr(I), i, emit);
+
+      if (xb_async(I)) {
+         unsigned slot = xb_choose(ctx, st, block, I, last, emit);
+         I->scoreboard = slot;
+         last[slot] = ++seq;
+
+         agx_foreach_dest(I, d) {
+            if (agx_is_null(I->dest[d]))
+               continue;
+
+            assert(I->dest[d].type == AGX_INDEX_REGISTER);
+            BITSET_SET_COUNT(st->writes[slot], I->dest[d].value,
+                             agx_index_size_16(I->dest[d]));
+         }
+
+         st->nr[slot]++;
+      } else if (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD) {
+         /* A store or an atomic: G15 delivers it in group 0 or 2 */
+         I->scoreboard = 0;
+      }
+
+      /* A group none of whose threads is active skips from the else to its
+       * last block's end (agx_opt_jmp_none) */
+      if ((I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP) &&
+          I == agx_first_instr(block) && I->target)
+         xb_union(&skip[I->target->index], st);
+   }
+
+   if (!ended && exit) {
+      u_foreach_bit(i, st->outside)
+         xb_wait(ctx, st, agx_after_block(block), i, emit);
+   }
+}
+
+static bool
+agx_insert_waits_xblock(agx_context *ctx)
+{
+   unsigned n = ctx->num_blocks;
+   struct xb_state *in = calloc(n, sizeof(*in));
+   struct xb_state *out = calloc(n, sizeof(*out));
+   struct xb_state *skip = calloc(n, sizeof(*skip));
+   bool changed = true;
+   unsigned iter = 0;
+
+   for (; changed && iter < 64; ++iter) {
+      changed = false;
+      memset(skip, 0, n * sizeof(*skip));
+      agx_block *prev = NULL;
+
+      agx_foreach_block(ctx, block) {
+         struct xb_state st = in[block->index];
+
+         if (prev)
+            xb_union(&st, &out[prev->index]);
+
+         agx_foreach_predecessor(block, pred)
+            xb_union(&st, &out[(*pred)->index]);
+
+         st.outside = 0;
+         for (unsigned i = 0; i < XB_SLOTS; ++i) {
+            if (st.nr[i])
+               st.outside |= BITFIELD_BIT(i);
+         }
+
+         if (!xb_equal(&st, &in[block->index])) {
+            in[block->index] = st;
+            changed = true;
+         }
+
+         xb_block(ctx, block, &st, skip, false);
+         xb_union(&st, &skip[block->index]);
+         out[block->index] = st;
+         prev = block;
+      }
+   }
+
+   if (!changed) {
+      memset(skip, 0, n * sizeof(*skip));
+
+      agx_foreach_block(ctx, block) {
+         struct xb_state st = in[block->index];
+         xb_block(ctx, block, &st, skip, true);
+      }
+   }
+
+   free(in);
+   free(out);
+   free(skip);
+   return !changed;
+}
+
+/*
  * Assign scoreboard slots to asynchronous instructions and insert waits for the
  * appropriate hazard tracking.
  */
 void
 agx_insert_waits(agx_context *ctx)
 {
+   if (!(agx_compiler_debug & AGX_DBG_WAIT) &&
+       ctx->key->dev.gpu_generation >= 15 &&
+       (agx_g15_latency() & AGX_G15_LAT_XBLOCK) &&
+       agx_insert_waits_xblock(ctx))
+      return;
+
    agx_foreach_block(ctx, block) {
       if (agx_compiler_debug & AGX_DBG_WAIT)
          agx_insert_waits_trivial(ctx, block);
