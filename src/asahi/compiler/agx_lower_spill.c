@@ -57,10 +57,15 @@ spill_fill(agx_builder *b, agx_instr *I, enum agx_size size, unsigned channels,
    }
 
    /* G15 under AGX_G15_SPILL=st: through the stack registers, as Apple's
-    * compiler spills (a3_stack_reg). Every spill and fill of the shader goes
-    * that way, so a slot is always written and read the same way. */
+    * compiler spills (a3_stack_reg). A stack register is a 32-bit word or a
+    * 16-bit half of one: a 32-bit value at an odd half (not seen: the spill
+    * slots are aligned to their size) keeps the stack. The choice is the
+    * value's, so its spills and fills take the same way. */
+   unsigned value_B = b->shader->spill_base_B + (mem.value * 2);
+
    ins->g15_st = b->shader->key && b->shader->key->dev.gpu_generation >= 15 &&
-                 (agx_g15_spill() & AGX_G15_SPILL_ST);
+                 (agx_g15_spill() & AGX_G15_SPILL_ST) &&
+                 (value_B % format_size_B) == 0;
 }
 
 void
