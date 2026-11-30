@@ -1436,6 +1436,12 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    if (agx_g15_texops())
       mesa_logi("[tr] g15-texops: AGX_G15_TEXOPS=0x%x", agx_g15_texops());
 
+   /* [tr] the arms' proof in a game's log: the option was parsed, the cache
+    * keys took it, and which arms this device can take */
+   if (rob)
+      mesa_logi("[tr] g15-robust: HK_G15_ROBUST=0x%x in force 0x%x", rob,
+                hk_g15_robust_in_force(&pdev->dev));
+
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
