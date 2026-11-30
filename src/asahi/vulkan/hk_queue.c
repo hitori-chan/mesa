@@ -380,6 +380,14 @@ queue_submit_looped(struct hk_device *dev, struct drm_asahi_submit *submit,
          cmd->vdm_barrier = vdm_count;
          cmd->cdm_barrier = cdm_count;
 
+         /* [tr] xkfree: as queue_submit's */
+         if (HK_PERF(dev, XKFREE)) {
+            if (cmd->cmd_type == DRM_ASAHI_CMD_RENDER)
+               cmd->cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+            else
+               cmd->vdm_barrier = DRM_ASAHI_BARRIER_NONE;
+         }
+
          if (cmd->cmd_type == DRM_ASAHI_CMD_RENDER)
             vdm_count++;
          else
@@ -954,6 +962,16 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
           */
          if (g15_render && g15_barrier_retire(dev) && !queue->compute_pending)
             header.cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+
+         /* [tr] the ceiling of compute beside 3D: each kind in its own order,
+          * neither waiting for the other (wrong pictures allowed)
+          */
+         if (HK_PERF(dev, XKFREE)) {
+            if (cs->type == HK_CS_CDM)
+               header.vdm_barrier = DRM_ASAHI_BARRIER_NONE;
+            else
+               header.cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+         }
 
          util_dynarray_append(&payload, header);
 
