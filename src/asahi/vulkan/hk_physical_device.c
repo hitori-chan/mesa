@@ -12,6 +12,7 @@
 #include "asahi/lib/agx_nir_lower_vbo.h"
 #include "asahi/libagx/libagx_dgc.h"
 #include "util/disk_cache.h"
+#include "util/log.h"
 #include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "git_sha1.h"
@@ -1423,6 +1424,12 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    const uint32_t rob = hk_g15_robust();
    if (rob)
       _mesa_blake3_update(&blake3_ctx, &rob, sizeof(rob));
+
+   /* [tr] the arms' proof in a game's log: the options were parsed and the
+    * cache keys took them */
+   if (lat)
+      mesa_logi("[tr] g15-latency: AGX_G15_LAT=0x%x AGX_G15_TEX_BUDGET=%d",
+                agx_g15_latency(), agx_g15_tex_budget());
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
