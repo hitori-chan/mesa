@@ -35,6 +35,10 @@ static const uint32_t encode_g15_spv[] = {
 #include "bvh/encode_g15.spv.h"
 };
 
+static const uint32_t encode_g15_group_spv[] = {
+#include "bvh/encode_g15_group.spv.h"
+};
+
 static const uint32_t copy_g15_spv[] = {
 #include "bvh/copy_g15.spv.h"
 };
@@ -376,17 +380,103 @@ hk_get_pipeline(struct hk_device *dev, const char *name, const uint32_t *spv,
  * binary tree until it has eight children or only leaves, so one over at most
  * eight leaves holds them all, and one over more has eight children, each
  * over a leaf at least (the common builder's inner nodes have two children
- * over its active leaves), the largest over n - 7 at most. Each level is a
- * dispatch and a barrier, and every barrier starts the next dispatch in a
- * new control stream (64 KiB of the command pool): the 24 levels for a
- * one-triangle structure cost 1.6 MiB of command memory, held until the
- * command buffer is reset.
+ * over its active leaves), the largest over n - 7 at most: 24 from 169
+ * leaves. A build past HK_G15_GROUP_LEAVES takes a dispatch and a barrier a
+ * level, and every barrier starts the next dispatch in a new control stream
+ * (64 KiB of the command pool), held until the command buffer is reset; the
+ * smaller ones take one workgroup each of one dispatch (hk_encode_g15_group).
  */
 static uint32_t
 hk_g15_levels(uint32_t leaves)
 {
    uint32_t n = MAX2(leaves, 8);
    return MIN2(HK_G15_MAX_LEVELS, 1 + DIV_ROUND_UP(n - 8, HK_G15_FANOUT - 1));
+}
+
+static struct hk_encode_g15_args
+hk_encode_g15_args(struct hk_device *dev,
+                   const struct vk_acceleration_structure_build_state *state,
+                   uint32_t level)
+{
+   VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                  state->build_info->dstAccelerationStructure);
+   uint64_t scratch = state->build_info->scratchData.deviceAddress;
+   uint64_t va = vk_acceleration_structure_get_va(dst);
+   uint64_t st = scratch + hk_g15_state_offset(state);
+
+   return (struct hk_encode_g15_args){
+      .intermediate_bvh = scratch + state->scratch.ir_offset,
+      .output_header = va,
+      .output_bvh = hk_g15_tree(va),
+      .header = scratch + state->scratch.header_offset,
+      .state = st,
+      .tasks = st + sizeof(struct hk_g15_encode_state),
+      .leaf_node_count = state->leaf_node_count,
+      .geometry_type = vk_get_as_geometry_type(state->build_info),
+      .level = level,
+      .build_flags = state->config.build_flags,
+      .heap = hk_ray_heap_va(dev),
+      .slot = hk_acceleration_structure_from_handle(
+                 state->build_info->dstAccelerationStructure)
+                 ->slot,
+   };
+}
+
+/* Whether a build is encoded whole by one workgroup (HK_G15_GROUP_LEAVES) */
+static bool
+hk_g15_one_group(const struct vk_acceleration_structure_build_state *state)
+{
+   return state->leaf_node_count <= HK_G15_GROUP_LEAVES;
+}
+
+/* The small builds, one workgroup each in one dispatch: each clears its
+ * state, encodes its levels between the workgroup's barriers and writes
+ * block 1 and the headers (encode_g15.comp, HK_G15_ONE_GROUP)
+ */
+static void
+hk_encode_g15_group(VkCommandBuffer commandBuffer,
+                    struct vk_acceleration_structure_build_state *states,
+                    uint32_t build_count, uint32_t small)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+
+   VkResult result = hk_get_pipeline(
+      dev, "hk-bvh-encode-g15-group", encode_g15_group_spv,
+      sizeof(encode_g15_group_spv), sizeof(struct hk_encode_g15_group_args),
+      &pipeline, &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   struct hk_encode_g15_args *builds =
+      malloc(small * sizeof(struct hk_encode_g15_args));
+   if (!builds) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < build_count; i++) {
+      if (hk_g15_one_group(&states[i]))
+         builds[n++] = hk_encode_g15_args(dev, &states[i], 0);
+   }
+   assert(n == small);
+
+   const struct hk_encode_g15_group_args push = {
+      .builds = hk_pool_upload(cmd, builds, n * sizeof(*builds), 16),
+   };
+   free(builds);
+
+   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                         pipeline);
+   disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                          0, sizeof(push), &push);
+   disp->CmdDispatch(commandBuffer, n, 1, 1);
 }
 
 static void
@@ -400,9 +490,21 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
    VkPipeline pipeline;
    VkPipelineLayout layout;
 
+   uint32_t small = 0;
+   for (uint32_t i = 0; i < build_count; i++)
+      small += hk_g15_one_group(&states[i]);
+
    /* The state aliases the sort buffers the builder's passes used */
    vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+
+   if (small)
+      hk_encode_g15_group(commandBuffer, states, build_count, small);
+   if (small == build_count)
+      return;
+
    for (uint32_t i = 0; i < build_count; i++) {
+      if (hk_g15_one_group(&states[i]))
+         continue;
       uint64_t scratch = states[i].build_info->scratchData.deviceAddress;
       hk_cmd_fill(cmd, scratch + hk_g15_state_offset(&states[i]),
                   sizeof(struct hk_g15_encode_state), 0, AGX_BARRIER_ALL);
@@ -420,40 +522,24 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
    disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                          pipeline);
 
-   /* Every build's level, then a barrier: a level's tasks and its indirect
-    * dispatch are the previous level's writes; the levels the largest build
-    * can take, then the last pass (level HK_G15_MAX_LEVELS)
+   /* Every large build's level, then a barrier: a level's tasks and its
+    * indirect dispatch are the previous level's writes; the levels the
+    * largest build can take, then the last pass (level HK_G15_MAX_LEVELS)
     */
    uint32_t levels = 1;
-   for (uint32_t i = 0; i < build_count; i++)
-      levels = MAX2(levels, hk_g15_levels(states[i].leaf_node_count));
+   for (uint32_t i = 0; i < build_count; i++) {
+      if (!hk_g15_one_group(&states[i]))
+         levels = MAX2(levels, hk_g15_levels(states[i].leaf_node_count));
+   }
 
    for (uint32_t l = 0; l <= levels; l++) {
       uint32_t level = l == levels ? HK_G15_MAX_LEVELS : l;
       for (uint32_t i = 0; i < build_count; i++) {
-         const struct vk_acceleration_structure_build_state *state = &states[i];
-         VK_FROM_HANDLE(vk_acceleration_structure, dst,
-                        state->build_info->dstAccelerationStructure);
-         uint64_t scratch = state->build_info->scratchData.deviceAddress;
-         uint64_t va = vk_acceleration_structure_get_va(dst);
-         uint64_t st = scratch + hk_g15_state_offset(state);
+         if (hk_g15_one_group(&states[i]))
+            continue;
 
-         const struct hk_encode_g15_args push = {
-            .intermediate_bvh = scratch + state->scratch.ir_offset,
-            .output_header = va,
-            .output_bvh = hk_g15_tree(va),
-            .header = scratch + state->scratch.header_offset,
-            .state = st,
-            .tasks = st + sizeof(struct hk_g15_encode_state),
-            .leaf_node_count = state->leaf_node_count,
-            .geometry_type = vk_get_as_geometry_type(state->build_info),
-            .level = level,
-            .build_flags = state->config.build_flags,
-            .heap = hk_ray_heap_va(dev),
-            .slot = hk_acceleration_structure_from_handle(
-                       state->build_info->dstAccelerationStructure)
-                       ->slot,
-         };
+         const struct hk_encode_g15_args push =
+            hk_encode_g15_args(dev, &states[i], level);
 
          disp->CmdPushConstants(commandBuffer, layout,
                                 VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
@@ -463,8 +549,8 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
             hk_cmd_dispatch_unaligned(commandBuffer, 1, 1, 1);
          } else {
             hk_cmd_dispatch_indirect_addr(
-               commandBuffer,
-               st + offsetof(struct hk_g15_encode_state, dispatch[level]));
+               commandBuffer, push.state + offsetof(struct hk_g15_encode_state,
+                                                    dispatch[level]));
          }
       }
 
