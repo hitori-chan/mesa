@@ -398,6 +398,12 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       pdev->dev.params.gpu_generation >= 15 &&
       instance->drirc.misc.tri_merge_derivatives;
 
+   if (!hk_g15_robust_bind_sink(&dev->dev, &dev->g15_rob_sink)) {
+      result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
+                         "HK_G15_ROBUST: failed to bind the sink page");
+      goto fail_dev;
+   }
+
    vk_device_set_drm_fd(&dev->vk, dev->dev.fd);
    dev->vk.command_buffer_ops = &hk_cmd_buffer_ops;
    dev->vk.check_status = hk_check_status;
@@ -518,6 +524,7 @@ fail_queries:
 fail_samplers:
    hk_destroy_sampler_heap(dev, &dev->samplers);
 fail_dev:
+   agx_bo_unreference(&dev->dev, dev->g15_rob_sink);
    agx_close_device(&dev->dev);
 fail_fd:
    close(dev->dev.fd);
@@ -579,6 +586,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
    agx_bo_unreference(&dev->dev, dev->atomic64_locks);
    agx_bo_unreference(&dev->dev, dev->heap);
+   agx_bo_unreference(&dev->dev, dev->g15_rob_sink);
    agx_bg_eot_cleanup(&dev->bg_eot);
    agx_close_device(&dev->dev);
    vk_free(&dev->vk.alloc, dev);

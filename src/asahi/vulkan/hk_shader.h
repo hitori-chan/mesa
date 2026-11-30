@@ -489,7 +489,9 @@ enum hk_g15_robust {
 uint32_t hk_g15_robust(void);
 
 struct agx_device;
+struct agx_bo;
 uint32_t hk_g15_robust_in_force(const struct agx_device *dev);
+bool hk_g15_robust_bind_sink(struct agx_device *dev, struct agx_bo **sink);
 
 static inline nir_address_format
 hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)

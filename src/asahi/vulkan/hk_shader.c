@@ -615,11 +615,12 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
 }
 
 /* HK_G15_ROBUST: G15's storage buffer access as Apple's compiler does it
- * (D3DMetal's Cyberpunk 2077 shaders, macOS 27.2.1): an access whose index
- * is out of bounds keeps its offset and takes a base that points at unmapped
- * memory, where a soft fault reads zeros and drops a store, so a check is two
- * selects of the base's words for the access, the hardware adding the offset,
- * not a clamp and selects of the base and the offset; and vectors stay whole.
+ * (D3DMetal's Cyberpunk 2077 shaders, macOS 27.2.1): a load whose index is
+ * out of bounds keeps its offset and takes a base that points at unmapped
+ * memory, where a soft fault reads zeros, so a check is two selects of the
+ * base's words for the access, the hardware adding the offset, not a clamp and
+ * selects of the base and the offset; and vectors stay whole. A store or an
+ * atomic out of bounds goes to a sink page, with no branch.
  *
  *    vec     storage buffer accesses vectorized: at the deref level without
  *            robustness (the 32-bit offset is zero-extended only after the
@@ -627,15 +628,16 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
  *            (with load); a buffer descriptor's offset word known zero
  *    load    robust loads: the base selected, vectors whole, a select a
  *            component for a vector that straddles the end
- *    store   robust stores without their branch, the base selected
+ *    store   robust stores without their branch, out of bounds to the sink
+ *            (the base and the index selected)
  *    atomic  robust atomics the same
  */
 /* clang-format off */
 static const struct debug_named_value hk_g15_robust_options[] = {
    {"vec",    HK_G15_ROB_VEC,    "G15: storage buffer loads and stores vectorized (robust: with load)"},
    {"load",   HK_G15_ROB_LOAD,   "G15, soft faults: a robust load out of bounds reads unmapped memory, one select of its base"},
-   {"store",  HK_G15_ROB_STORE,  "G15, soft faults: a robust store out of bounds goes to unmapped memory, no branch"},
-   {"atomic", HK_G15_ROB_ATOMIC, "G15, soft faults: a robust atomic out of bounds goes to unmapped memory, no branch"},
+   {"store",  HK_G15_ROB_STORE,  "G15: a robust store out of bounds goes to a sink page, no branch"},
+   {"atomic", HK_G15_ROB_ATOMIC, "G15: a robust atomic out of bounds goes to a sink page, no branch"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -649,27 +651,38 @@ hk_g15_robust(void)
    return debug_get_option_hk_g15_robust_opt();
 }
 
-/* The base an out-of-bounds access takes: 256 GiB (high word 0x40, low word
+/* The base an out-of-bounds load takes: 256 GiB (high word 0x40, low word
  * 0). With its 32-bit offset, which the address mode shifts by up to 4
  * (agx_nir_lower_address), it lands in [256 GiB, 256 GiB + 64 GiB + its size).
  * On G15 user memory ends at 256 GiB (the read-only alias of the sparse heap,
  * agx_device.c) and the kernel's range starts at 512 GiB, so nothing is mapped
- * there; checked on the device (hk_g15_oob_window_free). A soft fault reads
- * zeros there and drops a store. Apple's base is 0, below which macOS maps
- * nothing; ours has the zero and scratch pages at 4 GiB.
+ * there; checked on the device (hk_g15_oob_free). A soft fault reads zeros
+ * there. Apple's base is 0, below which macOS maps nothing; ours has the zero
+ * and scratch pages at 4 GiB.
+ *
+ * An out-of-bounds store or atomic does not go there: a store that soft-faults
+ * is not dropped for the loads after it. A load of its address, from the same
+ * thread or a later one, reads what it wrote (dEQP-VK.robustness.robustness2's
+ * readwrite cases, r241: the bounded load and the branchless store each pass
+ * alone, together they fail). It goes to the sink instead, a page of its own
+ * at 448 GiB (high word 0x70) that nothing reads, its offset selected to 0
+ * (hk_rob_branchless_if): three selects, no fault, nothing for a load to see.
  */
-#define HK_G15_OOB_HI 0x40u
+#define HK_G15_OOB_HI  0x40u
+#define HK_G15_SINK_HI 0x70u
 
 static bool
-hk_g15_oob_window_free(const struct agx_device *dev)
+hk_g15_oob_free(const struct agx_device *dev)
 {
    const uint64_t start = (uint64_t)HK_G15_OOB_HI << 32;
    const uint64_t end = start + (1ull << 36) + AIL_PAGESIZE;
-   return dev->user_va_end <= start && end <= dev->kernel_va_start;
+   const uint64_t sink = (uint64_t)HK_G15_SINK_HI << 32;
+   return dev->user_va_end <= start && end <= sink &&
+          sink + AIL_PAGESIZE <= dev->kernel_va_start;
 }
 
-/* The arms in force on this device: the bounds' arms need G15's soft faults
- * and the window free */
+/* The arms in force on this device: the bounds' arms need the window and the
+ * sink free, the loads' G15's soft faults too */
 uint32_t
 hk_g15_robust_in_force(const struct agx_device *dev)
 {
@@ -677,11 +690,37 @@ hk_g15_robust_in_force(const struct agx_device *dev)
    if (!flags || dev->params.gpu_generation < 15)
       return 0;
 
-   if (!agx_has_soft_fault((struct agx_device *)dev) ||
-       !hk_g15_oob_window_free(dev))
-      flags &= HK_G15_ROB_VEC;
+   if (!hk_g15_oob_free(dev))
+      return flags & HK_G15_ROB_VEC;
+
+   if (!agx_has_soft_fault((struct agx_device *)dev))
+      flags &= ~HK_G15_ROB_LOAD;
 
    return flags;
+}
+
+/* The sink, where the stores and atomics in force go out of bounds: bound
+ * read-write in the device's VM. False where it could not be. */
+bool
+hk_g15_robust_bind_sink(struct agx_device *dev, struct agx_bo **sink)
+{
+   *sink = NULL;
+   if (!(hk_g15_robust_in_force(dev) & (HK_G15_ROB_STORE | HK_G15_ROB_ATOMIC)))
+      return true;
+
+   struct agx_bo *bo =
+      agx_bo_create(dev, AIL_PAGESIZE, 0, 0, "G15 robust sink");
+   if (!bo)
+      return false;
+
+   if (agx_bo_bind(dev, bo, (uint64_t)HK_G15_SINK_HI << 32, AIL_PAGESIZE, 0,
+                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE)) {
+      agx_bo_unreference(dev, bo);
+      return false;
+   }
+
+   *sink = bo;
+   return true;
 }
 
 /* What a robust access's check compares, so that the address the hardware
@@ -769,16 +808,17 @@ hk_rob_limit(nir_builder *b, nir_def *bound, uint32_t stride, unsigned end)
                     nir_iadd_imm(b, bound, -(int64_t)k), nir_imm_int(b, 0));
 }
 
-/* The base, the window's out of bounds. Both words selected, as Apple's
- * compiler does: a select of the high word alone leaves the low word to be
- * copied next to it for the 64-bit register pair, two moves (drm-shim). */
+/* The base, out of bounds the high word hi's (the window's or the sink's).
+ * Both words selected, as Apple's compiler does: a select of the high word
+ * alone leaves the low word to be copied next to it for the 64-bit register
+ * pair, two moves (drm-shim). */
 static nir_def *
-hk_rob_base(nir_builder *b, nir_def *base, nir_def *valid)
+hk_rob_base(nir_builder *b, nir_def *base, nir_def *valid, uint32_t hi_oob)
 {
    nir_def *lo = nir_bcsel(b, valid, nir_unpack_64_2x32_split_x(b, base),
                            nir_imm_int(b, 0));
    nir_def *hi = nir_bcsel(b, valid, nir_unpack_64_2x32_split_y(b, base),
-                           nir_imm_int(b, HK_G15_OOB_HI));
+                           nir_imm_int(b, hi_oob));
    return nir_pack_64_2x32_split(b, lo, hi);
 }
 
@@ -802,7 +842,7 @@ lower_load_global_bounded_g15(nir_builder *b, nir_intrinsic_instr *intr)
    for (unsigned c = 0; c < n; ++c)
       valid[c] = nir_ult(b, o.x, hk_rob_limit(b, bound, o.stride, (c + 1) * sz));
 
-   nir_def *base = hk_rob_base(b, intr->src[0].ssa, valid[0]);
+   nir_def *base = hk_rob_base(b, intr->src[0].ssa, valid[0], HK_G15_OOB_HI);
    nir_def *val = nir_load_global(
       b, n, bit_size, nir_iadd(b, base, nir_u2u64(b, o.offset)),
       .align_mul = nir_intrinsic_align_mul(intr),
@@ -855,7 +895,7 @@ hk_rob_scalar_eq(nir_scalar a, nir_scalar b)
  *    if (ult(o + size - 1, B)) { [its address's ALU] store_global or
  *       global_atomic(X + u2u64(o)) }   [an atomic: phi(result, undef)]
  *
- * taken out of its branch with its base selected. Anything else stays.
+ * taken out of its branch, out of bounds to the sink. Anything else stays.
  */
 static bool
 hk_rob_branchless_if(nir_builder *b, nir_if *nif, uint32_t flags)
@@ -989,9 +1029,14 @@ hk_rob_branchless_if(nir_builder *b, nir_if *nif, uint32_t flags)
    nir_def *valid = nir_ult(b, o.x,
                             hk_rob_limit(b, nir_mov_scalar(b, bound_s),
                                          o.stride, size));
-   nir_def *base = hk_rob_base(b, nir_mov_scalar(b, base_s), valid);
-   nir_src_rewrite(&intr->src[addr_src],
-                   nir_iadd(b, base, nir_u2u64(b, o.offset)));
+
+   /* Out of bounds the sink's first bytes: its base, x 0 (an amul's x, so the
+    * address mode still shifts it in bounds) */
+   nir_def *base =
+      hk_rob_base(b, nir_mov_scalar(b, base_s), valid, HK_G15_SINK_HI);
+   nir_def *x = nir_bcsel(b, valid, o.x, nir_imm_int(b, 0));
+   nir_def *off = o.stride ? nir_amul_imm(b, x, o.stride) : x;
+   nir_src_rewrite(&intr->src[addr_src], nir_iadd(b, base, nir_u2u64(b, off)));
 
    if (phi) {
       nir_def_rewrite_uses(&phi->def, &intr->def);
