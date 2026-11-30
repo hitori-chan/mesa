@@ -1085,6 +1085,17 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             d = cs->xk_deps;
          }
 
+         /* [tr] the pass log's xw=: why the stream waits for the other kind
+          * (hk_xk_want), before hk_xk_stream moves the state on; and whether
+          * r335 waited for it: a compute stream for each render since the
+          * last compute stream, a render for compute not behind a render
+          * (queue->compute_pending), as with HK_PERFTEST=kindserial
+          */
+         unsigned tr_why = hk_xk_want(&queue->xk, cs);
+         bool tr_old = cs->type == HK_CS_CDM ? queue->tr_render_since
+                                             : queue->compute_pending;
+         queue->tr_render_since = cs->type == HK_CS_VDM;
+
          bool xk_wait = hk_xk_stream(&queue->xk, cs);
 
          /* [tr] HK_TR_PASSTS: not one the ring has no free slot for. One the
@@ -1178,6 +1189,23 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
              */
             if (cs->type == HK_CS_CDM)
                fprintf(tr_passlog, " fl=%u", cs->stats.flushes);
+            /* [tr] xw=OLD,NEW,WHY,SET: r335's wait for the other kind's work
+             * (kindserial's), this one's, why it wants one (d a dependency, h
+             * hk's own, o the other kind's order, q queries, s a render's
+             * reports, - none), and the wait the command gets in this run
+             */
+            bool tr_set = xk ? xk_wait
+                             : cs->type == HK_CS_CDM ||
+                                  !g15_barrier_retire(dev) ||
+                                  queue->compute_pending;
+            fprintf(tr_passlog, " xw=%u,%u,", tr_old, xk_wait);
+            if (!tr_why)
+               fputc('-', tr_passlog);
+            for (unsigned b = 0; b < 5; ++b) {
+               if (tr_why & BITFIELD_BIT(b))
+                  fputc("dhoqs"[b], tr_passlog);
+            }
+            fprintf(tr_passlog, ",%u", tr_set);
             if (tr_ts)
                fprintf(tr_passlog, " ts=%u", tr_slot);
             fputc('\n', tr_passlog);

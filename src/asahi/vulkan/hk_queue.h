@@ -82,6 +82,9 @@ struct hk_queue {
 
    /* G15: what the next control stream waits for (hk_xk_stream) */
    struct hk_xk xk;
+
+   /* [tr] a render since the last compute stream (the pass log's xw=) */
+   bool tr_render_since;
 };
 
 static inline struct hk_device *
