@@ -393,6 +393,14 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       s->early_tex && textures &&
       base + max_pressure <= MAX2(s->budget, base + orig_max_pressure);
 
+   /* [tr] the block's pressures and whether its schedule is kept */
+   if (getenv("AGX_TR_SCHED"))
+      fprintf(stderr, "[tr] sched block %u: %u instrs, textures %d, base %d, "
+              "max %d (orig %d), budget %d, target %d, early %d, kept %d\n",
+              block->index, nr_ins, textures, base, base + max_pressure,
+              base + orig_max_pressure, s->budget, s->target, early,
+              !(max_pressure >= orig_max_pressure && !early));
+
    if (max_pressure >= orig_max_pressure && !early) {
       free(schedule);
       return s->early_tex && textures
@@ -470,6 +478,9 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
    }
 
    signed slack = debug_get_option_agx_g15_tex_slack();
+   if (getenv("AGX_TR_SCHED"))
+      fprintf(stderr, "[tr] sched budget: max %d, regs %d, budget %d\n", max,
+              regs, MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16);
    return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 }
 
