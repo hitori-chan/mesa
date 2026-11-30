@@ -688,7 +688,7 @@ a3_vt(struct a3 *a, unsigned op)
  * value can have bits the encoding cannot hold (a register too high for a
  * short form, a modifier it lacks). The instruction must read back as set. */
 static bool
-a3_check(const struct a3 *a, uint8_t *out)
+a3_check(const struct a3 *a, uint8_t *out, bool report)
 {
    uint64_t back[A3_MAX_OPS], ops[A3_MAX_OPS], want[A3_MAX_OPS];
    uint32_t set = a->set;
@@ -730,8 +730,11 @@ a3_check(const struct a3 *a, uint8_t *out)
       uint64_t pad = a->spec->op_pad ? a->spec->op_pad[op] : 0;
 
       if (back[op] != (want[op] | pad)) {
-         /* a shorter form's failure is expected */
-         if (a3_debug && !a->trial)
+         /* a shorter form's failure is expected, and its longer forms are
+          * tried next: AGX3_DEBUG reports the operand only where none holds
+          * it (a3_emit), not each shorter form's miss (1,331 lines in
+          * Cyberpunk's hot shaders, every one of them held by a longer form) */
+         if (a3_debug && report && !a->trial)
             fprintf(stderr,
                     "AGX3: %s operand %u: set 0x%" PRIx64 ", reads 0x%" PRIx64
                     "\n",
@@ -755,7 +758,7 @@ static void
 a3_emit(struct a3 *a, struct util_dynarray *emission)
 {
    uint8_t out[AGX3_MAX_BYTES];
-   bool ok = a3_check(a, out);
+   bool ok = a3_check(a, out, false);
 
    /* A multi-length encoding's longer forms hold operand bits the template's
     * length cannot (ffma10's abs on its second source is bit 81 of the 12-byte
@@ -764,12 +767,14 @@ a3_emit(struct a3 *a, struct util_dynarray *emission)
         i++) {
       if (a->spec->lengths[i] > a->length) {
          a->length = a->spec->lengths[i];
-         ok = a3_check(a, out);
+         ok = a3_check(a, out, false);
       }
    }
 
-   if (!ok)
+   if (!ok) {
+      a3_check(a, out, true);
       a3_fail(a, "the operands do not fit the encoding");
+   }
 
    a3_put(a, out, emission);
 }
@@ -1276,7 +1281,7 @@ a3_alu_fits(struct a3 *a, const agx_instr *I, const struct a3_alu *d,
 
    a->trial = &trial;
    a3_alu_set(a, I, d, srcs);
-   bool fits = a3_check(a, out);
+   bool fits = a3_check(a, out, false);
    a->trial = outer;
    return fits;
 }
@@ -1502,7 +1507,7 @@ a3_minmax(struct a3 *a, const agx_instr *I, unsigned cc, bool integer,
    a3_set(a, MINMAX_SEL_INT,
           integer ||
              (x.type != AGX_INDEX_IMMEDIATE && y.type != AGX_INDEX_IMMEDIATE));
-   bool fits = a3_check(a, out);
+   bool fits = a3_check(a, out, false);
    a->trial = outer;
 
    if (!fits)
@@ -1550,7 +1555,7 @@ a3_cmpsel(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       a3_set(a, 4, a3_src(a, 4, I->src[2], sel_int));
       a3_set(a, 5, a3_src(a, 5, I->src[3], sel_int));
 
-      if (len == 14 || a3_check(a, out))
+      if (len == 14 || a3_check(a, out, false))
          break;
    }
 
@@ -2804,7 +2809,7 @@ a3_uniform_store(struct a3 *a, const agx_instr *I,
          a3_set(a, MOV_DST, a3_reg(a, MOV_DST, dst, 0, 0, 0));
          a3_set(a, MOV_SRC, a3_reg(a, MOV_SRC, src, 0, BITFIELD_BIT(A3_SX), 0));
 
-         if (len == 10 || a3_check(a, out))
+         if (len == 10 || a3_check(a, out, false))
             break;
       }
 
@@ -2856,7 +2861,7 @@ a3_mov_cr(struct a3 *a, const agx_instr *I, unsigned cr, agx_index value,
       a3_set(a, MOV_DST, dst);
       a3_set(a, MOV_SRC, a3_reg(a, MOV_SRC, value, 0, BITFIELD_BIT(A3_SX), 0));
 
-      if (len == 10 || a3_check(a, out))
+      if (len == 10 || a3_check(a, out, false))
          break;
    }
 
@@ -4014,7 +4019,7 @@ a3_cmp(struct a3 *a, const agx_instr *I, bool fl, unsigned cond, bool invert,
       a3_set(a, CMP_A, a3_cmp_src(a, CMP_A, I->src[0], !fl, I->icond));
       a3_set(a, CMP_B, a3_cmp_src(a, CMP_B, I->src[1], !fl, I->icond));
 
-      if (len == 14 || a3_check(a, out))
+      if (len == 14 || a3_check(a, out, false))
          break;
    }
 
