@@ -494,6 +494,237 @@ agx_insert_waits_xblock(agx_context *ctx)
    return !changed;
 }
 
+#ifndef NDEBUG
+/*
+ * AGX_G15_LAT=check (debug builds): the G15 waits checked, whichever pass
+ * placed them, with no slot heuristics: each asynchronous instruction
+ * (xb_async) is pending, on its own, from its issue until a wait for its slot,
+ * over every path (the same edges as agx_insert_waits_xblock's: the
+ * predecessors, the layout-previous block and an else's jump; the union, to a
+ * fixed point). An instruction that reads or writes a pending instruction's
+ * destination, a barrier or a stop outside the exit block with one pending,
+ * one issued in another block still pending at the exit block's logical end,
+ * or a slot past AGX_MAX_PENDING (its count the maximum over the paths) fails
+ * the compile, as agx_validate does.
+ */
+struct wc_op {
+   agx_instr *I;
+   agx_block *block;
+   BITSET_DECLARE(regs, AGX_NUM_REGS);
+};
+
+struct wc {
+   agx_context *ctx;
+   struct wc_op *ops;
+   unsigned *first, words;
+   bool xblock, fail;
+};
+
+static void
+wc_report(struct wc *c, agx_instr *I, const char *what, unsigned op)
+{
+   fprintf(stderr, "agx_check_waits: %s (pending: ", what);
+   agx_print_instr(c->ops[op].I, stderr);
+   fprintf(stderr, ") at ");
+   agx_print_instr(I, stderr);
+   c->fail = true;
+}
+
+static bool
+wc_touches(const agx_instr *I, const BITSET_WORD *regs)
+{
+   agx_foreach_src(I, s) {
+      if (I->src[s].type == AGX_INDEX_REGISTER &&
+          BITSET_TEST_COUNT(regs, I->src[s].value,
+                            agx_index_size_16(I->src[s])))
+         return true;
+   }
+
+   agx_foreach_dest(I, d) {
+      if (I->dest[d].type == AGX_INDEX_REGISTER &&
+          BITSET_TEST_COUNT(regs, I->dest[d].value,
+                            agx_index_size_16(I->dest[d])))
+         return true;
+   }
+
+   return false;
+}
+
+/* cur: the pending instructions, then cnt[XB_SLOTS] (the words after them) */
+static void
+wc_block(struct wc *c, agx_block *block, BITSET_WORD *cur, BITSET_WORD *skip,
+         bool report)
+{
+   BITSET_WORD *cnt = cur + c->words;
+   unsigned id = c->first[block->index], nr_ops = c->words * BITSET_WORDBITS;
+   bool exit = block == agx_exit_block(c->ctx), ended = false;
+
+   agx_foreach_instr_in_block(block, I) {
+      if (!ended && instr_after_logical_end(I)) {
+         ended = true;
+
+         unsigned p;
+         BITSET_FOREACH_SET(p, cur, nr_ops) {
+            if (exit && c->ops[p].block != block && report)
+               wc_report(c, I, "in flight at the program's end", p);
+         }
+      }
+
+      if (I->op == AGX_OPCODE_WAIT) {
+         unsigned p;
+         BITSET_FOREACH_SET(p, cur, nr_ops) {
+            if (c->ops[p].I->scoreboard == I->scoreboard)
+               BITSET_CLEAR(cur, p);
+         }
+
+         cnt[I->scoreboard] = 0;
+         continue;
+      }
+
+      /* agx_insert_waits_local waits at two barriers, xblock at all */
+      bool all = (I->op == AGX_OPCODE_STOP && !exit) ||
+                 (c->xblock ? xb_barrier(I)
+                            : (I->op == AGX_OPCODE_THREADGROUP_BARRIER ||
+                               I->op == AGX_OPCODE_MEMORY_BARRIER));
+      unsigned p;
+      BITSET_FOREACH_SET(p, cur, nr_ops) {
+         if (!report)
+            break;
+         else if (all)
+            wc_report(c, I, "in flight at a barrier or stop", p);
+         else if (wc_touches(I, c->ops[p].regs))
+            wc_report(c, I, "a register read or written before its wait", p);
+      }
+
+      if (xb_async(I)) {
+         assert(c->ops[id].I == I);
+         if (++cnt[I->scoreboard] > AGX_MAX_PENDING && report)
+            wc_report(c, I, "slot past AGX_MAX_PENDING", id);
+
+         BITSET_SET(cur, id);
+         id++;
+      }
+
+      if ((I->op == AGX_OPCODE_ELSE_ICMP || I->op == AGX_OPCODE_ELSE_FCMP) &&
+          I == agx_first_instr(block) && I->target) {
+         BITSET_WORD *t = skip + I->target->index * (c->words + XB_SLOTS);
+         for (unsigned w = 0; w < c->words; ++w)
+            t[w] |= cur[w];
+         for (unsigned i = 0; i < XB_SLOTS; ++i)
+            t[c->words + i] = MAX2(t[c->words + i], cnt[i]);
+      }
+   }
+
+   if (!ended && exit && report) {
+      unsigned p;
+      BITSET_FOREACH_SET(p, cur, nr_ops) {
+         agx_instr *last = agx_last_instr(block);
+         if (c->ops[p].block != block)
+            wc_report(c, last ? last : c->ops[p].I,
+                      "in flight at the program's end", p);
+      }
+   }
+}
+
+static void
+wc_union(BITSET_WORD *d, const BITSET_WORD *s, unsigned words)
+{
+   for (unsigned w = 0; w < words; ++w)
+      d[w] |= s[w];
+   for (unsigned i = 0; i < XB_SLOTS; ++i)
+      d[words + i] = MAX2(d[words + i], s[words + i]);
+}
+
+static void
+agx_check_waits(agx_context *ctx, bool xblock)
+{
+   unsigned nr = 0, n = ctx->num_blocks;
+   agx_foreach_instr_global(ctx, I)
+      nr += xb_async(I);
+
+   if (!nr)
+      return;
+
+   struct wc c = {
+      .ctx = ctx,
+      .ops = calloc(nr, sizeof(struct wc_op)),
+      .first = calloc(n, sizeof(unsigned)),
+      .words = BITSET_WORDS(nr),
+      .xblock = xblock,
+   };
+
+   unsigned id = 0;
+   agx_foreach_block(ctx, block) {
+      c.first[block->index] = id;
+
+      agx_foreach_instr_in_block(block, I) {
+         if (!xb_async(I))
+            continue;
+
+         c.ops[id].I = I;
+         c.ops[id].block = block;
+         agx_foreach_dest(I, d) {
+            if (I->dest[d].type == AGX_INDEX_REGISTER)
+               BITSET_SET_COUNT(c.ops[id].regs, I->dest[d].value,
+                                agx_index_size_16(I->dest[d]));
+         }
+         id++;
+      }
+   }
+
+   unsigned stride = c.words + XB_SLOTS;
+   BITSET_WORD *in = calloc(n * stride, sizeof(BITSET_WORD));
+   BITSET_WORD *out = calloc(n * stride, sizeof(BITSET_WORD));
+   BITSET_WORD *skip = calloc(n * stride, sizeof(BITSET_WORD));
+   BITSET_WORD *cur = calloc(stride, sizeof(BITSET_WORD));
+   bool changed = true;
+
+   while (changed) {
+      changed = false;
+      memset(skip, 0, n * stride * sizeof(BITSET_WORD));
+      agx_block *prev = NULL;
+
+      agx_foreach_block(ctx, block) {
+         BITSET_WORD *bin = in + block->index * stride;
+         memcpy(cur, bin, stride * sizeof(BITSET_WORD));
+
+         if (prev)
+            wc_union(cur, out + prev->index * stride, c.words);
+
+         agx_foreach_predecessor(block, pred)
+            wc_union(cur, out + (*pred)->index * stride, c.words);
+
+         if (memcmp(cur, bin, stride * sizeof(BITSET_WORD))) {
+            memcpy(bin, cur, stride * sizeof(BITSET_WORD));
+            changed = true;
+         }
+
+         wc_block(&c, block, cur, skip, false);
+         wc_union(cur, skip + block->index * stride, c.words);
+         memcpy(out + block->index * stride, cur, stride * sizeof(BITSET_WORD));
+         prev = block;
+      }
+   }
+
+   agx_foreach_block(ctx, block) {
+      memcpy(cur, in + block->index * stride, stride * sizeof(BITSET_WORD));
+      wc_block(&c, block, cur, skip, true);
+   }
+
+   free(in);
+   free(out);
+   free(skip);
+   free(cur);
+   free(c.ops);
+   free(c.first);
+
+   if (c.fail) {
+      agx_print_shader(ctx, stderr);
+      exit(1);
+   }
+}
+#endif
+
 /*
  * Assign scoreboard slots to asynchronous instructions and insert waits for the
  * appropriate hazard tracking.
@@ -501,16 +732,23 @@ agx_insert_waits_xblock(agx_context *ctx)
 void
 agx_insert_waits(agx_context *ctx)
 {
-   if (!(agx_compiler_debug & AGX_DBG_WAIT) &&
-       ctx->key->dev.gpu_generation >= 15 &&
-       (agx_g15_latency() & AGX_G15_LAT_XBLOCK) &&
-       agx_insert_waits_xblock(ctx))
-      return;
+   bool xblock = !(agx_compiler_debug & AGX_DBG_WAIT) &&
+                 ctx->key->dev.gpu_generation >= 15 &&
+                 (agx_g15_latency() & AGX_G15_LAT_XBLOCK) &&
+                 agx_insert_waits_xblock(ctx);
 
-   agx_foreach_block(ctx, block) {
-      if (agx_compiler_debug & AGX_DBG_WAIT)
-         agx_insert_waits_trivial(ctx, block);
-      else
-         agx_insert_waits_local(ctx, block);
+   if (!xblock) {
+      agx_foreach_block(ctx, block) {
+         if (agx_compiler_debug & AGX_DBG_WAIT)
+            agx_insert_waits_trivial(ctx, block);
+         else
+            agx_insert_waits_local(ctx, block);
+      }
    }
+
+#ifndef NDEBUG
+   if (ctx->key->dev.gpu_generation >= 15 &&
+       (agx_g15_latency() & AGX_G15_LAT_CHECK))
+      agx_check_waits(ctx, xblock);
+#endif
 }
