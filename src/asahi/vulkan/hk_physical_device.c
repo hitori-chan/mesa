@@ -1447,6 +1447,13 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    if (agx_g15_minlod())
       mesa_logi("[tr] g15-minlod: AGX_G15_MINLOD=0x%x", agx_g15_minlod());
 
+   /* [tr] g15-spill's proof in a game's log: the options were parsed and the
+    * cache keys took them; AGX_TR_TPR_PAD's (agx_esl.c) */
+   if (agx_g15_spill() || debug_get_num_option("AGX_TR_TPR_PAD", 0))
+      mesa_logi("[tr] g15-spill: AGX_G15_SPILL=0x%x AGX_TR_TPR_PAD=%u",
+                agx_g15_spill(),
+                (unsigned)debug_get_num_option("AGX_TR_TPR_PAD", 0));
+
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 

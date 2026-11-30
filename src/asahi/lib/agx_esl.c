@@ -183,11 +183,21 @@ esl_ldshdr(struct util_dynarray *out, uint64_t va, unsigned size)
  * fields: the shader's stack plus 4 words, as Apple's kernels have it.
  * Without these the texture instructions read no coordinates and get_stack is
  * never written. */
+/* [tr] AGX_TR_TPR_PAD=N: N more words in the specTPR's stack count, at least
+ * 4 first (g15-spill's occupancy probe: whether the count bounds the threads
+ * a core keeps, as registers do; up to 4000) */
+DEBUG_GET_ONCE_NUM_OPTION(agx_tr_tpr_pad, "AGX_TR_TPR_PAD", 0)
+
 static void
 esl_spectpr(struct util_dynarray *out, unsigned stack_bytes, unsigned crs)
 {
    assert(stack_bytes <= AGX_ESL_MAX_STACK_B);
    unsigned words = stack_bytes ? DIV_ROUND_UP(stack_bytes, 4) + 4 : 0;
+   unsigned pad = debug_get_option_agx_tr_tpr_pad();
+
+   if (pad)
+      words = MIN2(MAX2(words, 4) + pad, (1 << 12) - 1);
+
    assert(words < (1 << 12));
 
    agx3_emit_spectpr(out, crs, words);
