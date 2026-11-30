@@ -2298,6 +2298,14 @@ static const uint16_t a3_tex_code_minlod[AGX_DIM_3D + 1][2][3][2] = {
    [AGX_DIM_3D] = {{{8592, N}, {729, N}, {N, N}},
                    {{8604, N}, {857, N}, {8636, N}}},
 };
+
+/* A 2D array's bias and minimum with an immediate layer (the array kind f77 =
+ * 1, the layer F28's immediate, here 0; AGX_G15_MINLOD's imm): by the offset
+ * kind and the compare, from the same tree. Apple's D3DMetal shaders in
+ * Cyberpunk read every texture so, layer 0 (397 after a pack_smpir mode 8,
+ * the 2D's word; macOS 27.2.1's cache). */
+static const uint16_t a3_tex_code_minlod_imm[3][2] = {
+   {397, 429}, {987, 1019}, {461, 493}};
 #undef N
 
 /* Whether I has a minimum LOD (AGX_G15_MINLOD=hw: lower_tex_min_lod_g15
@@ -2319,11 +2327,12 @@ static bool
 a3_tex_minlod_word2(const agx_instr *I)
 {
    return I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN &&
-          (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_CUBE_ARRAY);
+          (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_CUBE_ARRAY) &&
+          !I->g15_layer_imm;
 }
 
 /* An array's bias and minimum, by AGX_G15_MINLOD: the second word in cr4
- * (word2), cr2 or cr5 with the layer at 0 and the minimum at 16, or in cr4
+ * (build 1's word2, not read; no flag selects it now), cr2 or cr5 with the layer at 0 and the minimum at 16, or in cr4
  * the minimum at 0 and the bias at 16 (a 2D's word); or one word, cr3, the
  * layer at 0 and the minimum at 16 as gradients' (on the hardware), with an
  * automatic LOD (code 3072) or F28's immediate bias 0 (code 391, Apple's
@@ -2697,6 +2706,10 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
                code = off_kind || I->shadow       ? A3_NO_CODE
                       : arr_form == A3_ARR_AUTO ? 3072
                                                 : 391;
+            if (I->g15_layer_imm)
+               code = I->dim == AGX_DIM_2D_ARRAY
+                         ? a3_tex_code_minlod_imm[off_kind][I->shadow]
+                         : A3_NO_CODE;
             break;
          }
          FALLTHROUGH;
@@ -2777,8 +2790,11 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
     * which a LOD and an offset need: C is one register. A minimum LOD's
     * words: a3_tex_minlod_words. */
    if (minlod) {
+      /* an immediate layer: none to OR in */
       a3_tex_minlod_words(a, I, cr, layer,
-                          off_word ? offset : lodw ? layer : agx_null(),
+                          off_word                              ? offset
+                          : (lodw && !I->g15_layer_imm) ? layer
+                                                                : agx_null(),
                           emission);
    } else if (word) {
       agx_index pa = lodw ? lod : layer;

@@ -100,8 +100,8 @@ agx_get_compiler_debug(void)
 /* clang-format off */
 static const struct debug_named_value agx_g15_minlod_options[] = {
    {"word",  AGX_G15_MINLOD_WORD,  "G15: a bias's or gradients' minimum LOD in the LOD word (agx_pack3.c), not computed (lower_tex_min_lod_g15)"},
-   {"word2", AGX_G15_MINLOD_WORD2, "G15: an array's bias and minimum LOD, the minimum in a second LOD word"},
-   {"hw",    AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_WORD2, "G15: both"},
+   {"imm",   AGX_G15_MINLOD_ARR_IMM, "G15: an array's bias and minimum LOD with a layer 0 by construction: F28's immediate layer and the LOD word"},
+   {"hw",    AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM, "G15: both"},
    {"a_cr2",   AGX_G15_MINLOD_ARR_CR2,  "G15: an array's bias and minimum, the second word in cr2 (a test)"},
    {"a_cr4lo", AGX_G15_MINLOD_ARR_CR4L, "G15: an array's bias and minimum, cr4 the minimum at 0 and the bias at 16 (a test)"},
    {"a_cr5",   AGX_G15_MINLOD_ARR_CR5,  "G15: an array's bias and minimum, the second word in cr5 (a test)"},
@@ -1992,7 +1992,8 @@ g15_tex_size(nir_builder *b, nir_def *handle, unsigned n)
  * 2D, 2D array or 3D texture, in the LOD word (the min-LOD kind f140 = 2,
  * agx_pack3.c's a3_tex_code_minlod), where the encoder tree has the form: no
  * compare with an array's bias, no 3D offset in the LOD word with a bias. An
- * array's bias and minimum take a second word (word2).
+ * array's bias and minimum: F28's immediate layer where it is 0 by
+ * construction (imm), or the forms under test.
  */
 static bool
 g15_minlod_hw(nir_shader *nir, nir_tex_instr *tex)
@@ -2015,6 +2016,12 @@ g15_minlod_hw(nir_shader *nir, nir_tex_instr *tex)
        nir_tex_instr_src_index(tex, nir_tex_src_lod_bias_min_agx) < 0 ||
        (tex->sampler_dim == GLSL_SAMPLER_DIM_3D && off_word))
       return false;
+
+   /* A layer 0 by construction (a plain view read as an array of one) is
+    * F28's immediate (imm): the forms have every offset and compare */
+   if (tex->is_array && (m & AGX_G15_MINLOD_ARR_IMM) &&
+       (tex->backend_flags & AGX_TEXTURE_FLAG_LAYER_ZERO))
+      return true;
 
    /* a_auto and a_f28 have no offset's code here */
    if (tex->is_array)
@@ -4349,6 +4356,13 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
       I->src[1] = agx_uniform(nir_intrinsic_base(load), AGX_SIZE_16);
       I->g15_bias_q56 = true;
    }
+
+   /* G15: a bias and a minimum with a layer 0 by construction, the layer as
+    * F28's immediate (AGX_G15_MINLOD's imm, g15_minlod_hw) */
+   if (g15 && lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN &&
+       (instr->backend_flags & AGX_TEXTURE_FLAG_LAYER_ZERO) &&
+       (agx_g15_minlod() & AGX_G15_MINLOD_ARR_IMM))
+      I->g15_layer_imm = true;
 
    if (instr->op == nir_texop_txf || instr->op == nir_texop_txf_ms) {
       I->op = AGX_OPCODE_TEXTURE_LOAD;
