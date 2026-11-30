@@ -60,6 +60,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"synccompile", HK_PERF_SYNCCOMPILE, "Compile a pipeline's stages before its creation returns"},
    {"swmesh",    HK_PERF_SWMESH,   "G15: run every mesh draw as compute, none in the mesh hardware"},
    {"cdmserial", HK_PERF_CDMSERIAL, "G15: a barrier after every compute launch, as Metal's serial encoder"},
+   {"noload",    HK_PERF_NOLOAD,  "[tr] unsafe: no colour load at a pass's start (a timing bound)"},
+   {"nostore",   HK_PERF_NOSTORE, "[tr] unsafe: no colour store at a pass's end (a timing bound)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -88,6 +90,12 @@ hk_parse_perftest(const struct hk_physical_device *pdev)
       perftest |= HK_PERF_HWMESH;
    else
       perftest &= ~HK_PERF_HWMESH;
+
+   /* [tr] the probe's proof in the game's log: the knob was parsed */
+   if (perftest & HK_PERF_NOLOAD)
+      mesa_logi("[tr] HK_PERFTEST=noload: colour loads dropped (wrong pictures)");
+   if (perftest & HK_PERF_NOSTORE)
+      mesa_logi("[tr] HK_PERFTEST=nostore: colour stores dropped (wrong pictures)");
 
    return perftest;
 }

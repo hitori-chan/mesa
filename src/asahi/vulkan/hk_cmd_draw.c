@@ -342,10 +342,15 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          /* Partial renders always need to flush to memory. */
          should_store |= partial_render;
 
-         if (should_store)
+         /* [tr] nostore probe: HK_PERFTEST=nostore drops a colour store that
+          * no partial render needs (wrong pictures, timing only) */
+         if (should_store && !(HK_PERF(dev, NOSTORE) && !partial_render))
             key.op[i] = AGX_EOT_STORE;
       } else {
-         bool load = att_info->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+         /* [tr] noload probe: HK_PERFTEST=noload drops a colour load that no
+          * partial render or incomplete area needs (wrong pictures, timing only) */
+         bool load = att_info->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                     !HK_PERF(dev, NOLOAD);
          bool clear = att_info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
 
          /* The background program used for partial renders must always load
