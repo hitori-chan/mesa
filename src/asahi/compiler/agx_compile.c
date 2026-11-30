@@ -102,6 +102,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"load",   AGX_G15_LAT_LOAD,   "G15: issue device loads early as textures (agx_pressure_schedule)"},
    {"xblock", AGX_G15_LAT_XBLOCK, "G15: wait for a load or texture at its first reader in any block, not at each block's end (agx_insert_waits)"},
    {"crloop", AGX_G15_LAT_CRLOOP, "G15: a loop header's busy coordinate registers from its back edge, not all of them (agx3_assign_crs)"},
+   {"fit",    AGX_G15_LAT_FIT,    "G15: an early schedule past the budget retried under a lower target, not dropped (agx_pressure_schedule)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };

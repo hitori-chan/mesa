@@ -31,6 +31,10 @@ struct sched_ctx {
    bool early_tex, early_load;
    signed pressure, budget;
 
+   /* The pressure choose_instr keeps under: the budget, or with
+    * AGX_G15_LAT=fit lower on a retry (agx_pressure_schedule) */
+   signed target;
+
    /* The block's readers of each value, so that a value becoming live marks
     * the deltas that change: first_reader[value] indexes readers, -1 none */
    int32_t *first_reader;
@@ -268,7 +272,7 @@ choose_instr(struct sched_ctx *s)
        * Apple's B1 code samples back to back. Its result stays live meanwhile,
        * so only while the pressure allows.
        */
-      if (s->early_tex && is_texture(s, n->instr) && s->pressure <= s->budget) {
+      if (s->early_tex && is_texture(s, n->instr) && s->pressure <= s->target) {
          if (delta < tex_delta) {
             tex = n;
             tex_delta = delta;
@@ -284,7 +288,7 @@ choose_instr(struct sched_ctx *s)
    }
 
    /* ...and not past the budget: a schedule over it is not kept */
-   if (best && tex && s->pressure + min_delta > s->budget)
+   if (best && tex && s->pressure + min_delta > s->target)
       return tex;
 
    return best ? best : tex ? tex : last;
@@ -324,7 +328,9 @@ live_size(const BITSET_WORD *live, unsigned alloc, const uint8_t *size)
    return n;
 }
 
-static void
+/* Returns how far an early schedule went past the budget when it was not
+ * kept for that, else 0 */
+static signed
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         const uint8_t *size)
 {
@@ -389,7 +395,10 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
 
    if (max_pressure >= orig_max_pressure && !early) {
       free(schedule);
-      return;
+      return s->early_tex && textures
+                ? base + max_pressure -
+                     MAX2(s->budget, base + orig_max_pressure)
+                : 0;
    }
 
    /* Apply the schedule */
@@ -399,6 +408,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    }
 
    free(schedule);
+   return 0;
 }
 
 /*
@@ -502,16 +512,33 @@ agx_pressure_schedule(agx_context *ctx)
    };
    util_dynarray_init(&sctx.readers, memctx);
 
-   agx_foreach_block(ctx, block) {
-      sctx.dag = create_dag(ctx, block, memctx, last_write, &sctx);
-      pressure_schedule_block(ctx, block, &sctx, size);
+   /* AGX_G15_LAT=fit: a block whose early schedule went past the budget is
+    * scheduled again with choose_instr's target lowered by the excess (up to
+    * four times), rather than left in its order with every texture waited
+    * for alone. choose_instr's guard looks one instruction ahead, so a long
+    * block overshoots: Cyberpunk's half-size CS's loop (539 instructions, ten
+    * gathers) reached 110 halves against 88, and 170 against 168. */
+   bool fit = early_tex && (agx_g15_latency() & AGX_G15_LAT_FIT);
 
-      /* Back to no readers for the next block */
-      util_dynarray_foreach(&sctx.readers, struct sched_reader, r) {
-         agx_foreach_ssa_src(r->node->instr, src)
-            first_reader[r->node->instr->src[src].value] = -1;
+   agx_foreach_block(ctx, block) {
+      sctx.target = budget;
+
+      for (unsigned attempt = 0;; ++attempt) {
+         sctx.dag = create_dag(ctx, block, memctx, last_write, &sctx);
+         signed over = pressure_schedule_block(ctx, block, &sctx, size);
+
+         /* Back to no readers for the next block */
+         util_dynarray_foreach(&sctx.readers, struct sched_reader, r) {
+            agx_foreach_ssa_src(r->node->instr, src)
+               first_reader[r->node->instr->src[src].value] = -1;
+         }
+         util_dynarray_clear(&sctx.readers);
+
+         if (!fit || over <= 0 || attempt == 4)
+            break;
+
+         sctx.target -= over;
       }
-      util_dynarray_clear(&sctx.readers);
    }
 
    /* Clean up after liveness analysis */
