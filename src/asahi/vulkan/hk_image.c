@@ -10,6 +10,7 @@
 #include "util/bitscan.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
+#include "util/log.h"
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
@@ -880,9 +881,23 @@ static bool
 hk_can_compress_create_info(struct hk_device *dev, unsigned plane,
                             const VkImageCreateInfo *info, bool drawn_copies)
 {
-   return hk_can_compress(&dev->dev, info->format, plane, info->extent.width,
-                          info->extent.height, info->samples, info->flags,
-                          info->usage, info->pNext, drawn_copies);
+   bool ok = hk_can_compress(&dev->dev, info->format, plane, info->extent.width,
+                             info->extent.height, info->samples, info->flags,
+                             info->usage, info->pNext, drawn_copies);
+
+   /* [tr] img: a render-target-capable image of 1 Mpx or more, with its usage
+    * and whether it compresses (which images of a frame stay uncompressed, and
+    * why: storage usage, mutable formats, a feedback loop) */
+   if ((info->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+       (uint64_t)info->extent.width * info->extent.height >= 1000000)
+      mesa_logi("[tr] img %ux%ux%u s%u fmt %d plane %u usage 0x%x flags 0x%x "
+                "compress %d",
+                info->extent.width, info->extent.height, info->arrayLayers,
+                info->samples, info->format, plane, info->usage, info->flags,
+                ok);
+
+   return ok;
 }
 
 static enum ail_tiling
