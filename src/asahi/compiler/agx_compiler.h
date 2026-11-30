@@ -474,6 +474,11 @@ typedef struct {
    /* G15: an array read with a bias and a minimum LOD whose layer is 0 by
     * construction, the layer F28's immediate (AGX_G15_MINLOD's imm) */
    bool g15_layer_imm : 1;
+
+   /* G15: a spill or fill (stack_store, stack_load) through the stack
+    * registers, not the thread-private stack (agx_lower_spill under
+    * AGX_G15_SPILL=st, a3_stack_reg) */
+   bool g15_st : 1;
 } agx_instr;
 
 static inline void
@@ -1173,6 +1178,12 @@ struct agx_copy {
 
 void agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
                               unsigned n);
+
+/* As agx_emit_parallel_copies, with temp (a 32-bit aligned pair of halves no
+ * copy reads or writes and that holds nothing live, or ~0 for none) free to
+ * break a register cycle with */
+void agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
+                                   unsigned n, unsigned temp);
 
 void agx_compute_liveness(agx_context *ctx);
 void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);

@@ -106,9 +106,18 @@ enum agx_g15_texops {
    AGX_G15_TEXOPS_TXFSS     = BITFIELD_BIT(4),
 };
 
+/* G15's register-pressure arms, read once from AGX_G15_SPILL (named in
+ * agx_compile.c); unset, the code is as without them. They change the code
+ * too, so agx_g15_latency_key holds them (bits 8 up). */
+enum agx_g15_spill {
+   AGX_G15_SPILL_ST   = BITFIELD_BIT(0),
+   AGX_G15_SPILL_SWAP = BITFIELD_BIT(1),
+};
+
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
 uint32_t agx_g15_texops(void);
+uint32_t agx_g15_spill(void);
 uint64_t agx_g15_latency_key(void);
 
 #ifdef __cplusplus

@@ -7,6 +7,7 @@
 #include "agx_builder.h"
 #include "agx_compile.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 
 /* Lower moves involving memory registers (created when spilling) to concrete
  * spills and fills.
@@ -47,11 +48,19 @@ spill_fill(agx_builder *b, agx_instr *I, enum agx_size size, unsigned channels,
           "RA allocates enough scratch");
 
    /* Emit the spill/fill */
+   agx_instr *ins;
    if (I->dest[0].memory) {
-      agx_stack_store(b, reg, agx_immediate(stack_offs_B), format, mask);
+      ins = agx_stack_store(b, reg, agx_immediate(stack_offs_B), format, mask);
    } else {
-      agx_stack_load_to(b, reg, agx_immediate(stack_offs_B), format, mask);
+      ins = agx_stack_load_to(b, reg, agx_immediate(stack_offs_B), format,
+                              mask);
    }
+
+   /* G15 under AGX_G15_SPILL=st: through the stack registers, as Apple's
+    * compiler spills (a3_stack_reg). Every spill and fill of the shader goes
+    * that way, so a slot is always written and read the same way. */
+   ins->g15_st = b->shader->key && b->shader->key->dev.gpu_generation >= 15 &&
+                 (agx_g15_spill() & AGX_G15_SPILL_ST);
 }
 
 void

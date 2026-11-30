@@ -146,9 +146,98 @@ split_32bit_copy(struct copy_ctx *ctx, struct agx_copy *entry)
    ctx->physreg_dest[entry->dest + 1] = new_entry;
 }
 
+/* The length of the register cycle entry is in, all of one size and each
+ * reading the whole of the one before's destination, or 0 when it is not
+ * such a cycle */
+static unsigned
+cycle_length(struct copy_ctx *ctx, struct agx_copy *entry)
+{
+   unsigned size = agx_size_align_16(entry->src.size);
+   struct agx_copy *cur = entry;
+
+   for (unsigned n = 1; n <= ctx->entry_count; ++n) {
+      struct agx_copy *next = ctx->physreg_dest[cur->src.value];
+
+      if (!next || next->done || !is_real(next) ||
+          agx_size_align_16(next->src.size) != size ||
+          next->dest != cur->src.value)
+         return 0;
+
+      if (next == entry)
+         return n;
+
+      cur = next;
+   }
+
+   return 0;
+}
+
+/* AGX_G15_SPILL=swap: a cycle of n copies resolved through a free register in
+ * n + 1 moves, not by n - 1 swaps (each three xors). The register takes one
+ * destination's old value, whose readers read the register instead; the
+ * cycle is then a path. Only for cycles of three or more: a pair is one swap,
+ * three instructions either way (one for a register's two halves). */
+static bool
+break_cycle_with_temp(agx_builder *b, struct copy_ctx *ctx, unsigned temp)
+{
+   for (unsigned i = 0; i < ctx->entry_count; i++) {
+      struct agx_copy *entry = &ctx->entries[i];
+
+      if (entry->done || !is_real(entry) || entry->dest == entry->src.value ||
+          cycle_length(ctx, entry) < 3)
+         continue;
+
+      unsigned size = agx_size_align_16(entry->src.size);
+      bool within = true;
+
+      /* Every reader of the destination reads within it (not a 32-bit copy
+       * across a 16-bit destination) */
+      for (unsigned j = 0; j < ctx->entry_count; j++) {
+         struct agx_copy *reader = &ctx->entries[j];
+         unsigned rsize = agx_size_align_16(reader->src.size);
+
+         if (!reader->done && is_real(reader) &&
+             reader->src.value + rsize > entry->dest &&
+             reader->src.value < entry->dest + size)
+            within &= reader->src.value >= entry->dest &&
+                      reader->src.value + rsize <= entry->dest + size;
+      }
+
+      if (!within)
+         continue;
+
+      agx_mov_to(b, agx_register(temp, entry->src.size),
+                 agx_register(entry->dest, entry->src.size));
+
+      for (unsigned j = 0; j < ctx->entry_count; j++) {
+         struct agx_copy *reader = &ctx->entries[j];
+         unsigned rsize = agx_size_align_16(reader->src.size);
+
+         if (reader->done || !is_real(reader) ||
+             reader->src.value + rsize <= entry->dest ||
+             reader->src.value >= entry->dest + size)
+            continue;
+
+         unsigned to = temp + (reader->src.value - entry->dest);
+
+         for (unsigned k = 0; k < rsize; k++) {
+            ctx->physreg_use_count[reader->src.value + k]--;
+            ctx->physreg_use_count[to + k]++;
+         }
+
+         reader->src.value = to;
+      }
+
+      return true;
+   }
+
+   return false;
+}
+
 static void
 agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
-                                   unsigned num_copies, bool cls)
+                                   unsigned num_copies, bool cls,
+                                   unsigned temp)
 {
    /* First, lower away 64-bit copies to smaller chunks, since we don't have
     * 64-bit ALU so we always want to split.
@@ -307,6 +396,13 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
             progress = true;
          }
       }
+
+      if (progress)
+         continue;
+
+      /* Then cycles through the free register, back to step 1 */
+      if (!cls && temp != ~0)
+         progress = break_cycle_with_temp(b, ctx, temp);
    }
 
    /* Step 3: resolve cycles through swapping.
@@ -400,12 +496,21 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
 }
 
 void
-agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
-                         unsigned num_copies)
+agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
+                              unsigned num_copies, unsigned temp)
 {
    /* Emit copies fo reach register class separately because we don't have
     * register class awareness in the parallel copy lowering data structure.
+    * The free register serves the registers only: the memory copies use the
+    * spiller's temporaries, after.
     */
-   agx_emit_parallel_copies_for_class(b, copies, num_copies, false);
-   agx_emit_parallel_copies_for_class(b, copies, num_copies, true);
+   agx_emit_parallel_copies_for_class(b, copies, num_copies, false, temp);
+   agx_emit_parallel_copies_for_class(b, copies, num_copies, true, ~0);
+}
+
+void
+agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
+                         unsigned num_copies)
+{
+   agx_emit_parallel_copies_temp(b, copies, num_copies, ~0);
 }
