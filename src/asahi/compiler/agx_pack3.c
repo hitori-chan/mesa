@@ -700,7 +700,10 @@ a3_check(const struct a3 *a, uint8_t *out)
     * encoding's own (texture_load and st_var wait for group 0): a form
     * without a wait field, or with one group's and another set, does not
     * hold it */
-   unsigned wait = (!a->emitted || !*a->emitted) ? a->I->g15_wait : 0;
+   unsigned wait = (a->I->op != AGX_OPCODE_WAIT &&
+                    (!a->emitted || !*a->emitted))
+                      ? a->I->g15_wait
+                      : 0;
    if (wait) {
       int w = a->spec->wait_op;
       if (w < 0)
@@ -4323,11 +4326,27 @@ agx3_fold_waits(agx_context *ctx)
          unsigned g = sync >= 0 ? sync : I->scoreboard;
          unsigned mask = next->g15_wait | BITFIELD_BIT(g);
 
-         if (next->op == AGX_OPCODE_WAIT ||
-             !a3_takes_wait(next, mask, ctx->scratch_size_B))
-            continue;
+         /* A wait merged into this one goes on with it */
+         if (I->op == AGX_OPCODE_WAIT)
+            mask |= I->g15_wait;
 
-         next->g15_wait = mask;
+         /* AGX_G15_LAT=groups: a run of waits is one wait with a mask (the
+          * wait instruction's field is a mask of groups, as a3_wait_mask
+          * sets), whatever follows it; the merged groups ride in the
+          * next wait's g15_wait */
+         if (next->op == AGX_OPCODE_WAIT) {
+            if (!(agx_g15_latency() & AGX_G15_LAT_GROUPS))
+               continue;
+
+            next->g15_wait = (mask & ~BITFIELD_BIT(next->scoreboard)) &
+                             BITFIELD_MASK(A3_GROUPS);
+         } else if (!a3_takes_wait(next, mask, ctx->scratch_size_B)) {
+            continue;
+         } else {
+            next->g15_wait = mask;
+         }
+
+
          if (sync >= 0)
             I->g15_nosync = true;
          else
@@ -4650,8 +4669,9 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       return;
 
    case AGX_OPCODE_WAIT:
+      /* g15_wait: the waits agx3_fold_waits merged into this one */
       a3_begin(&a, I, AGX3_WAIT, T_WAIT);
-      a3_set(&a, WAIT_MASK, BITFIELD_BIT(I->scoreboard));
+      a3_set(&a, WAIT_MASK, BITFIELD_BIT(I->scoreboard) | I->g15_wait);
       a3_emit(&a, emission);
       return;
 
