@@ -2257,10 +2257,6 @@ agx_translate_sampler_g15(agx_builder *b, nir_src *handle, agx_index *base)
    return agx_translate_bindless_index(b, handle, base, 1);
 }
 
-/* G15: a texture or sampler table base in registers, or in a uniform pair the
- * instruction cannot name (it names a pair below r32 or u32), moves to its
- * reserved pair: the texture's at AGX_G15_TEX_BASE_REG, the sampler's after
- * it */
 /* A held register base that I writes is no longer held */
 static void
 agx_g15_tex_base_written(const agx_instr *I, agx_index *cur)
@@ -2279,6 +2275,10 @@ agx_g15_tex_base_written(const agx_instr *I, agx_index *cur)
    }
 }
 
+/* G15: a texture or sampler table base in registers, or in a uniform pair the
+ * instruction cannot name (it names a pair below r32 or u32), moves to its
+ * reserved pair: the texture's at AGX_G15_TEX_BASE_REG, the sampler's after
+ * it */
 static void
 agx_lower_g15_tex_base(agx_context *ctx)
 {
@@ -2288,7 +2288,8 @@ agx_lower_g15_tex_base(agx_context *ctx)
     * uniform base on every path to it is not written again: a loop of eight
     * fetches of one table moved its two bases before each fetch. A back
     * edge's state is not known at the loop's header, so the first texture of
-    * each iteration moves them; a base in registers moves every time. */
+    * each iteration moves them; a base in registers moves every time, but
+    * with AGX_G15_TEXOPS=holdbase, where it is held until written. */
    agx_index *held = calloc(2 * ctx->num_blocks, sizeof(agx_index));
    BITSET_WORD *done = BITSET_CALLOC(ctx->num_blocks);
 

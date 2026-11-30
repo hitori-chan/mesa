@@ -610,10 +610,12 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
  * as the instruction reads them), into a uniform pair below u32, which the
  * instruction names with index 0, as Apple's name the driver's pairs with
  * immediate indices (texture.md). The pairs go first after the pushed
- * uniforms (the preamble's others move up past them), the most used first,
- * a texture in a loop counting more; none where the pushed uniforms reach
- * u30, the uniforms would pass 512 halves or a q5.6 bias (F28's uniform, below
- * 256) would leave its reach.
+ * uniforms, the most used first (a texture in a loop counting more); the
+ * preamble's other stores that the main program still reads follow,
+ * compacted, the ones only the replaced indices and bases needed dropped.
+ * None where the pushed uniforms reach u30, the layout would grow past the
+ * old one and 448 halves, or a q5.6 bias (F28's uniform, below 256) would
+ * leave its reach.
  *
  * txfss: a fetch's sampler that is the entry after its texture
  * (hk's sampler_after_texture_g15: the txf sampler of a storage image or texel
@@ -788,23 +790,137 @@ g15_pair_next(nir_function_impl *preamble, const struct g15_pair_key *t,
    return nir_scalar_equal(xt, xs) && os == ot + 1;
 }
 
-static void
-g15_shift_preamble_uniforms(nir_function_impl *impl, unsigned from,
-                            unsigned by)
+/* A preamble store's uniform range, moved as a whole by the re-layout */
+struct g15_urange {
+   nir_intrinsic_instr *store;
+   unsigned base, size, align;
+   bool live;
+   unsigned to;
+};
+
+/* Whether h is a handle whose every use is a texture source to be rewritten */
+static bool
+g15_handle_dies(nir_intrinsic_instr *h, struct util_dynarray *uses,
+                const bool *chosen)
 {
+   if (h->intrinsic != nir_intrinsic_bindless_image_agx &&
+       h->intrinsic != nir_intrinsic_bindless_sampler_agx &&
+       h->intrinsic != nir_intrinsic_bindless_image_base_agx)
+      return false;
+
+   nir_foreach_use_including_if(hu, &h->def) {
+      if (nir_src_is_if(hu))
+         return false;
+
+      bool rewritten = false;
+      util_dynarray_foreach(uses, struct g15_pair_use, x)
+         rewritten |= &x->tex->src[x->src].src == hu && chosen[x->key];
+      if (!rewritten)
+         return false;
+   }
+
+   return true;
+}
+
+/* Whether a main load of the preamble's dies once the chosen keys' textures
+ * name their pairs: each of its uses a source of such a handle */
+static bool
+g15_load_dies(nir_intrinsic_instr *l, struct util_dynarray *uses,
+              const bool *chosen)
+{
+   nir_foreach_use_including_if(u, &l->def) {
+      if (nir_src_is_if(u))
+         return false;
+
+      nir_instr *p = nir_src_use_instr(u);
+      if (p->type != nir_instr_type_intrinsic ||
+          !g15_handle_dies(nir_instr_as_intrinsic(p), uses, chosen))
+         return false;
+   }
+
+   return true;
+}
+
+static unsigned
+g15_halfs(nir_def *d, unsigned *align)
+{
+   unsigned bits = MAX2(d->bit_size, 16);
+   *align = bits / 16;
+   return (bits / 16) * d->num_components;
+}
+
+/* The layout with the chosen keys' pairs first from first, then the stores
+ * a live main load reads, in their order: their new bases in r->to, the new
+ * size, or 0 where a live load is in no store's range or a q5.6 bias would
+ * leave F28's reach (below 256) */
+static unsigned
+g15_layout(nir_function_impl *impl, struct g15_urange *R, unsigned nr,
+           unsigned first, unsigned npairs, unsigned reserved,
+           struct util_dynarray *uses, const bool *chosen)
+{
+   for (unsigned i = 0; i < nr; ++i)
+      R[i].live = false;
+
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
 
-         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if ((intr->intrinsic == nir_intrinsic_load_preamble ||
-              intr->intrinsic == nir_intrinsic_store_preamble) &&
-             nir_intrinsic_preamble_class(intr) == nir_preamble_class_general &&
-             nir_intrinsic_base(intr) >= from)
-            nir_intrinsic_set_base(intr, nir_intrinsic_base(intr) + by);
+         nir_intrinsic_instr *l = nir_instr_as_intrinsic(instr);
+         if (l->intrinsic != nir_intrinsic_load_preamble ||
+             nir_intrinsic_preamble_class(l) != nir_preamble_class_general ||
+             nir_intrinsic_base(l) < reserved || g15_load_dies(l, uses, chosen))
+            continue;
+
+         unsigned a, b = nir_intrinsic_base(l), n = g15_halfs(&l->def, &a);
+         bool in = false;
+         for (unsigned i = 0; i < nr; ++i) {
+            if (b >= R[i].base && b + n <= R[i].base + R[i].size) {
+               R[i].live = in = true;
+               break;
+            }
+         }
+
+         if (!in)
+            return 0;
       }
    }
+
+   unsigned pos = first + 4 * npairs;
+   for (unsigned i = 0; i < nr; ++i) {
+      if (!R[i].live)
+         continue;
+
+      pos = ALIGN_POT(pos, R[i].align);
+      R[i].to = pos;
+      pos += R[i].size;
+   }
+
+   /* a q5.6 bias's uniform, F28's (agx_nir_g15_bias_q56) */
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+         nir_intrinsic_instr *l =
+            bi >= 0 ? nir_src_as_intrinsic(tex->src[bi].src) : NULL;
+         if (!(tex->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56) || !l ||
+             l->intrinsic != nir_intrinsic_load_preamble ||
+             nir_intrinsic_base(l) < reserved)
+            continue;
+
+         for (unsigned i = 0; i < nr; ++i) {
+            unsigned b = nir_intrinsic_base(l);
+            if (b >= R[i].base && b < R[i].base + R[i].size &&
+                R[i].to + (b - R[i].base) + 1 > 256)
+               return 0;
+         }
+      }
+   }
+
+   return MAX2(pos, first + 4 * npairs);
 }
 
 static bool
@@ -816,11 +932,12 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
    if (!preamble || first + 4 > 64)
       return false;
 
-   struct util_dynarray keys, uses;
+   struct util_dynarray keys, uses, ranges;
    util_dynarray_init(&keys, NULL);
    util_dynarray_init(&uses, NULL);
-   unsigned q56_max = 0;
+   util_dynarray_init(&ranges, NULL);
    bool txfss = agx_g15_texops() & AGX_G15_TEXOPS_TXFSS;
+   bool progress = false;
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -829,14 +946,6 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
 
          nir_tex_instr *tex = nir_instr_as_tex(instr);
          float w = 1.0f + 8.0f * g15_loop_depth(instr);
-
-         if (tex->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56) {
-            int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
-            nir_intrinsic_instr *l =
-               bi >= 0 ? nir_src_as_intrinsic(tex->src[bi].src) : NULL;
-            if (l && l->intrinsic == nir_intrinsic_load_preamble)
-               q56_max = MAX2(q56_max, nir_intrinsic_base(l) + 1);
-         }
 
          for (unsigned i = 0; i < tex->num_srcs; ++i) {
             if (tex->src[i].src_type != nir_tex_src_texture_handle &&
@@ -888,92 +997,166 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
       }
    }
 
-   /* how many pairs: below u32, within 512 halves, a q5.6 bias below 256 */
-   unsigned room = (64 - first) / 4;
-   room = MIN2(room, (512 - MIN2(*size, 512)) / 4);
-   if (q56_max > first)
-      room = MIN2(room, (256 - MIN2(q56_max, 256)) / 4);
-
-   /* the most used first */
-   unsigned n = 0;
-   for (; n < room; ++n) {
-      int best = -1;
-      for (unsigned k = 0; k < nkeys; ++k) {
-         if (K[k].slot < 0 && K[k].weight > 0.5f &&
-             (best < 0 || K[k].weight > K[best].weight))
-            best = k;
-      }
-
-      if (best < 0)
-         break;
-
-      K[best].slot = n;
-   }
-
-   /* each pair's address at the preamble's end, where its values reach */
+   /* each key's table and index in the preamble, where they reach its end */
    nir_metadata_require(preamble, nir_metadata_dominance);
    nir_block *end = nir_impl_last_block(preamble);
-   nir_def **addr = calloc(MAX2(nkeys, 1), sizeof(nir_def *));
-   unsigned used = 0;
+   nir_def **table = calloc(MAX2(nkeys, 1), sizeof(nir_def *));
+   nir_def **index = calloc(MAX2(nkeys, 1), sizeof(nir_def *));
+   bool *chosen = calloc(MAX2(nkeys, 1), sizeof(bool));
+   unsigned *order = calloc(MAX2(nkeys, 1), sizeof(unsigned));
+   unsigned ncand = 0;
 
    for (unsigned k = 0; k < nkeys; ++k) {
-      if (K[k].slot < 0)
-         continue;
+      table[k] = g15_pair_value(preamble, K[k].table, 64, reserved);
+      index[k] = g15_pair_value(preamble, K[k].index, 32, reserved);
 
-      /* a wide base the preamble stores, or a pushed table */
-      nir_def *table = g15_pair_value(preamble, K[k].table, 64, reserved);
-      nir_def *index = g15_pair_value(preamble, K[k].index, 32, reserved);
-
-      if (!table || !index || table->bit_size != 64 ||
-          !nir_block_dominates(nir_def_block(table), end) ||
-          !nir_block_dominates(nir_def_block(index), end)) {
-         K[k].slot = -1;
-         continue;
-      }
-
-      nir_builder b = nir_builder_at(nir_after_impl(preamble));
-      nir_def *i = nir_iand_imm(&b, nir_u2u32(&b, index), 0xffff);
-      addr[k] = nir_iadd(&b, table, nir_u2u64(&b, nir_ishl_imm(&b, i, 5)));
-      used = MAX2(used, K[k].slot + 1);
+      if (K[k].weight > 0.5f && table[k] && index[k] &&
+          table[k]->bit_size == 64 && table[k]->num_components == 1 &&
+          index[k]->num_components == 1 &&
+          nir_block_dominates(nir_def_block(table[k]), end) &&
+          nir_block_dominates(nir_def_block(index[k]), end))
+         order[ncand++] = k;
    }
 
-   bool progress = used > 0;
-   if (progress) {
-      /* the preamble's other values past the pairs */
-      g15_shift_preamble_uniforms(preamble, first, 4 * used);
-      g15_shift_preamble_uniforms(impl, first, 4 * used);
-      *size += 4 * used;
+   /* the most used first */
+   for (unsigned i = 0; i < ncand; ++i) {
+      for (unsigned j = i + 1; j < ncand; ++j) {
+         if (K[order[j]].weight > K[order[i]].weight)
+            SWAP(order[i], order[j]);
+      }
+   }
 
-      for (unsigned k = 0; k < nkeys; ++k) {
-         if (K[k].slot < 0 || !addr[k])
+   /* the preamble's stores past the pushed uniforms */
+   nir_foreach_block(block, preamble) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
             continue;
 
+         nir_intrinsic_instr *st = nir_instr_as_intrinsic(instr);
+         if (st->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(st) != nir_preamble_class_general ||
+             nir_intrinsic_base(st) < reserved)
+            continue;
+
+         struct g15_urange r = {.store = st, .base = nir_intrinsic_base(st)};
+         r.size = g15_halfs(st->src[0].ssa, &r.align);
+         util_dynarray_append(&ranges, r);
+      }
+   }
+
+   unsigned nr = util_dynarray_num_elements(&ranges, struct g15_urange);
+   struct g15_urange *R = ranges.data;
+
+   /* in base order; overlapping stores are not moved */
+   for (unsigned i = 0; i < nr; ++i) {
+      for (unsigned j = i + 1; j < nr; ++j) {
+         if (R[j].base < R[i].base)
+            SWAP(R[i], R[j]);
+      }
+   }
+
+   bool overlap = false;
+   for (unsigned i = 0; i + 1 < nr; ++i)
+      overlap |= R[i].base + R[i].size > R[i + 1].base;
+
+   /* As many pairs as fit below u32 and keep the uniforms within the
+    * preamble's own budget: the uniforms past them hold the promoted
+    * constants (agx_opt_promote_constants), whose room the pairs would take
+    * (Cyberpunk's 183-half fragment shader moved 90 more constants with
+    * mov_imm when they did). A wide texture's pair replaces its base's and
+    * index's uniforms (6 halves), a narrow one its index's (2). */
+   unsigned npairs = overlap ? 0 : MIN2(ncand, (64 - first) / 4);
+   unsigned new_size = 0;
+
+   for (; npairs > 0; --npairs) {
+      memset(chosen, 0, nkeys * sizeof(bool));
+      for (unsigned i = 0; i < npairs; ++i)
+         chosen[order[i]] = true;
+
+      new_size =
+         g15_layout(impl, R, nr, first, npairs, reserved, &uses, chosen);
+      if (new_size && new_size <= AGX_NUM_UNIFORMS &&
+          (new_size <= *size || new_size <= 448))
+         break;
+   }
+
+   if (npairs > 0) {
+      for (unsigned i = 0; i < npairs; ++i)
+         K[order[i]].slot = i;
+
+      /* the main's loads of the moved stores, then the stores */
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *l = nir_instr_as_intrinsic(instr);
+            if (l->intrinsic != nir_intrinsic_load_preamble ||
+                nir_intrinsic_preamble_class(l) !=
+                   nir_preamble_class_general ||
+                nir_intrinsic_base(l) < reserved)
+               continue;
+
+            unsigned b = nir_intrinsic_base(l);
+            for (unsigned i = 0; i < nr; ++i) {
+               if (R[i].live && b >= R[i].base && b < R[i].base + R[i].size)
+                  nir_intrinsic_set_base(l, R[i].to + (b - R[i].base));
+            }
+         }
+      }
+
+      for (unsigned i = 0; i < nr; ++i) {
+         if (R[i].live)
+            nir_intrinsic_set_base(R[i].store, R[i].to);
+         else
+            nir_instr_remove(&R[i].store->instr);
+      }
+
+      /* each pair's address at the preamble's end: the table plus the index's
+       * low 16 bits in 32 B entries, as the instruction reads a register
+       * index on the table base (a wide one with the high bits in it) */
+      for (unsigned i = 0; i < npairs; ++i) {
+         unsigned k = order[i];
          nir_builder b = nir_builder_at(nir_after_impl(preamble));
-         nir_store_preamble(&b, addr[k], .base = first + 4 * K[k].slot,
+         nir_def *x = nir_iand_imm(&b, nir_u2u32(&b, index[k]), 0xffff);
+         nir_def *a =
+            nir_iadd(&b, table[k], nir_u2u64(&b, nir_ishl_imm(&b, x, 5)));
+         nir_store_preamble(&b, a, .base = first + 4 * i,
                             .preamble_class = nir_preamble_class_general);
       }
 
       util_dynarray_foreach(&uses, struct g15_pair_use, u) {
-         struct g15_pair_key *k = &K[u->key];
-         if (k->slot < 0 || !addr[u->key])
+         if (K[u->key].slot < 0)
             continue;
 
          nir_builder b = nir_builder_at(nir_before_instr(&u->tex->instr));
          nir_def *a =
-            nir_load_preamble(&b, 1, 64, .base = first + 4 * k->slot,
+            nir_load_preamble(&b, 1, 64, .base = first + 4 * K[u->key].slot,
                               .preamble_class = nir_preamble_class_general);
          nir_src_rewrite(&u->tex->src[u->src].src,
                          nir_bindless_image_base_agx(
                             &b, nir_imm_int(&b, u->imm), a));
       }
+
+      *size = new_size;
+      progress = true;
    }
 
-   free(addr);
+   free(table);
+   free(index);
+   free(chosen);
+   free(order);
    util_dynarray_fini(&keys);
    util_dynarray_fini(&uses);
+   util_dynarray_fini(&ranges);
 
    nir_progress(progress, impl, nir_metadata_control_flow);
    nir_progress(progress, preamble, nir_metadata_control_flow);
+
+   /* the handles, loads and preamble values the pairs replaced */
+   if (progress)
+      nir_opt_dce(nir);
+
    return progress;
 }
 
