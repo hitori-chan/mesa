@@ -1431,6 +1431,11 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
       mesa_logi("[tr] g15-latency: AGX_G15_LAT=0x%x AGX_G15_TEX_BUDGET=%d",
                 agx_g15_latency(), agx_g15_tex_budget());
 
+   /* [tr] g15-texops' proof in a game's log: the option was parsed and the
+    * cache keys took it */
+   if (agx_g15_texops())
+      mesa_logi("[tr] g15-texops: AGX_G15_TEXOPS=0x%x", agx_g15_texops());
+
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
