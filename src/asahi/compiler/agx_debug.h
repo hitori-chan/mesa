@@ -50,6 +50,19 @@ enum agx_compiler_dbg {
 
 uint64_t agx_get_compiler_debug(void);
 
+/* G15's hardware minimum LOD, read once from AGX_G15_MINLOD (named in
+ * agx_compile.c): word, the minimum in the LOD word (a bias's and gradients'
+ * on 2D, 2D array and 3D textures, but an array's bias); word2, an array's
+ * bias and minimum, the minimum in a second word (its cr not verified); hw,
+ * both. Unset, lower_tex_min_lod_g15 computes the LOD as before. They change
+ * the code too, so agx_g15_latency_key holds them (bits 24 up). */
+enum agx_g15_minlod {
+   AGX_G15_MINLOD_WORD  = BITFIELD_BIT(0),
+   AGX_G15_MINLOD_WORD2 = BITFIELD_BIT(1),
+};
+
+uint32_t agx_g15_minlod(void);
+
 /* G15's latency arms, read once from AGX_G15_LAT (named below) and
  * AGX_G15_TEX_BUDGET (agx_pressure_schedule); unset, the code is as without
  * them. They change the code, so agx_g15_latency_key goes into the drivers'
