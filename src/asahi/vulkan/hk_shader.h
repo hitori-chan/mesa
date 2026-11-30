@@ -475,6 +475,22 @@ extern const struct vk_device_shader_ops hk_device_shader_ops;
 uint64_t
 hk_physical_device_compiler_flags(const struct hk_physical_device *pdev);
 
+/* G15 storage buffer access as Apple's compiler does it, read once from
+ * HK_G15_ROBUST (named in hk_shader.c); unset, the code is as without it.
+ * They change the code, so the value goes into the cache keys
+ * (hk_physical_device_init_pipeline_cache). */
+enum hk_g15_robust {
+   HK_G15_ROB_VEC = BITFIELD_BIT(0),
+   HK_G15_ROB_LOAD = BITFIELD_BIT(1),
+   HK_G15_ROB_STORE = BITFIELD_BIT(2),
+   HK_G15_ROB_ATOMIC = BITFIELD_BIT(3),
+};
+
+uint32_t hk_g15_robust(void);
+
+struct agx_device;
+uint32_t hk_g15_robust_in_force(const struct agx_device *dev);
+
 static inline nir_address_format
 hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
 {
@@ -500,7 +516,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
                          bool g15, bool d3d_nearest_mip,
-                         bool border_without_format);
+                         bool border_without_format, bool buffer_w_zero);
 
 bool hk_nir_lower_image_loads_g15(nir_shader *nir);
 bool hk_nir_lower_sparse_texel_buffers_g15(nir_shader *nir);
