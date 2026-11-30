@@ -13,6 +13,11 @@
  * running while another on its core spins). A last pass (level
  * HK_G15_MAX_LEVELS) writes block 1 and the headers.
  *
+ * Under HK_G15_ONE_GROUP (encode_g15_group.spv) one workgroup encodes a
+ * whole build, level after level between its own barriers, and the last
+ * pass: a batch's small builds take one dispatch together, where each level
+ * of each build is a dispatch after a pipeline barrier otherwise.
+ *
  * A child's box is quantized as Metal's builder does (spec/agx-g15c/
  * bvh.md, tools/re/riaenc.py): the origin the node's minimum rounded
  * down to bf16, an axis's exponent the smallest that spans the node, a child's
@@ -35,15 +40,28 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference2 : require
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-
 #include "hk_bvh_g15.h"
 #define VK_USED_BUILD_FLAGS 0
 #include "vk_bvh_helpers.h"
 
+#ifdef HK_G15_ONE_GROUP
+layout(local_size_x = HK_G15_GROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
+#else
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+#ifdef HK_G15_ONE_GROUP
+layout(push_constant) uniform CONSTS {
+   hk_encode_g15_group_args group;
+};
+
+/* This workgroup's build */
+hk_encode_g15_args args;
+#else
 layout(push_constant) uniform CONSTS {
    hk_encode_g15_args args;
 };
+#endif
 
 bool
 pairs()
@@ -585,6 +603,83 @@ finish()
          uvec4(unpackUint2x32(uint64_t(args.output_bvh)), 0, 0);
 }
 
+/* The root's level: invocation 0 */
+void
+encode_root()
+{
+   REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
+
+   DEREF(state).count[0] = 1;
+   DEREF(state).depth = 1;
+   for (uint32_t l = 1; l < HK_G15_MAX_LEVELS; l++) {
+      DEREF(state).dispatch[l][1] = 1;
+      DEREF(state).dispatch[l][2] = 1;
+   }
+
+   uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
+   if (internal_count == 0) {
+      write_empty_root();
+      return;
+   }
+
+   encode_node(internal_offset() + (internal_count - 1) * SIZEOF(vk_ir_box_node),
+               0, 0);
+}
+
+#ifdef HK_G15_ONE_GROUP
+shared uint32_t group_tasks;
+
+/* Every invocation's state, task and tree writes before it, its atomics
+ * included, seen by every invocation of the workgroup after it
+ */
+void
+group_barrier()
+{
+   controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice,
+                  gl_StorageSemanticsBuffer | gl_StorageSemanticsShared,
+                  gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                     gl_SemanticsMakeVisible);
+}
+
+void
+main()
+{
+   args = DEREF(INDEX(hk_encode_g15_args, group.builds, gl_WorkGroupID.x));
+   REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
+   uint32_t lid = gl_LocalInvocationIndex;
+
+   /* the state, which the ladder's builds have the host's fill clear */
+   for (uint32_t w = lid; w < SIZEOF(hk_g15_encode_state) / 4;
+        w += HK_G15_GROUP_SIZE)
+      DEREF(INDEX(uint32_t, args.state, w)) = 0;
+   group_barrier();
+
+   if (lid == 0)
+      encode_root();
+
+   for (uint32_t level = 1; level < HK_G15_MAX_LEVELS; level++) {
+      group_barrier();
+      /* the level's count, the same in every invocation */
+      if (lid == 0)
+         group_tasks = DEREF(state).count[level];
+      group_barrier();
+
+      uint32_t n = group_tasks;
+      if (n == 0)
+         break;
+
+      uint32_t base = task_base(level);
+      for (uint32_t i = lid; i < n; i += HK_G15_GROUP_SIZE) {
+         hk_g15_task t = DEREF(INDEX(hk_g15_task, args.tasks, base + i));
+         encode_node(t.ir_offset, t.block, level);
+      }
+   }
+
+   group_barrier();
+   if (lid == 0)
+      finish();
+}
+#else
 void
 main()
 {
@@ -598,25 +693,8 @@ main()
    }
 
    if (args.level == 0) {
-      if (i != 0)
-         return;
-
-      DEREF(state).count[0] = 1;
-      DEREF(state).depth = 1;
-      for (uint32_t l = 1; l < HK_G15_MAX_LEVELS; l++) {
-         DEREF(state).dispatch[l][1] = 1;
-         DEREF(state).dispatch[l][2] = 1;
-      }
-
-      uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
-      if (internal_count == 0) {
-         write_empty_root();
-         return;
-      }
-
-      encode_node(internal_offset() +
-                     (internal_count - 1) * SIZEOF(vk_ir_box_node),
-                  0, 0);
+      if (i == 0)
+         encode_root();
       return;
    }
 
@@ -627,3 +705,4 @@ main()
       DEREF(INDEX(hk_g15_task, args.tasks, task_base(args.level) + i));
    encode_node(t.ir_offset, t.block, args.level);
 }
+#endif
