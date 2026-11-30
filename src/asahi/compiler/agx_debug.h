@@ -56,6 +56,7 @@ uint64_t agx_get_compiler_debug(void);
 enum agx_g15_lat {
    AGX_G15_LAT_LOAD   = BITFIELD_BIT(0),
    AGX_G15_LAT_XBLOCK = BITFIELD_BIT(1),
+   AGX_G15_LAT_CRLOOP = BITFIELD_BIT(2),
 };
 
 uint32_t agx_g15_latency(void);
