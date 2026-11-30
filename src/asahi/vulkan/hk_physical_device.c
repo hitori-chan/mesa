@@ -1442,6 +1442,11 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
       mesa_logi("[tr] g15-robust: HK_G15_ROBUST=0x%x in force 0x%x", rob,
                 hk_g15_robust_in_force(&pdev->dev));
 
+   /* [tr] g15-minlod's proof in a game's log: the option was parsed and the
+    * cache keys took it */
+   if (agx_g15_minlod())
+      mesa_logi("[tr] g15-minlod: AGX_G15_MINLOD=0x%x", agx_g15_minlod());
+
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
