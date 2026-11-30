@@ -107,6 +107,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
 /* clang-format on */
 
 DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options, 0)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", 0)
 
 uint32_t
 agx_g15_latency(void)
@@ -114,11 +115,17 @@ agx_g15_latency(void)
    return debug_get_option_agx_g15_lat();
 }
 
+int32_t
+agx_g15_tex_budget(void)
+{
+   return debug_get_option_agx_g15_tex_budget();
+}
+
 /* Zero when unset: no cache key changes */
 uint64_t
 agx_g15_latency_key(void)
 {
-   return agx_g15_latency();
+   return agx_g15_latency() | ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
 }
 
 static agx_index

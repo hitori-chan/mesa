@@ -404,8 +404,9 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
 /*
  * G15: the budget for issuing textures early, in 16-bit halves, or -1 to not
  * issue early: the occupancy the shader's pressure already has (agx_ra rounds
- * its registers up to it) less a margin for the allocator, and at most the
- * pressure and AGX_G15_TEX_SLACK more (default: no bound but the occupancy's).
+ * its registers up to it; AGX_G15_TEX_BUDGET a lower one) less a margin for
+ * the allocator, and at most the pressure and AGX_G15_TEX_SLACK more
+ * (default: no bound but the occupancy's).
  * Apple's programs sample back to back where the samples do not depend on
  * each other (Grim Dawn's shadowed light 0x5f, 27.2.1's capture: seven of its
  * nine samples in a row, 29 registers); a slack of 16 halves held Mesa's
@@ -437,6 +438,27 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
 
    signed regs =
       agx_occupancy_for_register_count(ALIGN_POT(MAX2(max, 1), 8)).max_registers;
+
+   /* AGX_G15_TEX_BUDGET=N trades occupancy for samples and loads in flight:
+    * N > 0 lets the early issue take the shader's registers up to N halves,
+    * N < 0 up to -N occupancy tiers past its own (agx_ra then allocates in the
+    * lower tier), not past the last tier within G15's registers (past 184,
+    * Cyberpunk's indirect pair spilled); never under the default, the margin
+    * kept */
+   signed n = agx_g15_tex_budget();
+   if (n > 0) {
+      regs = MAX2(regs, MIN2(n, AGX_G15_MAX_HALFREGS));
+   } else {
+      for (; n < 0; ++n) {
+         signed next =
+            agx_occupancy_for_register_count(regs + 1).max_registers;
+         if (next > AGX_G15_MAX_HALFREGS)
+            break;
+
+         regs = next;
+      }
+   }
+
    signed slack = debug_get_option_agx_g15_tex_slack();
    return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 }

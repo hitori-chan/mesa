@@ -50,9 +50,10 @@ enum agx_compiler_dbg {
 
 uint64_t agx_get_compiler_debug(void);
 
-/* G15's latency arms, read once from AGX_G15_LAT (named below); unset, the
- * code is as without them. They change the code, so agx_g15_latency_key goes
- * into the drivers' cache keys. */
+/* G15's latency arms, read once from AGX_G15_LAT (named below) and
+ * AGX_G15_TEX_BUDGET (agx_pressure_schedule); unset, the code is as without
+ * them. They change the code, so agx_g15_latency_key goes into the drivers'
+ * cache keys. */
 enum agx_g15_lat {
    AGX_G15_LAT_LOAD   = BITFIELD_BIT(0),
    AGX_G15_LAT_XBLOCK = BITFIELD_BIT(1),
@@ -60,6 +61,7 @@ enum agx_g15_lat {
 };
 
 uint32_t agx_g15_latency(void);
+int32_t agx_g15_tex_budget(void);
 uint64_t agx_g15_latency_key(void);
 
 #ifdef __cplusplus
