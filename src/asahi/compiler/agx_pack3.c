@@ -2861,10 +2861,11 @@ a3_mov_cr(struct a3 *a, const agx_instr *I, unsigned cr, agx_index value,
 }
 
 /* G15's groups: the IR's scoreboard slots 0 and 1 become groups 3 and 4
- * (A3_SLOT_G), so that group 0 holds only the coordinate registers' writes
- * (a3_mov_cr) and st_var's and image_write's reads of them. A wait is for a
- * whole group, and a texture waits for its coordinates in group 0: in group
- * 0 itself, a texture or load waited for the one before it to complete
+ * (A3_SLOT_G; with AGX_G15_LAT=groups, 2 and 3 become 5 and 1:
+ * agx3_assign_groups), so that group 0 holds only the coordinate registers'
+ * writes (a3_mov_cr) and st_var's and image_write's reads of them. A wait is
+ * for a whole group, and a texture waits for its coordinates in group 0: in
+ * group 0 itself, a texture or load waited for the one before it to complete
  * before it issued. Apple's textures likewise wait for their coordinates in
  * groups no texture in flight delivers in (the QuartzCore corpus; that a
  * wait is for the whole group is inferred from it). Group 2 is the
@@ -2965,9 +2966,16 @@ agx3_end_helpers(agx_context *ctx)
 void
 agx3_assign_groups(agx_context *ctx)
 {
+   /* AGX_G15_LAT=groups (agx_num_slots): slots 2 and 3 take group 5, which
+    * nothing else uses, and group 1, st_vary's, where there is none */
+   static const uint8_t group[AGX_MAX_SLOTS] = {A3_SLOT_G, A3_SLOT_G + 1,
+                                                A3_SLOT_G + 2, 1};
+
    agx_foreach_instr_global(ctx, I) {
-      if (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD)
-         I->scoreboard += A3_SLOT_G;
+      if (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD) {
+         assert(I->scoreboard < agx_num_slots(ctx));
+         I->scoreboard = group[I->scoreboard];
+      }
    }
 }
 

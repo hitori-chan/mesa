@@ -43,6 +43,20 @@ agx_insert_waits_trivial(agx_context *ctx, agx_block *block)
    }
 }
 
+unsigned
+agx_num_slots(const agx_context *ctx)
+{
+   if (ctx->key->dev.gpu_generation < 15 ||
+       !(agx_g15_latency() & AGX_G15_LAT_GROUPS))
+      return 2;
+
+   return (ctx->stage == MESA_SHADER_FRAGMENT ||
+           ctx->stage == MESA_SHADER_COMPUTE ||
+           ctx->stage == MESA_SHADER_KERNEL)
+             ? 4
+             : 3;
+}
+
 /*
  * Insert waits within a block, assuming scoreboard slots have already been
  * assigned. This waits for everything at the end of the block, rather than
@@ -50,10 +64,68 @@ agx_insert_waits_trivial(agx_context *ctx, agx_block *block)
  *
  * XXX: Do any instructions read their sources asynchronously?
  */
+static bool
+local_touches(const struct slot *slot, const agx_instr *I)
+{
+   agx_foreach_src(I, s) {
+      if (I->src[s].type == AGX_INDEX_REGISTER &&
+          BITSET_TEST_COUNT(slot->writes, I->src[s].value,
+                            agx_index_size_16(I->src[s])))
+         return true;
+   }
+
+   agx_foreach_dest(I, d) {
+      if (I->dest[d].type == AGX_INDEX_REGISTER &&
+          BITSET_TEST_COUNT(slot->writes, I->dest[d].value,
+                            agx_index_size_16(I->dest[d])))
+         return true;
+   }
+
+   return false;
+}
+
+/* AGX_G15_LAT=groups, every slot busy: G15 waits for a whole group, so I joins
+ * the slot whose first pending reader in the block comes latest (a barrier
+ * reads them all, the block's end drains them) */
+static unsigned
+local_choose(const struct slot *slots, unsigned n, agx_block *block,
+             agx_instr *I)
+{
+   unsigned open = BITFIELD_MASK(n), best = 0, d = 0;
+   uint32_t need[AGX_MAX_SLOTS];
+
+   for (unsigned i = 0; i < n; ++i)
+      need[i] = UINT32_MAX;
+
+   for (agx_instr *J = list_entry(I->link.next, agx_instr, link);
+        open && &J->link != &block->instructions && d < 512;
+        J = list_entry(J->link.next, agx_instr, link), ++d) {
+      bool all = J->op == AGX_OPCODE_THREADGROUP_BARRIER ||
+                 J->op == AGX_OPCODE_MEMORY_BARRIER;
+
+      u_foreach_bit(i, open) {
+         if (all || local_touches(&slots[i], J)) {
+            need[i] = d;
+            open &= ~BITFIELD_BIT(i);
+         }
+      }
+   }
+
+   for (unsigned i = 1; i < n; ++i) {
+      if (need[i] > need[best])
+         best = i;
+   }
+
+   return best;
+}
+
 static void
 agx_insert_waits_local(agx_context *ctx, agx_block *block)
 {
-   struct slot slots[2] = {0};
+   struct slot slots[AGX_MAX_SLOTS] = {0};
+   unsigned n = agx_num_slots(ctx);
+   bool choose = ctx->key->dev.gpu_generation >= 15 &&
+                 (agx_g15_latency() & AGX_G15_LAT_GROUPS);
 
    agx_foreach_instr_in_block_safe(block, I) {
       uint8_t wait_mask = 0;
@@ -64,7 +136,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
             continue;
 
          unsigned nr_read = agx_index_size_16(I->src[s]);
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+         for (unsigned slot = 0; slot < n; ++slot) {
             if (BITSET_TEST_COUNT(slots[slot].writes, I->src[s].value, nr_read))
                wait_mask |= BITSET_BIT(slot);
          }
@@ -76,7 +148,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
             continue;
 
          unsigned nr_writes = agx_index_size_16(I->dest[d]);
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+         for (unsigned slot = 0; slot < n; ++slot) {
             if (BITSET_TEST_COUNT(slots[slot].writes, I->dest[d].value,
                                   nr_writes))
                wait_mask |= BITSET_BIT(slot);
@@ -87,7 +159,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
       if (I->op == AGX_OPCODE_THREADGROUP_BARRIER ||
           I->op == AGX_OPCODE_MEMORY_BARRIER) {
 
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+         for (unsigned slot = 0; slot < n; ++slot) {
             if (slots[slot].nr_pending)
                wait_mask |= BITSET_BIT(slot);
          }
@@ -95,12 +167,18 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 
       /* Try to assign a free slot */
       if (instr_is_async(I)) {
-         for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+         bool found = false;
+
+         for (unsigned slot = 0; slot < n; ++slot) {
             if (slots[slot].nr_pending == 0) {
                I->scoreboard = slot;
+               found = true;
                break;
             }
          }
+
+         if (!found && choose)
+            I->scoreboard = local_choose(slots, n, block, I);
       }
 
       /* Check for slot overflow */
@@ -139,7 +217,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
    if (block != agx_exit_block(ctx)) {
       agx_builder b = agx_init_builder(ctx, agx_after_block_logical(block));
 
-      for (unsigned slot = 0; slot < ARRAY_SIZE(slots); ++slot) {
+      for (unsigned slot = 0; slot < n; ++slot) {
          if (slots[slot].nr_pending)
             agx_wait(&b, slot);
       }
@@ -212,9 +290,10 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
  *
  * Slot choice: G15 waits for a whole group, so an instruction joins the slot
  * whose first pending reader comes latest (an empty slot first), the one
- * issued into last on a tie; a full slot is waited for first if both are.
+ * issued into last on a tie; when every slot is full, the one needed first is
+ * waited for. The slots are agx_num_slots' (AGX_G15_LAT=groups: 3 or 4).
  */
-#define XB_SLOTS     2
+#define XB_SLOTS     AGX_MAX_SLOTS
 #define XB_LOOKAHEAD 512
 
 struct xb_state {
@@ -346,9 +425,10 @@ xb_choose(agx_context *ctx, struct xb_state *st, agx_block *block,
 
    /* An empty slot first, then the latest reader, then the youngest */
    uint64_t key[XB_SLOTS];
+   unsigned n = agx_num_slots(ctx);
    int best = -1;
 
-   for (unsigned i = 0; i < XB_SLOTS; ++i) {
+   for (unsigned i = 0; i < n; ++i) {
       key[i] = st->nr[i] ? need[i] : (uint64_t)UINT32_MAX + 1;
 
       if (st->nr[i] < AGX_MAX_PENDING &&
@@ -360,8 +440,12 @@ xb_choose(agx_context *ctx, struct xb_state *st, agx_block *block,
    if (best >= 0)
       return best;
 
-   /* Both full: wait for the one needed first */
-   unsigned slot = need[1] < need[0] ? 1 : 0;
+   /* All full: wait for the one needed first */
+   unsigned slot = 0;
+   for (unsigned i = 1; i < n; ++i) {
+      if (need[i] < need[slot])
+         slot = i;
+   }
    xb_wait(ctx, st, agx_before_instr(I), slot, emit);
    return slot;
 }
