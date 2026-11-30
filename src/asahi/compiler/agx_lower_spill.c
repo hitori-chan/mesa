@@ -66,6 +66,7 @@ spill_fill(agx_builder *b, agx_instr *I, enum agx_size size, unsigned channels,
    ins->g15_st = b->shader->key && b->shader->key->dev.gpu_generation >= 15 &&
                  (agx_g15_spill() & AGX_G15_SPILL_ST) &&
                  (value_B % format_size_B) == 0;
+   b->shader->g15_st_spills |= ins->g15_st;
 }
 
 void

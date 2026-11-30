@@ -612,6 +612,10 @@ typedef struct {
     * the reserved pairs at AGX_G15_TEX_BASE_REG */
    bool g15_tex_base;
 
+   /* G15: a spill or fill through the stack registers (g15_st), whose writes
+    * take group 5 (A3_SPILL_G): no load slot does then (agx_num_slots) */
+   bool g15_st_spills;
+
    /* Beginning of stack allocation used for parallel copy lowering */
    bool has_spill_pcopy_reserved;
    unsigned spill_pcopy_base;

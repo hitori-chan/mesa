@@ -3319,14 +3319,19 @@ void
 agx3_assign_groups(agx_context *ctx)
 {
    /* AGX_G15_LAT=groups (agx_num_slots): slots 2 and 3 take group 5, which
-    * nothing else uses, and group 1, st_vary's, where there is none */
+    * nothing else uses, and group 1, st_vary's, where there is none. With
+    * spills through the stack registers group 5 is theirs (A3_SPILL_G), and
+    * slot 2 takes group 1 (fragment and compute shaders' third slot). */
    static const uint8_t group[AGX_MAX_SLOTS] = {A3_SLOT_G, A3_SLOT_G + 1,
                                                 A3_SLOT_G + 2, 1};
+   static const uint8_t group_st[AGX_MAX_SLOTS] = {A3_SLOT_G, A3_SLOT_G + 1,
+                                                   1, 1};
+   const uint8_t *map = ctx->g15_st_spills ? group_st : group;
 
    agx_foreach_instr_global(ctx, I) {
       if (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD) {
          assert(I->scoreboard < agx_num_slots(ctx));
-         I->scoreboard = group[I->scoreboard];
+         I->scoreboard = map[I->scoreboard];
       }
    }
 }
