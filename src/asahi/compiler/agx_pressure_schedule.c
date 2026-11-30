@@ -26,8 +26,9 @@ struct sched_ctx {
    unsigned alloc;
 
    /* G15: issue the textures early (agx_pressure_schedule), while the live
-    * registers (pressure, in 16-bit halves) stay within budget */
-   bool early_tex;
+    * registers (pressure, in 16-bit halves) stay within budget; the device
+    * loads too with AGX_G15_LAT=load */
+   bool early_tex, early_load;
    signed pressure, budget;
 
    /* The block's readers of each value, so that a value becoming live marks
@@ -199,13 +200,19 @@ calculate_pressure_delta(agx_instr *I, const BITSET_WORD *live)
 }
 
 /* An instruction G15 issues early, its result waited for at its first reader:
- * a texture, or a tile load (agx3_wait_tile_loads). Only G15 asks. */
+ * a texture, or a tile load (agx3_wait_tile_loads). Only G15 asks. With
+ * AGX_G15_LAT=load a device load too: it delivers in its scoreboard slot's
+ * group as a texture does (a3_mem). The IR's other asynchronous instructions
+ * with a result do not gain: G15's local loads and device atomics wait for
+ * theirs at once (a3_local_mem, a3_atomic), and the stack loads (fills) come
+ * after scheduling. */
 static bool
-is_texture(const agx_instr *I)
+is_texture(const struct sched_ctx *s, const agx_instr *I)
 {
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD ||
-          I->op == AGX_OPCODE_LD_TILE;
+          I->op == AGX_OPCODE_LD_TILE ||
+          (s->early_load && I->op == AGX_OPCODE_DEVICE_LOAD);
 }
 
 /*
@@ -261,7 +268,7 @@ choose_instr(struct sched_ctx *s)
        * Apple's B1 code samples back to back. Its result stays live meanwhile,
        * so only while the pressure allows.
        */
-      if (s->early_tex && is_texture(n->instr) && s->pressure <= s->budget) {
+      if (s->early_tex && is_texture(s, n->instr) && s->pressure <= s->budget) {
          if (delta < tex_delta) {
             tex = n;
             tex_delta = delta;
@@ -333,7 +340,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       pressure += calculate_pressure_delta(I, s->live);
       orig_max_pressure = MAX2(pressure, orig_max_pressure);
       live_update(s->live, I);
-      textures |= is_texture(I);
+      textures |= is_texture(s, I);
       nr_ins++;
    }
 
@@ -467,6 +474,7 @@ agx_pressure_schedule(agx_context *ctx)
       .live = live,
       .alloc = ctx->alloc,
       .early_tex = early_tex,
+      .early_load = early_tex && (agx_g15_latency() & AGX_G15_LAT_LOAD),
       .budget = budget,
       .first_reader = first_reader,
    };

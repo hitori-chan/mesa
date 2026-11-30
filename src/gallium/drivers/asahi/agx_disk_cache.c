@@ -197,7 +197,8 @@ void
 agx_disk_cache_init(struct agx_screen *screen)
 {
 #ifdef ENABLE_SHADER_CACHE
-   if (agx_get_compiler_debug() || (screen->dev.debug & ~ALLOWED_FLAGS))
+   if (agx_get_compiler_debug() || agx_g15_latency_key() ||
+       (screen->dev.debug & ~ALLOWED_FLAGS))
       return;
 
    const char *renderer = screen->pscreen.get_name(&screen->pscreen);

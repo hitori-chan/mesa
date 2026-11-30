@@ -97,6 +97,28 @@ agx_get_compiler_debug(void)
    return debug_get_option_agx_compiler_debug();
 }
 
+/* clang-format off */
+static const struct debug_named_value agx_g15_lat_options[] = {
+   {"load",   AGX_G15_LAT_LOAD,   "G15: issue device loads early as textures (agx_pressure_schedule)"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options, 0)
+
+uint32_t
+agx_g15_latency(void)
+{
+   return debug_get_option_agx_g15_lat();
+}
+
+/* Zero when unset: no cache key changes */
+uint64_t
+agx_g15_latency_key(void)
+{
+   return agx_g15_latency();
+}
+
 static agx_index
 agx_cached_preload(agx_context *ctx, unsigned base, enum agx_size size)
 {
