@@ -130,6 +130,11 @@ bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
  * walk waits (ray_query_buf_size)
  */
 #define HK_RT_TRACE_QUERY_NAME "trace.query"
+/* The same when the walk meets no box: the pipeline has no intersection
+ * shader or skips AABBs, and its flags skip them, so the unit culls every
+ * box and G15's candidate path tests triangles alone
+ */
+#define HK_RT_TRACE_QUERY_TRI_NAME "trace.query.tri"
 
 /* A ray's word 7 for G15's ray unit, from its origin, direction and the
  * structure's bounds (hk_nir_lower_ray_queries.c): the query's, and the
