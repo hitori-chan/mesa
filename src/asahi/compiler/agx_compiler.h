@@ -451,11 +451,18 @@ typedef struct {
    /* G15: a texture's first coordinate register (agx3_assign_crs) */
    unsigned g15_cr : 5;
 
-   /* G15: an fmul_cf that writes a texture's coordinate register itself,
-    * that cr plus one, and the texture's slots so written, whose movs are
-    * dropped (agx3_direct_crs) */
+   /* G15: an fmul_cf (or with AGX_G15_TEXOPS=direct or nocollect another ALU
+    * op) that writes a texture's coordinate register itself, that cr plus
+    * one, and the texture's slots so written, whose movs are dropped
+    * (agx3_direct_crs) */
    unsigned g15_cr_dst    : 6;
    unsigned g15_cr_direct : 4;
+
+   /* G15: a texture's coordinate slots whose movs to their crs read another
+    * register or a uniform, the one their copy into the coordinate vector
+    * read (AGX_G15_TEXOPS=nocollect, agx3_assign_crs); null for the vector's
+    * own */
+   agx_index g15_cr_src[4];
 
    /* G15: a fragment shader's last sample, which ends the quad's helper lanes
     * (agx3_end_helpers) */

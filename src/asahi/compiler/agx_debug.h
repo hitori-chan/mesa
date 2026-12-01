@@ -74,8 +74,23 @@ enum agx_g15_lat {
    (AGX_G15_LAT_LOAD | AGX_G15_LAT_XBLOCK | AGX_G15_LAT_CRLOOP |               \
     AGX_G15_LAT_GROUPS | AGX_G15_LAT_FIT)
 
+/* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
+ * agx_nir_opt_preamble.c; default direct,nocollect,holdbase,lowpairs,txfss) */
+enum agx_g15_texops {
+   AGX_G15_TEXOPS_DIRECT    = BITFIELD_BIT(0),
+   AGX_G15_TEXOPS_NOCOLLECT = BITFIELD_BIT(1),
+   AGX_G15_TEXOPS_HOLDBASE  = BITFIELD_BIT(2),
+   AGX_G15_TEXOPS_LOWPAIRS  = BITFIELD_BIT(3),
+   AGX_G15_TEXOPS_TXFSS     = BITFIELD_BIT(4),
+};
+
+#define AGX_G15_TEXOPS_DEFAULT                                                 \
+   (AGX_G15_TEXOPS_DIRECT | AGX_G15_TEXOPS_NOCOLLECT |                         \
+    AGX_G15_TEXOPS_HOLDBASE | AGX_G15_TEXOPS_LOWPAIRS | AGX_G15_TEXOPS_TXFSS)
+
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
+uint32_t agx_g15_texops(void);
 uint64_t agx_g15_latency_key(void);
 
 #ifdef __cplusplus

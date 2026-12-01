@@ -118,6 +118,26 @@ DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
                             AGX_G15_LAT_DEFAULT)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
 
+/* clang-format off */
+static const struct debug_named_value agx_g15_texops_options[] = {
+   {"direct",    AGX_G15_TEXOPS_DIRECT,    "G15: a texture coordinate's last ALU op (fadd, fmul, ffma, a bitop, a select) writes its cr itself (agx3_assign_crs)"},
+   {"nocollect", AGX_G15_TEXOPS_NOCOLLECT, "G15: a coordinate's cr is moved from where the coordinate lives, the coordinate vector's copies dropped (agx3_assign_crs)"},
+   {"holdbase",  AGX_G15_TEXOPS_HOLDBASE,  "G15: a reserved pair that holds a register table base is not moved again while the register keeps it (agx_lower_g15_tex_base)"},
+   {"lowpairs",  AGX_G15_TEXOPS_LOWPAIRS,  "G15: a uniform texture or sampler index's descriptor address in a preamble pair below u32, named with index 0 (agx_nir_opt_preamble)"},
+   {"txfss",     AGX_G15_TEXOPS_TXFSS,     "G15, with lowpairs: a fetch's sampler, the entry after its texture, from the texture's pair with index 1"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_texops_opt, "AGX_G15_TEXOPS",
+                            agx_g15_texops_options, AGX_G15_TEXOPS_DEFAULT)
+
+uint32_t
+agx_g15_texops(void)
+{
+   return debug_get_option_agx_g15_texops_opt();
+}
+
 uint32_t
 agx_g15_latency(void)
 {
@@ -130,12 +150,13 @@ agx_g15_tex_budget(void)
    return debug_get_option_agx_g15_tex_budget();
 }
 
-/* The arms in force, for the drivers' cache keys: AGX_G15_LAT in bits 0 up
- * and the budget 32 up */
+/* The arms in force, for the drivers' cache keys: AGX_G15_LAT in bits 0 up,
+ * AGX_G15_TEXOPS 16 up and the budget 32 up */
 uint64_t
 agx_g15_latency_key(void)
 {
-   return agx_g15_latency() | ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
+   return agx_g15_latency() | ((uint64_t)agx_g15_texops() << 16) |
+          ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
 }
 
 static agx_index
@@ -2185,8 +2206,22 @@ agx_translate_bindless_index(agx_builder *b, nir_src *handle, agx_index *base,
 {
    nir_intrinsic_instr *intr = nir_src_as_intrinsic(*handle);
 
-   /* G15: a table base in registers (lower_wide_texture_index_g15) */
+   /* G15: a table base in registers (lower_wide_texture_index_g15), or with
+    * AGX_G15_TEXOPS=lowpairs a descriptor's address in a preamble pair the
+    * instruction names, with a small immediate index (agx_nir_opt_preamble) */
    if (intr->intrinsic == nir_intrinsic_bindless_image_base_agx) {
+      nir_intrinsic_instr *pair = nir_src_as_intrinsic(intr->src[1]);
+
+      if ((agx_g15_texops() & AGX_G15_TEXOPS_LOWPAIRS) && pair &&
+          pair->intrinsic == nir_intrinsic_load_preamble &&
+          pair->def.bit_size == 64 && pair->def.num_components == 1 &&
+          (nir_intrinsic_base(pair) & 3) == 0 &&
+          nir_intrinsic_base(pair) < 64 && nir_src_is_const(intr->src[0]) &&
+          nir_src_as_uint(intr->src[0]) < 256) {
+         *base = agx_uniform(nir_intrinsic_base(pair), AGX_SIZE_64);
+         return agx_immediate(nir_src_as_uint(intr->src[0]));
+      }
+
       b->shader->g15_tex_base = true;
       *base = agx_src_index(&intr->src[1]);
       return agx_src_index(&intr->src[0]);
@@ -2229,6 +2264,24 @@ agx_translate_sampler_g15(agx_builder *b, nir_src *handle, agx_index *base)
    return agx_translate_bindless_index(b, handle, base, 1);
 }
 
+/* A held register base that I writes is no longer held */
+static void
+agx_g15_tex_base_written(const agx_instr *I, agx_index *cur)
+{
+   for (unsigned i = 0; i < 2; ++i) {
+      if (cur[i].type != AGX_INDEX_REGISTER)
+         continue;
+
+      agx_foreach_dest(I, d) {
+         agx_index D = I->dest[d];
+         if (D.type == AGX_INDEX_REGISTER &&
+             D.value < cur[i].value + agx_index_size_16(cur[i]) &&
+             D.value + agx_index_size_16(D) > cur[i].value)
+            cur[i] = agx_null();
+      }
+   }
+}
+
 /* G15: a texture or sampler table base in registers, or in a uniform pair the
  * instruction cannot name (it names a pair below r32 or u32), moves to its
  * reserved pair: the texture's at AGX_G15_TEX_BASE_REG, the sampler's after
@@ -2242,7 +2295,8 @@ agx_lower_g15_tex_base(agx_context *ctx)
     * uniform base on every path to it is not written again: a loop of eight
     * fetches of one table moved its two bases before each fetch. A back
     * edge's state is not known at the loop's header, so the first texture of
-    * each iteration moves them; a base in registers moves every time. */
+    * each iteration moves them; a base in registers moves every time, but
+    * with AGX_G15_TEXOPS=holdbase, where it is held until written. */
    agx_index *held = calloc(2 * ctx->num_blocks, sizeof(agx_index));
    BITSET_WORD *done = BITSET_CALLOC(ctx->num_blocks);
 
@@ -2272,8 +2326,10 @@ agx_lower_g15_tex_base(agx_context *ctx)
 
          if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
              I->op != AGX_OPCODE_TEXTURE_LOAD &&
-             I->op != AGX_OPCODE_IMAGE_LOAD)
+             I->op != AGX_OPCODE_IMAGE_LOAD) {
+            agx_g15_tex_base_written(I, cur);
             continue;
+         }
 
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
          const unsigned srcs[2] = {2, 6};
@@ -2290,15 +2346,22 @@ agx_lower_g15_tex_base(agx_context *ctx)
             agx_index pair =
                agx_register(AGX_G15_TEX_BASE_REG + 4 * i, AGX_SIZE_64);
 
-            bool uniform = base.type == AGX_INDEX_UNIFORM;
-            if (!(uniform && agx_is_equiv(cur[i], base) &&
+            /* AGX_G15_TEXOPS=holdbase: a register base is held as a uniform
+             * one, until the register is written (the half-size CS of
+             * Cyberpunk's moved one table's base before each of its loop's
+             * ten gathers) */
+            bool held = base.type == AGX_INDEX_UNIFORM ||
+                        (agx_g15_texops() & AGX_G15_TEXOPS_HOLDBASE);
+            if (!(held && agx_is_equiv(cur[i], base) &&
                   cur[i].size == base.size) ||
                 (agx_compiler_debug & AGX_DBG_OLDTEXBASE))
                agx_mov_to(&b, pair, base);
 
-            cur[i] = uniform ? base : agx_null();
+            cur[i] = held ? base : agx_null();
             I->src[srcs[i]] = pair;
          }
+
+         agx_g15_tex_base_written(I, cur);
       }
 
       held[2 * block->index] = cur[0];

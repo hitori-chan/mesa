@@ -526,6 +526,23 @@ a3_reg(struct a3 *a, unsigned op, agx_index idx, uint32_t mods, uint32_t prefer,
    return v;
 }
 
+/* The destination of an ALU instruction in the variable-length forms (vdst):
+ * its register, or the texture coordinate register agx3_assign_crs gave it
+ * (g15_cr_dst, AGX_G15_TEXOPS=direct), 32-bit: the cr case with its s bit,
+ * as a3_mov_cr's and fmul_cf's, whose group is 0 where the form has one */
+static uint64_t a3_kind_value(struct a3 *a, unsigned op, enum a3_kind kind,
+                              uint32_t value, uint32_t mods);
+
+static uint64_t
+a3_dst(struct a3 *a, unsigned op, const agx_instr *I)
+{
+   if (I->g15_cr_dst)
+      return a3_kind_value(a, op, A3_CR, I->g15_cr_dst - 1, 0) |
+             BITFIELD64_BIT(15);
+
+   return a3_reg(a, op, I->dest[0], 0, 0, 0);
+}
+
 /* An immediate operand of a register encoding: an integer, or for a float
  * operand the 8-bit float immediate (the case's first of the kind, falling
  * back to the other kind for operands that have only one) */
@@ -1240,7 +1257,7 @@ a3_alu_set(struct a3 *a, const agx_instr *I, const struct a3_alu *d,
    unsigned nsrcs = agx_opcodes_info[I->op].nr_srcs;
 
    a3_begin(a, I, d->instr, d->tmpl);
-   a3_set(a, 0, a3_reg(a, 0, I->dest[0], 0, 0, 0));
+   a3_set(a, 0, a3_dst(a, 0, I));
 
    for (unsigned i = 0; i < nsrcs; i++) {
       a3_set(a, d->srcs[i],
@@ -1422,6 +1439,9 @@ a3_funop(enum agx_opcode op)
    }
 }
 
+static void a3_mov_cr(struct a3 *a, const agx_instr *I, unsigned cr,
+                      agx_index value, struct util_dynarray *emission);
+
 /* bitop: the truth table bit (a | b << 1) is the IR's. Tables that read
  * only b misbehave (applegpu: 0011 acts as and, 1100 hangs): those read
  * a with the sources swapped. */
@@ -1430,6 +1450,14 @@ a3_bitop(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 {
    unsigned tt = I->truth_table & 0xf;
    agx_index x = I->src[0], y = I->src[1];
+
+   /* A move into a texture's coordinate register (agx3_assign_crs) is
+    * a3_mov_cr's mov, as the texture's own */
+   if (I->g15_cr_dst && tt == 0xa && y.type == AGX_INDEX_IMMEDIATE &&
+       y.value == 0) {
+      a3_mov_cr(a, I, I->g15_cr_dst - 1, x, emission);
+      return;
+   }
 
    if (tt == 0xc || tt == 0x3) {
       tt = (tt & 0x9) | ((tt & 2) << 1) | ((tt & 4) >> 1);
@@ -1457,7 +1485,7 @@ a3_bitop(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 
    a3_begin(a, I, AGX3_BITOP10, T_BITOP);
    a3_set(a, BITOP_TT, tt);
-   a3_set(a, 1, a3_reg(a, 1, I->dest[0], 0, 0, 0));
+   a3_set(a, 1, a3_dst(a, 1, I));
    a3_set(a, 2, a3_src(a, 2, x, true));
    a3_set(a, 3, a3_src(a, 3, y, true));
    a3_emit(a, emission);
@@ -1501,7 +1529,7 @@ a3_minmax(struct a3 *a, const agx_instr *I, unsigned cc, bool integer,
 
    a->trial = &trial;
    a3_begin(a, I, minmax[cc], T_ZERO6);
-   a3_set(a, 0, a3_reg(a, 0, I->dest[0], 0, 0, 0));
+   a3_set(a, 0, a3_dst(a, 0, I));
    a3_set(a, 1, a3_cmp_src(a, 1, x, integer, I->icond));
    a3_set(a, 2, a3_cmp_src(a, 2, y, integer, I->icond));
    a3_set(a, MINMAX_SEL_INT,
@@ -1549,7 +1577,7 @@ a3_cmpsel(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       a3_begin(a, I, len == 10 ? AGX3_CMPSEL10 : AGX3_CMPSEL14,
                len == 10 ? T_CMPSEL : T_CMPSEL14);
       a3_set(a, CMPSEL_CC, cc);
-      a3_set(a, 1, a3_reg(a, 1, I->dest[0], 0, 0, 0));
+      a3_set(a, 1, a3_dst(a, 1, I));
       a3_set(a, 2, a3_cmp_src(a, 2, I->src[0], integer, I->icond));
       a3_set(a, 3, a3_cmp_src(a, 3, I->src[1], integer, I->icond));
       a3_set(a, 4, a3_src(a, 4, I->src[2], sel_int));
@@ -2005,8 +2033,6 @@ a3_atomic(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_wait(a, I, A3_SYNC_G, emission);
 }
 
-static void a3_mov_cr(struct a3 *a, const agx_instr *I, unsigned cr,
-                      agx_index value, struct util_dynarray *emission);
 static uint64_t a3_src9(struct a3 *a, unsigned op, agx_index idx);
 
 /* The texture instructions' result masks (texture.md): Apple's 4-bit code
@@ -2544,7 +2570,11 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       if (word && a3_tex_slot(I, c) == 3)
          layer = v;
       else if (!(I->g15_cr_direct & BITFIELD_BIT(a3_tex_slot(I, c))))
-         a3_mov_cr(a, I, cr + a3_tex_slot(I, c), v, emission);
+         a3_mov_cr(a, I, cr + a3_tex_slot(I, c),
+                   agx_is_null(I->g15_cr_src[a3_tex_slot(I, c)])
+                      ? v
+                      : I->g15_cr_src[a3_tex_slot(I, c)],
+                   emission);
    }
 
    /* The LOD word: pack_smpir's A the f16 LOD or bias as q5.6 (mode 0xa,
@@ -2844,8 +2874,10 @@ static void
 a3_mov_cr(struct a3 *a, const agx_instr *I, unsigned cr, agx_index value,
           struct util_dynarray *emission)
 {
-   if (value.type != AGX_INDEX_REGISTER)
-      a3_fail(a, "coordinate register value is not a register");
+   /* a uniform with AGX_G15_TEXOPS=nocollect (the coordinate vector's copy
+    * of it dropped) */
+   if (value.type != AGX_INDEX_REGISTER && value.type != AGX_INDEX_UNIFORM)
+      a3_fail(a, "coordinate register value is not a register or uniform");
 
    value.abs = value.neg = false;
 
@@ -3110,6 +3142,302 @@ agx3_direct_crs(agx_block *block, agx_instr *I)
  * before it. The shader's cr count (specTPR) is the highest cr + 1, 8 B a
  * thread.
  */
+/* AGX_G15_TEXOPS=direct and nocollect: what a texture's coordinates cost
+ * (cp77-isa: 8-12 instructions a texture in Cyberpunk 2077's hot shaders).
+ * Apple's compiler writes 61 % of its crs from the ALU op that computes the
+ * coordinate (fadd 6,320, ffma 4,761, fmul 546, against 7,460 movs, the
+ * QuartzCore corpus; smp.md) and Cyberpunk's own shaders through D3DMetal
+ * likewise (cmpsel ieq, cr12, ..., ffma cr2, ...), where Mesa copied each
+ * coordinate into a register vector (agx_emit_collect) and moved each word
+ * from there. Post-RA, on the block's liveness (agx_opt_register_cache's, which
+ * the waits agx3_assign_crs inserts and these changes keep a superset of):
+ *
+ * - nocollect: a coordinate word whose last writer before the texture is a
+ *   plain 32-bit copy (the collect's, agx_lower_pseudo's bitop) of a register
+ *   or uniform S, and that nothing else reads before the texture or after it,
+ *   is moved to its cr from S itself (g15_cr_src) where S still holds it, and
+ *   the copy is dropped. The cr's mov stays where it was, so the crs' waits
+ *   do not change.
+ * - direct: the word's (or S's) last writer, an fadd, fmul, ffma, bitop or
+ *   select (the vdst forms, whose cr case the base's movs and fmul_cf use)
+ *   writes the cr itself, under agx3_direct_crs's rules: an instruction at
+ *   least between it and the texture, none between that waits or touches a
+ *   cr, the crs free (no wait due), and only where its packing takes the cr
+ *   (a trial pack). An fmul_cf does so in every texture, not only samples.
+ */
+static unsigned a3_pack_hinted(struct util_dynarray *emission,
+                               struct util_dynarray *fixups,
+                               const agx_instr *I, unsigned scratch_B,
+                               jmp_buf *trial);
+
+static bool
+a3_reg_overlaps(agx_index x, unsigned r, unsigned n)
+{
+   return x.type == AGX_INDEX_REGISTER && x.value < r + n &&
+          x.value + agx_index_size_16(x) > r;
+}
+
+static bool
+a3_writes_reg(const agx_instr *I, unsigned r, unsigned n)
+{
+   agx_foreach_dest(I, d) {
+      if (a3_reg_overlaps(I->dest[d], r, n))
+         return true;
+   }
+
+   return false;
+}
+
+static bool
+a3_reads_reg(const agx_instr *I, unsigned r, unsigned n)
+{
+   agx_foreach_src(I, s) {
+      if (a3_reg_overlaps(I->src[s], r, n))
+         return true;
+   }
+
+   return false;
+}
+
+/* The registers live after I in its block, from the block's live-out */
+static void
+a3_live_after(agx_block *block, const agx_instr *I, BITSET_WORD *live)
+{
+   memcpy(live, block->reg_live_out, sizeof(block->reg_live_out));
+
+   agx_foreach_instr_in_block_rev(block, J) {
+      if (J == I)
+         return;
+
+      agx_foreach_reg_dest(J, d)
+         BITSET_CLEAR_COUNT(live, J->dest[d].value,
+                            agx_index_size_16(J->dest[d]));
+      agx_foreach_reg_src(J, s)
+         BITSET_SET_COUNT(live, J->src[s].value, agx_index_size_16(J->src[s]));
+   }
+}
+
+/* J, a plain 32-bit copy of a 32-bit register or uniform (a MOV after
+ * agx_lower_pseudo) */
+static bool
+a3_is_mov32(const agx_instr *J)
+{
+   agx_index x = J->src[0], y = J->src[1];
+
+   return J->op == AGX_OPCODE_BITOP && (J->truth_table & 0xf) == 0xa &&
+          J->nr_dests == 1 && J->dest[0].type == AGX_INDEX_REGISTER &&
+          J->dest[0].size == AGX_SIZE_32 && !J->g15_cr_dst &&
+          (x.type == AGX_INDEX_REGISTER || x.type == AGX_INDEX_UNIFORM) &&
+          x.size == AGX_SIZE_32 && !x.abs && !x.neg &&
+          y.type == AGX_INDEX_IMMEDIATE && y.value == 0;
+}
+
+/* Whether J may write a texture's cr in place of its register: the vdst
+ * forms (fmul_cf's own, the float arithmetic, bitops, selects) */
+static bool
+a3_cr_producer(const agx_instr *J, bool direct)
+{
+   if (J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
+       J->dest[0].size != AGX_SIZE_32 || J->g15_cr_dst)
+      return false;
+
+   switch (J->op) {
+   case AGX_OPCODE_FMUL_CF:
+      return true;
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_FCMPSEL:
+      return direct;
+   default:
+      return false;
+   }
+}
+
+/* Whether J packs with its result in cr (a trial pack, as a3_takes_wait) */
+static bool
+a3_takes_cr(const agx_instr *J, unsigned cr, unsigned scratch_B)
+{
+   agx_instr K = *J;
+   struct util_dynarray emission, fixups;
+   jmp_buf trial;
+   volatile bool ok = false;
+
+   K.g15_cr_dst = cr + 1;
+   util_dynarray_init(&emission, NULL);
+   util_dynarray_init(&fixups, NULL);
+
+   if (!setjmp(trial))
+      ok = a3_pack_hinted(&emission, &fixups, &K, scratch_B, &trial) > 0;
+
+   util_dynarray_fini(&emission);
+   util_dynarray_fini(&fixups);
+   return ok;
+}
+
+/* nocollect: slot's word, register r, from the copy that wrote it; returns
+ * whether the copy was dropped */
+static bool
+a3_tex_nocollect(agx_block *block, agx_instr *I, unsigned slot, unsigned r)
+{
+   agx_instr *J = list_entry(I->link.prev, agx_instr, link);
+
+   for (; &J->link != &block->instructions;
+        J = list_entry(J->link.prev, agx_instr, link)) {
+      if (a3_writes_reg(J, r, 2)) {
+         if (!a3_is_mov32(J) || J->dest[0].value != r)
+            return false;
+         break;
+      }
+
+      if (a3_reads_reg(J, r, 2))
+         return false;
+   }
+
+   if (&J->link == &block->instructions)
+      return false;
+
+   agx_index S = J->src[0];
+   bool discard = S.discard;
+
+   /* S holds the word up to the texture; a last use of it in between moves
+    * to the cr's mov, which reads it later */
+   if (S.type == AGX_INDEX_REGISTER) {
+      for (agx_instr *K = list_entry(J->link.next, agx_instr, link); K != I;
+           K = list_entry(K->link.next, agx_instr, link)) {
+         if (a3_writes_reg(K, S.value, 2))
+            return false;
+      }
+
+      for (agx_instr *K = list_entry(J->link.next, agx_instr, link); K != I;
+           K = list_entry(K->link.next, agx_instr, link)) {
+         agx_foreach_src(K, s) {
+            if (a3_reg_overlaps(K->src[s], S.value, 2) && K->src[s].discard) {
+               K->src[s].discard = false;
+               discard = true;
+            }
+         }
+      }
+   } else {
+      discard = false;
+   }
+
+   S.discard = discard;
+   S.cache = false;
+   I->g15_cr_src[slot] = S;
+   agx_remove_instruction(J);
+   return true;
+}
+
+/* direct: the last writer of register R, slot's word, writes the cr. Not
+ * across a pixel fence: a fragment's crs are written after its wait for 0x200
+ * (agx_emit_tex; before it, neighbouring primitives read each other's
+ * coordinates) */
+static void
+a3_tex_direct(agx_context *ctx, agx_block *block, agx_instr *I, unsigned slot,
+              unsigned R, bool direct)
+{
+   unsigned between = 0;
+   agx_instr *J = list_entry(I->link.prev, agx_instr, link);
+
+   for (; &J->link != &block->instructions;
+        J = list_entry(J->link.prev, agx_instr, link), ++between) {
+      if (J->op == AGX_OPCODE_WAIT || J->op == AGX_OPCODE_WAIT_PIX ||
+          agx3_cr_count(J))
+         return;
+
+      if (a3_writes_reg(J, R, 2)) {
+         unsigned cr = I->g15_cr + slot;
+
+         if (a3_cr_producer(J, direct) && J->dest[0].value == R &&
+             between > 0 && a3_takes_cr(J, cr, ctx->scratch_size_B)) {
+            J->g15_cr_dst = cr + 1;
+            I->g15_cr_direct |= BITFIELD_BIT(slot);
+            I->g15_cr_src[slot] = agx_null();
+         }
+
+         return;
+      }
+
+      if (a3_reads_reg(J, R, 2))
+         return;
+   }
+}
+
+static void
+agx3_texops_crs(agx_context *ctx, agx_block *block, agx_instr *I, bool due)
+{
+   uint32_t ops = agx_g15_texops();
+   agx_index coords = I->src[0];
+
+   if (coords.type != AGX_INDEX_REGISTER || coords.size != AGX_SIZE_32)
+      return;
+
+   BITSET_DECLARE(live, AGX_NUM_REGS);
+   a3_live_after(block, I, live);
+
+   bool word = a3_tex_lod_word(I) || a3_tex_offset_in_word(I);
+   unsigned n = a3_tex_coords(I);
+
+   for (unsigned c = 0; c < n; ++c) {
+      unsigned slot = a3_tex_slot(I, c);
+      unsigned r = coords.value + 2 * c;
+
+      /* the layer of a LOD word goes through pack_smpir */
+      if (word && slot == 3)
+         continue;
+
+      /* a source of the texture's but its coordinates (a LOD, an offset),
+       * or the word live past it */
+      bool other = false;
+      agx_foreach_src(I, s)
+         other |= s != 0 && a3_reg_overlaps(I->src[s], r, 2);
+
+      if (other || (BITSET_TEST_COUNT(live, r, 2) && !a3_writes_reg(I, r, 2)))
+         continue;
+
+      unsigned R = r;
+      if ((ops & AGX_G15_TEXOPS_NOCOLLECT) &&
+          a3_tex_nocollect(block, I, slot, r)) {
+         /* S's producer may write the cr where S dies at the texture */
+         agx_index S = I->g15_cr_src[slot];
+         if (S.type != AGX_INDEX_REGISTER ||
+             (BITSET_TEST_COUNT(live, S.value, 2) &&
+              !a3_writes_reg(I, S.value, 2)))
+            continue;
+         R = S.value;
+      }
+
+      if (due)
+         continue;
+
+      /* R read by another slot's mov, or by the texture */
+      bool shared = false;
+      for (unsigned k = 0; k < 4; ++k)
+         shared |= k != slot && a3_reg_overlaps(I->g15_cr_src[k], R, 2);
+      agx_foreach_src(I, s)
+         shared |= R != r && a3_reg_overlaps(I->src[s], R, 2);
+
+      if (!shared)
+         a3_tex_direct(ctx, block, I, slot, R,
+                       ops & AGX_G15_TEXOPS_DIRECT);
+   }
+
+   /* one register read by several slots' movs: the last use is the last
+    * slot's (they are packed in slot order) */
+   for (unsigned k = 0; k < 4; ++k) {
+      for (unsigned l = k + 1; l < 4; ++l) {
+         if (I->g15_cr_src[k].type == AGX_INDEX_REGISTER &&
+             a3_reg_overlaps(I->g15_cr_src[l], I->g15_cr_src[k].value, 2)) {
+            I->g15_cr_src[l].discard |= I->g15_cr_src[k].discard;
+            I->g15_cr_src[k].discard = false;
+         }
+      }
+   }
+}
+
 /* agx3_assign_crs's counters, which run on in layout order */
 struct a3_crs {
    unsigned next_vary, next_imgw, last_tex;
@@ -3188,7 +3516,11 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
       for (unsigned g = 0; g < A3_GROUPS; g++)
          due |= !!(pending[g] & crs);
 
-      if (emit && tex && !due && !(agx_compiler_debug & AGX_DBG_OLDBODY))
+      if (emit && tex && !(agx_compiler_debug & AGX_DBG_OLDBODY) &&
+          (agx_g15_texops() &
+           (AGX_G15_TEXOPS_DIRECT | AGX_G15_TEXOPS_NOCOLLECT)))
+         agx3_texops_crs(ctx, block, I, due);
+      else if (emit && tex && !due && !(agx_compiler_debug & AGX_DBG_OLDBODY))
          agx3_direct_crs(block, I);
 
       for (unsigned g = 0; g < A3_GROUPS; g++) {
