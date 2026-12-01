@@ -98,6 +98,47 @@ agx_get_compiler_debug(void)
    return debug_get_option_agx_compiler_debug();
 }
 
+/* G15's code generation arms (agx_debug.h), each on by default. A variable
+ * set to an empty value turns its flags off ("AGX_G15_LAT=check" alone turns
+ * every arm off and checks the waits); AGX_G15_TEX_BUDGET=0 keeps the early
+ * issue within the shader's own occupancy tier. */
+
+/* clang-format off */
+static const struct debug_named_value agx_g15_lat_options[] = {
+   {"load",   AGX_G15_LAT_LOAD,   "G15: issue device loads early as textures (agx_pressure_schedule)"},
+   {"xblock", AGX_G15_LAT_XBLOCK, "G15: wait for a load or texture at its first reader in any block, not at each block's end (agx_insert_waits)"},
+   {"crloop", AGX_G15_LAT_CRLOOP, "G15: a loop header's busy coordinate registers from its back edge, not all of them (agx3_assign_crs)"},
+   {"fit",    AGX_G15_LAT_FIT,    "G15: an early schedule past the budget retried under a lower target, not dropped (agx_pressure_schedule)"},
+   {"groups", AGX_G15_LAT_GROUPS, "G15: loads and textures in result groups 3, 4 and 5, and 1 in fragment and compute shaders, not 3 and 4 alone (agx_insert_waits)"},
+   {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
+                            AGX_G15_LAT_DEFAULT)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
+
+uint32_t
+agx_g15_latency(void)
+{
+   return debug_get_option_agx_g15_lat();
+}
+
+int32_t
+agx_g15_tex_budget(void)
+{
+   return debug_get_option_agx_g15_tex_budget();
+}
+
+/* The arms in force, for the drivers' cache keys: AGX_G15_LAT in bits 0 up
+ * and the budget 32 up */
+uint64_t
+agx_g15_latency_key(void)
+{
+   return agx_g15_latency() | ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
+}
+
 static agx_index
 agx_cached_preload(agx_context *ctx, unsigned base, enum agx_size size)
 {
