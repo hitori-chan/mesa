@@ -4,11 +4,13 @@
 
 /* Acceleration structures: Mesa's common builder (vk_acceleration_structure.c)
  * writes its intermediate tree, encode.comp turns it into Honeykrisp's
- * (bvh/hk_bvh_defines.h), which hk_nir_ray_tracing.c walks. Under hwrt (on
+ * (bvh/hk_bvh_defines.h), which hk_nir_ray_tracing.c walks; refit.comp
+ * updates a bottom level of it in place of a build. Under hwrt (on
  * G15 by default with the kernel's ray-unit features, agx_open_device;
  * ASAHI_MESA_DEBUG=nohwrt keeps Honeykrisp's), encode_g15.comp writes G15's
  * ray-intersection format instead (bvh/hk_bvh_g15.h), which the ray unit
- * walks; copy_g15.comp copies them, and their serialization is not done.
+ * walks; refit_g15.comp updates it, copy_g15.comp copies it, and its
+ * serialization is not done.
  * Under hwrt each structure takes a slot in the device's BVH heap when it is
  * made (hk_ray_heap_bind).
  */
@@ -47,6 +49,18 @@ static const uint32_t copy_spv[] = {
 #include "bvh/copy.spv.h"
 };
 
+static const uint32_t refit_spv[] = {
+#include "bvh/refit.spv.h"
+};
+
+static const uint32_t refit_init_spv[] = {
+#include "bvh/refit_init.spv.h"
+};
+
+static const uint32_t refit_g15_spv[] = {
+#include "bvh/refit_g15.spv.h"
+};
+
 static_assert(sizeof(struct hk_bvh_header) == HK_BVH_ROOT_NODE_OFFSET,
               "the root follows the header");
 static_assert(sizeof(struct hk_bvh_box_node) == HK_BVH_NODE_PREFETCH_SIZE,
@@ -57,18 +71,27 @@ static_assert(sizeof(struct hk_bvh_instance_node) % 8 == 0 &&
                  sizeof(struct hk_bvh_box_node) % 8 == 0,
               "64-bit pointers stay aligned");
 
+/* The sort a dispatch a step: G15 stalls a core's other workgroups while one
+ * spins, and the single dispatch's waits can hang. Morton codes over the
+ * scene's cube, 21 bits an axis (hk_get_build_config's 64-bit keys).
+ */
+#define HK_BUILD_ARGS                                                          \
+   .subgroup_size = 32,                                                        \
+   .bvh_bounds_offset = offsetof(struct hk_bvh_header, bounds),                \
+   .root_flags_offset = -1, .morton_sort_workgroup_size = 512,                 \
+   .morton_sort_kvs_per_thread = 2, .morton_sort_per_step = true,              \
+   .morton_cube = true
+
 static const struct vk_acceleration_structure_build_args hk_build_args = {
-   .subgroup_size = 32,
-   .bvh_bounds_offset = offsetof(struct hk_bvh_header, bounds),
-   .root_flags_offset = -1,
-   .morton_sort_workgroup_size = 512,
-   .morton_sort_kvs_per_thread = 2,
-   /* G15 stalls a core's other workgroups while one spins: the single
-      dispatch's waits can hang */
-   .morton_sort_per_step = true,
-   /* Morton codes over the scene's cube, 21 bits an axis
-      (hk_get_build_config's 64-bit keys) */
-   .morton_cube = true,
+   HK_BUILD_ARGS,
+};
+
+/* A bottom level's update refits its tree, Honeykrisp's (refit.comp) or
+ * G15's (refit_g15.comp); under HK_PERFTEST=noupdate it is built whole
+ */
+static const struct vk_acceleration_structure_build_args hk_build_args_update = {
+   HK_BUILD_ARGS,
+   .has_update = true,
 };
 
 static uint32_t
@@ -84,18 +107,29 @@ hk_leaf_node_size(VkGeometryTypeKHR type)
    }
 }
 
+/* The boxes of a tree of n leaves, the root's at least */
+static uint32_t
+hk_box_count(uint32_t leaf_count)
+{
+   return MAX2(leaf_count, 2) - 1;
+}
+
 /* The header, a box per internal node (at least the root), the leaves, and a
- * box node's size after them: the walk loads that much from every node.
+ * box node's size after them: the walk loads that much from every node. An
+ * updatable structure's parent links after them, a word a node.
  */
 static uint64_t
-hk_as_size(VkGeometryTypeKHR type, uint32_t leaf_count)
+hk_as_size(VkGeometryTypeKHR type, uint32_t leaf_count, bool updatable)
 {
-   uint64_t boxes = MAX2(leaf_count, 2) - 1;
+   uint64_t boxes = hk_box_count(leaf_count);
+   uint64_t size = HK_BVH_PARENTS(sizeof(struct hk_bvh_header) +
+                                     boxes * sizeof(struct hk_bvh_box_node),
+                                  (uint64_t)leaf_count, hk_leaf_node_size(type));
 
-   return sizeof(struct hk_bvh_header) +
-          boxes * sizeof(struct hk_bvh_box_node) +
-          (uint64_t)leaf_count * hk_leaf_node_size(type) +
-          HK_BVH_NODE_PREFETCH_SIZE;
+   if (updatable)
+      size += (leaf_count + boxes) * sizeof(uint32_t);
+
+   return size;
 }
 
 static bool
@@ -251,19 +285,21 @@ hk_DestroyAccelerationStructureKHR(
 }
 
 /* Honeykrisp's header and the 16 KiB alignment, then the tree: blocks 0 to
- * 2, every inner node but the root and every leaf entry a block (at most
- * 2 n + 3 blocks; an instance's entry two, then the transforms and the
- * instance map), then Metal's header.
+ * 2, an updatable structure's node table (hk_g15_refit_node), every inner
+ * node but the root and every leaf entry a block (at most 2 n + 3 blocks;
+ * an instance's entry two, then the transforms and the instance map), then
+ * Metal's header.
  */
 static uint64_t
-hk_as_size_g15(VkGeometryTypeKHR type, uint32_t leaf_count)
+hk_as_size_g15(VkGeometryTypeKHR type, uint32_t leaf_count, bool updatable)
 {
    uint64_t n = MAX2(leaf_count, 1);
 
    if (type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
       return HK_G15_PAD + HK_G15_INST_HEADER(n) + HK_G15_HEADER_SIZE;
 
-   return HK_G15_PAD + (2 * n + 3) * HK_G15_BLOCK + HK_G15_HEADER_SIZE;
+   uint64_t blocks = 2 * n + 3 + (updatable ? HK_G15_REFIT_BLOCKS(n) : 0);
+   return HK_G15_PAD + blocks * HK_G15_BLOCK + HK_G15_HEADER_SIZE;
 }
 
 static VkDeviceSize
@@ -274,11 +310,33 @@ hk_get_as_size(VkDevice device,
 
    if (hk_hwrt(dev)) {
       return hk_as_size_g15(vk_get_as_geometry_type(state->build_info),
-                            state->leaf_node_count);
+                            state->leaf_node_count, state->config.updateable);
    }
 
    return hk_as_size(vk_get_as_geometry_type(state->build_info),
-                     state->leaf_node_count);
+                     state->leaf_node_count, state->config.updateable);
+}
+
+/* A counter a box, then its children's two boxes (refit.comp); G15's, a
+ * counter a node, then its children's eight (refit_g15.comp)
+ */
+static VkDeviceSize
+hk_get_update_scratch_size(
+   VkDevice device, const struct vk_acceleration_structure_build_state *state)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   uint64_t boxes = hk_box_count(state->leaf_node_count);
+
+   if (hk_hwrt(dev))
+      return HK_G15_REFIT_SCRATCH((uint64_t)MAX2(state->leaf_node_count, 1));
+
+   return boxes * (sizeof(uint32_t) + 2 * sizeof(struct vk_aabb));
+}
+
+static bool
+hk_is_update(const struct vk_acceleration_structure_build_state *state)
+{
+   return state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE;
 }
 
 /* The G15 encoder's state and tasks: a task an inner node */
@@ -310,7 +368,9 @@ hk_get_encode_scratch_size(
  * LBVH's own build does, so none waits. Its clusters merge by surface area,
  * as PLOC's do, where LBVH splits by the boxes' centres alone. G15's quad
  * leaves hold two triangles that share an edge: the builder's pairing pass
- * finds them (VK_BUILD_FLAG_HAS_QUADS), for either builder.
+ * finds them (VK_BUILD_FLAG_HAS_QUADS), for either builder. It pairs by
+ * equal positions, which an update need not keep, so an updatable structure
+ * (refit_g15.comp keeps its quads) pairs none.
  *
  * The Morton codes take 64 bits over the scene's cube for both (morton_cube):
  * with 8 bits an axis, each normalized on its own, a scene long on one axis
@@ -329,7 +389,7 @@ hk_get_build_config(VkDevice device,
 
    state->config.u64_keys = true;
 
-   if (hk_hwrt(dev) &&
+   if (hk_hwrt(dev) && !state->config.updateable &&
        vk_get_as_geometry_type(state->build_info) ==
           VK_GEOMETRY_TYPE_TRIANGLES_KHR)
       state->config.late_pair_compression = true;
@@ -419,6 +479,7 @@ hk_encode_g15_args(struct hk_device *dev,
       .slot = hk_acceleration_structure_from_handle(
                  state->build_info->dstAccelerationStructure)
                  ->slot,
+      .updatable = state->config.updateable,
    };
 }
 
@@ -558,6 +619,405 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
    }
 }
 
+/* G15's preparation: each update's counters cleared in one dispatch
+ * (refit.comp's HK_REFIT_INIT over the scratch alone), and an update to
+ * another structure a copy of the source (copy_g15.comp, as Metal's
+ * encodeRefit copies first), which the refit then updates in place.
+ * hk_encode's barrier orders them before the refit.
+ */
+static void
+hk_init_update_scratch_g15(
+   VkCommandBuffer commandBuffer,
+   const struct vk_acceleration_structure_build_state *states,
+   uint32_t build_count)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < build_count; i++)
+      n += hk_is_update(&states[i]);
+
+   VkResult result = hk_get_pipeline(dev, "hk-bvh-refit-init", refit_init_spv,
+                                     sizeof(refit_init_spv),
+                                     sizeof(struct hk_refit_args), &pipeline,
+                                     &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   struct hk_refit_init *inits = malloc(n * sizeof(*inits));
+   if (!inits) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   uint32_t k = 0, groups = 0;
+   for (uint32_t i = 0; i < build_count; i++) {
+      const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (!hk_is_update(state))
+         continue;
+
+      uint32_t nodes = HK_G15_REFIT_NODES(MAX2(state->leaf_node_count, 1));
+      inits[k++] = (struct hk_refit_init){
+         .scratch = state->build_info->scratchData.deviceAddress,
+         .counters = nodes,
+         .first_group = groups,
+         .words = nodes,
+      };
+      groups += DIV_ROUND_UP(nodes, HK_REFIT_WORKGROUP);
+   }
+
+   const struct hk_refit_args push = {
+      .geometries = hk_pool_upload(cmd, inits, n * sizeof(*inits), 16),
+      .count = n,
+   };
+   free(inits);
+
+   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                         pipeline);
+   disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                          0, sizeof(push), &push);
+   disp->CmdDispatch(commandBuffer, groups, 1, 1);
+
+   bool copy_bound = false;
+   for (uint32_t i = 0; i < build_count; i++) {
+      const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (!hk_is_update(state))
+         continue;
+
+      VK_FROM_HANDLE(vk_acceleration_structure, src,
+                     state->build_info->srcAccelerationStructure);
+      VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                     state->build_info->dstAccelerationStructure);
+      if (src == dst)
+         continue;
+
+      if (!copy_bound) {
+         result = hk_get_pipeline(dev, "hk-bvh-copy-g15", copy_g15_spv,
+                                  sizeof(copy_g15_spv),
+                                  sizeof(struct hk_copy_g15_args), &pipeline,
+                                  &layout);
+         if (result != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, result);
+            return;
+         }
+         disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                               pipeline);
+         copy_bound = true;
+      }
+
+      const struct hk_copy_g15_args copy = {
+         .src = vk_acceleration_structure_get_va(src),
+         .dst = vk_acceleration_structure_get_va(dst),
+         .heap = hk_ray_heap_va(dev),
+         .slot = container_of(dst, struct hk_acceleration_structure, vk)->slot,
+      };
+      uint64_t room = dst->size > HK_G15_PAD ? dst->size - HK_G15_PAD : 0;
+
+      disp->CmdPushConstants(commandBuffer, layout,
+                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(copy),
+                             &copy);
+      hk_cmd_dispatch_unaligned(commandBuffer, MAX2(room / 16, 1), 1, 1);
+   }
+}
+
+/* Each update's counters cleared, and an update to another structure given
+ * what the refit does not write, in one dispatch (refit.comp's
+ * HK_REFIT_INIT): the header (but its bounds) and the parent links, or the
+ * whole of an empty structure. hk_encode's barrier orders it before the
+ * refit.
+ */
+static void
+hk_init_update_scratch(VkCommandBuffer commandBuffer,
+                       const struct vk_acceleration_structure_build_state *states,
+                       uint32_t build_count)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+
+   if (hk_hwrt(dev)) {
+      hk_init_update_scratch_g15(commandBuffer, states, build_count);
+      return;
+   }
+
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < build_count; i++)
+      n += hk_is_update(&states[i]);
+
+   VkResult result = hk_get_pipeline(dev, "hk-bvh-refit-init", refit_init_spv,
+                                     sizeof(refit_init_spv),
+                                     sizeof(struct hk_refit_args), &pipeline,
+                                     &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   struct hk_refit_init *inits = malloc(n * sizeof(*inits));
+   if (!inits) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   uint32_t k = 0, groups = 0;
+   for (uint32_t i = 0; i < build_count; i++) {
+      const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (!hk_is_update(state))
+         continue;
+
+      VK_FROM_HANDLE(vk_acceleration_structure, src,
+                     state->build_info->srcAccelerationStructure);
+      VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                     state->build_info->dstAccelerationStructure);
+      VkGeometryTypeKHR type = vk_get_as_geometry_type(state->build_info);
+      uint32_t leaves = state->leaf_node_count;
+      uint32_t boxes = hk_box_count(leaves);
+
+      struct hk_refit_init init = {
+         .src = vk_acceleration_structure_get_va(src),
+         .dst = vk_acceleration_structure_get_va(dst),
+         .scratch = state->build_info->scratchData.deviceAddress,
+         .counters = boxes,
+         .parents = HK_BVH_PARENTS(sizeof(struct hk_bvh_header) +
+                                      boxes * sizeof(struct hk_bvh_box_node),
+                                   leaves, hk_leaf_node_size(type)),
+         .first_group = groups,
+      };
+
+      /* To another structure: the header and the parent links, or an empty
+       * one's header and root, which no refit writes
+       */
+      if (src != dst) {
+         if (leaves) {
+            init.head_words = sizeof(struct hk_bvh_header) / 4;
+            init.parent_words = leaves + boxes;
+         } else {
+            init.head_words = (sizeof(struct hk_bvh_header) +
+                               sizeof(struct hk_bvh_box_node)) / 4;
+         }
+      }
+
+      init.words =
+         MAX2(init.counters, init.head_words + init.parent_words);
+      groups += DIV_ROUND_UP(init.words, HK_REFIT_WORKGROUP);
+      inits[k++] = init;
+   }
+
+   const struct hk_refit_args push = {
+      .geometries = hk_pool_upload(cmd, inits, n * sizeof(*inits), 16),
+      .count = n,
+   };
+   free(inits);
+
+   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                         pipeline);
+   disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                          0, sizeof(push), &push);
+   disp->CmdDispatch(commandBuffer, groups, 1, 1);
+}
+
+/* A batch's updates, all their geometries in one dispatch of refit.comp:
+ * each geometry's leaves a run of workgroups
+ */
+static void
+hk_refit(VkCommandBuffer commandBuffer,
+         struct vk_acceleration_structure_build_state *states,
+         uint32_t build_count, bool barrier)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < build_count; i++) {
+      if (!hk_is_update(&states[i]))
+         continue;
+      for (uint32_t j = 0; j < states[i].build_info->geometryCount; j++)
+         n += states[i].build_range_infos[j].primitiveCount != 0;
+   }
+
+   if (n == 0)
+      return;
+
+   /* after hk_init_update_scratch's clears and copies */
+   if (barrier)
+      vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+
+   VkResult result = hk_get_pipeline(dev, "hk-bvh-refit", refit_spv,
+                                     sizeof(refit_spv),
+                                     sizeof(struct hk_refit_args), &pipeline,
+                                     &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   struct hk_refit_geometry *geoms = malloc(n * sizeof(*geoms));
+   if (!geoms) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   uint32_t k = 0, groups = 0;
+   for (uint32_t i = 0; i < build_count; i++) {
+      const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (!hk_is_update(state))
+         continue;
+
+      const VkAccelerationStructureBuildGeometryInfoKHR *info =
+         state->build_info;
+      VK_FROM_HANDLE(vk_acceleration_structure, src,
+                     info->srcAccelerationStructure);
+      VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                     info->dstAccelerationStructure);
+
+      uint32_t first_id = 0;
+      for (uint32_t j = 0; j < info->geometryCount; j++) {
+         const VkAccelerationStructureGeometryKHR *geom =
+            info->pGeometries ? &info->pGeometries[j] : info->ppGeometries[j];
+         const VkAccelerationStructureBuildRangeInfoKHR *range =
+            &state->build_range_infos[j];
+
+         if (range->primitiveCount) {
+            geoms[k++] = (struct hk_refit_geometry){
+               .geom = vk_fill_geometry_data(info->type, first_id, j, geom,
+                                             range),
+               .src = vk_acceleration_structure_get_va(src),
+               .dst = vk_acceleration_structure_get_va(dst),
+               .scratch = info->scratchData.deviceAddress,
+               .leaf_node_count = state->leaf_node_count,
+               .first_group = groups,
+               .primitive_count = range->primitiveCount,
+            };
+            groups += DIV_ROUND_UP(range->primitiveCount, HK_REFIT_WORKGROUP);
+         }
+
+         first_id += range->primitiveCount;
+      }
+   }
+   assert(k == n);
+
+   const struct hk_refit_args push = {
+      .geometries = hk_pool_upload(cmd, geoms, n * sizeof(*geoms), 16),
+      .count = n,
+   };
+   free(geoms);
+
+   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                         pipeline);
+   disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                          0, sizeof(push), &push);
+   disp->CmdDispatch(commandBuffer, groups, 1, 1);
+}
+
+/* G15's: a batch's updates in one dispatch of refit_g15.comp, each update's
+ * node table a run of workgroups, its geometries' data by geometry index
+ */
+static void
+hk_refit_g15(VkCommandBuffer commandBuffer,
+             struct vk_acceleration_structure_build_state *states,
+             uint32_t build_count, bool barrier)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
+   VkPipeline pipeline;
+   VkPipelineLayout layout;
+
+   uint32_t n = 0;
+   for (uint32_t i = 0; i < build_count; i++)
+      n += hk_is_update(&states[i]) && states[i].leaf_node_count != 0;
+
+   if (n == 0)
+      return;
+
+   /* after hk_init_update_scratch's clears and copies */
+   if (barrier)
+      vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+
+   VkResult result = hk_get_pipeline(dev, "hk-bvh-refit-g15", refit_g15_spv,
+                                     sizeof(refit_g15_spv),
+                                     sizeof(struct hk_refit_args), &pipeline,
+                                     &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return;
+   }
+
+   struct hk_refit_g15 *updates = malloc(n * sizeof(*updates));
+   if (!updates) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   uint32_t k = 0, groups = 0;
+   for (uint32_t i = 0; i < build_count; i++) {
+      const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (!hk_is_update(state) || state->leaf_node_count == 0)
+         continue;
+
+      const VkAccelerationStructureBuildGeometryInfoKHR *info =
+         state->build_info;
+      VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                     info->dstAccelerationStructure);
+
+      struct vk_bvh_geometry_data *geoms =
+         malloc(info->geometryCount * sizeof(*geoms));
+      if (!geoms) {
+         free(updates);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+
+      uint32_t first_id = 0;
+      for (uint32_t j = 0; j < info->geometryCount; j++) {
+         const VkAccelerationStructureGeometryKHR *geom =
+            info->pGeometries ? &info->pGeometries[j] : info->ppGeometries[j];
+         const VkAccelerationStructureBuildRangeInfoKHR *range =
+            &state->build_range_infos[j];
+
+         geoms[j] = vk_fill_geometry_data(info->type, first_id, j, geom, range);
+         first_id += range->primitiveCount;
+      }
+
+      uint32_t nodes = HK_G15_REFIT_NODES(state->leaf_node_count);
+      updates[k++] = (struct hk_refit_g15){
+         .dst = vk_acceleration_structure_get_va(dst),
+         .scratch = info->scratchData.deviceAddress,
+         .geometries = hk_pool_upload(
+            cmd, geoms, info->geometryCount * sizeof(*geoms), 16),
+         .geometry_type = vk_get_as_geometry_type(info),
+         .first_group = groups,
+         .node_bound = nodes,
+      };
+      groups += DIV_ROUND_UP(nodes, HK_REFIT_WORKGROUP);
+      free(geoms);
+   }
+   assert(k == n);
+
+   const struct hk_refit_args push = {
+      .geometries = hk_pool_upload(cmd, updates, n * sizeof(*updates), 16),
+      .count = n,
+   };
+   free(updates);
+
+   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                         pipeline);
+   disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                          0, sizeof(push), &push);
+   disp->CmdDispatch(commandBuffer, groups, 1, 1);
+}
+
 static void
 hk_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_dev,
           struct vk_meta_device *meta,
@@ -571,8 +1031,42 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_dev,
    VkPipeline pipeline;
    VkPipelineLayout layout;
 
+   uint32_t builds = 0;
+   for (uint32_t i = 0; i < build_count; i++)
+      builds += !hk_is_update(&states[i]);
+
+   /* G15's builds, then its updates after the encoder's first barrier, or
+    * the updates alone after the one their scratch's clears need
+    */
    if (hk_hwrt(dev)) {
-      hk_encode_g15(commandBuffer, states, build_count);
+      if (builds == build_count) {
+         hk_encode_g15(commandBuffer, states, build_count);
+      } else if (builds == 0) {
+         hk_refit_g15(commandBuffer, states, build_count,
+                      !flushed_compute_after_init_update_scratch);
+      } else {
+         struct vk_acceleration_structure_build_state *b =
+            malloc(builds * sizeof(*b));
+         if (!b) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return;
+         }
+         uint32_t k = 0;
+         for (uint32_t i = 0; i < build_count; i++) {
+            if (!hk_is_update(&states[i]))
+               b[k++] = states[i];
+         }
+         hk_encode_g15(commandBuffer, b, builds);
+         free(b);
+         hk_refit_g15(commandBuffer, states, build_count, false);
+      }
+      return;
+   }
+
+   /* The updates alone, after the barrier their scratch's clears need */
+   if (builds == 0) {
+      hk_refit(commandBuffer, states, build_count,
+               !flushed_compute_after_init_update_scratch);
       return;
    }
 
@@ -591,18 +1085,23 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_dev,
 
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *state = &states[i];
+      if (hk_is_update(state))
+         continue;
+
       VK_FROM_HANDLE(vk_acceleration_structure, dst,
                      state->build_info->dstAccelerationStructure);
       VkGeometryTypeKHR type = vk_get_as_geometry_type(state->build_info);
       uint64_t scratch = state->build_info->scratchData.deviceAddress;
+      bool updatable = state->config.updateable;
 
       const struct hk_encode_args push = {
          .intermediate_bvh = scratch + state->scratch.ir_offset,
          .output_bvh = vk_acceleration_structure_get_va(dst),
          .header = scratch + state->scratch.header_offset,
-         .size = hk_as_size(type, state->leaf_node_count),
+         .size = hk_as_size(type, state->leaf_node_count, updatable),
          .leaf_node_count = state->leaf_node_count,
          .geometry_type = type,
+         .updatable = updatable,
       };
 
       disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -612,6 +1111,12 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_dev,
       hk_cmd_dispatch_unaligned(commandBuffer, MAX2(state->leaf_node_count, 1),
                                 1, 1);
    }
+
+   /* The updates beside the builds, after the same barrier: no structure is
+    * both one's and a build's
+    */
+   if (builds < build_count)
+      hk_refit(commandBuffer, states, build_count, false);
 }
 
 static void
@@ -645,8 +1150,19 @@ static const struct vk_acceleration_structure_build_ops hk_build_ops = {
    .get_build_config = hk_get_build_config,
    .get_as_size = hk_get_as_size,
    .get_encode_scratch_size = hk_get_encode_scratch_size,
+   .get_update_scratch_size = hk_get_update_scratch_size,
+   .init_update_scratch = hk_init_update_scratch,
    .encode = hk_encode,
 };
+
+static const struct vk_acceleration_structure_build_args *
+hk_get_build_args(const struct hk_device *dev)
+{
+   if (HK_PERF(dev, NOUPDATE))
+      return &hk_build_args;
+
+   return &hk_build_args_update;
+}
 
 void
 hk_device_init_accel_struct(struct hk_device *dev)
@@ -882,8 +1398,10 @@ hk_GetAccelerationStructureBuildSizesKHR(
    const uint32_t *pMaxPrimitiveCounts,
    VkAccelerationStructureBuildSizesInfoKHR *pSizeInfo)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
+
    vk_get_as_build_sizes(device, buildType, pBuildInfo, pMaxPrimitiveCounts,
-                         pSizeInfo, &hk_build_args);
+                         pSizeInfo, hk_get_build_args(dev));
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -899,7 +1417,7 @@ hk_CmdBuildAccelerationStructuresKHR(
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta,
                                         infoCount, pInfos, ppBuildRangeInfos,
-                                        &hk_build_args);
+                                        hk_get_build_args(dev));
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 }
 
