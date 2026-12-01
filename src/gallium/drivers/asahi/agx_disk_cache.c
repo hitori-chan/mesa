@@ -209,8 +209,18 @@ agx_disk_cache_init(struct agx_screen *screen)
    const uint8_t *id_sha1 = build_id_data(note);
    assert(id_sha1);
 
+   /* The cache's id: the build's, and G15's code generation arms
+    * (agx_g15_latency_key: AGX_G15_LAT and the like), which change the code */
+   const uint64_t g15 = agx_g15_latency_key();
+   blake3_hasher id_ctx;
+   unsigned char id[BLAKE3_KEY_LEN];
+   _mesa_blake3_init(&id_ctx);
+   _mesa_blake3_update(&id_ctx, id_sha1, build_id_length(note));
+   _mesa_blake3_update(&id_ctx, &g15, sizeof(g15));
+   _mesa_blake3_final(&id_ctx, id);
+
    char timestamp[BLAKE3_HEX_LEN];
-   _mesa_sha1_format(timestamp, id_sha1);
+   _mesa_blake3_format(timestamp, id);
 
    uint64_t driver_flags = screen->dev.debug;
    screen->disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
