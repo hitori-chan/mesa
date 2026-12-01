@@ -6,6 +6,7 @@
  */
 #include "hk_physical_device.h"
 
+#include "asahi/compiler/agx_debug.h"
 #include "util/u_debug.h"
 #include "asahi/compiler/agx_nir_texture.h"
 #include "asahi/lib/agx_device.h"
@@ -1440,6 +1441,21 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    const uint64_t compiler_flags = hk_physical_device_compiler_flags(pdev);
    _mesa_blake3_update(&blake3_ctx, &compiler_flags, sizeof(compiler_flags));
 
+   /* G15's code generation arms (agx_g15_latency_key) change the code too,
+    * and compiler_flags has no bit left: an application's pipeline cache
+    * (vkd3d-proton's) and the disk cache never hand one setting's shaders to
+    * another */
+   const uint64_t lat = agx_g15_latency_key();
+   _mesa_blake3_update(&blake3_ctx, &lat, sizeof(lat));
+
+   /* The compiler's debug flags, whose last six compiler_flags lacks, and the
+    * view's minimum LOD, which adds code to every sample */
+   const uint64_t more[] = {
+      agx_get_compiler_debug(),
+      instance->drirc.misc.image_view_min_lod,
+   };
+   _mesa_blake3_update(&blake3_ctx, more, sizeof(more));
+
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
@@ -1455,8 +1471,18 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 
    assert(len == sizeof(renderer) - 2);
 
+   /* The disk cache's id: the build's and the arms' (above) */
+   blake3_hasher id_ctx;
+   unsigned char id[BLAKE3_KEY_LEN];
+   _mesa_blake3_init(&id_ctx);
+   _mesa_blake3_update(&id_ctx, instance->driver_build_sha,
+                       sizeof(instance->driver_build_sha));
+   _mesa_blake3_update(&id_ctx, &lat, sizeof(lat));
+   _mesa_blake3_update(&id_ctx, more, sizeof(more));
+   _mesa_blake3_final(&id_ctx, id);
+
    char timestamp[BLAKE3_HEX_LEN];
-   _mesa_blake3_format(timestamp, instance->driver_build_sha);
+   _mesa_blake3_format(timestamp, id);
 
    const uint64_t driver_flags = hk_physical_device_compiler_flags(pdev);
    pdev->vk.disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
