@@ -700,7 +700,10 @@ a3_check(const struct a3 *a, uint8_t *out)
     * encoding's own (texture_load and st_var wait for group 0): a form
     * without a wait field, or with one group's and another set, does not
     * hold it */
-   unsigned wait = (!a->emitted || !*a->emitted) ? a->I->g15_wait : 0;
+   unsigned wait = (a->I->op != AGX_OPCODE_WAIT &&
+                    (!a->emitted || !*a->emitted))
+                      ? a->I->g15_wait
+                      : 0;
    if (wait) {
       int w = a->spec->wait_op;
       if (w < 0)
@@ -2861,10 +2864,11 @@ a3_mov_cr(struct a3 *a, const agx_instr *I, unsigned cr, agx_index value,
 }
 
 /* G15's groups: the IR's scoreboard slots 0 and 1 become groups 3 and 4
- * (A3_SLOT_G), so that group 0 holds only the coordinate registers' writes
- * (a3_mov_cr) and st_var's and image_write's reads of them. A wait is for a
- * whole group, and a texture waits for its coordinates in group 0: in group
- * 0 itself, a texture or load waited for the one before it to complete
+ * (A3_SLOT_G; with AGX_G15_LAT=groups, 2 and 3 become 5 and 1:
+ * agx3_assign_groups), so that group 0 holds only the coordinate registers'
+ * writes (a3_mov_cr) and st_var's and image_write's reads of them. A wait is
+ * for a whole group, and a texture waits for its coordinates in group 0: in
+ * group 0 itself, a texture or load waited for the one before it to complete
  * before it issued. Apple's textures likewise wait for their coordinates in
  * groups no texture in flight delivers in (the QuartzCore corpus; that a
  * wait is for the whole group is inferred from it). Group 2 is the
@@ -2965,9 +2969,16 @@ agx3_end_helpers(agx_context *ctx)
 void
 agx3_assign_groups(agx_context *ctx)
 {
+   /* AGX_G15_LAT=groups (agx_num_slots): slots 2 and 3 take group 5, which
+    * nothing else uses, and group 1, st_vary's, where there is none */
+   static const uint8_t group[AGX_MAX_SLOTS] = {A3_SLOT_G, A3_SLOT_G + 1,
+                                                A3_SLOT_G + 2, 1};
+
    agx_foreach_instr_global(ctx, I) {
-      if (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD)
-         I->scoreboard += A3_SLOT_G;
+      if (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD) {
+         assert(I->scoreboard < agx_num_slots(ctx));
+         I->scoreboard = group[I->scoreboard];
+      }
    }
 }
 
@@ -3081,132 +3092,190 @@ agx3_direct_crs(agx_block *block, agx_instr *I)
  * predecessor and of the block before it (a SIMD group runs both sides of a
  * branch, one after the other): a wait on one side does not cover the other
  * (dEQP-VK descriptorset_random: a write in one branch, a wait in another,
- * and the write after the join stored zero to texel (0, 0)). A loop's back
- * edge may bring the last iteration's. A texture is presumed to read its
- * crs until its result's group completes too (a3_tex_group; not verified),
- * so the crs still being read are kept per group, and a 1D or 2D texture
- * takes the lowest pair that none is reading and the texture before it did
- * not take, or with a LOD word (a bias, a level, an offset or a layer in slot
- * 3) the lowest such quad, so that a texture need not wait for the one before
- * it. The shader's cr count (specTPR) is the highest cr + 1, 8 B a thread.
+ * and the write after the join stored zero to texel (0, 0)). A loop's back edge
+ * may bring the last iteration's: a loop header starts with its back edges'
+ * state, iterated to a fixed point (AGX_G15_LAT's crloop; without it, every cr
+ * busy in every group: Cyberpunk's FS 1995 waited for groups 0, 1, 2, 4 and 5
+ * before its loop's first sample, none of them needed). A texture is presumed
+ * to read its crs until its result's group completes too (a3_tex_group; not
+ * verified), so the crs still being read are kept per group, and a 1D or 2D
+ * texture takes the lowest pair that none is reading and the texture before it
+ * did not take, or with a LOD word (a bias, a level, an offset or a layer in
+ * slot 3) the lowest such quad, so that a texture need not wait for the one
+ * before it. The shader's cr count (specTPR) is the highest cr + 1, 8 B a
+ * thread.
  */
+/* agx3_assign_crs's counters, which run on in layout order */
+struct a3_crs {
+   unsigned next_vary, next_imgw, last_tex;
+};
+
+/* One block's crs: pending holds the crs still being read per group on entry
+ * and on return. With emit, the waits are inserted and the direct crs set;
+ * the crs are assigned either way. */
+static void
+a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
+             struct a3_crs *c, bool emit)
+{
+   agx_foreach_instr_in_block(block, I) {
+      if (I->op == AGX_OPCODE_WAIT)
+         pending[I->scoreboard] = 0;
+
+      uint64_t all = 0;
+      for (unsigned g = 0; g < A3_GROUPS; g++)
+         all |= pending[g];
+
+      uint64_t crs;
+      bool tex = I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                 I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                 I->op == AGX_OPCODE_IMAGE_LOAD;
+
+      if (I->op == AGX_OPCODE_ST_VARY || I->op == AGX_OPCODE_ST_CHILD_COUNT) {
+         I->vary_cr = (c->next_vary++) % A3_VARY_CRS;
+         crs = BITFIELD64_BIT(I->vary_cr);
+      } else if (I->op == AGX_OPCODE_IMAGE_WRITE) {
+         unsigned t = c->next_imgw++;
+         for (unsigned i = 0; i < A3_IMGW_TUPLES; ++i) {
+            unsigned cr = 8 * (1 + (t + i) % A3_IMGW_TUPLES);
+            if (!(all & BITFIELD64_RANGE(cr, 8))) {
+               t += i;
+               break;
+            }
+         }
+         I->vary_cr = 8 * (1 + t % A3_IMGW_TUPLES);
+         crs = BITFIELD64_RANGE(I->vary_cr, 8);
+      } else if (tex) {
+         /* A 1D or 2D read takes the lowest pair still free but the one
+          * the texture before took, as Apple's (Grim Dawn's G-buffer shader
+          * 10b36f20: cr2 and cr4 in turn down its chain of dependent
+          * samples, cr0-cr7 in all, where the next pair in turn reached
+          * cr31), and one with a LOD word the lowest such quad: at cr0 each
+          * such read waited for the one before it, as Honeykrisp biases
+          * every sample by its sampler's LOD bias (Apple's compiler takes a
+          * uniform bias as F28 instead). The others keep cr0 (Apple's 3D
+          * samples all read from cr0; other firsts not verified) */
+         unsigned span = a3_tex_crs(I);
+         bool flat = I->dim == AGX_DIM_1D || I->dim == AGX_DIM_1D_ARRAY ||
+                     I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY;
+         unsigned step = span == 2 ? 2 : 4;
+         I->g15_cr = 0;
+         if (span == 2 || (flat && span <= 4 &&
+                           !(agx_compiler_debug & AGX_DBG_CRQUAD0))) {
+            /* None free: the lowest but the last, after a wait */
+            unsigned cr = c->last_tex == 0 ? step : 0;
+            for (unsigned k = 0; k < A3_TEX_CRS; k += step) {
+               if (k != c->last_tex && !(all & BITFIELD64_RANGE(k, span))) {
+                  cr = k;
+                  break;
+               }
+            }
+            I->g15_cr = cr;
+            c->last_tex = cr;
+         }
+         crs = BITFIELD64_RANGE(I->g15_cr, span);
+      } else {
+         /* Another instruction's crs (a vertex shader's texture fetch after
+          * the point size's st_var: the fetch read the wrong texel) */
+         crs = BITFIELD64_MASK(MIN2(agx3_cr_count(I), 64));
+      }
+
+      bool due = false;
+      for (unsigned g = 0; g < A3_GROUPS; g++)
+         due |= !!(pending[g] & crs);
+
+      if (emit && tex && !due && !(agx_compiler_debug & AGX_DBG_OLDBODY))
+         agx3_direct_crs(block, I);
+
+      for (unsigned g = 0; g < A3_GROUPS; g++) {
+         if (pending[g] & crs) {
+            if (emit) {
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+               agx_wait(&b, g);
+            }
+            pending[g] = 0;
+         }
+      }
+
+      if (I->op == AGX_OPCODE_ST_VARY || I->op == AGX_OPCODE_ST_CHILD_COUNT)
+         pending[A3_VARY_G] |= crs;
+      else if (I->op == AGX_OPCODE_IMAGE_WRITE)
+         pending[0] |= crs;
+      else if (tex && agx3_cr_count(I) && a3_tex_group(I) != A3_SYNC_G)
+         pending[a3_tex_group(I)] |= crs;
+   }
+}
+
+/* One pass over the blocks in layout order. Without in, a loop header starts
+ * with every cr of every group still being read (a back edge's state is not
+ * known yet); with it (AGX_G15_LAT=crloop), each block starts with its in[]
+ * as well, which the caller has grown to cover its back edges' out-states.
+ * Returns whether an in-state grew. */
+static bool
+a3_crs_pass(agx_context *ctx, const unsigned *order,
+            uint64_t (*in)[A3_GROUPS], uint64_t (*out)[A3_GROUPS], bool emit)
+{
+   struct a3_crs c = {.last_tex = ~0u};
+   agx_block *prev = NULL;
+   bool grew = false;
+
+   agx_foreach_block(ctx, block) {
+      uint64_t pending[A3_GROUPS] = {0};
+      for (unsigned g = 0; g < A3_GROUPS; g++) {
+         pending[g] = prev ? out[prev->index][g] : 0;
+         agx_foreach_predecessor(block, pred) {
+            if (!in && order[(*pred)->index] >= order[block->index])
+               pending[g] = ~0ull;
+            else
+               pending[g] |= out[(*pred)->index][g];
+         }
+
+         if (in) {
+            grew |= (pending[g] & ~in[block->index][g]) != 0;
+            pending[g] |= in[block->index][g];
+            in[block->index][g] = pending[g];
+         }
+      }
+
+      a3_crs_block(ctx, block, pending, &c, emit);
+      memcpy(out[block->index], pending, sizeof(pending));
+      prev = block;
+   }
+
+   return grew;
+}
+
 void
 agx3_assign_crs(agx_context *ctx)
 {
-   unsigned next_vary = 0, next_imgw = 0, last_tex = ~0u;
-   uint64_t (*pending_out)[A3_GROUPS] =
-      calloc(ctx->num_blocks, sizeof(*pending_out));
+   uint64_t (*out)[A3_GROUPS] = calloc(ctx->num_blocks, sizeof(*out));
+   uint64_t (*in)[A3_GROUPS] = NULL;
    unsigned *order = calloc(ctx->num_blocks, sizeof(unsigned));
-   agx_block *prev = NULL;
    unsigned n = 0;
 
    agx_foreach_block(ctx, block)
       order[block->index] = n++;
 
-   agx_foreach_block(ctx, block) {
-      uint64_t pending[A3_GROUPS] = {0};
-      for (unsigned g = 0; g < A3_GROUPS; g++) {
-         pending[g] = prev ? pending_out[prev->index][g] : 0;
-         agx_foreach_predecessor(block, pred) {
-            if (order[(*pred)->index] >= order[block->index])
-               pending[g] = ~0ull;
-            else
-               pending[g] |= pending_out[(*pred)->index][g];
-         }
+   /* AGX_G15_LAT=crloop: the back edges' state to a fixed point, the
+    * in-states only growing (so it ends: 64 bits a group), and the pass that
+    * reaches it repeated with its waits; if none within 32 passes, the
+    * headers' all-busy rule */
+   if (agx_g15_latency() & AGX_G15_LAT_CRLOOP) {
+      in = calloc(ctx->num_blocks, sizeof(*in));
+
+      unsigned i = 0;
+      while (a3_crs_pass(ctx, order, in, out, false) && ++i < 32)
+         ;
+
+      if (i == 32) {
+         free(in);
+         in = NULL;
       }
-
-      agx_foreach_instr_in_block(block, I) {
-         if (I->op == AGX_OPCODE_WAIT)
-            pending[I->scoreboard] = 0;
-
-         uint64_t all = 0;
-         for (unsigned g = 0; g < A3_GROUPS; g++)
-            all |= pending[g];
-
-         uint64_t crs;
-         bool tex = I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
-                    I->op == AGX_OPCODE_TEXTURE_LOAD ||
-                    I->op == AGX_OPCODE_IMAGE_LOAD;
-
-         if (I->op == AGX_OPCODE_ST_VARY ||
-             I->op == AGX_OPCODE_ST_CHILD_COUNT) {
-            I->vary_cr = (next_vary++) % A3_VARY_CRS;
-            crs = BITFIELD64_BIT(I->vary_cr);
-         } else if (I->op == AGX_OPCODE_IMAGE_WRITE) {
-            unsigned t = next_imgw++;
-            for (unsigned i = 0; i < A3_IMGW_TUPLES; ++i) {
-               unsigned cr = 8 * (1 + (t + i) % A3_IMGW_TUPLES);
-               if (!(all & BITFIELD64_RANGE(cr, 8))) {
-                  t += i;
-                  break;
-               }
-            }
-            I->vary_cr = 8 * (1 + t % A3_IMGW_TUPLES);
-            crs = BITFIELD64_RANGE(I->vary_cr, 8);
-         } else if (tex) {
-            /* A 1D or 2D read takes the lowest pair still free but the one
-             * the texture before took, as Apple's (Grim Dawn's G-buffer shader
-             * 10b36f20: cr2 and cr4 in turn down its chain of dependent
-             * samples, cr0-cr7 in all, where the next pair in turn reached
-             * cr31), and one with a LOD word the lowest such quad: at cr0 each
-             * such read waited for the one before it, as Honeykrisp biases
-             * every sample by its sampler's LOD bias (Apple's compiler takes a
-             * uniform bias as F28 instead). The others keep cr0 (Apple's 3D
-             * samples all read from cr0; other firsts not verified) */
-            unsigned span = a3_tex_crs(I);
-            bool flat = I->dim == AGX_DIM_1D || I->dim == AGX_DIM_1D_ARRAY ||
-                        I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY;
-            unsigned step = span == 2 ? 2 : 4;
-            I->g15_cr = 0;
-            if (span == 2 || (flat && span <= 4 &&
-                              !(agx_compiler_debug & AGX_DBG_CRQUAD0))) {
-               /* None free: the lowest but the last, after a wait */
-               unsigned cr = last_tex == 0 ? step : 0;
-               for (unsigned c = 0; c < A3_TEX_CRS; c += step) {
-                  if (c != last_tex && !(all & BITFIELD64_RANGE(c, span))) {
-                     cr = c;
-                     break;
-                  }
-               }
-               I->g15_cr = cr;
-               last_tex = cr;
-            }
-            crs = BITFIELD64_RANGE(I->g15_cr, span);
-         } else {
-            /* Another instruction's crs (a vertex shader's texture fetch after
-             * the point size's st_var: the fetch read the wrong texel) */
-            crs = BITFIELD64_MASK(MIN2(agx3_cr_count(I), 64));
-         }
-
-         bool due = false;
-         for (unsigned g = 0; g < A3_GROUPS; g++)
-            due |= !!(pending[g] & crs);
-
-         if (tex && !due && !(agx_compiler_debug & AGX_DBG_OLDBODY))
-            agx3_direct_crs(block, I);
-
-         for (unsigned g = 0; g < A3_GROUPS; g++) {
-            if (pending[g] & crs) {
-               agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-               agx_wait(&b, g);
-               pending[g] = 0;
-            }
-         }
-
-         if (I->op == AGX_OPCODE_ST_VARY ||
-             I->op == AGX_OPCODE_ST_CHILD_COUNT)
-            pending[A3_VARY_G] |= crs;
-         else if (I->op == AGX_OPCODE_IMAGE_WRITE)
-            pending[0] |= crs;
-         else if (tex && agx3_cr_count(I) && a3_tex_group(I) != A3_SYNC_G)
-            pending[a3_tex_group(I)] |= crs;
-      }
-
-      memcpy(pending_out[block->index], pending, sizeof(pending));
-      prev = block;
    }
 
-   free(pending_out);
+   a3_crs_pass(ctx, order, in, out, true);
+
+   free(in);
+   free(out);
    free(order);
 }
 
@@ -4258,11 +4327,33 @@ agx3_fold_waits(agx_context *ctx)
          unsigned g = sync >= 0 ? sync : I->scoreboard;
          unsigned mask = next->g15_wait | BITFIELD_BIT(g);
 
-         if (next->op == AGX_OPCODE_WAIT ||
-             !a3_takes_wait(next, mask, ctx->scratch_size_B))
-            continue;
+         /* A wait merged into this one goes on with it */
+         if (I->op == AGX_OPCODE_WAIT)
+            mask |= I->g15_wait;
 
-         next->g15_wait = mask;
+         /* AGX_G15_LAT=groups: a run of waits is one wait with a mask (the
+          * wait instruction's field is a mask of groups, as a3_wait_mask
+          * sets), whatever follows it; the merged groups ride in the
+          * next wait's g15_wait */
+         if (next->op == AGX_OPCODE_WAIT) {
+            if (!(agx_g15_latency() & AGX_G15_LAT_GROUPS))
+               continue;
+
+            next->g15_wait = (mask & ~BITFIELD_BIT(next->scoreboard)) &
+                             BITFIELD_MASK(A3_GROUPS);
+         } else if (util_bitcount(mask) > 1 ||
+                    !a3_takes_wait(next, mask, ctx->scratch_size_B)) {
+            /* An instruction's own wait field names one group: Apple's code
+             * never names two there, and a cmpsel's long form given groups 3
+             * and 4 read its 16-bit sources before their loads delivered
+             * (dEQP-VK spirv_assembly.type's i16 compares, max and clamp;
+             * 2026-12-01). A merged wait stays a wait instruction. */
+            continue;
+         } else {
+            next->g15_wait = mask;
+         }
+
+
          if (sync >= 0)
             I->g15_nosync = true;
          else
@@ -4585,8 +4676,9 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       return;
 
    case AGX_OPCODE_WAIT:
+      /* g15_wait: the waits agx3_fold_waits merged into this one */
       a3_begin(&a, I, AGX3_WAIT, T_WAIT);
-      a3_set(&a, WAIT_MASK, BITFIELD_BIT(I->scoreboard));
+      a3_set(&a, WAIT_MASK, BITFIELD_BIT(I->scoreboard) | I->g15_wait);
       a3_emit(&a, emission);
       return;
 
