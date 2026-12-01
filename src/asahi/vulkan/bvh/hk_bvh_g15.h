@@ -225,14 +225,19 @@ struct hk_encode_g15_args {
    uint32_t updatable;
 };
 
-/* A build of HK_G15_GROUP_LEAVES leaves or fewer is encoded whole by one
+/* A build of HK_G15_GROUP_BOUND leaves or fewer is encoded whole by one
  * workgroup of HK_G15_GROUP_SIZE invocations, its levels apart by the
  * workgroup's barriers: every such build of a batch a workgroup of one
  * dispatch (encode_g15.comp under HK_G15_ONE_GROUP), as Metal builds its
- * small structures in one dispatch (encodeBuildSmallBVHs). Past it a build
- * takes a dispatch a level, each after a pipeline barrier.
+ * small structures in one dispatch (encodeBuildSmallBVHs, about 2,048
+ * primitives, inferred). Past it a build takes a dispatch a level, each
+ * after a pipeline barrier, its nodes over every core: one workgroup on one
+ * core made Cyberpunk 2077's frame 1.7 ms longer (1.2 %) with its larger
+ * builds (its top level about 17,800 instances) one group's up to 65,536
+ * leaves. The one-group path holds up to HK_G15_GROUP_LEAVES.
  */
 #define HK_G15_GROUP_SIZE   256
+#define HK_G15_GROUP_BOUND  4096
 #define HK_G15_GROUP_LEAVES 65536
 
 struct hk_encode_g15_group_args {
