@@ -1,0 +1,252 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+/* An update of Honeykrisp's bottom-level structures (hk_bvh_defines.h): a
+ * refit over the tree the last build made. Invocation i rewrites one leaf
+ * from the geometry's new vertices or boxes and climbs its parent links
+ * (HK_BVH_PARENTS): at each box it leaves its box in the update scratch and
+ * counts itself in, and the box's last child to arrive writes the box node
+ * whole and goes on up with the union, as radv's update.comp. The root's
+ * last writes the header's bounds. No invocation waits on another, so a
+ * batch's geometries all take one dispatch, after one that clears the
+ * counters and copies what an update to another structure keeps
+ * (HK_REFIT_INIT). An inactive primitive (a NaN coordinate) gets a NaN box in
+ * its parent, which the walk never enters. The tree is read from the source,
+ * the nodes written to the destination.
+ */
+
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_spirv_intrinsics : require
+
+#include "hk_bvh_defines.h"
+#define VK_USED_BUILD_FLAGS 0
+#include "vk_bvh_helpers.h"
+
+/* NaNs and infinities kept: an inactive primitive is a NaN (leaf.h's) */
+#define SpvCapabilitySignedZeroInfNanPreserve 4466
+#define SpvExecutionModeSignedZeroInfNanPreserve 4461
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
+                     capabilities = [SpvCapabilitySignedZeroInfNanPreserve],
+                     SpvExecutionModeSignedZeroInfNanPreserve, 32);
+
+layout(local_size_x = HK_REFIT_WORKGROUP, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform CONSTS {
+   hk_refit_args args;
+};
+
+#ifdef HK_REFIT_INIT
+#define ENTRY hk_refit_init
+#else
+#define ENTRY hk_refit_geometry
+#endif
+
+/* The last entry whose first workgroup is at or before group's */
+uint32_t
+find_entry(uint32_t group)
+{
+   uint32_t lo = 0;
+   uint32_t hi = args.count - 1;
+
+   while (lo < hi) {
+      uint32_t mid = (lo + hi + 1) / 2;
+      if (DEREF(INDEX(ENTRY, args.geometries, mid)).first_group <= group)
+         lo = mid;
+      else
+         hi = mid - 1;
+   }
+
+   return lo;
+}
+
+#ifdef HK_REFIT_INIT
+void
+main()
+{
+   hk_refit_init e = DEREF(INDEX(hk_refit_init, args.geometries, find_entry(gl_WorkGroupID.x)));
+   uint32_t w = (gl_WorkGroupID.x - e.first_group) * HK_REFIT_WORKGROUP + gl_LocalInvocationID.x;
+   if (w >= e.words)
+      return;
+
+   if (w < e.counters)
+      DEREF(INDEX(uint32_t, e.scratch, w)) = 0;
+
+   if (w < e.head_words) {
+      DEREF(INDEX(uint32_t, e.dst, w)) = DEREF(INDEX(uint32_t, e.src, w));
+   } else if (w - e.head_words < e.parent_words) {
+      uint32_t o = e.parents + (w - e.head_words) * 4;
+      DEREF(REF(uint32_t)(OFFSET(e.dst, o))) = DEREF(REF(uint32_t)(OFFSET(e.src, o)));
+   }
+}
+#else
+
+vk_aabb
+empty_box()
+{
+   vk_aabb box;
+   box.min = vec3(INFINITY);
+   box.max = vec3(-INFINITY);
+   return box;
+}
+
+/* A child's box as its parent holds it: widened, or NaN for none */
+vk_aabb
+child_box(vk_aabb box)
+{
+   if (box.min.x > box.max.x) {
+      box.min = vec3(NAN);
+      box.max = vec3(NAN);
+      return box;
+   }
+
+   return hk_bvh_widen(box);
+}
+
+/* The leaf's new triangle (leaf.h's build_triangle), its box empty when
+ * inactive
+ */
+vk_aabb
+refit_triangle(VOID_REF dst, vk_bvh_geometry_data geom, uint32_t prim)
+{
+   triangle_indices indices = load_indices(geom.indices, geom.index_format, prim);
+   triangle_vertices vertices = load_vertices(geom.data, indices, geom.vertex_format, geom.stride);
+
+   if (geom.transform != NULL) {
+      mat4 transform = mat4(1.0);
+
+      for (uint32_t col = 0; col < 4; col++)
+         for (uint32_t row = 0; row < 3; row++)
+            transform[col][row] = DEREF(INDEX(float, geom.transform, col + row * 4));
+
+      for (uint32_t i = 0; i < 3; i++)
+         vertices.vertex[i] = transform * vertices.vertex[i];
+   }
+
+   bool live = !(any(isnan(vertices.vertex[0])) || any(isnan(vertices.vertex[1])) ||
+                   any(isnan(vertices.vertex[2])));
+
+   hk_bvh_triangle_node node;
+   vk_aabb box = empty_box();
+   for (uint32_t v = 0; v < 3; v++) {
+      for (uint32_t c = 0; c < 3; c++) {
+         float x = live ? vertices.vertex[v][c] : 0.0;
+         node.coords[v][c] = x;
+         box.min[c] = min(box.min[c], x);
+         box.max[c] = max(box.max[c], x);
+      }
+   }
+
+   node.padding = 0;
+   node.primitive_id = prim;
+   node.geometry_id_and_flags = geom.geometry_id;
+   DEREF(REF(hk_bvh_triangle_node)(dst)) = node;
+
+   return live ? box : empty_box();
+}
+
+/* The leaf's new box (leaf.h's build_aabb) */
+vk_aabb
+refit_aabb(VOID_REF dst, vk_bvh_geometry_data geom, uint32_t prim)
+{
+   VOID_REF src = OFFSET(geom.data, uint64_t(prim) * geom.stride);
+   vk_aabb box;
+   for (uint32_t c = 0; c < 3; c++) {
+      box.min[c] = DEREF(INDEX(float, src, c));
+      box.max[c] = DEREF(INDEX(float, src, 3 + c));
+   }
+
+   bool live = !(any(isnan(box.min)) || any(isnan(box.max)));
+
+   hk_bvh_aabb_node node;
+   node.bounds.min = live ? box.min : vec3(0.0);
+   node.bounds.max = live ? box.max : vec3(0.0);
+   node.primitive_id = prim;
+   node.geometry_id_and_flags = geom.geometry_id;
+   DEREF(REF(hk_bvh_aabb_node)(dst)) = node;
+
+   return live ? box : empty_box();
+}
+
+void
+main()
+{
+   hk_refit_geometry e = DEREF(INDEX(hk_refit_geometry, args.geometries, find_entry(gl_WorkGroupID.x)));
+   uint32_t prim = (gl_WorkGroupID.x - e.first_group) * HK_REFIT_WORKGROUP + gl_LocalInvocationID.x;
+   if (prim >= e.primitive_count)
+      return;
+
+   bool triangles = e.geom.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+   uint32_t leaf_size = triangles ? SIZEOF(hk_bvh_triangle_node) : SIZEOF(hk_bvh_aabb_node);
+   uint32_t leaf_nodes_offset = DEREF(REF(hk_bvh_header)(e.src)).leaf_nodes_offset;
+   uint32_t boxes = (leaf_nodes_offset - HK_BVH_ROOT_NODE_OFFSET) / SIZEOF(hk_bvh_box_node);
+   uint32_t leaf = e.geom.first_id + prim;
+
+   VOID_REF dst_leaf = OFFSET(e.dst, leaf_nodes_offset + leaf * leaf_size);
+   vk_aabb box = triangles ? refit_triangle(dst_leaf, e.geom, prim)
+                           : refit_aabb(dst_leaf, e.geom, prim);
+
+   VOID_REF parents = OFFSET(e.src, HK_BVH_PARENTS(leaf_nodes_offset, e.leaf_node_count, leaf_size));
+   VOID_REF ready = e.scratch;
+   VOID_REF children = OFFSET(e.scratch, boxes * 4);
+
+   uint32_t link = DEREF(INDEX(uint32_t, parents, leaf));
+   while (link != HK_BVH_INVALID_NODE) {
+      uint32_t p = link >> 1;
+      uint32_t slot = link & 1;
+
+      DEREF(INDEX(vk_aabb, children, 2 * p + slot)) = box;
+      memoryBarrierBuffer();
+
+      uint32_t child_ids[2] =
+         DEREF(INDEX(hk_bvh_box_node, OFFSET(e.src, HK_BVH_ROOT_NODE_OFFSET), p)).children;
+      uint32_t last = child_ids[1] == HK_BVH_INVALID_NODE ? 0 : 1;
+
+      /* The first child to arrive stops; the last, after the other's box is
+       * written (the barrier, then the counter's release and acquire, as
+       * lbvh_generate_ir's), goes on
+       */
+      uint32_t arrived = atomicAdd(DEREF(INDEX(uint32_t, ready, p)), 1, gl_ScopeDevice,
+                                   gl_StorageSemanticsBuffer,
+                                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                                      gl_SemanticsMakeVisible);
+      if (arrived != last)
+         break;
+
+      vk_aabb other = last != 0 ? DEREF(INDEX(vk_aabb, children, 2 * p + (slot ^ 1))) : empty_box();
+
+      hk_bvh_box_node node;
+      node.bounds[slot] = child_box(box);
+      node.bounds[slot ^ 1] = child_box(other);
+      node.children = child_ids;
+      DEREF(INDEX(hk_bvh_box_node, OFFSET(e.dst, HK_BVH_ROOT_NODE_OFFSET), p)) = node;
+
+      box.min = min(box.min, other.min);
+      box.max = max(box.max, other.max);
+      link = DEREF(INDEX(uint32_t, parents, e.leaf_node_count + p));
+   }
+
+   /* Past the root: the structure's bounds, the builder's for a top level
+    * (NaN when every primitive is inactive, as an empty structure's)
+    */
+   if (link == HK_BVH_INVALID_NODE) {
+      if (box.min.x > box.max.x) {
+         box.min = vec3(NAN);
+         box.max = vec3(NAN);
+      }
+      DEREF(REF(hk_bvh_header)(e.dst)).bounds = box;
+   }
+}
+#endif
