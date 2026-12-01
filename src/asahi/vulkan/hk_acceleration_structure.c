@@ -16,6 +16,9 @@
  */
 
 #include "asahi/compiler/agx_compile.h"
+#include "asahi/genxml/agx_pack.h"
+#include "asahi/lib/agx_helpers.h"
+#include "util/os_time.h"
 #include "bvh/hk_bvh_defines.h"
 #include "bvh/hk_bvh_g15.h"
 #include "hk_ray_programs.h"
@@ -453,6 +456,22 @@ hk_g15_levels(uint32_t leaves)
    return MIN2(HK_G15_MAX_LEVELS, 1 + DIV_ROUND_UP(n - 8, HK_G15_FANOUT - 1));
 }
 
+/* [tr] rt-utable: HK_TR_LEAFOFF=MASK, the geometries (0-3) whose quad leaves
+ * get bits 15:8 = 1 (encode_g15.comp, write_leaf)
+ */
+static uint32_t
+hk_tr_leafoff(void)
+{
+   static int mask = -1;
+   if (mask < 0) {
+      const char *v = os_get_option("HK_TR_LEAFOFF");
+      mask = v ? strtoul(v, NULL, 0) & 0xf : 0;
+      if (mask)
+         fprintf(stderr, "hk-utable: leaf offset 1 on geometries %#x\n", mask);
+   }
+   return mask;
+}
+
 static struct hk_encode_g15_args
 hk_encode_g15_args(struct hk_device *dev,
                    const struct vk_acceleration_structure_build_state *state,
@@ -474,7 +493,8 @@ hk_encode_g15_args(struct hk_device *dev,
       .leaf_node_count = state->leaf_node_count,
       .geometry_type = vk_get_as_geometry_type(state->build_info),
       .level = level,
-      .build_flags = state->config.build_flags,
+      .build_flags = state->config.build_flags |
+                     (hk_tr_leafoff() << HK_G15_TR_LEAFOFF_SHIFT),
       .heap = hk_ray_heap_va(dev),
       .slot = hk_acceleration_structure_from_handle(
                  state->build_info->dstAccelerationStructure)
@@ -1252,6 +1272,54 @@ hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
    memcpy(out + 28, stop, 4);
 }
 
+/* [tr] rt-utable (hk_nir_ray_tracing.h): the log, its count and records
+ * zeroed, then the markers' texture: an RGBA32F row, texel i (100 + i,
+ * 200 + i, 300 + i, 400 + i), its descriptor and a nearest sampler in
+ * texel coordinates
+ */
+static VkResult
+hk_tr_utable_log(struct hk_device *dev)
+{
+   struct agx_bo *bo =
+      agx_bo_create(&dev->dev, HK_TR_LOG_SIZE, 0, 0, "rt-utable log");
+   if (!bo)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   uint8_t *m = agx_bo_map(bo);
+   uint64_t va = bo->va->addr;
+   static const uint8_t swizzle[4] = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y,
+                                      PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W};
+   memset(m, 0, HK_TR_LOG_SIZE);
+   agx_pack_buffer_texture_g15(m + HK_TR_LOG_TEX, PIPE_FORMAT_R32G32B32A32_FLOAT,
+                               swizzle, va + HK_TR_LOG_TEXELS, 4, 0);
+   agx_pack(m + HK_TR_LOG_SMP, SAMPLER, cfg) {
+      cfg.minimum_lod = 0.0f;
+      cfg.maximum_lod = INFINITY;
+      cfg.magnify = AGX_FILTER_NEAREST;
+      cfg.minify = AGX_FILTER_NEAREST;
+      cfg.mip_filter = AGX_MIP_FILTER_NONE;
+      cfg.wrap_s = AGX_WRAP_CLAMP_TO_EDGE;
+      cfg.wrap_t = AGX_WRAP_CLAMP_TO_EDGE;
+      cfg.wrap_r = AGX_WRAP_CLAMP_TO_EDGE;
+      cfg.pixel_coordinates = true;
+      cfg.compare_func = AGX_COMPARE_FUNC_ALWAYS;
+   }
+   float *t = (float *)(m + HK_TR_LOG_TEXELS);
+   for (unsigned i = 0; i < 4; ++i) {
+      for (unsigned c = 0; c < 4; ++c)
+         t[4 * i + c] = 100.0f * (c + 1) + i;
+   }
+
+   dev->ray_unit.tr_log = bo;
+   hk_tr_utable_set(0, va);
+   return VK_SUCCESS;
+}
+
+/* [tr] rt-utable: the distinct markers a page (entries 0-127); the rest of
+ * the page starts its stray one
+ */
+#define HK_TR_MARKERS 128
+
 /* The driver table, in a 16 KiB page of its own, which is the window: its
  * entries start the driver programs through their stubs
  * (ray-tracing-programs.md). The push, the pop, the quad leaf's and, on the
@@ -1260,6 +1328,12 @@ hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
  * markers did (no hit, the walk goes on), so no leaf the unit meets starts
  * an unmapped program. The opaque path's flags cull boxes in the unit (u53
  * bit 4), so its box slots keep the miss.
+ *
+ * [tr] rt-utable (HK_TR_UTABLE=1): the window two pages, 4 GiB-aligned, the
+ * driver table in the first, the user table in the second; the driver
+ * programs also at variant 0's entries (2, 512, 576, 577), for D = 0; every
+ * other entry of both pages a marker, its own for entries 0-127 of a page,
+ * the page's stray one past them; the default the miss.
  */
 VkResult
 hk_ray_unit_init(struct hk_device *dev)
@@ -1268,35 +1342,76 @@ hk_ray_unit_init(struct hk_device *dev)
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY))
       return VK_SUCCESS;
 
+   const struct hk_tr_utable *tr = hk_tr_utable();
+   if (tr->on) {
+      VkResult result = hk_tr_utable_log(dev);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
    /* HK_HWRT_PROGRAMS, a test of the walk: the compiled programs installed,
     * of m (the miss, in every slot and the default), p (the push and the
     * pop), q (the quad leaf's) and b (the box leaf's, the candidate path's);
     * "pqb" when unset, "none" the hand-made miss alone
     */
-   static const struct {
+   struct hk_ray_slot {
       enum hk_ray_program p;
       char c;
       unsigned slot;
       uint64_t w1;
-   } ours[] = {
+   };
+   static const struct hk_ray_slot ours1[] = {
       {HK_RAY_PROGRAM_MISS, 'm', 0, 0},
       {HK_RAY_PROGRAM_PUSH, 'p', HK_RAY_PUSH, HK_RAY_W1_PUSH},
       {HK_RAY_PROGRAM_POP, 'p', HK_RAY_POP, HK_RAY_W1_POP},
       {HK_RAY_PROGRAM_QUAD, 'q', HK_RAY_QUAD, HK_RAY_W1_SLOT},
       {HK_RAY_PROGRAM_BOX, 'b', HK_RAY_BOX, HK_RAY_W1_SLOT},
+      /* [tr] rt-utable: variant 0's */
+      {HK_RAY_PROGRAM_PUSH, 'p', HK_RAY_PUSH - 8, HK_RAY_W1_PUSH},
+      {HK_RAY_PROGRAM_POP, 'p', HK_RAY_POP - 8, HK_RAY_W1_POP},
+      {HK_RAY_PROGRAM_QUAD, 'q', HK_RAY_QUAD - 8, HK_RAY_W1_SLOT},
+      {HK_RAY_PROGRAM_BOX, 'b', HK_RAY_BOX - 8, HK_RAY_W1_SLOT},
    };
+   const struct hk_ray_slot *ours = ours1;
+   const unsigned n_ours = tr->on ? ARRAY_SIZE(ours1) : 5;
    const char *want = os_get_option("HK_HWRT_PROGRAMS");
-   struct agx_shader_part bins[ARRAY_SIZE(ours)] = {0};
-   bool on[ARRAY_SIZE(ours)];
+   struct agx_shader_part bins[ARRAY_SIZE(ours1)] = {0};
+   bool on[ARRAY_SIZE(ours1)];
 
    /* each program a 64-byte stub, then its body: the hand-made miss's first */
    size_t size = 64 + ALIGN_POT(sizeof(hk_ray_miss), 64);
-   for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i) {
+   for (unsigned i = 0; i < n_ours; ++i) {
       on[i] = strchr(want ? want : "pqb", ours[i].c) != NULL &&
               (ours[i].p != HK_RAY_PROGRAM_BOX || hk_hwrt_cand());
       if (on[i]) {
-         hk_ray_program_compile(dev, ours[i].p, &bins[i]);
+         hk_ray_program_compile(dev, ours[i].p, ours[i].slot, &bins[i]);
          size += 64 + ALIGN_POT(bins[i].info.binary_size, 64);
+      }
+   }
+
+   /* [tr] rt-utable: the markers, entry e of page g at 128 g + e, the
+    * pages' stray ones at 256 and 257; NULL where a page's entry is a
+    * driver program's (or, with HK_TR_UTABLE_HDR, the user table's header)
+    */
+   struct agx_shader_part *marks = NULL;
+   unsigned n_marks = 0;
+   int64_t t0 = os_time_get_nano();
+   if (tr->on) {
+      marks = calloc(2 * HK_TR_MARKERS + 2, sizeof(*marks));
+      for (unsigned m = 0; m < 2 * HK_TR_MARKERS + 2; ++m) {
+         unsigned g = m < 2 * HK_TR_MARKERS ? m / HK_TR_MARKERS : m - 2 * HK_TR_MARKERS;
+         unsigned e = m < 2 * HK_TR_MARKERS ? m % HK_TR_MARKERS : 0xffff;
+         bool taken = false;
+         for (unsigned i = 1; i < n_ours; ++i) {
+            taken |= g == 0 && on[i] &&
+                     (e == ours[i].slot ||
+                      (ours[i].p == HK_RAY_PROGRAM_BOX && e == ours[i].slot + 1));
+         }
+         if (taken || (g == 1 && tr->hdr && e < 8))
+            continue;
+         hk_ray_marker_compile(dev, HK_TR_TAG('M', g, e), tr->tex, &marks[m]);
+         size += 64 + ALIGN_POT(marks[m].info.binary_size, 64);
+         n_marks++;
       }
    }
 
@@ -1304,20 +1419,23 @@ hk_ray_unit_init(struct hk_device *dev)
       agx_bo_create(&dev->dev, ALIGN_POT(size, 0x4000), 0,
                     AGX_BO_EXEC | AGX_BO_LOW_VA, "Ray unit driver programs");
    if (!dev->ray_unit.programs) {
-      for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i)
+      for (unsigned i = 0; i < n_ours; ++i)
          free(bins[i].binary);
+      for (unsigned m = 0; marks && m < 2 * HK_TR_MARKERS + 2; ++m)
+         free(marks[m].binary);
+      free(marks);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
    uint8_t *code = agx_bo_map(dev->ray_unit.programs);
    uint64_t code_va = dev->ray_unit.programs->va->addr;
-   uint64_t at[ARRAY_SIZE(ours)];
+   uint64_t at[ARRAY_SIZE(ours1)];
    memset(code, 0, ALIGN_POT(size, 0x4000));
    memcpy(code + 64, hk_ray_miss, sizeof(hk_ray_miss));
    hk_ray_stub(code, code_va + 64, sizeof(hk_ray_miss));
 
    size_t off = 64 + ALIGN_POT(sizeof(hk_ray_miss), 64);
-   for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i) {
+   for (unsigned i = 0; i < n_ours; ++i) {
       if (!on[i])
          continue;
       unsigned len = bins[i].info.binary_size;
@@ -1329,36 +1447,113 @@ hk_ray_unit_init(struct hk_device *dev)
    }
    uint64_t miss_va = on[0] ? at[0] : code_va;
 
-   dev->ray_unit.table =
-      agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
+   uint64_t *mark_va = NULL;
+   unsigned mark_max = 0;
+   if (tr->on) {
+      mark_va = calloc(2 * HK_TR_MARKERS + 2, sizeof(uint64_t));
+      for (unsigned m = 0; m < 2 * HK_TR_MARKERS + 2; ++m) {
+         if (!marks[m].binary)
+            continue;
+         unsigned len = marks[m].info.binary_size;
+         memcpy(code + off + 64, marks[m].binary, len);
+         hk_ray_stub(code + off, code_va + off + 64, len);
+         mark_va[m] = code_va + off;
+         off += 64 + ALIGN_POT(len, 64);
+         mark_max = MAX2(mark_max, len);
+         free(marks[m].binary);
+      }
+      free(marks);
+   }
+
+   /* [tr] rt-utable: two pages at a 4 GiB boundary, past agx_bo_create's
+    * 32-bit alignment
+    */
+   const unsigned pages = tr->on ? 2 : 1;
+   if (tr->on) {
+      dev->ray_unit.table =
+         dev->dev.ops.bo_alloc(&dev->dev, 0x8000, 1ull << 32, 0);
+      if (dev->ray_unit.table) {
+         p_atomic_set(&dev->ray_unit.table->refcnt, 1);
+         dev->ray_unit.table->label = "rt-utable window";
+      }
+   } else {
+      dev->ray_unit.table =
+         agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
+   }
    if (!dev->ray_unit.table) {
       agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
       dev->ray_unit.programs = NULL;
+      free(mark_va);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
    uint64_t *table = agx_bo_map(dev->ray_unit.table);
-   memset(table, 0, 0x4000);
+   memset(table, 0, 0x4000 * pages);
    for (unsigned i = 0; i < HK_RAY_TABLE_SIZE / 16; ++i) {
       table[2 * i + 0] = miss_va;
       table[2 * i + 1] = HK_RAY_W1_SLOT;
    }
 
+   /* [tr] rt-utable: every entry of the two pages a marker, the driver
+    * programs' then written over the first page's
+    */
+   if (tr->on) {
+      for (unsigned g = 0; g < 2; ++g) {
+         for (unsigned e = 0; e < 0x4000 / 16; ++e) {
+            unsigned m = e < HK_TR_MARKERS ? g * HK_TR_MARKERS + e
+                                           : 2 * HK_TR_MARKERS + g;
+            uint64_t *w = table + 2 * (g * 0x4000 / 16 + e);
+            w[0] = mark_va[m] ? mark_va[m] : miss_va;
+            w[1] = HK_RAY_W1_SLOT;
+         }
+      }
+      /* Metal's header (UserIntersectionFunctionTableGen1): +0x70 the
+       * functions' buffer block (none), +0x78 the slot count
+       */
+      if (tr->hdr) {
+         uint64_t *h = table + 0x4000 / 8;
+         memset(h, 0, 0x80);
+         h[0x78 / 8] = 4;
+      }
+   }
+
    /* the push and the pop (instance leaves, variant 1) with Apple's words */
-   table[2 * HK_RAY_PUSH + 1] = HK_RAY_W1_PUSH;
-   table[2 * HK_RAY_POP + 1] = HK_RAY_W1_POP;
-   for (unsigned i = 1; i < ARRAY_SIZE(ours); ++i) {
-      if (on[i])
+   for (unsigned i = 1; i < n_ours; ++i) {
+      if (on[i]) {
          table[2 * ours[i].slot + 0] = at[i];
+         table[2 * ours[i].slot + 1] = ours[i].w1;
+      }
       /* the box program also in the second box record's slot (leaf 1) */
       if (on[i] && ours[i].p == HK_RAY_PROGRAM_BOX)
          table[2 * (ours[i].slot + 1) + 0] = at[i];
+   }
+   if (!on[1]) {
+      table[2 * HK_RAY_PUSH + 1] = HK_RAY_W1_PUSH;
+      table[2 * HK_RAY_POP + 1] = HK_RAY_W1_POP;
    }
 
    uint64_t miss[2] = {miss_va, HK_RAY_W1_DEFAULT};
    dev->ray_unit.state = hk_ray_unit_state(dev->ray_unit.table->va->addr, miss);
    /* Metal's 1550 with its 92-byte record; ours holds the candidates too */
    assert(dev->ray_unit.state.scs_pages == 2126);
+
+   if (tr->on) {
+      uint64_t win = dev->ray_unit.table->va->addr;
+      dev->ray_unit.state.window_last_page = pages - 1;
+      hk_tr_utable_set((uint32_t)(win + 0x4000), tr->log);
+      fprintf(stderr,
+              "hk-utable: window %#" PRIx64 " (low word %#x) last page %u; user "
+              "table %#" PRIx64 " C %#x; D %u u53 %s%#x ID4 %u HDR %u TEX %u; "
+              "markers %u (largest %u B, %.0f ms), programs %zu B; driver "
+              "P %u %u O %u %u Q %u %u; log %#" PRIx64 "\n",
+              win, (uint32_t)win, pages - 1, win + 0x4000, tr->c_val, tr->d,
+              tr->u53 < 0 ? "driver's " : "", tr->u53 < 0 ? 0x21 : tr->u53,
+              tr->idata, tr->hdr, tr->tex, n_marks, mark_max,
+              (os_time_get_nano() - t0) / 1e6, size, HK_RAY_PUSH,
+              HK_RAY_PUSH - 8, HK_RAY_POP, HK_RAY_POP - 8, HK_RAY_QUAD,
+              HK_RAY_QUAD - 8, tr->log);
+   }
+   free(mark_va);
 
    dev->ray_unit.heap = agx_bo_create(&dev->dev, HK_RAY_HEAP_SLOTS * 16, 0, 0,
                                       "BVH heap");
@@ -1377,6 +1572,33 @@ hk_ray_unit_init(struct hk_device *dev)
    return VK_SUCCESS;
 }
 
+/* [tr] rt-utable: the log, a line a record (hk_ray_programs.c, rp_tr_log) */
+static void
+hk_tr_utable_print(struct hk_device *dev)
+{
+   const uint32_t *w = agx_bo_map(dev->ray_unit.tr_log);
+   uint32_t n = w[0];
+
+   fprintf(stderr, "hk-utable: log %u records%s\n", n,
+           n > HK_TR_LOG_RECORDS ? " (the first kept)" : "");
+   for (unsigned k = 0; k < MIN2(n, HK_TR_LOG_RECORDS); ++k) {
+      const uint32_t *r = w + 16 + 16 * k;
+      char entry[16];
+      if ((r[0] & 0xffff) == 0xffff)
+         snprintf(entry, sizeof(entry), "stray");
+      else
+         snprintf(entry, sizeof(entry), "%u", r[0] & 0xffff);
+      fprintf(stderr,
+              "hk-utable: rec %u %c%u:%s sr105 %#x w80 %#x leaf %#06x:%08x "
+              "w0 %#x geom %#x lane %u/%u/%u tok %#x c4 %#x hdr %#x inst %#x "
+              "%#x e %#x %#x c0 %#x%s\n",
+              k, (char)(r[0] >> 24), (r[0] >> 16) & 0xff, entry, r[1], r[2],
+              r[5] & 0xffff, r[4], r[3], r[11], r[6] & 0xff, (r[6] >> 8) & 0xff,
+              r[6] >> 16, r[7], r[5], r[8], r[9], r[10], r[12], r[13], r[14],
+              r[15] == k ? "" : " (not written)");
+   }
+}
+
 void
 hk_ray_unit_finish(struct hk_device *dev)
 {
@@ -1388,6 +1610,10 @@ hk_ray_unit_finish(struct hk_device *dev)
       agx_bo_unreference(&dev->dev, dev->ray_unit.heap);
    }
 
+   if (dev->ray_unit.tr_log) {
+      hk_tr_utable_print(dev);
+      agx_bo_unreference(&dev->dev, dev->ray_unit.tr_log);
+   }
    agx_bo_unreference(&dev->dev, dev->ray_unit.table);
    agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
 }

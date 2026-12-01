@@ -18,6 +18,7 @@
 #include <float.h>
 
 #include "asahi/compiler/agx_compile.h"
+#include "asahi/compiler/agx_nir.h"
 #include "bvh/hk_bvh_g15.h"
 #include "hk_device.h"
 #include "hk_nir_ray_tracing.h"
@@ -186,6 +187,149 @@ rp_hand_back(nir_builder *b, struct hk_rp *p, nir_def *rec8, nir_def *code)
    return nir_bcsel(b, back, nir_imm_int(b, 3), code);
 }
 
+/* [tr] rt-utable (hk_nir_ray_tracing.h) */
+static struct hk_tr_utable tr_utable;
+static int tr_utable_read;
+
+static unsigned
+tr_env(const char *name, unsigned dflt)
+{
+   const char *v = os_get_option(name);
+   return v && *v ? strtoul(v, NULL, 0) : dflt;
+}
+
+const struct hk_tr_utable *
+hk_tr_utable(void)
+{
+   if (!tr_utable_read) {
+      tr_utable.on = tr_env("HK_TR_UTABLE", 0) != 0;
+      tr_utable.c = tr_env("HK_TR_UTABLE_C", 0) != 0;
+      tr_utable.d = tr_env("HK_TR_UTABLE_D", 1);
+      tr_utable.u53 = os_get_option("HK_TR_UTABLE_U53")
+                         ? (int)(tr_env("HK_TR_UTABLE_U53", 0) & 0xffff)
+                         : -1;
+      tr_utable.idata = tr_env("HK_TR_UTABLE_ID4", 0) != 0;
+      tr_utable.hdr = tr_env("HK_TR_UTABLE_HDR", 0) != 0;
+      tr_utable.tex = tr_env("HK_TR_UTABLE_TEX", 0) != 0;
+      tr_utable_read = 1;
+   }
+   return &tr_utable;
+}
+
+void
+hk_tr_utable_set(uint32_t c_val, uint64_t log)
+{
+   hk_tr_utable();
+   tr_utable.c_val = c_val;
+   tr_utable.log = log;
+}
+
+/* The tag the driver programs log under, their entry's
+ * (hk_ray_program_compile)
+ */
+static uint32_t rp_tr_tag;
+
+/* A start logged, a lane a record (64 bytes at log + 64 + 64 k, k the
+ * log's count, taken atomically): the tag; sr105; the token's +0x80 word
+ * for the lane; the leaf's word 0 (its type, bits 15:8 the geometry's
+ * function-table offset; ~0 with no leaf address); the leaf's low word;
+ * the token's +0xC4 word (the leaves' bits 47:32, the unit's request for
+ * the ray in 31:16); lane | count << 8 | index << 16; the token's ID
+ * (sr104); the record's Header, InstanceData's two words; the leaf's word
+ * 13 (the geometry); e0, e1 (a marker's sample); the token's +0xC0 word;
+ * k
+ */
+static void
+rp_tr_log(nir_builder *b, struct hk_rp *p, uint32_t tag, nir_def *e0,
+          nir_def *e1)
+{
+   nir_def *log = nir_imm_int64(b, hk_tr_utable()->log);
+   nir_def *k = nir_global_atomic(b, 32, log, nir_imm_int(b, 1),
+                                  .atomic_op = nir_atomic_op_iadd);
+
+   nir_push_if(b, nir_ult_imm(b, k, HK_TR_LOG_RECORDS));
+   {
+      nir_def *at = nir_iadd(b, p->token, nir_imul_imm(b, p->lane, 4));
+      nir_def *lo = nir_load_scs_agx(b, 1, 32, at, .base = 0x40);
+      nir_def *w80 = nir_load_scs_agx(b, 1, 32, at, .base = 0x80);
+      nir_def *wc0 = nir_load_scs_agx(b, 1, 32, p->token, .base = 0xc0);
+      nir_def *hi = nir_iand_imm(b, p->word, 0xffff);
+      nir_def *leaf = nir_pack_64_2x32_split(b, lo, hi);
+      nir_def *none = nir_imm_int(b, ~0);
+
+      nir_push_if(b, nir_ine_imm(b, hi, 0));
+      nir_def *w0a, *w13a;
+      {
+         w0a = nir_load_global(b, 1, 32, leaf, .align_mul = 4);
+         w13a = nir_load_global(b, 1, 32, nir_iadd_imm(b, leaf, 0x34),
+                                .align_mul = 4);
+      }
+      nir_pop_if(b, NULL);
+      nir_def *w0 = nir_if_phi(b, w0a, none);
+      nir_def *w13 = nir_if_phi(b, w13a, none);
+
+      nir_def *rec8 = rp_rec8(b, p);
+      nir_def *hdr = nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_HEADER);
+      nir_def *inst = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_INSTANCE);
+      nir_def *ptr = nir_u2u32(b, nir_load_ray_pointer_agx(b));
+      nir_def *lanes =
+         nir_ior(b, p->lane,
+                 nir_ior(b, nir_ishl_imm(b, p->count, 8), nir_ishl_imm(b, p->index, 16)));
+
+      nir_def *rec = nir_iadd(b, nir_iadd_imm(b, log, 64),
+                              nir_u2u64(b, nir_imul_imm(b, k, 64)));
+      nir_store_global(b, nir_vec4(b, nir_imm_int(b, tag), ptr, w80, w0), rec,
+                       .align_mul = 16);
+      nir_store_global(b,
+                       nir_vec4(b, lo, p->word, lanes, nir_ushr_imm(b, p->token, 9)),
+                       nir_iadd_imm(b, rec, 16), .align_mul = 16);
+      nir_store_global(b,
+                       nir_vec4(b, hdr, nir_channel(b, inst, 0),
+                                nir_channel(b, inst, 1), w13),
+                       nir_iadd_imm(b, rec, 32), .align_mul = 16);
+      nir_store_global(b, nir_vec4(b, e0, e1, wc0, k), nir_iadd_imm(b, rec, 48),
+                       .align_mul = 16);
+   }
+   nir_pop_if(b, NULL);
+}
+
+/* A marker (the replays' method, #667, as a compiled program): every lane
+ * logs its start, with HK_TR_UTABLE_TEX a sample of the log's texture
+ * (texel 3: 103.0 and 203.0 in e0 and e1) through table bases in registers;
+ * the group's first lane answers as the miss, code 1 (the walk goes on)
+ */
+static void
+rp_marker(nir_builder *b, uint32_t tag, bool tex)
+{
+   const struct hk_tr_utable *tr = hk_tr_utable();
+   struct hk_rp p = rp_begin(b);
+   nir_def *e0 = nir_imm_int(b, 0), *e1 = nir_imm_int(b, 0);
+
+   if (tex) {
+      nir_def *th = nir_bindless_image_base_agx(
+         b, nir_imm_int(b, 0), nir_imm_int64(b, tr->log + HK_TR_LOG_TEX));
+      nir_def *sh = nir_bindless_image_base_agx(
+         b, nir_imm_int(b, 0), nir_imm_int64(b, tr->log + HK_TR_LOG_SMP));
+      nir_def *s = nir_build_tex(b, nir_texop_txl,
+                                 .coord = nir_imm_vec2(b, 3.5f, 0.5f),
+                                 .lod = nir_imm_float(b, 0.0f),
+                                 .texture_handle = th, .sampler_handle = sh,
+                                 .dim = GLSL_SAMPLER_DIM_2D,
+                                 .dest_type = nir_type_float32);
+      e0 = nir_channel(b, s, 0);
+      e1 = nir_channel(b, s, 1);
+   }
+
+   rp_tr_log(b, &p, tag, e0, e1);
+
+   nir_push_if(b, nir_ieq_imm(b, p.index, 0));
+   {
+      nir_def *code = rp_hand_back(b, &p, rp_rec8(b, &p), nir_imm_int(b, 1));
+      rp_reply(b, &p, nir_ior(b, nir_ishl_imm(b, code, 13), p.vrid));
+   }
+   nir_pop_if(b, NULL);
+}
+
 /* The hits a ray's programs keep in the record for the issuing kernel
  * (hk_bvh_g15.h, HK_RAY_HITS): their count, from what the earlier groups
  * left. Nothing else is held across the group's loop: a program has 64
@@ -301,6 +445,8 @@ static void
 rp_push(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   if (hk_tr_utable()->on)
+      rp_tr_log(b, &p, rp_tr_tag, nir_imm_int(b, 0), nir_imm_int(b, 0));
    nir_def *leaf = rp_leaf(b, &p, p.lane);
    nir_def *rec8 = rp_rec8(b, &p);
    nir_def *head = nir_load_global(b, 4, 32, leaf, .align_mul = 64);
@@ -424,6 +570,8 @@ static void
 rp_pop(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   if (hk_tr_utable()->on)
+      rp_tr_log(b, &p, rp_tr_tag, nir_imm_int(b, 0), nir_imm_int(b, 0));
    nir_def *rec8 = rp_rec8(b, &p);
    nir_def *world = rp_ray(b, &p);
    nir_def *t = nir_load_scs_agx(b, 1, 32, nir_iadd_imm(b, world, HK_RAY_OBJECT),
@@ -812,6 +960,8 @@ static void
 rp_quad_cand(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   if (hk_tr_utable()->on)
+      rp_tr_log(b, &p, rp_tr_tag, nir_imm_int(b, 0), nir_imm_int(b, 0));
 
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
@@ -1099,36 +1249,72 @@ static const char *const rp_name[HK_RAY_PROGRAMS] = {
    [HK_RAY_PROGRAM_BOX] = "hk_ray_box",
 };
 
-/* Compiles program p into bin (bin->binary malloc'ed). Its stub gives it no
- * stack: the compiler neither spills nor goes past r63 for a ray program.
+/* Compiles the program b builds into bin (bin->binary malloc'ed). Its stub
+ * gives it no stack: the compiler neither spills nor goes past r63 for a
+ * ray program.
  */
-void
-hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
-                       struct agx_shader_part *bin)
+static void
+rp_compile(struct hk_device *dev, nir_builder *b, struct agx_shader_part *bin)
 {
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options, "%s",
-                                                  rp_name[p]);
-   b.shader->info.workgroup_size[0] = 32;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
+   nir_barrier_ray_agx(b, .base = 2312);
 
-   if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
-      rp_quad_cand(&b);
-   else
-      rp_build[p](&b);
-   nir_barrier_ray_agx(&b, .base = 2312);
-
-   agx_preprocess_nir(b.shader);
+   /* [tr] rt-utable: a marker's sample, as hk_lower_nir lowers a shader's */
+   if (hk_tr_utable()->tex)
+      NIR_PASS(_, b->shader, agx_nir_lower_texture_gen, true);
+   agx_preprocess_nir(b->shader);
 
    struct agx_shader_key key = {
       .dev = agx_gather_device_key(&dev->dev),
       .secondary = true,
       .ray_program = true,
    };
-   agx_compile_shader_nir(b.shader, &key, bin);
-   ralloc_free(b.shader);
+   agx_compile_shader_nir(b->shader, &key, bin);
+   ralloc_free(b->shader);
 
    assert(bin->info.stack_size == 0 && bin->info.scratch_size == 0);
    assert(bin->info.nr_gprs <= 128);
+}
+
+static nir_builder
+rp_builder(const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options, "%s", name);
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   return b;
+}
+
+/* Program p, for the table's entry (the [tr] log's tag under
+ * HK_TR_UTABLE)
+ */
+void
+hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
+                       unsigned entry, struct agx_shader_part *bin)
+{
+   static const char kind[HK_RAY_PROGRAMS] = {
+      [HK_RAY_PROGRAM_MISS] = 'm', [HK_RAY_PROGRAM_PUSH] = 'P',
+      [HK_RAY_PROGRAM_POP] = 'O',  [HK_RAY_PROGRAM_QUAD] = 'Q',
+      [HK_RAY_PROGRAM_BOX] = 'B',
+   };
+   nir_builder b = rp_builder(rp_name[p]);
+
+   rp_tr_tag = HK_TR_TAG(kind[p], 0, entry);
+   if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
+      rp_quad_cand(&b);
+   else
+      rp_build[p](&b);
+   rp_compile(dev, &b, bin);
+}
+
+/* [tr] rt-utable: a marker logging under tag */
+void
+hk_ray_marker_compile(struct hk_device *dev, uint32_t tag, bool tex,
+                      struct agx_shader_part *bin)
+{
+   nir_builder b = rp_builder("hk_ray_marker");
+
+   rp_marker(&b, tag, tex);
+   rp_compile(dev, &b, bin);
 }

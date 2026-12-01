@@ -151,7 +151,15 @@ write_leaf(uint32_t block, uint32_t offset)
       }
    }
 
-   DEREF(INDEX(uint32_t, dst, 0)) = type;
+   /* [tr] rt-utable: HK_TR_LEAFOFF's geometries (build_flags 27:24) take
+    * bits 15:8 = 1, Metal's geometry function-table offset 1
+    */
+   uint32_t geom = src.geometry_id_and_flags & 0x0fffffffu;
+   uint32_t word = type;
+   if (geom < 4 && ((args.build_flags >> HK_G15_TR_LEAFOFF_SHIFT) & (1u << geom)) != 0)
+      word |= 1u << 8;
+
+   DEREF(INDEX(uint32_t, dst, 0)) = word;
    for (uint32_t axis = 0; axis < 3; axis++) {
       for (uint32_t k = 0; k < 4; k++)
          DEREF(INDEX(float, dst, 1 + axis * 4 + k)) = v[k][axis];
@@ -160,7 +168,7 @@ write_leaf(uint32_t block, uint32_t offset)
    DEREF(INDEX(uint32_t, dst, 14)) =
       (src.triangle_id & 0x3fffffffu) | (r0 << 30);
    DEREF(INDEX(uint32_t, dst, 15)) = id1;
-   return type;
+   return word;
 }
 
 bool
@@ -447,7 +455,10 @@ encode_node(uint32_t ir_offset, uint32_t block, uint32_t level,
                                : write_leaf(at / HK_G15_BLOCK, sorted[i]);
       type = type == HK_G15_LEAF_NONE ? t : type == t ? t : HK_G15_LEAF_MIXED;
    }
-   w[7] |= uint64_t(counts | (type << 8));
+   /* a node's leaf type: its leaves' first byte when their words agree,
+    * 0x5F (mixed) when they differ, as Metal's (bvh.md)
+    */
+   w[7] |= uint64_t(counts | ((type & 0xffu) << 8));
    store_block(block, w);
 
    /* Deeper than the levels dispatched: the subtrees are left unwritten

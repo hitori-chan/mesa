@@ -1395,6 +1395,33 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
 
    nir_def *header, *u53;
    rq_unit_flags(b, flags, &header, &u53);
+
+   /* [tr] rt-utable (hk_nir_ray_tracing.h): the flags, C, D and
+    * InstanceData's second word the knobs'
+    */
+   const struct hk_tr_utable *tr = hk_tr_utable();
+   nir_def *c = nir_imm_int(b, 0), *d = nir_imm_int(b, 1), *idata = z;
+   if (tr->on) {
+      if (tr->u53 >= 0) {
+         u53 = nir_imm_int(b, tr->u53);
+         header = nir_ior_imm(b, nir_iand_imm(b, header, ~0x7eu),
+                              (tr->u53 << 1) & 0x7e);
+      }
+      if (tr->c)
+         c = nir_imm_int(b, tr->c_val);
+      if (tr->idata)
+         idata = nir_imm_int(b, tr->c_val);
+      d = nir_imm_int(b, tr->d);
+      char u53s[16];
+      if (tr->u53 < 0)
+         snprintf(u53s, sizeof(u53s), "driver's");
+      else
+         snprintf(u53s, sizeof(u53s), "%#x", tr->u53);
+      fprintf(stderr,
+              "hk-utable: intersect_ray C %#x D %u u53 %s InstanceData+4 %#x\n",
+              tr->c ? tr->c_val : 0, tr->d, u53s, tr->idata ? tr->c_val : 0);
+   }
+
    nir_def *h = rq_scs_load(b, u->rec8, HK_RAY_HEADER, 1);
    h = nir_ior(b, nir_iand_imm(b, h, 0x1F010000), header);
    rq_scs_store(b, nir_vec2(b, h, tmin), u->rec8, HK_RAY_HEADER);
@@ -1406,7 +1433,7 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
    rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u->rec8, HK_RAY_HB_META);
    nir_def *inst = rq_scs_load(b, u->rec8, HK_RAY_INSTANCE, 1);
    inst = nir_ior(b, nir_iand_imm(b, inst, ~0x100FFu), mask);
-   rq_scs_store(b, nir_vec2(b, inst, z), u->rec8, HK_RAY_INSTANCE);
+   rq_scs_store(b, nir_vec2(b, inst, idata), u->rec8, HK_RAY_INSTANCE);
 
    nir_def *options = nir_imm_int(b, 0);
    options = nir_bcsel(
@@ -1431,7 +1458,7 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
 
    nir_def *cr4096 = nir_ior(b, nir_iand_imm(b, u->slot, 0xFFFF),
                              nir_ishl_imm(b, u53, 16));
-   nir_intersect_ray_agx(b, heap, as_slot, z, nir_imm_int(b, 1), cr4096, z);
+   nir_intersect_ray_agx(b, heap, as_slot, c, d, cr4096, z);
    return rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
 }
 

@@ -165,6 +165,58 @@ bool hk_hwrt_pipe(bool hwrt);
  */
 bool hk_hwrt_elect(void);
 
+/* [tr] rt-utable (work/scratch/agents/rt-anyhit-unit.md, sections 8 and 9):
+ * HK_TR_UTABLE=1 makes the ray-query window two 16 KiB pages, 4 GiB-aligned
+ * as Metal's, the driver table in the first and a user intersection table in
+ * the second; every entry of both but the driver programs' is a marker
+ * program that logs its start and answers code 1 (hk_ray_programs.c,
+ * rp_marker), and the driver programs log theirs. The issuing kernel's
+ * operands (hk_nir_lower_ray_queries.c, rq_unit_start):
+ *   HK_TR_UTABLE_C=1    C the user table's low 32 bits (default 0)
+ *   HK_TR_UTABLE_D=N    D (default 1)
+ *   HK_TR_UTABLE_U53=X  the flags, cr4096 23:16 and the Header's 6:1
+ *                       (default the driver's)
+ *   HK_TR_UTABLE_ID4=1  InstanceData +4 = C, as Metal's kernel stores it
+ *                       (agx.intersect.ray %333); the push adds it to the
+ *                       token's +0x80 word
+ * and the tables:
+ *   HK_TR_UTABLE_HDR=1  the user table's first 0x80 bytes Metal's header
+ *                       (+0x78 the slot count, 4), not markers
+ *   HK_TR_UTABLE_TEX=1  every marker also samples a texture whose table
+ *                       and sampler table bases are in registers
+ * HK_TR_LEAFOFF=MASK (hk_acceleration_structure.c) gives the quad leaves of
+ * the geometries in MASK (0-3) bits 15:8 = 1, Metal's geometry
+ * function-table offset 1. The log: a u32 count at +0, 64-byte records from
+ * +64 (rp_tr_log), printed by hk_ray_unit_finish.
+ */
+struct hk_tr_utable {
+   bool on, c, idata, hdr, tex;
+   unsigned d;
+   int u53;
+   /* set by hk_ray_unit_init */
+   uint32_t c_val;
+   uint64_t log;
+};
+
+#define HK_TR_LOG_RECORDS 4096
+/* a 32-byte texture descriptor, a 32-byte sampler entry, the texels: an
+ * RGBA32F row of AGX_TEXTURE_BUFFER_WIDTH, texel i (100 + i, 200 + i,
+ * 300 + i, 400 + i)
+ */
+#define HK_TR_LOG_TEX     0x41000
+#define HK_TR_LOG_SMP     0x41040
+#define HK_TR_LOG_TEXELS  0x42000
+#define HK_TR_LOG_SIZE    0x80000
+/* record word 0: the start's kind in 31:24 (M a marker, P the push, O the
+ * pop, Q the quad's program), the table page in 23:16, the entry in 15:0
+ * (0xFFFF for a stray marker, one past the distinct ones)
+ */
+#define HK_TR_TAG(kind, page, entry)                                           \
+   (((uint32_t)(kind) << 24) | ((page) << 16) | (entry))
+
+const struct hk_tr_utable *hk_tr_utable(void);
+void hk_tr_utable_set(uint32_t c_val, uint64_t log);
+
 /* G15's instance leaf's getters (the ray query's on the unit: instance and
  * custom index, the transforms by column, the object-space ray from the
  * world one); NULL for a value the leaf does not hold

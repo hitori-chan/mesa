@@ -199,6 +199,11 @@ struct hk_g15_task {
    uint32_t parent;
 };
 
+/* [tr] rt-utable: build_flags 27:24, the geometries whose quad leaves get
+ * bits 15:8 = 1 (HK_TR_LEAFOFF, hk_acceleration_structure.c)
+ */
+#define HK_G15_TR_LEAFOFF_SHIFT 24
+
 struct hk_encode_g15_args {
    VOID_REF intermediate_bvh;
    /* Honeykrisp's header, at the structure's address */

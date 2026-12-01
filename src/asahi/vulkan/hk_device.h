@@ -128,6 +128,8 @@ struct hk_device {
       simple_mtx_t lock;
       struct util_idalloc slots;
       unsigned live;
+      /* [tr] rt-utable's log (hk_nir_ray_tracing.h) */
+      struct agx_bo *tr_log;
    } ray_unit;
 
    uint32_t perftest;
@@ -226,7 +228,9 @@ enum hk_ray_program {
 
 struct agx_shader_part;
 void hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
-                            struct agx_shader_part *bin);
+                            unsigned entry, struct agx_shader_part *bin);
+void hk_ray_marker_compile(struct hk_device *dev, uint32_t tag, bool tex,
+                           struct agx_shader_part *bin);
 void hk_ray_unit_finish(struct hk_device *dev);
 void hk_device_finish_meta(struct hk_device *dev);
 
