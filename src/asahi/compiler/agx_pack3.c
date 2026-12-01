@@ -617,6 +617,24 @@ a3_stack(struct a3 *a, unsigned op, unsigned index, uint32_t mods)
    return v;
 }
 
+/* A stack register as a 32-bit word (st word) or a 16-bit half of one (half
+ * 0 the low): the 16-bit forms number halves, the 32-bit ones words */
+static uint64_t
+a3_stack_sized(struct a3 *a, unsigned op, unsigned word, unsigned half,
+               enum agx_size size)
+{
+   const struct agx3_case *c = a3_case(a, op, A3_STACK, a3_size(size), 0, 0);
+   if (!c)
+      a3_fail(a, "no case for a stack register");
+
+   struct agx3_reg r = {.index = word, .half = half};
+   uint64_t v = a3_fix_carry(a, op, c, agx3_reg_value(c, &r));
+   if (v == UINT64_MAX)
+      a3_fail(a, "no carry bits select the operand's case");
+
+   return v;
+}
+
 /* A source of an ALU instruction: a register, a uniform or an 8-bit
  * immediate. Float sources carry abs and neg; integer sources pick the
  * integer cases (which offer sx). */
@@ -1088,6 +1106,7 @@ enum {
    BFI_MASK = 5,
    MOV_DST = 0,
    MOV_SRC = 1,
+   MOV_GROUP = 2,
    MEM_G = 0,
    MEM_REG = 3,
    MEM_BASE = 4,
@@ -1845,9 +1864,17 @@ a3_local_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
  * offset is an immediate, is split here. A load delivers in its
  * scoreboard's group; a store keeps its data register (lu clear).
  * vkcompute's stk set passes on the hardware. */
+static void a3_stack_reg(struct a3 *a, const agx_instr *I,
+                         struct util_dynarray *emission);
+
 static void
 a3_stack_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 {
+   if (I->g15_st) {
+      a3_stack_reg(a, I, emission);
+      return;
+   }
+
    bool store = I->op == AGX_OPCODE_STACK_STORE;
    agx_index reg = store ? I->src[0] : I->dest[0];
    agx_index offset = I->src[store ? 1 : 0];
@@ -1884,6 +1911,78 @@ a3_stack_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       }
 
       a3_set(a, TPS_OFFSET, 0);
+      a3_emit(a, emission);
+   }
+}
+
+/* AGX_G15_SPILL=st: a spill or fill (agx_lower_spill, g15_st) through the
+ * stack registers, as Apple's compiler spills (D3DMetal's Cyberpunk 2077
+ * shaders: `mov stN, ^rM, group G` and `get_stack G, G, rM, stN`; work
+ * notes, macprof). stN is the stack word at the spill's byte offset / 4: the
+ * slots past the scratch, where sttps would have put them (whether the stack
+ * registers and the stack name the same memory is not known, so a shader's
+ * spills all take one way, and the specTPR's count covers both). A write to a
+ * stack register is asynchronous: the destination group of an ALU write to st
+ * or cr is a real group (AGX3.xml's vgroup), and Apple waits for it before a
+ * get_stack of the register (its full-size CS: `mov st0, ^r3, group 1`, then
+ * `get_stack 1, 5, r3, st0, wait 1`). Spills write in A3_SPILL_G, which
+ * nothing else uses, and a fill's first get_stack waits for it in its own wait
+ * field where a spill to its slot may still be in flight (agx3_wait_spills);
+ * a fill delivers in its scoreboard's group (q the same, Apple's usual
+ * form), as ldtps does, and keeps the register (no lu: a slot is filled again).
+ * One word, or one 16-bit half, an instruction. */
+#define A3_SPILL_G 5
+
+static void
+a3_stack_reg(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
+{
+   bool store = I->op == AGX_OPCODE_STACK_STORE;
+   agx_index reg = store ? I->src[0] : I->dest[0];
+   agx_index offset = I->src[store ? 1 : 0];
+   bool wide = I->format == AGX_FORMAT_I32;
+   enum agx_size size = wide ? AGX_SIZE_32 : AGX_SIZE_16;
+   unsigned step = wide ? 2 : 1, comps = util_last_bit(I->mask);
+
+   if (offset.type != AGX_INDEX_IMMEDIATE)
+      a3_fail(a, "stack register at a register offset");
+   if (I->mask != BITFIELD_MASK(comps))
+      a3_fail(a, "stack access mask is not contiguous");
+   if (I->format != AGX_FORMAT_I32 && I->format != AGX_FORMAT_I16)
+      a3_fail(a, "stack register format");
+   if (offset.value & (wide ? 3 : 1))
+      a3_fail(a, "stack register offset not aligned");
+
+   for (unsigned c = 0; c < comps; c++) {
+      agx_index r = reg;
+      r.value += step * c;
+      r.size = size;
+      r.channels_m1 = 0;
+      r.abs = r.neg = false;
+
+      /* The value's halves in the stack */
+      unsigned pos = offset.value / 2 + step * c;
+
+      if (store) {
+         a3_begin(a, I, AGX3_MOV10, T_ZERO10);
+         a3_set(a, MOV_DST,
+                a3_stack_sized(a, MOV_DST, pos / 2, pos & 1, size));
+         a3_set(a, MOV_SRC,
+                a3_reg(a, MOV_SRC, r, 0, BITFIELD_BIT(A3_SX), 0));
+
+         /* The group shares the destination's kind bits */
+         uint64_t held, mask = a3_shared(a, MOV_GROUP, &held);
+         a3_set(a, MOV_GROUP, (A3_SPILL_G & ~mask) | held);
+      } else {
+         a3_begin(a, I, AGX3_GET_STACK, T_GET_STACK);
+         a3_set(a, GET_STACK_G, I->scoreboard);
+         a3_set(a, GET_STACK_Q, I->scoreboard);
+         a3_set(a, GET_STACK_DST, a3_reg(a, GET_STACK_DST, r, 0, 0, 0));
+         a3_set(a, GET_STACK_SRC,
+                a3_stack_sized(a, GET_STACK_SRC, pos / 2, pos & 1, size));
+         a3_set(a, GET_STACK_WAIT,
+                c == 0 && I->g15_st_wait ? BITFIELD_BIT(A3_SPILL_G) : 0);
+      }
+
       a3_emit(a, emission);
    }
 }
@@ -3153,14 +3252,19 @@ void
 agx3_assign_groups(agx_context *ctx)
 {
    /* AGX_G15_LAT=groups (agx_num_slots): slots 2 and 3 take group 5, which
-    * nothing else uses, and group 1, st_vary's, where there is none */
+    * nothing else uses, and group 1, st_vary's, where there is none. With
+    * spills through the stack registers group 5 is theirs (A3_SPILL_G), and
+    * slot 2 takes group 1 (fragment and compute shaders' third slot). */
    static const uint8_t group[AGX_MAX_SLOTS] = {A3_SLOT_G, A3_SLOT_G + 1,
                                                 A3_SLOT_G + 2, 1};
+   static const uint8_t group_st[AGX_MAX_SLOTS] = {A3_SLOT_G, A3_SLOT_G + 1,
+                                                   1, 1};
+   const uint8_t *map = ctx->g15_st_spills ? group_st : group;
 
    agx_foreach_instr_global(ctx, I) {
       if (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD) {
          assert(I->scoreboard < agx_num_slots(ctx));
-         I->scoreboard = group[I->scoreboard];
+         I->scoreboard = map[I->scoreboard];
       }
    }
 }
@@ -4843,6 +4947,104 @@ agx3_fold_waits(agx_context *ctx)
             agx_remove_instruction(I);
       }
    }
+}
+
+/* The halves of the stack registers a spill or fill names, [*lo, *hi) */
+static void
+a3_st_halves(const agx_instr *I, unsigned *lo, unsigned *hi)
+{
+   bool store = I->op == AGX_OPCODE_STACK_STORE;
+   unsigned step = I->format == AGX_FORMAT_I32 ? 2 : 1;
+
+   *lo = I->src[store ? 1 : 0].value / 2;
+   *hi = *lo + step * util_last_bit(I->mask);
+}
+
+/* A fill through the stack registers reading halves that a spill may still
+ * be writing waits for A3_SPILL_G, and that wait ends every spill before it.
+ * cur holds the halves with a write in flight; with mark, the fills that
+ * must wait are marked. */
+static void
+a3_st_step(agx_instr *I, BITSET_WORD *cur, unsigned n, bool mark)
+{
+   unsigned lo, hi;
+
+   if (!I->g15_st)
+      return;
+
+   a3_st_halves(I, &lo, &hi);
+   assert(hi <= n);
+
+   if (I->op == AGX_OPCODE_STACK_STORE) {
+      BITSET_SET_RANGE(cur, lo, hi - 1);
+   } else if (BITSET_TEST_RANGE(cur, lo, hi - 1)) {
+      if (mark)
+         I->g15_st_wait = true;
+
+      memset(cur, 0, BITSET_WORDS(n) * sizeof(BITSET_WORD));
+   }
+}
+
+/* AGX_G15_SPILL=st: which fills wait for the spills. A spill's write to a
+ * stack register is asynchronous, in A3_SPILL_G; a fill waits for the group
+ * only where a spill to one of its halves reaches it, on some path, with no
+ * such wait between (a forward dataflow over the blocks to a fixed point: a
+ * half is in flight at a block's start if it is at a predecessor's end). A
+ * fill of halves no spill wrote since the last such wait does not wait. */
+void
+agx3_wait_spills(agx_context *ctx)
+{
+   unsigned n = 0;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->g15_st) {
+         unsigned lo, hi;
+         a3_st_halves(I, &lo, &hi);
+         n = MAX2(n, hi);
+      }
+   }
+
+   if (!n)
+      return;
+
+   unsigned words = BITSET_WORDS(n);
+   size_t size = words * sizeof(BITSET_WORD);
+   BITSET_WORD *out = rzalloc_array(ctx, BITSET_WORD, words * ctx->num_blocks);
+   BITSET_WORD *cur = ralloc_array(ctx, BITSET_WORD, words);
+   bool progress, mark = false;
+
+   do {
+      progress = false;
+
+      agx_foreach_block(ctx, block) {
+         memset(cur, 0, size);
+
+         agx_foreach_predecessor(block, pred) {
+            for (unsigned w = 0; w < words; ++w)
+               cur[w] |= out[(*pred)->index * words + w];
+         }
+
+         agx_foreach_instr_in_block(block, I)
+            a3_st_step(I, cur, n, mark);
+
+         BITSET_WORD *o = &out[block->index * words];
+         if (!mark && memcmp(o, cur, size)) {
+            memcpy(o, cur, size);
+            progress = true;
+         }
+      }
+
+      /* At the fixed point, once more to mark the fills */
+      if (!progress && !mark) {
+         mark = true;
+         progress = true;
+      } else if (mark) {
+         progress = false;
+      }
+   } while (progress);
+
+   ralloc_free(cur);
+   ralloc_free(out);
 }
 
 /* Once, whichever thread compiles first: the others wait for the options */

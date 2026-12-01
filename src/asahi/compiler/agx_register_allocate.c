@@ -120,6 +120,12 @@ struct ra_ctx {
     * or NULL if the bound is that low anyway
     */
    BITSET_WORD *low_only;
+
+   /* AGX_G15_SPILL=swap: whether a parallel copy may break a cycle through a
+    * free register, and the spiller's temporary when there is one
+    * (pcopy_reserved_temp), else ~0 */
+   bool pcopy_temp;
+   unsigned reserved_temp;
 };
 
 /* G15 reads a texture or sampler index from a 16-bit register of the low 64
@@ -163,6 +169,60 @@ reserved_size(agx_context *ctx)
       return 1;
    else
       return 0;
+}
+
+/* AGX_G15_SPILL=swap: a parallel copy breaks a cycle of three or more through
+ * a free register (agx_emit_parallel_copies_temp), where one is known: the
+ * spiller's temporaries in a shader that spills (r1-r3, reserved by agx_spill
+ * for the memory copies, which the parallel copies lower after the
+ * registers'), else a pair below the registers counted that holds nothing
+ * live and that no copy reads or writes. */
+static bool
+pcopy_temp_arm(agx_context *ctx)
+{
+   return ctx->key->dev.gpu_generation >= 15 &&
+          (agx_g15_spill() & AGX_G15_SPILL_SWAP);
+}
+
+/* r2, the spiller's memory swap temporary, unless a preload puts a value
+ * there (a tessellation evaluation shader's coordinates) */
+static unsigned
+pcopy_reserved_temp(agx_context *ctx)
+{
+   if (!pcopy_temp_arm(ctx) || !ctx->has_spill_pcopy_reserved)
+      return ~0;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_PRELOAD &&
+          I->src[0].value < 6 &&
+          I->src[0].value + agx_size_align_16(I->src[0].size) > 4)
+         return ~0;
+   }
+
+   return 4;
+}
+
+/* The first pair below end that busy and the copies leave free */
+static unsigned
+pcopy_free_pair(BITSET_WORD *busy, const struct agx_copy *copies,
+                unsigned nr, unsigned end)
+{
+   for (unsigned i = 0; i < nr; ++i) {
+      unsigned n = agx_size_align_16(copies[i].src.size);
+
+      if (!copies[i].dest_mem)
+         BITSET_SET_COUNT(busy, copies[i].dest, n);
+
+      if (copies[i].src.type == AGX_INDEX_REGISTER && !copies[i].src.memory)
+         BITSET_SET_COUNT(busy, copies[i].src.value, n);
+   }
+
+   for (unsigned r = 0; r + 2 <= end; r += 2) {
+      if (!BITSET_TEST_COUNT(busy, r, 2))
+         return r;
+   }
+
+   return ~0;
 }
 
 UNUSED static void
@@ -715,9 +775,19 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
          }
       } else {
          agx_builder b = agx_init_builder(rctx->shader, agx_before_instr(I));
-         agx_emit_parallel_copies(
-            &b, copies.data,
-            util_dynarray_num_elements(&copies, struct agx_copy));
+         unsigned nr = util_dynarray_num_elements(&copies, struct agx_copy);
+         unsigned temp = rctx->reserved_temp;
+
+         /* What is not marked holds nothing: the late-killed sources are
+          * still marked, and no source is killed early here */
+         if (rctx->pcopy_temp && temp == ~0) {
+            BITSET_DECLARE(busy, AGX_NUM_REGS);
+            memcpy(busy, rctx->used_regs[RA_GPR], sizeof(busy));
+            temp = pcopy_free_pair(busy, copies.data, nr,
+                                   *(rctx->count[RA_GPR]));
+         }
+
+         agx_emit_parallel_copies_temp(&b, copies.data, nr, temp);
       }
 
       util_dynarray_fini(&copies);
@@ -1335,7 +1405,9 @@ agx_ra_assign_local(struct ra_ctx *rctx)
  * have only a single successor.
  */
 static void
-agx_insert_parallel_copies(agx_context *ctx, agx_block *block)
+agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
+                           const uint8_t *ncomps, unsigned bound,
+                           unsigned reserved_temp)
 {
    bool any_succ = false;
    unsigned nr_phi = 0;
@@ -1399,7 +1471,27 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block)
          }
       }
 
-      agx_emit_parallel_copies(&b, copies, nr_phi);
+      /* The block's last values are its live-out ones (reg_to_ssa_out) */
+      unsigned temp = reserved_temp;
+
+      if (pcopy_temp_arm(ctx) && temp == ~0) {
+         BITSET_DECLARE(busy, AGX_NUM_REGS) = {0};
+         BITSET_SET_COUNT(busy, 0, reserved_size(ctx));
+         if (ctx->g15_tex_base)
+            BITSET_SET_COUNT(busy, AGX_G15_TEX_BASE_REG, 8);
+
+         unsigned end = MIN2(ctx->max_reg + 1, bound);
+
+         for (unsigned r = 0; r < end; ++r) {
+            uint32_t v = block->reg_to_ssa_out[RA_GPR][r];
+            if (v != ~0u)
+               BITSET_SET_COUNT(busy, r, MIN2(ncomps[v], AGX_NUM_REGS - r));
+         }
+
+         temp = pcopy_free_pair(busy, copies, nr_phi, end);
+      }
+
+      agx_emit_parallel_copies_temp(&b, copies, nr_phi, temp);
 
       free(copies);
    }
@@ -1814,6 +1906,7 @@ agx_ra(agx_context *ctx)
    }
 
    unsigned reg_count = 0, mem_slot_count = 0;
+   unsigned reserved_temp = pcopy_reserved_temp(ctx);
 
    /* Assign registers in dominance-order. This coincides with source-order due
     * to a NIR invariant, so we do not need special handling for this.
@@ -1832,6 +1925,8 @@ agx_ra(agx_context *ctx)
          .bound[RA_GPR] = max_regs,
          .bound[RA_MEM] = AGX_NUM_MODELED_REGS,
          .low_only = low_only,
+         .pcopy_temp = pcopy_temp_arm(ctx),
+         .reserved_temp = reserved_temp,
          .count[RA_GPR] = &reg_count,
          .count[RA_MEM] = &mem_slot_count,
       });
@@ -1839,7 +1934,12 @@ agx_ra(agx_context *ctx)
 
    ctx->max_reg = reg_count ? (reg_count - 1) : 0;
    ctx->spill_base_B = ctx->scratch_size_B;
-   ctx->scratch_size_B += mem_slot_count * 2;
+
+   /* G15's stack registers are words (AGX_G15_SPILL=st, a3_stack_reg) */
+   if (g15 && (agx_g15_spill() & AGX_G15_SPILL_ST))
+      ctx->spill_base_B = ALIGN_POT(ctx->spill_base_B, 4);
+
+   ctx->scratch_size_B = ctx->spill_base_B + mem_slot_count * 2;
 
    /* Vertex shaders preload the vertex/instance IDs (r5, r6) even if the shader
     * don't use them. Account for that so the preload doesn't clobber GPRs.
@@ -1894,7 +1994,7 @@ agx_ra(agx_context *ctx)
             };
          }
 
-         agx_emit_parallel_copies(&b, copies, n);
+         agx_emit_parallel_copies_temp(&b, copies, n, reserved_temp);
          agx_remove_instruction(ins);
          continue;
       } else if (ins->op == AGX_OPCODE_SPLIT) {
@@ -1928,7 +2028,7 @@ agx_ra(agx_context *ctx)
 
          /* Lower away */
          agx_builder b = agx_init_builder(ctx, agx_after_instr(ins));
-         agx_emit_parallel_copies(&b, copies, n);
+         agx_emit_parallel_copies_temp(&b, copies, n, reserved_temp);
          agx_remove_instruction(ins);
          continue;
       }
@@ -1936,7 +2036,7 @@ agx_ra(agx_context *ctx)
 
    /* Insert parallel copies lowering phi nodes and exports */
    agx_foreach_block(ctx, block) {
-      agx_insert_parallel_copies(ctx, block);
+      agx_insert_parallel_copies(ctx, block, ncomps, max_regs, reserved_temp);
    }
 
    lower_exports(ctx);
