@@ -28,6 +28,11 @@ struct hk_device_memory {
     */
    bool wsi;
    bool wsi_owned;
+
+   /* Of the decode pictures' memory type (hk_video.c), and in the device's
+    * external BOs */
+   bool video;
+   bool ext;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,
