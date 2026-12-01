@@ -138,6 +138,17 @@ DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
 
 /* clang-format off */
+static const struct debug_named_value agx_g15_spill_options[] = {
+   {"st",   AGX_G15_SPILL_ST,   "G15: spills and fills through the stack registers (mov stN, get_stack), not ldtps and sttps (agx_lower_spill, a3_stack_mem)"},
+   {"swap", AGX_G15_SPILL_SWAP, "G15: a parallel copy's cycle through a free register, n + 1 moves, not n - 1 xor swaps (agx_lower_parallel_copy)"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_spill, "AGX_G15_SPILL",
+                            agx_g15_spill_options, AGX_G15_SPILL_DEFAULT)
+
+/* clang-format off */
 static const struct debug_named_value agx_g15_texops_options[] = {
    {"direct",    AGX_G15_TEXOPS_DIRECT,    "G15: a texture coordinate's last ALU op (fadd, fmul, ffma, a bitop, a select) writes its cr itself (agx3_assign_crs)"},
    {"nocollect", AGX_G15_TEXOPS_NOCOLLECT, "G15: a coordinate's cr is moved from where the coordinate lives, the coordinate vector's copies dropped (agx3_assign_crs)"},
@@ -169,12 +180,20 @@ agx_g15_tex_budget(void)
    return debug_get_option_agx_g15_tex_budget();
 }
 
+uint32_t
+agx_g15_spill(void)
+{
+   return debug_get_option_agx_g15_spill();
+}
+
 /* The arms in force, for the drivers' cache keys: AGX_G15_LAT in bits 0 up,
- * AGX_G15_TEXOPS 16 up, AGX_G15_MINLOD 24 up and the budget 32 up */
+ * AGX_G15_SPILL 8 up, AGX_G15_TEXOPS 16 up, AGX_G15_MINLOD 24 up and the
+ * budget 32 up */
 uint64_t
 agx_g15_latency_key(void)
 {
-   return agx_g15_latency() | ((uint64_t)agx_g15_texops() << 16) |
+   return agx_g15_latency() | ((uint64_t)agx_g15_spill() << 8) |
+          ((uint64_t)agx_g15_texops() << 16) |
           ((uint64_t)agx_g15_minlod() << 24) |
           ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
 }
