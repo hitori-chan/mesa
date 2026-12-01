@@ -1454,6 +1454,10 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    const uint64_t lat = agx_g15_latency_key();
    _mesa_blake3_update(&blake3_ctx, &lat, sizeof(lat));
 
+   /* HK_G15_ROBUST's arms the same way */
+   const uint32_t rob = hk_g15_robust();
+   _mesa_blake3_update(&blake3_ctx, &rob, sizeof(rob));
+
    /* The compiler's debug flags, whose last six compiler_flags lacks, and the
     * view's minimum LOD, which adds code to every sample */
    const uint64_t more[] = {
@@ -1484,6 +1488,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    _mesa_blake3_update(&id_ctx, instance->driver_build_sha,
                        sizeof(instance->driver_build_sha));
    _mesa_blake3_update(&id_ctx, &lat, sizeof(lat));
+   _mesa_blake3_update(&id_ctx, &rob, sizeof(rob));
    _mesa_blake3_update(&id_ctx, more, sizeof(more));
    _mesa_blake3_final(&id_ctx, id);
 
