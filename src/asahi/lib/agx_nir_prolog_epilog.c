@@ -768,11 +768,16 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
  * none. A word is written when each render target byte in it belongs to a
  * target the epilog stores in full: its location written, every component in
  * the colour mask, blending off, not spilled. A program that reads the tile
- * buffer, discards, writes memory or runs a logic op or alpha-to-coverage
- * marks none. At 2 and 4 samples the hardware hides the background only in
- * the samples the draw covers, and the background program stores only the
- * samples its coverage names (agx_nir_lower_tile_raw), as Metal's, which
- * marks at any sample count.
+ * buffer, writes memory or runs a logic op or alpha-to-coverage in the epilog
+ * marks none. A punch-through program (a discard, a sample mask or depth
+ * output) marks its words as an opaque one does: Metal writes the mask
+ * whatever the pass type (updateFragmentShaderISPState, AGXMetalG15X_M1_272
+ * 0x24c3e4e48), and the hardware drops earlier work only under the samples
+ * the draw keeps; with none marked, a discarding draw over a loaded target
+ * paid the background's load in every pixel it kept. At 2 and 4 samples the
+ * hardware hides the background only in the samples the draw covers, and the
+ * background program stores only the samples its coverage names
+ * (agx_nir_lower_tile_raw), as Metal's, which marks at any sample count.
  */
 uint32_t
 agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
@@ -783,7 +788,9 @@ agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
       return 0;
 
    agx_unpack(NULL, &linked->fragment_control, FRAGMENT_CONTROL, fc);
-   if (fc.pass_type != AGX_PASS_TYPE_OPAQUE)
+   bool punch = fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH &&
+                !(agx_get_compiler_debug() & AGX_DBG_OLDPTMARK);
+   if (fc.pass_type != AGX_PASS_TYPE_OPAQUE && !punch)
       return 0;
 
    struct agx_tilebuffer_layout tib =
