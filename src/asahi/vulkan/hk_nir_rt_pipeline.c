@@ -555,25 +555,28 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
    const struct hk_rt_kernel_info *info = rb->info;
    struct rt_traversal *t = rt_traversal(c, b->impl);
 
-   if (!c->rq) {
-      c->rq = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
-                                        HK_RT_TRACE_QUERY_NAME);
-      c->rq->data.ray_query = true;
-      c->aabb_kind =
-         nir_local_variable_create(b->impl, glsl_uint_type(), "trace.aabb_kind");
-   }
-
    bool ahits =
       util_dynarray_num_elements(&rb->by_stage[MESA_SHADER_ANY_HIT], uint32_t);
    bool isecs = util_dynarray_num_elements(
       &rb->by_stage[MESA_SHADER_INTERSECTION], uint32_t);
+   /* the flags below skip AABBs */
+   bool no_boxes = !info->skip_triangles && (info->skip_aabbs || !isecs);
+
+   if (!c->rq) {
+      c->rq = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
+                                        no_boxes ? HK_RT_TRACE_QUERY_TRI_NAME
+                                                 : HK_RT_TRACE_QUERY_NAME);
+      c->rq->data.ray_query = true;
+      c->aabb_kind =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "trace.aabb_kind");
+   }
 
    nir_def *accel_struct = nir_load_var(b, v->bvh_base);
    nir_def *flags = nir_load_var(b, v->flags);
 
    if (info->skip_triangles)
       flags = nir_ior_imm(b, flags, SpvRayFlagsSkipTrianglesKHRMask);
-   else if (info->skip_aabbs || !isecs)
+   else if (no_boxes)
       flags = nir_ior_imm(b, flags, SpvRayFlagsSkipAABBsKHRMask);
 
    if (!ahits) {
@@ -589,6 +592,18 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
    nir_def *first_hit =
       nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask);
    nir_store_var(b, t->hit, nir_imm_false(b), 0x1);
+
+   /* The hit state set at the trace's start: the walk's candidates and its
+    * end set it only on some paths, and the compiler would otherwise carry
+    * the last trace's around a loop of traces (rq_unit_init_state)
+    */
+   nir_store_var(b, v->hit_kind, nir_imm_int(b, 0), 0x1);
+   nir_store_var(b, v->primitive_addr, nir_imm_int64(b, 0), 0x1);
+   nir_store_var(b, v->instance_addr, nir_imm_int64(b, 0), 0x1);
+   nir_store_var(b, v->primitive_id, nir_imm_int(b, 0), 0x1);
+   nir_store_var(b, v->geometry_id_and_flags, nir_imm_int(b, 0), 0x1);
+   nir_store_var(b, v->sbt_index, nir_imm_int(b, 0), 0x1);
+   nir_store_var(b, c->aabb_kind, nir_imm_int(b, 0), 0x1);
 
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
    {
@@ -607,25 +622,27 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
                                 false, 1, 32);
          nir_def *attribs = nir_imm_int(b, 0);
 
-         nir_def *prev_instance_addr = nir_load_var(b, v->instance_addr);
-         nir_def *prev_primitive_id = nir_load_var(b, v->primitive_id);
-         nir_def *prev_geometry_id_and_flags =
-            nir_load_var(b, v->geometry_id_and_flags);
-
          nir_store_var(b, v->terminate, first_hit, 0x1);
 
          nir_push_if(b, nir_ieq_imm(b, type, 0));
          {
             /* A non-opaque triangle: the any-hit shader decides, its
-             * gl_HitTEXT the candidate's t
+             * gl_HitTEXT the candidate's t. The hit state is the candidate's
+             * until the walk's end, which reads the committed hit's whole
+             * (below): only tmax is kept, for a miss shader's
+             * gl_RayTmaxEXT. Saving the rest around the any-hit shaders, as
+             * the shader walk does (its state is its committed hit), held
+             * eight words more across them.
              */
             nir_store_var(b, v->accept, nir_imm_true(b), 0x1);
 
             nir_def *prev_tmax = nir_load_var(b, v->tmax);
-            nir_def *prev_hit_kind = nir_load_var(b, v->hit_kind);
-            nir_def *prev_primitive_addr = nir_load_var(b, v->primitive_addr);
+            /* a committed box's attributes, which a triangle's barycentrics
+             * would overwrite
+             */
             nir_def *prev_barycentrics =
-               nir_load_scratch(b, 2, 32, attribs, .align_mul = 4);
+               isecs ? nir_load_scratch(b, 2, 32, attribs, .align_mul = 4)
+                     : NULL;
 
             nir_def *index = rq_hit_state(c, b, q, false);
             nir_store_var(
@@ -672,10 +689,10 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
             nir_push_else(b, NULL);
             {
                nir_store_var(b, v->tmax, prev_tmax, 0x1);
-               nir_store_var(b, v->hit_kind, prev_hit_kind, 0x1);
-               nir_store_var(b, v->primitive_addr, prev_primitive_addr, 0x1);
-               nir_store_scratch(b, prev_barycentrics, attribs,
-                                 .align_mul = 4);
+               if (isecs) {
+                  nir_store_scratch(b, prev_barycentrics, attribs,
+                                    .align_mul = 4);
+               }
             }
             nir_pop_if(b, NULL);
          }
@@ -736,13 +753,6 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
          }
          nir_pop_if(b, NULL);
 
-         /* what the next candidate does not set is the committed hit's,
-          * read after the walk
-          */
-         nir_store_var(b, v->instance_addr, prev_instance_addr, 0x1);
-         nir_store_var(b, v->primitive_id, prev_primitive_id, 0x1);
-         nir_store_var(b, v->geometry_id_and_flags, prev_geometry_id_and_flags,
-                       0x1);
       }
       nir_pop_loop(b, NULL);
 
