@@ -67,6 +67,7 @@ static const struct debug_named_value agx_debug_options[] = {
    {"oldzext",   AGX_DBG_OLDZEXT,   "A 64-bit add of a zero-extended 32-bit value takes it as a register pair, not as a zero-extended source"},
    {"oldtexbase", AGX_DBG_OLDTEXBASE, "G15: a texture's table bases moved to their reserved pairs before each texture, from registers, not once while the pairs hold them"},
    {"oldminmax", AGX_DBG_OLDMINMAX, "Flush each 32-bit min and max of a chain, not only its last"},
+   {"oldptmark", AGX_DBG_OLDPTMARK, "G15: a punch-through draw marks no tile buffer words, so the background's load runs under it"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
