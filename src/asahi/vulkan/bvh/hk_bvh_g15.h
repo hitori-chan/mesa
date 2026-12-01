@@ -175,10 +175,13 @@ struct hk_g15_encode_state {
    uint32_t dispatch[HK_G15_MAX_LEVELS][3];
 };
 
-/* An inner node to write: the IR node and the block it goes to */
+/* An inner node to write: the IR node, the block it goes to and its parent
+ * link (hk_g15_refit_node)
+ */
 struct hk_g15_task {
    uint32_t ir_offset;
    uint32_t block;
+   uint32_t parent;
 };
 
 struct hk_encode_g15_args {
@@ -203,7 +206,8 @@ struct hk_encode_g15_args {
    /* the structure's hk_g15_unit */
    uint64_t heap;
    uint32_t slot;
-   uint32_t pad;
+   /* a bottom level built with ALLOW_UPDATE: the refit's node table */
+   uint32_t updatable;
 };
 
 /* A build of HK_G15_GROUP_LEAVES leaves or fewer is encoded whole by one
@@ -232,9 +236,53 @@ struct hk_copy_g15_args {
    uint32_t pad;
 };
 
+/* An updatable bottom level's refit (refit_g15.comp). The build keeps a
+ * table of its inner nodes from block HK_G15_FIRST_BLOCK (block 1's
+ * HK_G15_B1_REFIT points at it), in the order the encoder wrote them
+ * (Metal's header's inner-node count of them): each node's block and its
+ * parent link, the parent's index << 3 | the node's slot in it, or
+ * 0xffffffff for the root. Its blocks are taken before the tree's, from the
+ * bound below: a node of the encoder's has eight children or only leaves, at
+ * least two, so n leaves take at most (4 n - 1) / 7 nodes. A structure built
+ * without ALLOW_UPDATE has no table, byte for byte as before.
+ */
+struct hk_g15_refit_node {
+   uint32_t block;
+   uint32_t parent;
+};
+
+#define HK_G15_REFIT_NODES(n) ((2 * (n)) / 3 + 2)
+#define HK_G15_REFIT_BLOCKS(n)                                                 \
+   ((HK_G15_REFIT_NODES(n) * 8 + HK_G15_BLOCK - 1) / HK_G15_BLOCK)
+
+/* The update scratch: a counter a node of the table, of the arrivals it
+ * has had (its inner children's and its own leaves' invocation), then each
+ * node's eight children's float boxes, node i's at the bound's counters +
+ * 8 i
+ */
+#define HK_G15_REFIT_SCRATCH(n) (HK_G15_REFIT_NODES(n) * (4 + 8 * 24))
+
+/* An update to refit: the structure (Honeykrisp's header, after the
+ * preparation's copy when the source is another), its update scratch, the
+ * geometries' vk_bvh_geometry_data by geometry index, the geometry type, its
+ * first workgroup in the dispatch (an invocation a node of the table) and
+ * the table's bound, HK_G15_REFIT_NODES(the leaves)
+ */
+struct hk_refit_g15 {
+   VOID_REF dst;
+   VOID_REF scratch;
+   VOID_REF geometries;
+   uint32_t geometry_type;
+   uint32_t first_group;
+   uint32_t node_bound;
+   uint32_t pad;
+};
+
 #ifdef VULKAN
 TYPE(hk_g15_encode_state, 4);
 TYPE(hk_g15_task, 4);
+TYPE(hk_g15_refit_node, 4);
+TYPE(hk_refit_g15, 8);
 TYPE(hk_g15_unit, 8);
 TYPE(hk_encode_g15_args, 8);
 #endif
