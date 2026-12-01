@@ -26,9 +26,14 @@ struct sched_ctx {
    unsigned alloc;
 
    /* G15: issue the textures early (agx_pressure_schedule), while the live
-    * registers (pressure, in 16-bit halves) stay within budget */
-   bool early_tex;
+    * registers (pressure, in 16-bit halves) stay within budget; the device
+    * loads too with AGX_G15_LAT=load */
+   bool early_tex, early_load;
    signed pressure, budget;
+
+   /* The pressure choose_instr keeps under: the budget, or with
+    * AGX_G15_LAT=fit lower on a retry (agx_pressure_schedule) */
+   signed target;
 
    /* The block's readers of each value, so that a value becoming live marks
     * the deltas that change: first_reader[value] indexes readers, -1 none */
@@ -199,13 +204,19 @@ calculate_pressure_delta(agx_instr *I, const BITSET_WORD *live)
 }
 
 /* An instruction G15 issues early, its result waited for at its first reader:
- * a texture, or a tile load (agx3_wait_tile_loads). Only G15 asks. */
+ * a texture, or a tile load (agx3_wait_tile_loads). Only G15 asks. With
+ * AGX_G15_LAT=load a device load too: it delivers in its scoreboard slot's
+ * group as a texture does (a3_mem). The IR's other asynchronous instructions
+ * with a result do not gain: G15's local loads and device atomics wait for
+ * theirs at once (a3_local_mem, a3_atomic), and the stack loads (fills) come
+ * after scheduling. */
 static bool
-is_texture(const agx_instr *I)
+is_texture(const struct sched_ctx *s, const agx_instr *I)
 {
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD ||
-          I->op == AGX_OPCODE_LD_TILE;
+          I->op == AGX_OPCODE_LD_TILE ||
+          (s->early_load && I->op == AGX_OPCODE_DEVICE_LOAD);
 }
 
 /*
@@ -261,7 +272,7 @@ choose_instr(struct sched_ctx *s)
        * Apple's B1 code samples back to back. Its result stays live meanwhile,
        * so only while the pressure allows.
        */
-      if (s->early_tex && is_texture(n->instr) && s->pressure <= s->budget) {
+      if (s->early_tex && is_texture(s, n->instr) && s->pressure <= s->target) {
          if (delta < tex_delta) {
             tex = n;
             tex_delta = delta;
@@ -277,7 +288,7 @@ choose_instr(struct sched_ctx *s)
    }
 
    /* ...and not past the budget: a schedule over it is not kept */
-   if (best && tex && s->pressure + min_delta > s->budget)
+   if (best && tex && s->pressure + min_delta > s->target)
       return tex;
 
    return best ? best : tex ? tex : last;
@@ -317,7 +328,9 @@ live_size(const BITSET_WORD *live, unsigned alloc, const uint8_t *size)
    return n;
 }
 
-static void
+/* Returns how far an early schedule went past the budget when it was not
+ * kept for that, else 0 */
+static signed
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         const uint8_t *size)
 {
@@ -333,7 +346,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       pressure += calculate_pressure_delta(I, s->live);
       orig_max_pressure = MAX2(pressure, orig_max_pressure);
       live_update(s->live, I);
-      textures |= is_texture(I);
+      textures |= is_texture(s, I);
       nr_ins++;
    }
 
@@ -382,7 +395,10 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
 
    if (max_pressure >= orig_max_pressure && !early) {
       free(schedule);
-      return;
+      return s->early_tex && textures
+                ? base + max_pressure -
+                     MAX2(s->budget, base + orig_max_pressure)
+                : 0;
    }
 
    /* Apply the schedule */
@@ -392,13 +408,15 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    }
 
    free(schedule);
+   return 0;
 }
 
 /*
  * G15: the budget for issuing textures early, in 16-bit halves, or -1 to not
  * issue early: the occupancy the shader's pressure already has (agx_ra rounds
- * its registers up to it) less a margin for the allocator, and at most the
- * pressure and AGX_G15_TEX_SLACK more (default: no bound but the occupancy's).
+ * its registers up to it), or with AGX_G15_TEX_BUDGET a lower one, less a
+ * margin for the allocator, and at most the pressure and AGX_G15_TEX_SLACK
+ * more (default: no bound but the occupancy's).
  * Apple's programs sample back to back where the samples do not depend on
  * each other (Grim Dawn's shadowed light 0x5f, 27.2.1's capture: seven of its
  * nine samples in a row, 29 registers); a slack of 16 halves held Mesa's
@@ -430,6 +448,27 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
 
    signed regs =
       agx_occupancy_for_register_count(ALIGN_POT(MAX2(max, 1), 8)).max_registers;
+
+   /* AGX_G15_TEX_BUDGET=N (default -2) trades occupancy for samples and
+    * loads in flight: N > 0 lets the early issue take the shader's registers
+    * up to N halves, N < 0 up to -N occupancy tiers past its own (agx_ra then
+    * allocates in the lower tier), not past the last tier within G15's
+    * registers (past 184, Cyberpunk's indirect pair spilled), and 0 keeps it
+    * in the shader's own tier; never under that tier, the margin kept */
+   signed n = agx_g15_tex_budget();
+   if (n > 0) {
+      regs = MAX2(regs, MIN2(n, AGX_G15_MAX_HALFREGS));
+   } else {
+      for (; n < 0; ++n) {
+         signed next =
+            agx_occupancy_for_register_count(regs + 1).max_registers;
+         if (next > AGX_G15_MAX_HALFREGS)
+            break;
+
+         regs = next;
+      }
+   }
+
    signed slack = debug_get_option_agx_g15_tex_slack();
    return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 }
@@ -467,21 +506,39 @@ agx_pressure_schedule(agx_context *ctx)
       .live = live,
       .alloc = ctx->alloc,
       .early_tex = early_tex,
+      .early_load = early_tex && (agx_g15_latency() & AGX_G15_LAT_LOAD),
       .budget = budget,
       .first_reader = first_reader,
    };
    util_dynarray_init(&sctx.readers, memctx);
 
-   agx_foreach_block(ctx, block) {
-      sctx.dag = create_dag(ctx, block, memctx, last_write, &sctx);
-      pressure_schedule_block(ctx, block, &sctx, size);
+   /* AGX_G15_LAT=fit: a block whose early schedule went past the budget is
+    * scheduled again with choose_instr's target lowered by the excess (up to
+    * four times), rather than left in its order with every texture waited
+    * for alone. choose_instr's guard looks one instruction ahead, so a long
+    * block overshoots: Cyberpunk's half-size CS's loop (539 instructions, ten
+    * gathers) reached 110 halves against 88, and 170 against 168. */
+   bool fit = early_tex && (agx_g15_latency() & AGX_G15_LAT_FIT);
 
-      /* Back to no readers for the next block */
-      util_dynarray_foreach(&sctx.readers, struct sched_reader, r) {
-         agx_foreach_ssa_src(r->node->instr, src)
-            first_reader[r->node->instr->src[src].value] = -1;
+   agx_foreach_block(ctx, block) {
+      sctx.target = budget;
+
+      for (unsigned attempt = 0;; ++attempt) {
+         sctx.dag = create_dag(ctx, block, memctx, last_write, &sctx);
+         signed over = pressure_schedule_block(ctx, block, &sctx, size);
+
+         /* Back to no readers for the next block */
+         util_dynarray_foreach(&sctx.readers, struct sched_reader, r) {
+            agx_foreach_ssa_src(r->node->instr, src)
+               first_reader[r->node->instr->src[src].value] = -1;
+         }
+         util_dynarray_clear(&sctx.readers);
+
+         if (!fit || over <= 0 || attempt == 4)
+            break;
+
+         sctx.target -= over;
       }
-      util_dynarray_clear(&sctx.readers);
    }
 
    /* Clean up after liveness analysis */
