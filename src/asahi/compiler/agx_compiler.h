@@ -470,6 +470,10 @@ typedef struct {
 
    /* G15: a bias in q5.6 in a uniform, for F28 (AGX_TEXTURE_FLAG_BIAS_Q56) */
    bool g15_bias_q56 : 1;
+
+   /* G15: an array read with a bias and a minimum LOD whose layer is 0 by
+    * construction, the layer F28's immediate (AGX_G15_MINLOD's imm) */
+   bool g15_layer_imm : 1;
 } agx_instr;
 
 static inline void

@@ -1048,6 +1048,9 @@ a3_memshift(const struct a3 *a, unsigned bytes)
 #define T_PACK_IMGWIR_LAYER "9705540400101000f0d00000"
 #define T_PACK_SMPIR                                                           \
    "1705540600000004f0c00800" /* pack_smpir cr3, 0, ^r0l, 0, 10 */
+/* The two-source form, libLLVM 32023's tree with a minimum LOD at 0 and a
+ * bias at 16 (pack_smpir2 cr3, 0, ^r0l, r2l, 0, 8) */
+#define T_PACK_SMPIR2 "1705540600001000d0c02100"
 #define T_IMGWBLK                                                              \
    "5710540000000080a8750000" /* block_image_store ^cr0, 0, du0, 0, 7530 */
 /* Apple's rw.write() of the imgw capture (macOS 27.0.1): image_write ^cr8,
@@ -1193,6 +1196,13 @@ enum {
    PACK_SMPIR_C = 3,
    PACK_SMPIR_MODE = 4,
    PACK_SMPIR_WAIT = 5,
+   PACK_SMPIR2_DST = 0,
+   PACK_SMPIR2_G = 1,
+   PACK_SMPIR2_A = 2,
+   PACK_SMPIR2_B = 3,
+   PACK_SMPIR2_C = 4,
+   PACK_SMPIR2_MODE = 5,
+   PACK_SMPIR2_WAIT = 6,
    IMGWBLK_CR = 0,
    IMGWBLK_G = 1,
    IMGWBLK_PTR = 2,
@@ -2272,10 +2282,62 @@ static const uint16_t a3_tex_code[AGX_DIM_CUBE_ARRAY + 1][2][6][3][2] =
              {{N, N}, {N, N}, {N, N}}},
          },
 };
+
+/* The mode codes with a minimum LOD in the LOD word (the min-LOD kind f140 =
+ * 2; AGX_G15_MINLOD=hw), from the same tree: indexed by the dimension, the
+ * LOD form (a bias in the LOD word, gradients), the offset kind and the
+ * compare. The tree has no compare with an array's bias and minimum, nor a
+ * 3D bias and minimum with an offset in the LOD word. Cubes (788 a cube's
+ * gradients, 2068 its bias) are not taken: Mesa samples them at an explicit
+ * LOD when they have a minimum (cube_min_lod_to_txd). */
+static const uint16_t a3_tex_code_minlod[AGX_DIM_3D + 1][2][3][2] = {
+   [AGX_DIM_2D] = {{{2052, 2084}, {705, 737}, {2116, 2148}},
+                   {{276, 308}, {585, 617}, {340, 372}}},
+   [AGX_DIM_2D_ARRAY] = {{{12, N}, {961, N}, {76, N}},
+                         {{284, 316}, {841, 873}, {348, 380}}},
+   [AGX_DIM_3D] = {{{8592, N}, {729, N}, {N, N}},
+                   {{8604, N}, {857, N}, {8636, N}}},
+};
+
+/* A 2D array's bias and minimum with an immediate layer (the array kind f77 =
+ * 1, the layer F28's immediate, here 0; AGX_G15_MINLOD's imm): by the offset
+ * kind and the compare, from the same tree. Apple's D3DMetal shaders in
+ * Cyberpunk read every texture so, layer 0 (397 after a pack_smpir mode 8,
+ * the 2D's word; macOS 27.2.1's cache). */
+static const uint16_t a3_tex_code_minlod_imm[3][2] = {
+   {397, 429}, {987, 1019}, {461, 493}};
 #undef N
 
+/* Whether I has a minimum LOD (AGX_G15_MINLOD=hw: lower_tex_min_lod_g15
+ * leaves it): with a bias, the IR's LOD source is the bias in its low half
+ * and the minimum in its high half (lower_regular_texture); with gradients,
+ * the minimum is the low half of the word after them */
+static bool
+a3_tex_minlod(const agx_instr *I)
+{
+   return I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN ||
+          I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN;
+}
+
+/* Whether I is an array's bias and minimum with its layer in a register.
+ * libLLVM 32023's pack sequence for it puts the minimum in a second word
+ * (sub_2223DC2DC: the layer at 0 and the minimum at 16 of the word after the
+ * bias's), which the hardware does not read from cr4 (vkminlod's array
+ * cases read the level the bias alone gives), and Apple's code never packs a
+ * minimum beside a register layer: lower_tex_min_lod_g15 computes these
+ * (g15_minlod_hw), and only an immediate layer's (g15_layer_imm) reaches
+ * the packer. */
+static bool
+a3_tex_minlod_word2(const agx_instr *I)
+{
+   return I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN &&
+          (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_CUBE_ARRAY) &&
+          !I->g15_layer_imm;
+}
+
 /* Whether I takes its LOD or bias through the LOD word: a bias, or a level
- * other than a sample's level 0 and a fetch's immediate (F28's) */
+ * other than a sample's level 0 and a fetch's immediate (F28's); a minimum
+ * LOD goes there too */
 static bool
 a3_tex_lod_word(const agx_instr *I)
 {
@@ -2283,6 +2345,8 @@ a3_tex_lod_word(const agx_instr *I)
    bool load =
       I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
 
+   if (a3_tex_minlod(I))
+      return true;
    if (I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS)
       return !I->g15_bias_q56;
    if (I->lod_mode != AGX_LOD_MODE_LOD_MIN)
@@ -2376,6 +2440,9 @@ a3_tex_offset_in_word(const agx_instr *I)
 static unsigned
 a3_tex_grad_words(const agx_instr *I)
 {
+   if (I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN)
+      return I->src[1].channels_m1;
+
    return I->lod_mode == AGX_LOD_MODE_LOD_GRAD ? I->src[1].channels_m1 + 1 : 0;
 }
 
@@ -2400,6 +2467,63 @@ a3_tex_crs(const agx_instr *I)
                      : I->shadow                                      ? 3
                                                                       : 2);
    return MAX2(n, a3_tex_grad_words(I) ? 4 + a3_tex_grad_words(I) : 0);
+}
+
+/* pack_smpir into cr: D = pack(mode, a[, b]) | c, the one-source form
+ * without b, the two-source one (pack_smpir2) with it */
+static void
+a3_tex_pack(struct a3 *a, const agx_instr *I, unsigned cr, unsigned mode,
+            agx_index pa, agx_index pb, agx_index pc,
+            struct util_dynarray *emission)
+{
+   bool two = !agx_is_null(pb);
+   unsigned dst = two ? PACK_SMPIR2_DST : PACK_SMPIR_DST;
+   unsigned c = two ? PACK_SMPIR2_C : PACK_SMPIR_C;
+
+   a3_begin(a, I, two ? AGX3_PACK_SMPIR2 : AGX3_PACK_SMPIR,
+            two ? T_PACK_SMPIR2 : T_PACK_SMPIR);
+   a3_set(a, dst, a3_kind_value(a, dst, A3_CR, cr, 0));
+   a3_set(a, two ? PACK_SMPIR2_G : PACK_SMPIR_G, 0);
+   a3_set(a, two ? PACK_SMPIR2_A : PACK_SMPIR_A,
+          a3_src9(a, two ? PACK_SMPIR2_A : PACK_SMPIR_A, pa));
+   if (two)
+      a3_set(a, PACK_SMPIR2_B, a3_src9(a, PACK_SMPIR2_B, pb));
+   if (!agx_is_null(pc))
+      a3_set(a, c, a3_reg(a, c, pc, 0, 0, 0));
+   a3_set(a, two ? PACK_SMPIR2_MODE : PACK_SMPIR_MODE, mode);
+   a3_set(a, two ? PACK_SMPIR2_WAIT : PACK_SMPIR_WAIT, 0);
+   a3_emit(a, emission);
+}
+
+/* A minimum LOD's LOD word (AGX_G15_MINLOD), as libLLVM 32023's pack
+ * sequences put it (sub_2223DC2DC; smp.md): with gradients, the minimum as
+ * uq4.6 at bits 16:25 of cr3 (mode 0xb), the layer or the offset word ORed
+ * in; with a bias, the minimum at 0 and the bias at 16 (pack_smpir2 mode 8,
+ * minlod_bias), the offset word ORed in, an array's layer being F28's
+ * immediate (g15_layer_imm, Apple's form). pc is the offset word or the
+ * layer. */
+static void
+a3_tex_minlod_words(struct a3 *a, const agx_instr *I, unsigned cr,
+                    agx_index pc, struct util_dynarray *emission)
+{
+   agx_index lod = I->src[1];
+   agx_index lo = lod, hi = lod;
+
+   lo.size = hi.size = AGX_SIZE_16;
+   lo.channels_m1 = hi.channels_m1 = 0;
+
+   if (I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN) {
+      /* the minimum, the low half of the 32-bit word after the gradients */
+      lo.value += 2 * lod.channels_m1;
+      a3_tex_pack(a, I, cr + 3, 0xb, lo, agx_null(), pc, emission);
+      return;
+   }
+
+   if (a3_tex_minlod_word2(I))
+      a3_fail(a, "an array's bias and minimum LOD with a register layer");
+
+   hi.value += 1;
+   a3_tex_pack(a, I, cr + 3, 0x8, hi, lo, pc, emission);
 }
 
 /* texture_sample / texture_load (texture.md; boots #252 and #256 run
@@ -2429,7 +2553,9 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    bool load =
       I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
    bool auto_lod = I->lod_mode == AGX_LOD_MODE_AUTO_LOD;
-   bool grad = I->lod_mode == AGX_LOD_MODE_LOD_GRAD;
+   bool minlod = a3_tex_minlod(I);
+   bool grad = I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
+               I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN;
    agx_index coords = I->src[0], lod = I->src[1];
    agx_index texture = I->src[3], sampler = I->src[4];
 
@@ -2459,7 +2585,8 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    bool level0 = I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
                  lod.type == AGX_INDEX_IMMEDIATE && lod.value == 0;
    bool lodw = a3_tex_lod_word(I);
-   bool bias = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS;
+   bool bias = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
+               I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
    /* A q5.6 bias in a uniform goes in F28 (agx_nir_g15_bias_q56): its 9-bit
     * index in 16-bit units at bits 59:63 and 89:92 (the QuartzCore corpus's
     * f31 over all its uniform F28s) */
@@ -2506,15 +2633,26 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
          a3_fail(a, "texture fetch at a level with a compare or an offset in "
                     "a register");
 
+      unsigned off_kind = off_word ? 2 : I->offset ? 1 : 0;
+
       switch (I->dim) {
       case AGX_DIM_2D:
       case AGX_DIM_2D_ARRAY:
       case AGX_DIM_3D:
+         if (minlod) {
+            if (!load)
+               code = a3_tex_code_minlod[I->dim][grad][off_kind][I->shadow];
+            if (I->g15_layer_imm)
+               code = I->dim == AGX_DIM_2D_ARRAY
+                         ? a3_tex_code_minlod_imm[off_kind][I->shadow]
+                         : A3_NO_CODE;
+            break;
+         }
+         FALLTHROUGH;
       case AGX_DIM_CUBE:
       case AGX_DIM_CUBE_ARRAY:
-         code = a3_tex_code[I->dim][load][form][off_word    ? 2
-                                                : I->offset ? 1
-                                                            : 0][I->shadow];
+         if (!minlod)
+            code = a3_tex_code[I->dim][load][form][off_kind][I->shadow];
          break;
       default:
          break;
@@ -2582,8 +2720,16 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
     * bits 16:27; with none, the layer clamped to 0x7ff (mode 4, Apple's code
     * 4 at position 0); its C the offset word or the layer, ORed in. An
     * array's offset word already holds the layer (lower_regular_texture),
-    * which a LOD and an offset need: C is one register */
-   if (word) {
+    * which a LOD and an offset need: C is one register. A minimum LOD's
+    * words: a3_tex_minlod_words. */
+   if (minlod) {
+      /* an immediate layer: none to OR in */
+      a3_tex_minlod_words(a, I, cr,
+                          off_word                      ? offset
+                          : (lodw && !I->g15_layer_imm) ? layer
+                                                        : agx_null(),
+                          emission);
+   } else if (word) {
       agx_index pa = lodw ? lod : layer;
       agx_index pc = off_word ? offset : lodw ? layer : agx_null();
 

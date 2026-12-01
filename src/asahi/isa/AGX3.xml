@@ -3813,6 +3813,29 @@
   </ins>
 
   <!--
+   pack_smpir2: the argument pack's two-source form (applegpu's
+   PACK_TWO_TEX_ARGS), D = pack(mode, a, b) | c, a packed at bit 0 and b at
+   bit 16. Re-encoded through libLLVM 32023's tree (instruction 118, a's code
+   and position f74 and f75, b's f76 and f77): b a register or uniform at
+   50:58 (bit 80 a register, 72 a uniform), mode 82:86. 0x08 minlod_bias (a
+   f16 to uq4.6, b f16 to q5.6), 0x09 min7ff_bias, 0x0b min7ff_minlod (a
+   umin(a, 0x7ff), b f16 to uq4.6): Apple's pack sequences for a minimum LOD
+   in the LOD word (smp.md). After pack_smpir, which a one-source word
+   matches first.
+  -->
+  <ins name="pack_smpir2" display="pack_smpir2" length="12">
+    <exact bit="0:11 38:40 68 75 78 87:95">000000000101000010100010111</exact>
+    <dest kind="crsrc" bit="24:36 37"/>
+    <immediate name="g" bit="74 76:77"/>
+    <src kind="src9" bit="41:49 71 79"/>
+    <src kind="imgsrc_b" bit="50:58 69 72 80"/>
+    <src kind="imgsrc_c" bit="59:67 73 81 70"/>
+    <immediate name="mode" bit="82:86"/>
+    <modifier name="wait" bit="12:17" kind="wait"/>
+    <modifier name="unk" bit="18 20 22" kind="expect3"/>
+  </ins>
+
+  <!--
    block_image_store (imgwblk): writes a tile's imageblock, as the tilebuffer
    holds it, to the image a PBE descriptor describes. The coordinates are
    three coordinate registers from cr: x and y of the tile's first pixel,

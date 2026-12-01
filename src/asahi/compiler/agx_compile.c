@@ -103,6 +103,24 @@ agx_get_compiler_debug(void)
  * issue within the shader's own occupancy tier. */
 
 /* clang-format off */
+static const struct debug_named_value agx_g15_minlod_options[] = {
+   {"word", AGX_G15_MINLOD_WORD,    "G15: a bias's or gradients' minimum LOD in the LOD word (agx_pack3.c), not computed (lower_tex_min_lod_g15)"},
+   {"imm",  AGX_G15_MINLOD_ARR_IMM, "G15: an array's bias and minimum LOD with a layer 0 by construction: F28's immediate layer and the LOD word"},
+   {"hw",   AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM, "G15: both"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_minlod_opt, "AGX_G15_MINLOD",
+                            agx_g15_minlod_options, AGX_G15_MINLOD_DEFAULT)
+
+uint32_t
+agx_g15_minlod(void)
+{
+   return debug_get_option_agx_g15_minlod_opt();
+}
+
+/* clang-format off */
 static const struct debug_named_value agx_g15_lat_options[] = {
    {"load",   AGX_G15_LAT_LOAD,   "G15: issue device loads early as textures (agx_pressure_schedule)"},
    {"xblock", AGX_G15_LAT_XBLOCK, "G15: wait for a load or texture at its first reader in any block, not at each block's end (agx_insert_waits)"},
@@ -151,11 +169,12 @@ agx_g15_tex_budget(void)
 }
 
 /* The arms in force, for the drivers' cache keys: AGX_G15_LAT in bits 0 up,
- * AGX_G15_TEXOPS 16 up and the budget 32 up */
+ * AGX_G15_TEXOPS 16 up, AGX_G15_MINLOD 24 up and the budget 32 up */
 uint64_t
 agx_g15_latency_key(void)
 {
    return agx_g15_latency() | ((uint64_t)agx_g15_texops() << 16) |
+          ((uint64_t)agx_g15_minlod() << 24) |
           ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
 }
 
@@ -1969,9 +1988,54 @@ g15_tex_size(nir_builder *b, nir_def *handle, unsigned n)
 }
 
 /*
+ * G15: whether the hardware takes tex's minimum LOD (AGX_G15_MINLOD): a
+ * bias's (lower_regular_texture's packed bias and minimum) or gradients' on a
+ * 2D, 2D array or 3D texture, in the LOD word (the min-LOD kind f140 = 2,
+ * agx_pack3.c's a3_tex_code_minlod), where the encoder tree has the form: no
+ * compare with an array's bias, no 3D offset in the LOD word with a bias. An
+ * array's bias and minimum only where its layer is 0 by construction, as
+ * F28's immediate (imm); with a layer in a register, the hardware reads no
+ * minimum where the tree's sequence puts it (agx_pack3.c's
+ * a3_tex_minlod_word2), so it is computed.
+ */
+static bool
+g15_minlod_hw(nir_shader *nir, nir_tex_instr *tex)
+{
+   uint32_t m = agx_g15_minlod();
+   bool grad = tex->op == nir_texop_txd;
+   bool shadow = nir_tex_instr_src_index(tex, nir_tex_src_comparator) >= 0;
+   int oi = nir_tex_instr_src_index(tex, nir_tex_src_backend2);
+   bool off_word = oi >= 0 && (shadow || !nir_src_is_const(tex->src[oi].src));
+
+   if (!m || (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+              tex->sampler_dim != GLSL_SAMPLER_DIM_3D))
+      return false;
+
+   if (grad)
+      return nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0 &&
+             (m & AGX_G15_MINLOD_WORD);
+
+   if (tex->op != nir_texop_txb || nir->info.stage != MESA_SHADER_FRAGMENT ||
+       nir_tex_instr_src_index(tex, nir_tex_src_lod_bias_min_agx) < 0 ||
+       (tex->sampler_dim == GLSL_SAMPLER_DIM_3D && off_word))
+      return false;
+
+   /* A layer 0 by construction (a plain view read as an array of one) is
+    * F28's immediate (imm): the forms have every offset and compare */
+   if (tex->is_array && (m & AGX_G15_MINLOD_ARR_IMM) &&
+       (tex->backend_flags & AGX_TEXTURE_FLAG_LAYER_ZERO))
+      return true;
+
+   if (tex->is_array)
+      return false;
+
+   return m & AGX_G15_MINLOD_WORD;
+}
+
+/*
  * G15: a LOD clamp (a min LOD: Vulkan's MinLod operand, GL's textureClampARB)
- * has no known form (smp.md: the min-LOD kind f140 is not run). Sample with
- * gradients instead: the given ones, or an implicit LOD's coordinate
+ * the hardware takes (g15_minlod_hw, AGX_G15_MINLOD) stays. Otherwise sample
+ * with gradients instead: the given ones, or an implicit LOD's coordinate
  * derivatives scaled by 2^bias, and where their LOD (lower_tex_lod_g15's
  * footprint, plus the bias) is below the clamp, isotropic gradients of LOD
  * min. A fragment shader's 2D, 2D array and 3D samples only. Not verified on
@@ -1985,6 +2049,9 @@ lower_tex_min_lod_g15(nir_builder *b, nir_tex_instr *tex, void *data)
    int ci = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
    int ti = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
    bool grad = tex->op == nir_texop_txd;
+
+   if (g15_minlod_hw(b->shader, tex))
+      return false;
 
    if ((grad ? mi : pi) < 0 || ci < 0 || ti < 0 ||
        (!grad && tex->op != nir_texop_tex && tex->op != nir_texop_txb) ||
@@ -4263,6 +4330,13 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
       I->src[1] = agx_uniform(nir_intrinsic_base(load), AGX_SIZE_16);
       I->g15_bias_q56 = true;
    }
+
+   /* G15: a bias and a minimum with a layer 0 by construction, the layer as
+    * F28's immediate (AGX_G15_MINLOD's imm, g15_minlod_hw) */
+   if (g15 && lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN &&
+       (instr->backend_flags & AGX_TEXTURE_FLAG_LAYER_ZERO) &&
+       (agx_g15_minlod() & AGX_G15_MINLOD_ARR_IMM))
+      I->g15_layer_imm = true;
 
    if (instr->op == nir_texop_txf || instr->op == nir_texop_txf_ms) {
       I->op = AGX_OPCODE_TEXTURE_LOAD;

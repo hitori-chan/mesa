@@ -88,6 +88,22 @@ enum agx_g15_texops {
    (AGX_G15_TEXOPS_DIRECT | AGX_G15_TEXOPS_NOCOLLECT |                         \
     AGX_G15_TEXOPS_HOLDBASE | AGX_G15_TEXOPS_LOWPAIRS | AGX_G15_TEXOPS_TXFSS)
 
+/* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
+ * (lower_tex_min_lod_g15; default word,imm, which hw names too): word, a
+ * bias's and gradients' minimum on 2D, 2D array and 3D textures, but an
+ * array's bias; imm, an array's bias and minimum where its layer is 0 by
+ * construction (a plain view read as an array of one:
+ * hk_sampled_views_as_arrays), as F28's immediate layer and a 2D's LOD word
+ * (Apple's Cyberpunk form). */
+enum agx_g15_minlod {
+   AGX_G15_MINLOD_WORD    = BITFIELD_BIT(0),
+   AGX_G15_MINLOD_ARR_IMM = BITFIELD_BIT(1),
+};
+
+#define AGX_G15_MINLOD_DEFAULT (AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM)
+
+uint32_t agx_g15_minlod(void);
+
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
 uint32_t agx_g15_texops(void);
