@@ -29,5 +29,9 @@ struct hk_query_pool {
    unsigned oq_queries;
 };
 
+struct hk_device;
+void hk_query_pool_write_cpu(struct hk_device *dev, struct hk_query_pool *pool,
+                             uint32_t query, uint64_t value, bool available);
+
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_query_pool, vk.base, VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)
