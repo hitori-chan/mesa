@@ -61,6 +61,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"swmesh",    HK_PERF_SWMESH,   "G15: run every mesh draw as compute, none in the mesh hardware"},
    {"cdmserial", HK_PERF_CDMSERIAL, "G15: a barrier after every compute launch, as Metal's serial encoder"},
    {"noupdate",  HK_PERF_NOUPDATE, "Build an acceleration structure's update whole, not refit"},
+   {"lbvh",      HK_PERF_LBVH,     "Build a fast or updatable bottom level by LBVH, not H-PLOC"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

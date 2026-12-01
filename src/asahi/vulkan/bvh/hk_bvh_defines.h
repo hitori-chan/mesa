@@ -125,9 +125,9 @@ struct hk_encode_args {
  * node's parent after the walk's pad, 32 bits a node: leaf i's at i, box i's
  * at the leaf count plus i, the parent box's index shifted left once with
  * the node's slot in it (bit 0), the root's HK_BVH_INVALID_NODE. A refit
- * (refit.comp) climbs them from the leaves. Its builds are LBVH's over every
- * primitive (the builder's ALWAYS_ACTIVE), so a structure of n leaves has
- * max(n, 2) - 1 boxes.
+ * (refit.comp) climbs them from the leaves. Its builds take every primitive
+ * (the builder's ALWAYS_ACTIVE), so a structure of n leaves has
+ * max(n, 2) - 1 boxes, by either builder.
  */
 #define HK_BVH_PARENTS(leaf_nodes_offset, leaf_count, leaf_size)               \
    ((leaf_nodes_offset) + (leaf_count) * (leaf_size) + HK_BVH_NODE_PREFETCH_SIZE)

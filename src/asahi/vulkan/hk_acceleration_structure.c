@@ -360,16 +360,24 @@ hk_get_encode_scratch_size(
           MAX2(state->leaf_node_count, 2) * sizeof(struct hk_g15_task);
 }
 
-/* H-PLOC where the common builder takes PLOC (a top level, a bottom level
- * built to be traced), LBVH where it takes LBVH (four leaves or fewer, a fast
- * or updatable build). PLOC's workgroups wait on each other's progress at
- * every pass, which G15 does not promise; H-PLOC's subgroups climb LBVH's
- * radix tree, the second to reach a node going on with both halves, as
- * LBVH's own build does, so none waits. Its clusters merge by surface area,
- * as PLOC's do, where LBVH splits by the boxes' centres alone. G15's quad
- * leaves hold two triangles that share an edge: the builder's pairing pass
- * finds them (VK_BUILD_FLAG_HAS_QUADS), for either builder. It pairs by
- * equal positions, which an update need not keep, so an updatable structure
+/* H-PLOC for every tree of more than four leaves, LBVH for the rest. The
+ * common builder takes LBVH for a fast or an updatable bottom level too;
+ * Metal builds those as any other (spec/agx-g15c/bvh.md: a fast build gives
+ * the same tree, a refittable one only adds its refit block), and an update
+ * refits whichever tree its build made (refit.comp and refit_g15.comp climb
+ * the links the encoders write from the intermediate tree). H-PLOC built
+ * 200,000 triangles in 2.16 ms against the updatable LBVH build's 3.41
+ * (rqrefit, r241); LBVH's trees cost Cyberpunk 2077's trace on the shader
+ * walk a third more than H-PLOC's (every tree one or the other).
+ *
+ * PLOC's workgroups wait on each other's progress at every pass, which G15
+ * does not promise; H-PLOC's subgroups climb LBVH's radix tree, the second
+ * to reach a node going on with both halves, as LBVH's own build does, so
+ * none waits. Its clusters merge by surface area, as PLOC's do, where LBVH
+ * splits by the boxes' centres alone. G15's quad leaves hold two triangles
+ * that share an edge: the builder's pairing pass finds them
+ * (VK_BUILD_FLAG_HAS_QUADS), for either builder. It pairs by equal
+ * positions, which an update need not keep, so an updatable structure
  * (refit_g15.comp keeps its quads) pairs none.
  *
  * The Morton codes take 64 bits over the scene's cube for both (morton_cube):
@@ -384,7 +392,9 @@ hk_get_build_config(VkDevice device,
 {
    VK_FROM_HANDLE(hk_device, dev, device);
 
-   if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
+   if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC ||
+       (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH &&
+        state->leaf_node_count > 4 && !HK_PERF(dev, LBVH)))
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
 
    state->config.u64_keys = true;
