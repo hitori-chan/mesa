@@ -267,6 +267,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_ycbcr_2plane_444_formats = false,
       .EXT_ycbcr_image_arrays = false,
       .EXT_zero_initialize_device_memory = true,
+      .AMD_buffer_marker = true,
       .GOOGLE_decorate_string = true,
 #ifdef HK_USE_WSI_PLATFORM
       .GOOGLE_display_timing = wsi_instance_supports_google_display_timing(
