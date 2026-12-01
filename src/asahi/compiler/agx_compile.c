@@ -141,7 +141,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"st",   AGX_G15_SPILL_ST,   "G15: spills and fills through the stack registers (mov stN, get_stack), not ldtps and sttps (agx_lower_spill, a3_stack_mem)"},
    {"swap", AGX_G15_SPILL_SWAP, "G15: a parallel copy's cycle through a free register, n + 1 moves, not n - 1 xor swaps (agx_lower_parallel_copy)"},
    {"split", AGX_G15_SPILL_SPLIT, "G15: a split that kills its vector counted in the vector's registers, as RA assigns it (agx_split_in_place), by the demand and the spiller"},
-   {"prelive", AGX_G15_SPILL_PRELIVE, "G15: the preamble's knapsack weighs the registers a value would hold in a main program over the register file (agx_nir_opt_preamble)"},
+   {"prelive", AGX_G15_SPILL_PRELIVE, "G15: a main program that spills compiled again with the preamble's knapsack weighing the values it holds long, the cheaper kept (agx_compile_shader_nir, agx_nir_opt_preamble)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -5246,7 +5246,7 @@ agx_nir_hoist_tile_loads_g15(nir_shader *s)
 
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
-                 uint8_t *ts_count, uint8_t *ss_count, bool g15)
+                 uint8_t *ts_count, uint8_t *ss_count, bool g15, bool prelive)
 {
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -5384,7 +5384,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       if (sizes[2] == 0)
          sizes[2]++;
 
-      NIR_PASS(_, nir, agx_nir_opt_preamble, sizes, g15);
+      NIR_PASS(_, nir, agx_nir_opt_preamble, sizes, g15, prelive);
 
       *preamble_size = sizes[0];
 
@@ -6268,7 +6268,8 @@ lower_printf_buffer(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
 
 static void
 agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
-                            struct agx_shader_part *out, bool no_preamble)
+                            struct agx_shader_part *out, bool no_preamble,
+                            bool prelive)
 {
    agx_compiler_debug = agx_get_compiler_debug();
    struct agx_shader_info *info = &out->info;
@@ -6402,7 +6403,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,
       (!preamble || !key->promote_textures) ? NULL : &info->texture_state_count,
       (!preamble || !key->promote_textures) ? NULL : &info->sampler_state_count,
-      key->dev.gpu_generation >= 15);
+      key->dev.gpu_generation >= 15, prelive);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->dev.gpu_generation >= 15 && agx_one_sample_g15(key)) {
@@ -6457,11 +6458,6 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
          agx3_stop_offset((uint8_t *)binary.data + info->preamble_offset,
                           binary.size - info->preamble_offset);
       info->preamble_size = MAX2(stop, 0);
-   }
-
-   if (agx_should_dump(nir, AGX_DBG_SHADERDB)) {
-      agx2_stats_fprintf(stderr, _mesa_shader_stage_to_abbrev(nir->info.stage),
-                         &out->info.stats);
    }
 
    info->stage = nir->info.stage;
@@ -6551,6 +6547,16 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    info->binary_size = binary.size;
 }
 
+/* AGX_G15_SPILL=prelive's second try against the first: an estimate, a spill
+ * or a fill weighed as 4 instructions (a store or load of the stack and the
+ * moves around it), so its instructions decide between close counts.
+ */
+static unsigned
+agx_spill_cost(const struct agx2_stats *stats)
+{
+   return stats->instrs + 4 * (stats->spills + stats->fills);
+}
+
 void
 agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                        struct agx_shader_part *out)
@@ -6558,16 +6564,37 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
    /* G15: a preamble cannot spill (agx_ra). When one needs more registers
     * than G15 has (a long uniform computation, as fp64 builtins), compile
     * again without one from a copy taken before the preamble was made, and
-    * let the main program spill.
+    * let the main program spill. A main program that spills is compiled
+    * again from the copy with the preamble's knapsack weighing the values the
+    * main program holds long (AGX_G15_SPILL=prelive, agx_nir_opt_preamble),
+    * and the cheaper of the two kept.
     */
    nir_shader *copy = NULL;
    if (key->dev.gpu_generation >= 15 && !key->secondary)
       copy = nir_shader_clone(NULL, nir);
 
-   agx_compile_shader_nir_impl(nir, key, out, false);
+   agx_compile_shader_nir_impl(nir, key, out, false, false);
 
-   if (out->info.preamble_too_big)
-      agx_compile_shader_nir_impl(copy, key, out, true);
+   if (out->info.preamble_too_big) {
+      agx_compile_shader_nir_impl(copy, key, out, true, false);
+   } else if (copy && (agx_g15_spill() & AGX_G15_SPILL_PRELIVE) &&
+              (out->info.stats.spills || out->info.stats.fills)) {
+      struct agx_shader_part retry;
+      agx_compile_shader_nir_impl(copy, key, &retry, false, true);
+
+      if (!retry.info.preamble_too_big &&
+          agx_spill_cost(&retry.info.stats) < agx_spill_cost(&out->info.stats)) {
+         free(out->binary);
+         *out = retry;
+      } else {
+         free(retry.binary);
+      }
+   }
+
+   if (agx_should_dump(nir, AGX_DBG_SHADERDB)) {
+      agx2_stats_fprintf(stderr, _mesa_shader_stage_to_abbrev(out->info.stage),
+                         &out->info.stats);
+   }
 
    ralloc_free(copy);
 }

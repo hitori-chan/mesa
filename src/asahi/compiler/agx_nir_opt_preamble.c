@@ -52,11 +52,17 @@ def_size(nir_def *def, unsigned *size, unsigned *align,
  * fills its 512 uniform halves, 174 of its 249 uniforms read once, and holds
  * 66 halves of wave-uniform values through its light loop, of 249 live there
  * against 168 for the spiller. In a program whose blocks' live-in values pass
- * the register file, a value held through it costs a spill and fills: about
- * 2.5 instructions a word (that shader's 200 spills and 215 fills of some 70
- * words: an estimate), so a candidate gains up to 1.25 a half, in proportion
- * to its live range up to PRELIVE_SPAN instructions.
+ * the register file, a value held through it costs a spill and its fills, so
+ * a candidate gains up to PRELIVE_COST a half, in proportion to its live
+ * range up to PRELIVE_SPAN instructions. The weight puts the long-lived
+ * values first; a shader that spills is compiled with it as a second try
+ * (agx_compile_shader_nir), which keeps the cheaper. Over Cyberpunk 2077's
+ * 8,091 stages on the drm-shim (without split), a weight of 1.25 to 20 on
+ * every shader took 0.2 to 10 % of the spills and 4.5 to 14.5 % of the fills,
+ * at 20 with 0.4 % more instructions; as a second try, 20 took 13 and 17 %
+ * with 0.24 % fewer.
  */
+#define PRELIVE_COST 20.0f
 #define PRELIVE_SPAN 512
 
 struct prelive {
@@ -121,7 +127,8 @@ shader_cost(nir_def *def, const void *data)
    nir_preamble_class class;
    def_size(def, &size, &align, &class);
 
-   return 1.25f * size * MIN2(last - at, PRELIVE_SPAN) / (float)PRELIVE_SPAN;
+   return PRELIVE_COST * size * MIN2(last - at, PRELIVE_SPAN) /
+          (float)PRELIVE_SPAN;
 }
 
 /* Whether the main program's blocks' live-in values pass G15's register file
@@ -1282,7 +1289,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
 }
 
 bool
-agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
+agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15, bool prelive)
 {
    bool progress = false;
    nir_opt_preamble_options options = preamble_options;
@@ -1292,7 +1299,7 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
       options.avoid_instr_cb = avoid_instr_g15;
       options.can_move_instr_cb = can_move_instr_g15;
 
-      if (agx_g15_spill() & AGX_G15_SPILL_PRELIVE) {
+      if (prelive) {
          pl.over = prelive_over(nir);
          options.shader_cost_cb = shader_cost;
          options.cb_data = &pl;

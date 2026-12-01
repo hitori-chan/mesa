@@ -109,9 +109,9 @@ uint32_t agx_g15_minlod(void);
  * ldtps and sttps (agx_lower_spill, a3_stack_reg); swap, a parallel copy's
  * cycle through a free register (agx_lower_parallel_copy); split, a split
  * that kills its vector counted in the vector's registers, where RA assigns
- * its destinations (agx_split_in_place); prelive, the preamble's knapsack
- * weighs the registers a value would hold in the main program
- * (agx_nir_opt_preamble) */
+ * its destinations (agx_split_in_place); prelive, a main program that
+ * spills compiled again with the preamble's knapsack weighing the values it
+ * holds long, the cheaper kept (agx_compile_shader_nir) */
 enum agx_g15_spill {
    AGX_G15_SPILL_ST      = BITFIELD_BIT(0),
    AGX_G15_SPILL_SWAP    = BITFIELD_BIT(1),
