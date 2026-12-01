@@ -877,7 +877,7 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
          }
 
          if (state->candidate) {
-            if (options->shader_cost_cb)
+            if (options->shader_cost_cb && state->value > 0)
                state->value += options->shader_cost_cb(def, options->cb_data);
 
             state->benefit = state->value -

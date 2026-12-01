@@ -7521,8 +7521,10 @@ typedef struct nir_opt_preamble_options {
 
    /* Optional: what keeping a candidate in the shader costs beyond its
     * instructions (the registers it holds there), in instr_cost_cb's units,
-    * added to its value: the knapsack then prefers, where the storage is
-    * short, the values the shader would hold longest.
+    * added to the value of a candidate that has one (instructions of a cost
+    * to move: a constant or a free move stays where it is): the knapsack then
+    * prefers, where the storage is short, the values the shader would hold
+    * longest.
     */
    float (*shader_cost_cb)(nir_def *def, const void *data);
 
