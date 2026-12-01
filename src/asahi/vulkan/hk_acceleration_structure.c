@@ -1357,7 +1357,8 @@ hk_ray_unit_init(struct hk_device *dev)
 
    uint64_t miss[2] = {miss_va, HK_RAY_W1_DEFAULT};
    dev->ray_unit.state = hk_ray_unit_state(dev->ray_unit.table->va->addr, miss);
-   assert(dev->ray_unit.state.scs_pages == 1550);
+   /* Metal's 1550 with its 92-byte record; ours holds the candidates too */
+   assert(dev->ray_unit.state.scs_pages == 2126);
 
    dev->ray_unit.heap = agx_bo_create(&dev->dev, HK_RAY_HEAP_SLOTS * 16, 0, 0,
                                       "BVH heap");
