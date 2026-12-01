@@ -20,6 +20,7 @@
 #include "bvh/hk_bvh_g15.h"
 #include "hk_ray_programs.h"
 #include "util/os_misc.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -391,6 +392,24 @@ hk_get_build_config(VkDevice device,
                     struct vk_acceleration_structure_build_state *state)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
+
+   /* [tr] the builder of a fast or updatable bottom level, at the 1st, 10th,
+    * 100th... of a process: the A/B's proof of each arm */
+   if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH &&
+       state->leaf_node_count > 4 &&
+       state->build_info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR) {
+      static uint32_t tr_n;
+      uint32_t n = p_atomic_inc_return(&tr_n);
+      uint32_t p = 1;
+      while (p * 10 <= n)
+         p *= 10;
+      if (n == p)
+         fprintf(stderr,
+                 "hk-tr: builder: %s for fast or updatable bottom level %u "
+                 "(%u leaves, flags 0x%x)\n",
+                 HK_PERF(dev, LBVH) ? "LBVH (lbvh)" : "H-PLOC", n,
+                 state->leaf_node_count, state->build_info->flags);
+   }
 
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC ||
        (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_LBVH &&
