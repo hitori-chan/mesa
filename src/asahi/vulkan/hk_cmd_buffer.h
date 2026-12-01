@@ -537,6 +537,12 @@ struct hk_cs {
     */
    bool post_gfx;
 
+   /* A post_gfx stream with a buffer marker's write
+    * (hk_CmdWriteMarkerToMemoryAMD): a barrier may order it before a later
+    * render's writes, so the next render waits for it.
+    */
+   bool marker;
+
    /* Statistics */
    struct {
       uint32_t calls, cmds, flushes, merged;
@@ -599,6 +605,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->cr.wait_stores |= b->cr.wait_stores;
    a->cr.wait_cdm_ts |= b->cr.wait_cdm_ts;
    a->post_gfx &= b->post_gfx;
+   a->marker |= b->marker;
 
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;
