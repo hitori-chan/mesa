@@ -206,6 +206,12 @@ hk_get_image_format_features(struct hk_physical_device *pdev,
    if (cosited_chroma)
       features |= VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
 
+   if (pdev->video.present && vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
+       tiling == VK_IMAGE_TILING_OPTIMAL) {
+      features |= VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR |
+                  VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR;
+   }
+
    return features;
 }
 
@@ -484,6 +490,31 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    if (features == 0)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
+   /* Decode pictures: 2D NV12, optimal (linear as the AVD writes it), one
+    * layer and level (a layer past the first cannot be a V4L2 CAPTURE
+    * buffer, which starts at its dma-buf's start) */
+   const bool video = hk_video_usage(all_usage);
+   if (video) {
+      if (!pdev->video.present ||
+          pImageFormatInfo->format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+          pImageFormatInfo->tiling != VK_IMAGE_TILING_OPTIMAL ||
+          pImageFormatInfo->type != VK_IMAGE_TYPE_2D ||
+          (pImageFormatInfo->flags &
+           (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+            VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+            VK_IMAGE_CREATE_SPARSE_ALIASED_BIT | VK_IMAGE_CREATE_DISJOINT_BIT |
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)) ||
+          (all_usage & (VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR |
+                        VK_IMAGE_USAGE_VIDEO_ENCODE_DST_BIT_KHR |
+                        VK_IMAGE_USAGE_VIDEO_ENCODE_DPB_BIT_KHR |
+                        VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR)))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+      VkResult result = hk_video_check_profile_list(pImageFormatInfo->pNext);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
        pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -738,6 +769,14 @@ hk_GetPhysicalDeviceImageFormatProperties2(
        ((pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
         (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+   if (video) {
+      maxExtent.width = MIN2(maxExtent.width, pdev->video.max_width);
+      maxExtent.height = MIN2(maxExtent.height, pdev->video.max_height);
+      maxMipLevels = 1;
+      maxArraySize = 1;
+      sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+   }
 
    pImageFormatProperties->imageFormatProperties = (VkImageFormatProperties){
       .maxExtent = maxExtent,
@@ -1052,6 +1091,21 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       image->vk.drm_format_mod = modifier;
    }
 
+   /* A decode picture takes the layout of the AVD's CAPTURE format: linear
+    * NV12, its rows and chroma where the node puts them, the decoder's
+    * reference copy and motion vectors after (hk_video.c) */
+   if (hk_video_usage(image->vk.usage)) {
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+
+      if (pCreateInfo->format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+          !hk_video_get_layout(pdev, pCreateInfo->extent.width,
+                               pCreateInfo->extent.height,
+                               &image->video_layout))
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+      image->video = true;
+   }
+
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(pCreateInfo->format);
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
@@ -1082,11 +1136,21 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
             mod_explicit_info->pPlaneLayouts[plane].offset;
       }
 
+      if (image->video) {
+         linear_stride_B = image->video_layout.pitch_B;
+         image->planes[plane].explicit_offset = true;
+         image->planes[plane].offset_B =
+            plane ? image->video_layout.chroma_offset_B : 0;
+      }
+
       bool compressed =
+         !image->video &&
          hk_map_compression(dev, pCreateInfo, plane, image->vk.drm_format_mod);
 
       image->planes[plane].layout = (struct ail_layout){
-         .tiling = hk_map_tiling(dev, pCreateInfo, image->vk.drm_format_mod),
+         .tiling = image->video
+                      ? AIL_TILING_LINEAR
+                      : hk_map_tiling(dev, pCreateInfo, image->vk.drm_format_mod),
          .compressed = compressed,
          .mipmapped_z = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
          .format = hk_format_to_pipe_format(format),
@@ -1284,6 +1348,15 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
       size_B = align64(size_B, align_B);
    }
 
+   /* A decode picture is a dma-buf the AVD writes from its start to its end
+    * (the motion vectors at avd_plane_end): memory of its own, of the type
+    * that can be exported */
+   if (image->video) {
+      memory_types = BITFIELD_BIT(pdev->video.mem_type);
+      align_B = MAX2(align_B, 16384);
+      size_B = align64(MAX2(size_B, image->video_layout.size_B), 16384);
+   }
+
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
    pMemoryRequirements->memoryRequirements.alignment = align_B;
    pMemoryRequirements->memoryRequirements.size = size_B;
@@ -1292,7 +1365,7 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
       switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *dedicated = ext;
-         dedicated->prefersDedicatedAllocation = false;
+         dedicated->prefersDedicatedAllocation = image->video;
          dedicated->requiresDedicatedAllocation = false;
          break;
       }
@@ -1628,6 +1701,15 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
          }
       }
 
+      if (image->video) {
+         image->video_mem = mem;
+         image->video_offset = pBindInfos[i].memoryOffset;
+
+         /* The CPU may hold lines of the new memory (the kernel zeroed its
+          * pages), which the AVD's writes would pass under */
+         hk_video_invalidate(image);
+      }
+
       const VkBindMemoryStatusKHR *status =
          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
       if (status != NULL && status->pResult != NULL)
@@ -1803,10 +1885,16 @@ hk_CopyImageToMemoryEXT(VkDevice _device,
    VK_FROM_HANDLE(hk_device, device, _device);
    VK_FROM_HANDLE(hk_image, image, info->srcImage);
 
+   /* A decode picture: drop what the CPU holds of it before and after, so
+    * neither this read nor a GPU's after the next decode sees stale lines */
+   hk_video_invalidate(image);
+
    for (unsigned i = 0; i < info->regionCount; i++) {
       hk_copy_image_to_memory(device, image, &info->pRegions[i],
                               info->flags & VK_HOST_IMAGE_COPY_MEMCPY_EXT);
    }
+
+   hk_video_invalidate(image);
 
    return VK_SUCCESS;
 }
@@ -1962,6 +2050,8 @@ hk_CopyImageToImageEXT(VkDevice _device,
    VK_FROM_HANDLE(hk_device, device, _device);
    VK_FROM_HANDLE(hk_image, src_image, pCopyImageToImageInfo->srcImage);
    VK_FROM_HANDLE(hk_image, dst_image, pCopyImageToImageInfo->dstImage);
+
+   hk_video_invalidate(src_image);
    bool copy_memcpy =
       pCopyImageToImageInfo->flags & VK_HOST_IMAGE_COPY_MEMCPY_EXT;
 
@@ -1981,6 +2071,8 @@ hk_CopyImageToImageEXT(VkDevice _device,
                                  pCopyImageToImageInfo->pRegions + i,
                                  copy_memcpy);
    }
+
+   hk_video_invalidate(src_image);
 
    return VK_SUCCESS;
 }

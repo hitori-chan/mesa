@@ -253,6 +253,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       enum agx_bo_flags flags = 0;
       if (handle_types)
          flags |= AGX_BO_SHAREABLE;
+
+      /* A decode picture's memory becomes the AVD's dma-buf (hk_video.c) */
+      mem->video = pdev->video.present &&
+                   pAllocateInfo->memoryTypeIndex == pdev->video.mem_type;
+      if (mem->video)
+         flags |= AGX_BO_SHAREABLE;
       if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
          flags |= AGX_BO_WRITEBACK;
 
@@ -285,7 +291,11 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    mem->wsi = wsi_info != NULL && !HK_PERF(dev, ALLEXT);
    mem->wsi_owned = false;
-   if ((mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED)) && !mem->wsi)
+   /* The AVD's V4L2 queue syncs nothing implicitly: a decode picture is not
+    * an external BO for the GPU's submits unless it is exported */
+   mem->ext = (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED)) &&
+              !mem->wsi && !(mem->video && !handle_types);
+   if (mem->ext)
       hk_add_ext_bo(dev, mem->bo);
 
    if (fd_info && fd_info->handleType) {
@@ -345,7 +355,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    p_atomic_add(&heap->used, -((int64_t)mem->bo->size));
 
    if ((mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED)) &&
-       (!mem->wsi || mem->wsi_owned))
+       (!mem->wsi || mem->wsi_owned) && (mem->ext || mem->wsi))
       hk_remove_ext_bo(dev, mem->bo);
 
    /* Freeing mapped memory unmaps it */

@@ -11,6 +11,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_video.h"
 
 #define HK_EVENT_MEM_SIZE sizeof(VkResult)
 
@@ -91,6 +92,11 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_event, event, _event);
 
+   if (hk_cmd_buffer_is_video(cmd)) {
+      hk_video_cmd_event(cmd, event, VK_EVENT_SET);
+      return;
+   }
+
    perf_debug(cmd, "Set event");
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_graphics(cmd);
@@ -104,6 +110,11 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_event, event, _event);
 
+   if (hk_cmd_buffer_is_video(cmd)) {
+      hk_video_cmd_event(cmd, event, VK_EVENT_RESET);
+      return;
+   }
+
    perf_debug(cmd, "Reset event");
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_graphics(cmd);
@@ -116,6 +127,12 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   /* The video queue runs its commands on the CPU in order: an event it sets
+    * is set before, as its barriers (hk_CmdPipelineBarrier2) */
+   if (hk_cmd_buffer_is_video(cmd))
+      return;
+
    perf_debug(cmd, "Wait events");
 
    for (uint32_t i = 0; i < eventCount; ++i)

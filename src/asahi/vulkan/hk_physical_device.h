@@ -10,6 +10,7 @@
 #include "asahi/lib/agx_device.h"
 #include <sys/types.h>
 #include "hk_private.h"
+#include "hk_video.h"
 #include "vk_physical_device.h"
 #include "vk_sync.h"
 #include "wsi_common.h"
@@ -42,13 +43,16 @@ struct hk_physical_device {
 
    // TODO: add mapable VRAM heap if possible
    struct hk_memory_heap mem_heaps[3];
-   VkMemoryType mem_types[3];
+   VkMemoryType mem_types[4];
    uint8_t mem_heap_count;
    uint8_t mem_type_count;
    uint64_t sysmem;
 
    struct hk_queue_family queue_families[3];
    uint8_t queue_family_count;
+
+   /* The video decoder (hk_video.c) */
+   struct hk_video_node video;
 
    struct vk_sync_type syncobj_sync_type;
    const struct vk_sync_type *sync_types[2];
