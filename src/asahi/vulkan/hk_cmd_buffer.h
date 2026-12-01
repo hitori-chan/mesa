@@ -600,6 +600,12 @@ struct hk_cs {
     */
    bool post_gfx;
 
+   /* A post_gfx stream with a buffer marker's write
+    * (hk_CmdWriteMarkerToMemoryAMD): a barrier may order it before a later
+    * render's writes, so the next render waits for it.
+    */
+   bool marker;
+
    /* G15 CDM: a launch since the last barrier. Launches between Vulkan's
     * barriers run unordered (as Metal's concurrent encoder's); a stream's end
     * and an ordered launch after them emit the barrier (hk_cdm_order).
@@ -671,6 +677,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->cr.wait_stores |= b->cr.wait_stores;
    a->cr.wait_cdm_ts |= b->cr.wait_cdm_ts;
    a->post_gfx &= b->post_gfx;
+   a->marker |= b->marker;
    a->cdm_unordered = b->cdm_unordered;
 
    a->stats.calls += b->stats.calls;
