@@ -169,6 +169,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_swapchain_mutable_format = true,
 #endif
       .KHR_synchronization2 = true,
+      .KHR_unified_image_layouts = true,
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_variable_pointers = true,
       .KHR_vertex_attribute_divisor = true,
@@ -769,6 +770,16 @@ hk_get_device_features(
       /* VK_KHR_shader_untyped_pointers */
       .shaderUntypedPointers = true,
 
+      /* VK_KHR_unified_image_layouts: every layout is one on hk (compression
+       * is chosen by usage when the image is made, and a barrier acts on
+       * ZERO_INITIALIZED alone)
+       */
+      .unifiedImageLayouts = true,
+      /* The decode pictures are linear NV12 as the AVD writes them, and the
+       * decode path reads no image layout
+       */
+      .unifiedImageLayoutsVideo = supported_extensions->KHR_video_queue,
+
       /* VK_EXT_shader_uniform_buffer_unsized_array */
       .shaderUniformBufferUnsizedArray = true,
 
@@ -812,6 +823,7 @@ hk_get_device_features(
 static void
 hk_get_device_properties(const struct agx_device *dev,
                          const struct hk_instance *instance,
+                         const struct vk_device_extension_table *supported_extensions,
                          struct vk_properties *properties)
 {
    /* Note: update nir_shader_compiler_options.max_samples when changing this. */
@@ -1376,12 +1388,26 @@ hk_get_device_properties(const struct agx_device *dev,
       // VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT,
       VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
       VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT,
+      /* VK_KHR_dynamic_rendering_local_read: with unifiedImageLayouts every
+       * layout interchangeable with GENERAL is listed
+       */
+      VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+      /* With unifiedImageLayoutsVideo the video layouts too; kept last, trimmed
+       * without a video queue
+       */
+      VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR,
+      VK_IMAGE_LAYOUT_VIDEO_DECODE_SRC_KHR,
+      VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
    };
 
+   uint32_t supported_layout_count = ARRAY_SIZE(supported_layouts);
+   if (!supported_extensions->KHR_video_queue)
+      supported_layout_count -= 3;
+
    properties->pCopySrcLayouts = (VkImageLayout *)supported_layouts;
-   properties->copySrcLayoutCount = ARRAY_SIZE(supported_layouts);
+   properties->copySrcLayoutCount = supported_layout_count;
    properties->pCopyDstLayouts = (VkImageLayout *)supported_layouts;
-   properties->copyDstLayoutCount = ARRAY_SIZE(supported_layouts);
+   properties->copyDstLayoutCount = supported_layout_count;
 
    /* We're a UMR so we can always map every kind of memory */
    properties->identicalMemoryTypeRequirements = true;
@@ -1604,7 +1630,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
                           &supported_features);
 
    struct vk_properties properties;
-   hk_get_device_properties(&pdev->dev, instance, &properties);
+   hk_get_device_properties(&pdev->dev, instance, &supported_extensions,
+                            &properties);
 
    properties.drmHasRender = true;
    properties.drmRenderMajor = major(render_dev);
