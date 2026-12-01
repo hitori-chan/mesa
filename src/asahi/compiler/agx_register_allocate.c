@@ -286,6 +286,57 @@ agx_split_width(const agx_instr *I)
    return width;
 }
 
+BITSET_WORD *
+agx_split_low_values(agx_context *ctx)
+{
+   if (ctx->key->dev.gpu_generation < 15 ||
+       !(agx_g15_spill() & AGX_G15_SPILL_SPLIT))
+      return NULL;
+
+   BITSET_WORD *low = BITSET_CALLOC(ctx->alloc);
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_RCP_CF || I->op == AGX_OPCODE_FMUL_CF) {
+         agx_foreach_ssa_src(I, s)
+            BITSET_SET(low, I->src[s].value);
+         agx_foreach_ssa_dest(I, d)
+            BITSET_SET(low, I->dest[d].value);
+      } else if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                 I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                 I->op == AGX_OPCODE_IMAGE_LOAD) {
+         for (unsigned s = 3; s <= 4; ++s) {
+            if (I->src[s].type == AGX_INDEX_NORMAL)
+               BITSET_SET(low, I->src[s].value);
+         }
+      }
+   }
+
+   return low;
+}
+
+/*
+ * A split that kills its vector takes the vector's registers
+ * (agx_ra_assign_local): its destinations need none of their own, so the
+ * demand and the spiller free the vector before them. Not where a destination
+ * is one RA keeps low (agx_ra's low_only): the vector may sit above where it
+ * may go, and RA then assigns the destinations beside it.
+ */
+bool
+agx_split_in_place(const agx_instr *I, const BITSET_WORD *low)
+{
+   if (!low || I->op != AGX_OPCODE_SPLIT ||
+       I->src[0].type != AGX_INDEX_NORMAL || I->src[0].memory ||
+       !I->src[0].kill)
+      return false;
+
+   agx_foreach_ssa_dest(I, d) {
+      if (BITSET_TEST(low, I->dest[d].value))
+         return false;
+   }
+
+   return true;
+}
+
 /*
  * Calculate register demand in 16-bit registers, while gathering widths and
  * classes. Becuase we allocate in SSA, this calculation is exact in
@@ -303,6 +354,7 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
 
    uint8_t *widths = calloc(ctx->alloc, sizeof(uint8_t));
    enum ra_class *classes = calloc(ctx->alloc, sizeof(enum ra_class));
+   BITSET_WORD *split_low = agx_split_low_values(ctx);
 
    agx_foreach_instr_global(ctx, I) {
       if (I->op == AGX_OPCODE_MOV_IMM && remat)
@@ -370,8 +422,11 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
          late_kill_count = 0;
 
          /* Late-kill sources the first time we see them. This simplifies RA. We
-          * could optimize to early-kill in some situations if we wanted.
+          * could optimize to early-kill in some situations if we wanted. A
+          * split in place frees its vector for its destinations.
           */
+         bool in_place = agx_split_in_place(I, split_low);
+
          agx_foreach_src(I, s) {
             if (!I->src[s].kill)
                continue;
@@ -388,7 +443,11 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
                }
             }
 
-            if (!skip)
+            if (skip)
+               continue;
+            else if (in_place)
+               demand -= widths[I->src[s].value];
+            else
                late_kill_count += widths[I->src[s].value];
          }
 
@@ -415,6 +474,7 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
 
    free(widths);
    free(classes);
+   free(split_low);
    return max_demand;
 }
 

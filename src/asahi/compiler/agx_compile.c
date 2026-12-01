@@ -140,6 +140,8 @@ DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
 static const struct debug_named_value agx_g15_spill_options[] = {
    {"st",   AGX_G15_SPILL_ST,   "G15: spills and fills through the stack registers (mov stN, get_stack), not ldtps and sttps (agx_lower_spill, a3_stack_mem)"},
    {"swap", AGX_G15_SPILL_SWAP, "G15: a parallel copy's cycle through a free register, n + 1 moves, not n - 1 xor swaps (agx_lower_parallel_copy)"},
+   {"split", AGX_G15_SPILL_SPLIT, "G15: a split that kills its vector counted in the vector's registers, as RA assigns it (agx_split_in_place), by the demand and the spiller"},
+   {"prelive", AGX_G15_SPILL_PRELIVE, "G15: the preamble's knapsack weighs the registers a value would hold in a main program over the register file (agx_nir_opt_preamble)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

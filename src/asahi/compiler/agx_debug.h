@@ -104,16 +104,24 @@ enum agx_g15_minlod {
 
 uint32_t agx_g15_minlod(void);
 
-/* AGX_G15_SPILL, register pressure's code (default st,swap): st, spills
- * and fills through the stack registers (mov stN, get_stack), not ldtps and
- * sttps (agx_lower_spill, a3_stack_reg); swap, a parallel copy's cycle
- * through a free register (agx_lower_parallel_copy) */
+/* AGX_G15_SPILL, register pressure's code (default st,swap,split,prelive):
+ * st, spills and fills through the stack registers (mov stN, get_stack), not
+ * ldtps and sttps (agx_lower_spill, a3_stack_reg); swap, a parallel copy's
+ * cycle through a free register (agx_lower_parallel_copy); split, a split
+ * that kills its vector counted in the vector's registers, where RA assigns
+ * its destinations (agx_split_in_place); prelive, the preamble's knapsack
+ * weighs the registers a value would hold in the main program
+ * (agx_nir_opt_preamble) */
 enum agx_g15_spill {
-   AGX_G15_SPILL_ST   = BITFIELD_BIT(0),
-   AGX_G15_SPILL_SWAP = BITFIELD_BIT(1),
+   AGX_G15_SPILL_ST      = BITFIELD_BIT(0),
+   AGX_G15_SPILL_SWAP    = BITFIELD_BIT(1),
+   AGX_G15_SPILL_SPLIT   = BITFIELD_BIT(2),
+   AGX_G15_SPILL_PRELIVE = BITFIELD_BIT(3),
 };
 
-#define AGX_G15_SPILL_DEFAULT (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP)
+#define AGX_G15_SPILL_DEFAULT                                                  \
+   (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP | AGX_G15_SPILL_SPLIT |              \
+    AGX_G15_SPILL_PRELIVE)
 
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);

@@ -42,6 +42,126 @@ def_size(nir_def *def, unsigned *size, unsigned *align,
    *class = preamble_class(def);
 }
 
+/*
+ * AGX_G15_SPILL=prelive: a main program holds a value it computes in
+ * registers from its definition to its last use, where the preamble would
+ * hold it in a uniform. The knapsack sorts candidates by value per half and,
+ * where the uniform storage runs short, keeps the short-lived ones and leaves
+ * in the shader those it holds longest: the descriptors and buffer bases it
+ * reads all over. Cyberpunk 2077's lighting fragment shader (65a459aaf046d243)
+ * fills its 512 uniform halves, 174 of its 249 uniforms read once, and holds
+ * 66 halves of wave-uniform values through its light loop, of 249 live there
+ * against 168 for the spiller. In a program whose blocks' live-in values pass
+ * the register file, a value held through it costs a spill and fills: about
+ * 2.5 instructions a word (that shader's 200 spills and 215 fills of some 70
+ * words: an estimate), so a candidate gains up to 1.25 a half, in proportion
+ * to its live range up to PRELIVE_SPAN instructions.
+ */
+#define PRELIVE_SPAN 512
+
+struct prelive {
+   /* The main program's live-in values pass the register file somewhere */
+   bool over;
+};
+
+/* Where a use reads def, through every loop around it that def is outside */
+static unsigned
+prelive_pos(nir_def *def, nir_src *use)
+{
+   unsigned pos;
+   nir_block *block;
+
+   if (nir_src_is_if(use)) {
+      nir_if *nif = nir_src_use_if(use);
+      block = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+      pos = block->end_ip;
+   } else {
+      nir_instr *instr = nir_src_use_instr(use);
+
+      if (instr->type == nir_instr_type_phi) {
+         nir_phi_src *src = container_of(use, nir_phi_src, src);
+         block = src->pred;
+         pos = block->end_ip;
+      } else {
+         block = instr->block;
+         pos = instr->index;
+      }
+   }
+
+   unsigned at = nir_def_instr(def)->index;
+
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type != nir_cf_node_loop)
+         continue;
+
+      nir_loop *loop = nir_cf_node_as_loop(n);
+      unsigned start = nir_loop_first_block(loop)->start_ip;
+      unsigned end = nir_loop_last_block(loop)->end_ip;
+
+      if (at < start || at > end)
+         pos = MAX2(pos, end);
+   }
+
+   return pos;
+}
+
+static float
+shader_cost(nir_def *def, const void *data)
+{
+   const struct prelive *pl = data;
+   if (!pl || !pl->over)
+      return 0.0;
+
+   unsigned at = nir_def_instr(def)->index, last = at;
+
+   nir_foreach_use_including_if(use, def)
+      last = MAX2(last, prelive_pos(def, use));
+
+   unsigned size, align;
+   nir_preamble_class class;
+   def_size(def, &size, &align, &class);
+
+   return 1.25f * size * MIN2(last - at, PRELIVE_SPAN) / (float)PRELIVE_SPAN;
+}
+
+/* Whether the main program's blocks' live-in values pass G15's register file
+ * less what the spiller holds back (agx_spill_reserved): its values before
+ * the preamble takes the uniform ones, so an estimate. Indexes the
+ * instructions for shader_cost. */
+static bool
+prelive_over(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_index_instrs(impl);
+   nir_metadata_require(impl, nir_metadata_live_defs);
+
+   uint8_t *halves = calloc(impl->ssa_alloc, sizeof(uint8_t));
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def) {
+            halves[def->index] =
+               DIV_ROUND_UP(MAX2(def->bit_size, 16) * def->num_components, 16);
+         }
+      }
+   }
+
+   unsigned max = 0;
+
+   nir_foreach_block(block, impl) {
+      unsigned sum = 0;
+
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i)
+         sum += halves[i];
+
+      max = MAX2(max, sum);
+   }
+
+   free(halves);
+   return max > AGX_G15_MAX_HALFREGS - (AGX_G15_TEX_BASE_REG + 8);
+}
+
 static bool
 all_uses_float(nir_def *def)
 {
@@ -1166,9 +1286,17 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
 {
    bool progress = false;
    nir_opt_preamble_options options = preamble_options;
+   struct prelive pl = {0};
+
    if (g15) {
       options.avoid_instr_cb = avoid_instr_g15;
       options.can_move_instr_cb = can_move_instr_g15;
+
+      if (agx_g15_spill() & AGX_G15_SPILL_PRELIVE) {
+         pl.over = prelive_over(nir);
+         options.shader_cost_cb = shader_cost;
+         options.cb_data = &pl;
+      }
    }
 
    unsigned reserved = sizes[0];

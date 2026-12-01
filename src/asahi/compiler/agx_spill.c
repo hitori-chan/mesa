@@ -201,6 +201,9 @@ struct spill_ctx {
 
    /* If true, we cannot use scratch and must only rematerialize. */
    bool remat_only;
+
+   /* agx_split_low_values: the splits in place (AGX_G15_SPILL=split) */
+   const BITSET_WORD *split_low;
 };
 
 static inline struct spill_block *
@@ -760,6 +763,10 @@ min_algorithm(struct spill_ctx *ctx)
       /* Limit W to make space for the sources we just added */
       limit(ctx, I, ctx->k);
 
+      /* A split in place hands its vector's registers to its destinations */
+      if (agx_split_in_place(I, ctx->split_low))
+         remove_W_if_present(ctx, I->src[0].value);
+
       agx_foreach_ssa_dest(I, d) {
          assert(next_use_cursor >= 1);
          unsigned next_ip = next_ips[--next_use_cursor];
@@ -863,6 +870,8 @@ block_max_demand(struct spill_ctx *ctx, agx_block *block)
       demand -= late_kill;
       late_kill = 0;
 
+      bool in_place = agx_split_in_place(I, ctx->split_low);
+
       agx_foreach_ssa_src(I, s) {
          if (!I->src[s].kill)
             continue;
@@ -871,7 +880,11 @@ block_max_demand(struct spill_ctx *ctx, agx_block *block)
          for (unsigned i = 0; i < s; ++i)
             dupe |= agx_is_equiv(I->src[i], I->src[s]);
 
-         if (!dupe)
+         if (dupe)
+            continue;
+         else if (in_place)
+            demand -= node_size(ctx, I->src[s].value);
+         else
             late_kill += node_size(ctx, I->src[s].value);
       }
 
@@ -1320,6 +1333,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 
    BITSET_WORD *W = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    BITSET_WORD *S = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
+   BITSET_WORD *split_low = agx_split_low_values(ctx);
 
    agx_foreach_block(ctx, block) {
       memset(W, 0, BITSET_BYTES(n));
@@ -1340,6 +1354,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .S = S,
          .spill_base = n,
          .remat_only = remat_only,
+         .split_low = split_low,
       };
 
       compute_w_entry(&sctx);
@@ -1371,6 +1386,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    }
 
    ralloc_free(memctx);
+   free(split_low);
 
    /* Spilling breaks SSA, so we need to repair before validating */
    agx_repair_ssa(ctx);

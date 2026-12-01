@@ -1170,6 +1170,15 @@ agx_validate_ra(UNUSED agx_context *ctx)
 #endif
 
 enum agx_size agx_split_width(const agx_instr *I);
+
+/* AGX_G15_SPILL=split: the values RA may have to place in the low registers
+ * (a texture or sampler index, a coefficient-register form's operand), or
+ * NULL where splits are counted as before */
+BITSET_WORD *agx_split_low_values(agx_context *ctx);
+
+/* Whether split I needs no registers past its vector's (low from
+ * agx_split_low_values) */
+bool agx_split_in_place(const agx_instr *I, const BITSET_WORD *low);
 bool agx_allows_16bit_immediate(agx_instr *I);
 unsigned agx_negate_src_index(agx_instr *I);
 
