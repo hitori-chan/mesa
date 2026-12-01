@@ -1036,7 +1036,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                cmd.flags |= DRM_ASAHI_COMPUTE_RAY_QUERY;
 
             queue->vertex_stores = false;
-            queue->compute_pending |= !cs->post_gfx;
+            queue->compute_pending |= !cs->post_gfx || cs->marker;
             util_dynarray_append(&payload, cmd);
             if (ray_unit) {
                struct drm_asahi_cmd_compute_ray_query rq =
