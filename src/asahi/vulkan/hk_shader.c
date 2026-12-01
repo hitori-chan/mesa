@@ -614,7 +614,7 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
    nir_def_replace(&intr->def, val);
 }
 
-/* HK_G15_ROBUST (default load,store,atomic; vec on request; empty, none): G15's
+/* HK_G15_ROBUST (default vec,load,store,atomic; empty, none): G15's
  * storage buffer access as Apple's compiler does it (D3DMetal's Cyberpunk 2077
  * shaders, macOS 27.2.1): a load whose index is out of bounds keeps its offset
  * and takes a base that points at unmapped memory, where a soft fault reads
