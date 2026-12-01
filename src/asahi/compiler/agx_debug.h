@@ -50,6 +50,34 @@ enum agx_compiler_dbg {
 
 uint64_t agx_get_compiler_debug(void);
 
+/*
+ * G15's code generation arms, read once from environment variables (named in
+ * agx_compile.c), their defaults on: each stays a switch, so that an A/B can
+ * turn one off. They change the code, so agx_g15_latency_key goes into the
+ * drivers' cache keys.
+ *
+ * AGX_G15_LAT, hiding load and sample latency (default
+ * load,xblock,crloop,groups,fit), and AGX_G15_TEX_BUDGET, the occupancy tiers
+ * the early issue may take (agx_pressure_schedule; default -2). check, debug
+ * builds only, verifies every wait (agx_check_waits) and is off by default.
+ */
+enum agx_g15_lat {
+   AGX_G15_LAT_LOAD   = BITFIELD_BIT(0),
+   AGX_G15_LAT_XBLOCK = BITFIELD_BIT(1),
+   AGX_G15_LAT_CRLOOP = BITFIELD_BIT(2),
+   AGX_G15_LAT_CHECK  = BITFIELD_BIT(3),
+   AGX_G15_LAT_FIT    = BITFIELD_BIT(4),
+   AGX_G15_LAT_GROUPS = BITFIELD_BIT(5),
+};
+
+#define AGX_G15_LAT_DEFAULT                                                    \
+   (AGX_G15_LAT_LOAD | AGX_G15_LAT_XBLOCK | AGX_G15_LAT_CRLOOP |               \
+    AGX_G15_LAT_GROUPS | AGX_G15_LAT_FIT)
+
+uint32_t agx_g15_latency(void);
+int32_t agx_g15_tex_budget(void);
+uint64_t agx_g15_latency_key(void);
+
 #ifdef __cplusplus
 } /* extern C */
 #endif
