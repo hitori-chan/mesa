@@ -9,6 +9,7 @@
 #include "hk_shader.h"
 #include "util/disk_cache.h"
 #include "util/u_cpu_detect.h"
+#include "util/u_call_once.h"
 #include "util/u_debug.h"
 #include "util/u_queue.h"
 
@@ -613,6 +614,501 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
    nir_def_replace(&intr->def, val);
 }
 
+/* HK_G15_ROBUST (default load,store,atomic; vec on request; empty, none): G15's
+ * storage buffer access as Apple's compiler does it (D3DMetal's Cyberpunk 2077
+ * shaders, macOS 27.2.1): a load whose index is out of bounds keeps its offset
+ * and takes a base that points at unmapped memory, where a soft fault reads
+ * zeros, so a check is two selects of the base's words for the access, the
+ * hardware adding the offset, not a clamp and selects of the base and the
+ * offset; and vectors stay whole. A store or an atomic out of bounds goes to a
+ * sink page, with no branch.
+ *
+ *    vec     storage buffer accesses vectorized: at the deref level without
+ *            robustness (the 32-bit offset is zero-extended only after the
+ *            vectorizer ran), the bounded loads after explicit IO with it
+ *            (with load); a buffer descriptor's offset word known zero
+ *    load    robust loads: the base selected, vectors whole, a select a
+ *            component for a vector that straddles the end
+ *    store   robust stores without their branch, out of bounds to the sink
+ *            (the base and the index selected)
+ *    atomic  robust atomics the same
+ */
+/* clang-format off */
+static const struct debug_named_value hk_g15_robust_options[] = {
+   {"vec",    HK_G15_ROB_VEC,    "G15: storage buffer loads and stores vectorized (robust: with load)"},
+   {"load",   HK_G15_ROB_LOAD,   "G15, soft faults: a robust load out of bounds reads unmapped memory, one select of its base"},
+   {"store",  HK_G15_ROB_STORE,  "G15: a robust store out of bounds goes to a sink page, no branch"},
+   {"atomic", HK_G15_ROB_ATOMIC, "G15: a robust atomic out of bounds goes to a sink page, no branch"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(hk_g15_robust_opt, "HK_G15_ROBUST",
+                            hk_g15_robust_options, HK_G15_ROB_DEFAULT)
+
+uint32_t
+hk_g15_robust(void)
+{
+   return debug_get_option_hk_g15_robust_opt();
+}
+
+/* The base an out-of-bounds load takes: 256 GiB (high word 0x40, low word
+ * 0). With its 32-bit offset, which the address mode shifts by up to 4
+ * (agx_nir_lower_address), it lands in [256 GiB, 256 GiB + 64 GiB + its size).
+ * On G15 user memory ends at 256 GiB (the read-only alias of the sparse heap,
+ * agx_device.c) and the kernel's range starts at 512 GiB, so nothing is mapped
+ * there; checked on the device (hk_g15_oob_free). A soft fault reads zeros
+ * there. Apple's base is 0, below which macOS maps nothing; ours has the zero
+ * and scratch pages at 4 GiB.
+ *
+ * An out-of-bounds store or atomic does not go there: a store that soft-faults
+ * is not dropped for the loads after it. A load of its address, from the same
+ * thread or a later one, reads what it wrote (dEQP-VK.robustness.robustness2's
+ * readwrite cases, r241: the bounded load and the branchless store each pass
+ * alone, together they fail). It goes to the sink instead, a page of its own
+ * at 448 GiB (high word 0x70) that nothing reads, its offset selected to 0
+ * (hk_rob_branchless_if): three selects, no fault, nothing for a load to see.
+ */
+#define HK_G15_OOB_HI  0x40u
+#define HK_G15_SINK_HI 0x70u
+
+static bool
+hk_g15_oob_free(const struct agx_device *dev)
+{
+   const uint64_t start = (uint64_t)HK_G15_OOB_HI << 32;
+   const uint64_t end = start + (1ull << 36) + AIL_PAGESIZE;
+   const uint64_t sink = (uint64_t)HK_G15_SINK_HI << 32;
+   return dev->user_va_end <= start && end <= sink &&
+          sink + AIL_PAGESIZE <= dev->kernel_va_start;
+}
+
+/* The arms in force on this device: the bounds' arms need the window and the
+ * sink free, the loads' G15's soft faults too */
+uint32_t
+hk_g15_robust_in_force(const struct agx_device *dev)
+{
+   uint32_t flags = hk_g15_robust();
+   if (!flags || dev->params.gpu_generation < 15)
+      return 0;
+
+   if (!hk_g15_oob_free(dev))
+      return flags & HK_G15_ROB_VEC;
+
+   if (!agx_has_soft_fault((struct agx_device *)dev))
+      flags &= ~HK_G15_ROB_LOAD;
+
+   return flags;
+}
+
+/* The sink, where the stores and atomics in force go out of bounds: bound
+ * read-write in the device's VM. False where it could not be. */
+bool
+hk_g15_robust_bind_sink(struct agx_device *dev, struct agx_bo **sink)
+{
+   *sink = NULL;
+   if (!(hk_g15_robust_in_force(dev) & (HK_G15_ROB_STORE | HK_G15_ROB_ATOMIC)))
+      return true;
+
+   struct agx_bo *bo =
+      agx_bo_create(dev, AIL_PAGESIZE, 0, 0, "G15 robust sink");
+   if (!bo)
+      return false;
+
+   if (agx_bo_bind(dev, bo, (uint64_t)HK_G15_SINK_HI << 32, AIL_PAGESIZE, 0,
+                   DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE)) {
+      agx_bo_unreference(dev, bo);
+      return false;
+   }
+
+   *sink = bo;
+   return true;
+}
+
+/* What a robust access's check compares, so that the address the hardware
+ * forms is the one checked:
+ *
+ * - an offset amul(x, S): x, against (B - end) / S + 1, the bound in elements.
+ *   The check holds the unwrapped x * S, and agx_nir_lower_address forms the
+ *   address from x (x << s with the shift, or x * S / 2^s << s), not from a
+ *   wrapped product.
+ * - any other offset: the 32-bit offset itself, against B - (end - 1). Its
+ *   root amul is made an imul, or agx_nir_fuse_lea's relaxed rules (which
+ *   assume no wrap) would form the address from x and the constant, not from
+ *   the offset compared.
+ */
+struct hk_rob_offset {
+   nir_def *offset, *x;
+   uint32_t stride;
+};
+
+static nir_def *
+hk_rob_unrelax(nir_builder *b, nir_scalar s)
+{
+   if (is_op(s, nir_op_amul)) {
+      return nir_imul(b, nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 0)),
+                      nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 1)));
+   }
+
+   return nir_mov_scalar(b, s);
+}
+
+static struct hk_rob_offset
+hk_rob_offset(nir_builder *b, nir_def *offset)
+{
+   nir_scalar s = nir_scalar_resolved(offset, 0);
+
+   if (is_op(s, nir_op_amul)) {
+      nir_scalar srcs[] = {nir_scalar_chase_alu_src(s, 0),
+                           nir_scalar_chase_alu_src(s, 1)};
+      unsigned i = nir_scalar_is_const(srcs[0]) ? 1 : 0;
+      if (nir_scalar_is_const(srcs[1 - i]) &&
+          nir_scalar_as_uint(srcs[1 - i]) != 0) {
+         return (struct hk_rob_offset){
+            .offset = offset,
+            .x = nir_mov_scalar(b, srcs[i]),
+            .stride = nir_scalar_as_uint(srcs[1 - i]),
+         };
+      }
+
+      nir_def *o = hk_rob_unrelax(b, s);
+      return (struct hk_rob_offset){.offset = o, .x = o};
+   }
+
+   if (is_op(s, nir_op_iadd)) {
+      nir_scalar srcs[] = {nir_scalar_chase_alu_src(s, 0),
+                           nir_scalar_chase_alu_src(s, 1)};
+      if (is_op(srcs[0], nir_op_amul) || is_op(srcs[1], nir_op_amul)) {
+         nir_def *o = nir_iadd(b, hk_rob_unrelax(b, srcs[0]),
+                               hk_rob_unrelax(b, srcs[1]));
+         return (struct hk_rob_offset){.offset = o, .x = o};
+      }
+   }
+
+   return (struct hk_rob_offset){.offset = offset, .x = offset};
+}
+
+/* In bounds while x is below this, for the bytes up to end past the offset */
+static nir_def *
+hk_rob_limit(nir_builder *b, nir_def *bound, uint32_t stride, unsigned end)
+{
+   assert(end > 0);
+
+   if (stride) {
+      /* x * S + end <= B  <=>  x < (B - end) / S + 1; none where B < end */
+      nir_def *lim = nir_iadd_imm(
+         b, nir_udiv_imm(b, nir_iadd_imm(b, bound, -(int64_t)end), stride), 1);
+      return nir_bcsel(b, nir_uge_imm(b, bound, end), lim, nir_imm_int(b, 0));
+   }
+
+   /* o + end - 1 < B  <=>  o < B - (end - 1); none where B < end - 1 */
+   unsigned k = end - 1;
+   if (k == 0)
+      return bound;
+
+   return nir_bcsel(b, nir_uge_imm(b, bound, k),
+                    nir_iadd_imm(b, bound, -(int64_t)k), nir_imm_int(b, 0));
+}
+
+/* The base, out of bounds the high word hi's (the window's or the sink's).
+ * Both words selected, as Apple's compiler does: a select of the high word
+ * alone leaves the low word to be copied next to it for the 64-bit register
+ * pair, two moves (drm-shim). */
+static nir_def *
+hk_rob_base(nir_builder *b, nir_def *base, nir_def *valid, uint32_t hi_oob)
+{
+   nir_def *lo = nir_bcsel(b, valid, nir_unpack_64_2x32_split_x(b, base),
+                           nir_imm_int(b, 0));
+   nir_def *hi = nir_bcsel(b, valid, nir_unpack_64_2x32_split_y(b, base),
+                           nir_imm_int(b, hi_oob));
+   return nir_pack_64_2x32_split(b, lo, hi);
+}
+
+/* A robust load (any width, kept whole by explicit IO) from the selected base.
+ * Component c is in bounds while its last byte is: robustBufferAccess2 per
+ * component at robustStorageBufferAccessSizeAlignment = 4, the same bytes as
+ * the per-component loads before. The base is selected on the first, the
+ * others select their value; out of bounds the first reads the window's zero.
+ */
+static void
+lower_load_global_bounded_g15(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+
+   unsigned n = intr->def.num_components, bit_size = intr->def.bit_size;
+   unsigned sz = bit_size / 8;
+   nir_def *bound = intr->src[2].ssa;
+   struct hk_rob_offset o = hk_rob_offset(b, intr->src[1].ssa);
+
+   nir_def *valid[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < n; ++c)
+      valid[c] = nir_ult(b, o.x, hk_rob_limit(b, bound, o.stride, (c + 1) * sz));
+
+   nir_def *base = hk_rob_base(b, intr->src[0].ssa, valid[0], HK_G15_OOB_HI);
+   nir_def *val = nir_load_global(
+      b, n, bit_size, nir_iadd(b, base, nir_u2u64(b, o.offset)),
+      .align_mul = nir_intrinsic_align_mul(intr),
+      .align_offset = nir_intrinsic_align_offset(intr),
+      .access = nir_intrinsic_access(intr));
+
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < n; ++c) {
+      comps[c] = nir_channel(b, val, c);
+      if (c)
+         comps[c] = nir_bcsel(b, valid[c], comps[c],
+                              nir_imm_zero(b, 1, bit_size));
+   }
+
+   nir_def_replace(&intr->def, nir_vec(b, comps, n));
+}
+
+/* An address's 32-bit offset as the sum of a value and a constant */
+static nir_scalar
+hk_rob_split_add(nir_scalar s, uint32_t *k)
+{
+   *k = 0;
+   if (nir_scalar_is_const(s)) {
+      *k = nir_scalar_as_uint(s);
+      return (nir_scalar){NULL, 0};
+   }
+
+   if (is_op(s, nir_op_iadd)) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(c)) {
+            *k = nir_scalar_as_uint(c);
+            nir_scalar y = nir_scalar_chase_alu_src(s, 1 - i);
+            return nir_scalar_resolved(y.def, y.comp);
+         }
+      }
+   }
+
+   return s;
+}
+
+static bool
+hk_rob_scalar_eq(nir_scalar a, nir_scalar b)
+{
+   return a.def == b.def && (a.def == NULL || a.comp == b.comp);
+}
+
+/* nir_lower_explicit_io's robust store or atomic,
+ *
+ *    if (ult(o + size - 1, B)) { [its address's ALU] store_global or
+ *       global_atomic(X + u2u64(o)) }   [an atomic: phi(result, undef)]
+ *
+ * taken out of its branch, out of bounds to the sink. Anything else stays.
+ */
+static bool
+hk_rob_branchless_if(nir_builder *b, nir_if *nif, uint32_t flags)
+{
+   nir_block *then_b = nir_if_first_then_block(nif);
+   nir_block *else_b = nir_if_first_else_block(nif);
+   if (then_b != nir_if_last_then_block(nif) ||
+       else_b != nir_if_last_else_block(nif) ||
+       !exec_list_is_empty(&else_b->instr_list))
+      return false;
+
+   nir_intrinsic_instr *intr = NULL;
+   nir_foreach_instr(instr, then_b) {
+      if (instr->type == nir_instr_type_alu ||
+          instr->type == nir_instr_type_load_const)
+         continue;
+
+      if (instr->type != nir_instr_type_intrinsic || intr)
+         return false;
+
+      intr = nir_instr_as_intrinsic(instr);
+   }
+
+   if (!intr)
+      return false;
+
+   unsigned addr_src, size;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_global:
+      if (!(flags & HK_G15_ROB_STORE) || intr->num_components != 1)
+         return false;
+      addr_src = 1;
+      size = nir_src_bit_size(intr->src[0]) / 8;
+      break;
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+      if (!(flags & HK_G15_ROB_ATOMIC))
+         return false;
+      addr_src = 0;
+      size = intr->def.bit_size / 8;
+      break;
+   default:
+      return false;
+   }
+
+   /* An atomic's result's phi, the block's only one; none for a store */
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   nir_phi_instr *phi = NULL;
+   nir_foreach_phi(p, after) {
+      if (phi || intr->intrinsic == nir_intrinsic_store_global)
+         return false;
+      phi = p;
+   }
+
+   if (phi) {
+      nir_foreach_phi_src(src, phi) {
+         if (src->pred == then_b && src->src.ssa != &intr->def)
+            return false;
+         if (src->pred == else_b &&
+             nir_def_instr(src->src.ssa)->type != nir_instr_type_undef)
+            return false;
+      }
+   }
+
+   /* The condition, ult(o + size - 1, B) */
+   nir_alu_instr *cond = nir_src_as_alu(nif->condition);
+   if (!cond || cond->op != nir_op_ult)
+      return false;
+
+   uint32_t k_cond, k_addr;
+   nir_scalar y_cond =
+      hk_rob_split_add(nir_scalar_resolved(cond->src[0].src.ssa,
+                                           cond->src[0].swizzle[0]),
+                       &k_cond);
+   nir_scalar bound_s =
+      nir_get_scalar(cond->src[1].src.ssa, cond->src[1].swizzle[0]);
+
+   /* The address, X + u2u64(o) or X + a 64-bit constant below 2^32 */
+   nir_alu_instr *add = nir_src_as_alu(intr->src[addr_src]);
+   if (!add || add->op != nir_op_iadd || add->def.bit_size != 64)
+      return false;
+
+   nir_scalar base_s = {NULL, 0}, offset_s = {NULL, 0};
+   bool const_offset = false;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_alu_instr *z = nir_src_as_alu(add->src[i].src);
+      nir_scalar s =
+         nir_get_scalar(add->src[i].src.ssa, add->src[i].swizzle[0]);
+
+      if (z && z->op == nir_op_u2u64 &&
+          nir_src_bit_size(z->src[0].src) == 32) {
+         offset_s = nir_get_scalar(z->src[0].src.ssa, z->src[0].swizzle[0]);
+      } else if (nir_scalar_is_const(s) &&
+                 nir_scalar_as_uint(s) <= UINT32_MAX) {
+         offset_s = s;
+         const_offset = true;
+      } else {
+         continue;
+      }
+
+      base_s = nir_get_scalar(add->src[1 - i].src.ssa,
+                              add->src[1 - i].swizzle[0]);
+      break;
+   }
+
+   if (!offset_s.def)
+      return false;
+
+   nir_scalar y_addr = const_offset
+                          ? hk_rob_split_add(offset_s, &k_addr)
+                          : hk_rob_split_add(nir_scalar_resolved(
+                                                offset_s.def, offset_s.comp),
+                                             &k_addr);
+
+   if (!hk_rob_scalar_eq(y_cond, y_addr) ||
+       k_cond != (uint32_t)(k_addr + size - 1))
+      return false;
+
+   /* Out of the branch: its ALU first, then the access with its base selected
+    */
+   nir_foreach_instr_safe(instr, then_b) {
+      nir_instr_remove(instr);
+      nir_instr_insert(nir_before_cf_node(&nif->cf_node), instr);
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *offset = const_offset
+                        ? nir_imm_int(b, nir_scalar_as_uint(offset_s))
+                        : nir_mov_scalar(b, offset_s);
+   struct hk_rob_offset o = hk_rob_offset(b, offset);
+   nir_def *valid = nir_ult(b, o.x,
+                            hk_rob_limit(b, nir_mov_scalar(b, bound_s),
+                                         o.stride, size));
+
+   /* Out of bounds the sink's first bytes: its base, x 0 (an amul's x, so the
+    * address mode still shifts it in bounds) */
+   nir_def *base =
+      hk_rob_base(b, nir_mov_scalar(b, base_s), valid, HK_G15_SINK_HI);
+   nir_def *x = nir_bcsel(b, valid, o.x, nir_imm_int(b, 0));
+   nir_def *off = o.stride ? nir_amul_imm(b, x, o.stride) : x;
+   nir_src_rewrite(&intr->src[addr_src], nir_iadd(b, base, nir_u2u64(b, off)));
+
+   if (phi) {
+      nir_def_rewrite_uses(&phi->def, &intr->def);
+      nir_instr_remove(&phi->instr);
+   }
+
+   nir_cf_node_remove(&nif->cf_node);
+   return true;
+}
+
+static bool
+hk_rob_branchless(nir_shader *nir, uint32_t flags)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray ifs;
+      util_dynarray_init(&ifs, NULL);
+
+      nir_foreach_block(block, impl) {
+         nir_if *nif = nir_block_get_following_if(block);
+         if (nif)
+            util_dynarray_append(&ifs, nif);
+      }
+
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+      util_dynarray_foreach(&ifs, nir_if *, nif)
+         impl_progress |= hk_rob_branchless_if(&b, *nif, flags);
+
+      util_dynarray_fini(&ifs);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+
+   return progress;
+}
+
+/* The vectorizer's test for robust loads: a component checked as before, so no
+ * new bit size */
+static bool
+hk_rob_vectorize_cb(unsigned align_mul, unsigned align_offset,
+                    unsigned bit_size, unsigned num_components,
+                    int64_t hole_size, nir_intrinsic_instr *low,
+                    nir_intrinsic_instr *high, void *data)
+{
+   if (low->intrinsic == nir_intrinsic_load_global_bounded &&
+       (low->def.bit_size != bit_size || high->def.bit_size != bit_size))
+      return false;
+
+   return agx_mem_vectorize_cb(align_mul, align_offset, bit_size,
+                               num_components, hole_size, low, high, data);
+}
+
+/* agx_nir_options, with explicit IO keeping a robust SSBO vector load whole */
+static nir_shader_compiler_options hk_rob_options;
+
+static void
+hk_rob_options_init(void)
+{
+   hk_rob_options = agx_nir_options;
+   hk_rob_options.has_load_global_bounded_vectors = true;
+}
+
+static const nir_shader_compiler_options *
+hk_rob_nir_options(void)
+{
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+   util_call_once(&once, hk_rob_options_init);
+   return &hk_rob_options;
+}
+
 /* A bounded constant-offset load's check covers the 64-B granule of its last
  * byte. Where the loads of one granule of one buffer select three or more
  * words, the granule's base address is selected instead, out of bounds the
@@ -628,6 +1124,10 @@ struct hk_ubo_granule {
 struct hk_ubo_lower {
    bool soft_fault;
    struct util_dynarray granules;
+
+   /* HK_G15_ROBUST=load: robust SSBO loads lowered by
+    * lower_load_global_bounded_g15 */
+   bool g15_rob_load;
 };
 
 static unsigned
@@ -741,6 +1241,12 @@ lower_load_global_constant_offset_instr(nir_builder *b,
 {
    struct hk_ubo_lower *ctx = data;
    bool *has_soft_fault = &ctx->soft_fault;
+
+   if (intrin->intrinsic == nir_intrinsic_load_global_bounded &&
+       ctx->g15_rob_load) {
+      lower_load_global_bounded_g15(b, intrin);
+      return true;
+   }
 
    if (intrin->intrinsic == nir_intrinsic_load_global_bounded ||
        (intrin->intrinsic == nir_intrinsic_load_global_constant_bounded &&
@@ -1293,20 +1799,47 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_custom_border);
    }
 
+   /* HK_G15_ROBUST's arms in force here */
+   const uint32_t rob = hk_g15_robust_in_force(&dev->dev);
+   const bool robust_ssbo = rs->storage_buffers !=
+                            VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+   bool g15 = dev->dev.params.gpu_generation >= 15;
+
    NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count, set_layouts,
             dev->dev.params.gpu_generation >= 15,
             instance->drirc.misc.d3d_nearest_mip,
-            features & HK_FEAT_BORDER_WITHOUT_FORMAT);
+            features & HK_FEAT_BORDER_WITHOUT_FORMAT, rob & HK_G15_ROB_VEC);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
+
+   /* HK_G15_ROBUST=vec without robustness: the accesses merged on their derefs,
+    * where the offsets are the deref chain's; after explicit IO each address
+    * adds a 32-bit offset zero-extended, whose parts the vectorizer cannot see
+    * (Cyberpunk 2077's light record: 30 dword loads, cp77-isa) */
+   if ((rob & HK_G15_ROB_VEC) && !robust_ssbo) {
+      NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+               &(const nir_load_store_vectorize_options){
+                  .modes = nir_var_mem_ssbo,
+                  .callback = agx_mem_vectorize_cb,
+                  .cb_data = &g15,
+               });
+   }
+
+   /* HK_G15_ROBUST=load: explicit IO keeps a robust load's vector whole, its
+    * components checked by lower_load_global_bounded_g15 */
+   const nir_shader_compiler_options *nir_options = nir->options;
+   if ((rob & HK_G15_ROB_LOAD) && robust_ssbo)
+      nir->options = hk_rob_nir_options();
+
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
             hk_buffer_addr_format(rs->storage_buffers));
+   nir->options = nir_options;
+
    /* One load a vector before the bounds go in: Direct3D 9 shaders through
     * DXVK read a constant a component at a time, and each component's load
     * took its own address, base and bounds check (Grim Dawn's skinned vertex
     * shader: 48 loads for 12 rows, e4cap 2026-11-20).
     */
-   bool g15 = dev->dev.params.gpu_generation >= 15;
    bool robust_ubo = rs->uniform_buffers !=
                      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
 
@@ -1341,11 +1874,31 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    } while (progress);
    _mesa_set_destroy(skip, NULL);
 
+   /* HK_G15_ROBUST=store,atomic: robust stores and atomics out of their
+    * branches; =vec,load: robust loads merged (the vectorizer's check for
+    * robustness keeps apart what a wrapped 32-bit offset could split) */
+   if (robust_ssbo && (rob & (HK_G15_ROB_STORE | HK_G15_ROB_ATOMIC)))
+      NIR_PASS(_, nir, hk_rob_branchless, rob);
+
+   if (robust_ssbo && (rob & HK_G15_ROB_VEC) && (rob & HK_G15_ROB_LOAD)) {
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+               &(const nir_load_store_vectorize_options){
+                  .modes = nir_var_mem_global,
+                  .callback = hk_rob_vectorize_cb,
+                  .cb_data = &g15,
+                  .robust_modes = nir_var_mem_global,
+               });
+   }
+
    nir_move_options opts = nir_move_load_ssbo | nir_move_load_ubo;
    NIR_PASS(progress, nir, nir_opt_sink, opts);
    NIR_PASS(progress, nir, nir_opt_move, opts);
 
-   struct hk_ubo_lower ubo = {.soft_fault = agx_has_soft_fault(&dev->dev)};
+   struct hk_ubo_lower ubo = {
+      .soft_fault = agx_has_soft_fault(&dev->dev),
+      .g15_rob_load = robust_ssbo && (rob & HK_G15_ROB_LOAD),
+   };
    util_dynarray_init(&ubo.granules, NULL);
    bool split = false;
    NIR_PASS(split, nir, nir_shader_intrinsics_pass, split_ubo_vector,

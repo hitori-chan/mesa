@@ -152,6 +152,10 @@ struct agx_device {
     */
    uint64_t sparse_ro_offset;
 
+   /* The end of the user heaps (the read-only alias's included) and the start
+    * of the kernel's range: no user mapping lies between them */
+   uint64_t user_va_end, kernel_va_start;
+
    struct agx_bo *zero_bo, *scratch_bo;
 
    struct renderonly *ro;

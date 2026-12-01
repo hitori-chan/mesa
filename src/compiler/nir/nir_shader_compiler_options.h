@@ -758,6 +758,12 @@ typedef struct nir_shader_compiler_options {
     */
    bool has_load_global_constant_bounded_vectors;
 
+   /** The same for SSBOs: the backend bounds checks each component of a
+    * vector load_global_bounded, so nir_lower_explicit_io keeps an SSBO vector
+    * load whole (stores and atomics stay per component).
+    */
+   bool has_load_global_bounded_vectors;
+
    /** Backend supports load/store_global_offset*/
    bool has_global_offset;
 

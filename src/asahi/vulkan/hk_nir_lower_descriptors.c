@@ -40,6 +40,10 @@ struct lower_descriptors_ctx {
    /* G15: a separate sampler's border for an sRGB view is its first entry
     * (hk_descriptor_set.c, g15_srgb_sampler_entry) */
    bool border_without_format;
+
+   /* HK_G15_ROBUST=vec: a buffer address's offset word is zero for any
+    * binding (try_lower_load_vulkan_descriptor) */
+   bool buffer_w_zero;
 };
 
 /* A sampled image descriptor field's offset in the generation's layout */
@@ -243,8 +247,7 @@ static bool
 try_lower_load_vulkan_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
                                  const struct lower_descriptors_ctx *ctx)
 {
-   ASSERTED const nir_descriptor_type desc_type =
-      nir_intrinsic_desc_type(intrin);
+   const nir_descriptor_type desc_type = nir_intrinsic_desc_type(intrin);
    b->cursor = nir_before_instr(&intrin->instr);
 
    nir_intrinsic_instr *idx_intrin = nir_src_as_intrinsic(intrin->src[0]);
@@ -256,6 +259,17 @@ try_lower_load_vulkan_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
    /* A buffer's address, or an acceleration structure's 64-bit address */
    nir_def *desc = load_descriptor_for_idx_intrin(
       b, idx_intrin, intrin->def.num_components, intrin->def.bit_size, ctx);
+
+   /* Every buffer descriptor's offset word is zero (hk_buffer_address), a
+    * mutable binding's too, where load_descriptor reads it: with the word
+    * known, a storage buffer's accesses differ by constants the vectorizer
+    * sees (Direct3D 12's heaps are mutable bindings). Storage buffers only:
+    * a uniform buffer's constant offsets take hk_ubo_granule's path, which
+    * moved 20 of the full-size CS's preamble loads into its main (drm-shim)
+    */
+   if (ctx->buffer_w_zero && desc_type == nir_descriptor_type_storage_buffer &&
+       intrin->def.num_components == 4 && intrin->def.bit_size == 32)
+      desc = nir_vector_insert_imm(b, desc, nir_imm_int(b, 0), 3);
 
    nir_def_rewrite_uses(&intrin->def, desc);
 
@@ -1147,12 +1161,13 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
                          bool g15, bool d3d_nearest_mip,
-                         bool border_without_format)
+                         bool border_without_format, bool buffer_w_zero)
 {
    struct lower_descriptors_ctx ctx = {
       .g15 = g15,
       .d3d_nearest_mip = d3d_nearest_mip,
       .border_without_format = g15 && border_without_format,
+      .buffer_w_zero = buffer_w_zero,
       .clamp_desc_array_bounds =
          rs->storage_buffers !=
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
