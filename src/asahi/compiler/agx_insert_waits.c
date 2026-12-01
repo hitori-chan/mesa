@@ -9,6 +9,22 @@
 
 #define AGX_MAX_PENDING (8)
 
+/* G15's groups count more: Apple's code issues up to 25 device loads into one
+ * group before its wait (Cyberpunk 2077's compute 5c9016566d3a1dc4, D3DMetal's
+ * shader cache, macOS 27.2.1; 273 of 3,882 such binaries past 8). 24 stays
+ * under what Apple's code shows; the counter's width is not traced.
+ */
+#define AGX_G15_MAX_PENDING (24)
+
+static unsigned
+agx_max_pending(const agx_context *ctx)
+{
+   return (ctx->key->dev.gpu_generation >= 15 &&
+           (agx_g15_latency() & AGX_G15_LAT_DEEP))
+             ? AGX_G15_MAX_PENDING
+             : AGX_MAX_PENDING;
+}
+
 /*
  * Returns whether an instruction is asynchronous and needs a scoreboard slot
  */
@@ -23,7 +39,7 @@ struct slot {
    BITSET_DECLARE(writes, AGX_NUM_REGS);
 
    /* Number of pending messages on this slot. Must not exceed
-    * AGX_MAX_PENDING for correct results.
+    * agx_max_pending for correct results.
     */
    uint8_t nr_pending;
 };
@@ -186,7 +202,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 
       /* Check for slot overflow */
       if (instr_is_async(I) &&
-          slots[I->scoreboard].nr_pending >= AGX_MAX_PENDING)
+          slots[I->scoreboard].nr_pending >= agx_max_pending(ctx))
          wait_mask |= BITSET_BIT(I->scoreboard);
 
       /* Insert the appropriate waits, clearing the slots */
@@ -240,7 +256,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
  *   image barriers, the pixel fences, get_sr_barrier), a superset of
  *   agx_insert_waits_local's two, since the drain left nothing of an earlier
  *   block in flight at any of them,
- * - before an asynchronous instruction whose slot is full (AGX_MAX_PENDING),
+ * - before an asynchronous instruction whose slot is full (agx_max_pending),
  * - before a stop outside the exit block, for every slot (the drain did);
  *   and at the exit block's logical end, for the slots holding an instruction
  *   issued in another block, so that what can be in flight at a program's end
@@ -434,7 +450,7 @@ xb_choose(agx_context *ctx, struct xb_state *st, agx_block *block,
    for (unsigned i = 0; i < n; ++i) {
       key[i] = st->nr[i] ? need[i] : (uint64_t)UINT32_MAX + 1;
 
-      if (st->nr[i] < AGX_MAX_PENDING &&
+      if (st->nr[i] < agx_max_pending(ctx) &&
           (best < 0 || key[i] > key[best] ||
            (key[i] == key[best] && last[i] > last[best])))
          best = i;
@@ -591,7 +607,7 @@ agx_insert_waits_xblock(agx_context *ctx)
  * fixed point). An instruction that reads or writes a pending instruction's
  * destination, a barrier or a stop outside the exit block with one pending,
  * one issued in another block still pending at the exit block's logical end,
- * or a slot past AGX_MAX_PENDING (its count the maximum over the paths) fails
+ * or a slot past agx_max_pending (its count the maximum over the paths) fails
  * the compile, as agx_validate does.
  */
 struct wc_op {
@@ -685,8 +701,8 @@ wc_block(struct wc *c, agx_block *block, BITSET_WORD *cur, BITSET_WORD *skip,
 
       if (xb_async(I)) {
          assert(c->ops[id].I == I);
-         if (++cnt[I->scoreboard] > AGX_MAX_PENDING && report)
-            wc_report(c, I, "slot past AGX_MAX_PENDING", id);
+         if (++cnt[I->scoreboard] > agx_max_pending(c->ctx) && report)
+            wc_report(c, I, "slot past its pending maximum", id);
 
          BITSET_SET(cur, id);
          id++;
