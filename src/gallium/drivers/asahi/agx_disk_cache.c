@@ -19,8 +19,11 @@
 #include "agx_disk_cache.h"
 #include "agx_state.h"
 
-/* Flags that are allowed and do not disable the disk cache */
-#define ALLOWED_FLAGS (AGX_DBG_NO16)
+/* Flags that are allowed and do not disable the disk cache: hwrt, which
+ * agx_open_device sets by default on G15 with the kernel's ray-unit features,
+ * and nohwrt choose Vulkan's ray-query walk, which GL never compiles
+ */
+#define ALLOWED_FLAGS (AGX_DBG_NO16 | AGX_DBG_HWRT | AGX_DBG_NOHWRT)
 
 /**
  * Compute a disk cache key for the given uncompiled shader and shader key.
