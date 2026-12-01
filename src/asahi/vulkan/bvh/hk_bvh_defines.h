@@ -89,13 +89,6 @@ struct hk_bvh_header {
    uint32_t copy_dispatch_size[3];
 };
 
-#ifdef VULKAN
-TYPE(hk_bvh_header, 8);
-TYPE(hk_bvh_box_node, 4);
-TYPE(hk_bvh_triangle_node, 4);
-TYPE(hk_bvh_aabb_node, 4);
-TYPE(hk_bvh_instance_node, 8);
-#endif
 
 /* The root box node is the first node after the header; an empty structure's
  * has no child.
@@ -123,7 +116,93 @@ struct hk_encode_args {
    uint64_t size;
    uint32_t leaf_node_count;
    uint32_t geometry_type;
+   /* built to be updated: the parent links written (HK_BVH_PARENTS) */
+   uint32_t updatable;
+   uint32_t padding;
 };
+
+/* An updatable structure (a bottom level built with ALLOW_UPDATE) keeps each
+ * node's parent after the walk's pad, 32 bits a node: leaf i's at i, box i's
+ * at the leaf count plus i, the parent box's index shifted left once with
+ * the node's slot in it (bit 0), the root's HK_BVH_INVALID_NODE. A refit
+ * (refit.comp) climbs them from the leaves. Its builds are LBVH's over every
+ * primitive (the builder's ALWAYS_ACTIVE), so a structure of n leaves has
+ * max(n, 2) - 1 boxes.
+ */
+#define HK_BVH_PARENTS(leaf_nodes_offset, leaf_count, leaf_size)               \
+   ((leaf_nodes_offset) + (leaf_count) * (leaf_size) + HK_BVH_NODE_PREFETCH_SIZE)
+
+/* A refit's workgroup, one leaf an invocation */
+#define HK_REFIT_WORKGROUP 64
+
+/* A refit's geometry: its primitives are leaves first_id (the geometry
+ * data's) on, their workgroups first_group on in the batch's one dispatch.
+ * The update scratch holds a counter a box (the children that reached it)
+ * and then each box's two children's boxes, unwidened.
+ */
+struct hk_refit_geometry {
+   vk_bvh_geometry_data geom;
+   VOID_REF src;
+   VOID_REF dst;
+   VOID_REF scratch;
+   uint32_t leaf_node_count;
+   uint32_t first_group;
+   uint32_t primitive_count;
+   uint32_t padding;
+};
+
+/* A refit's preparation (refit.comp under HK_REFIT_INIT), one dispatch for
+ * the batch's updates: each update's counters cleared, and an update to
+ * another structure given what the refit does not write, the header (and an
+ * empty structure's root) and the parent links, as words: word i of the
+ * update's run is counter i, head word i, then parent link i - head_words.
+ */
+struct hk_refit_init {
+   VOID_REF src;
+   VOID_REF dst;
+   VOID_REF scratch;
+   uint32_t counters;
+   /* words copied from the structure's start, 0 in place */
+   uint32_t head_words;
+   /* the parent links' offset, and their words copied (0 in place) */
+   uint32_t parents;
+   uint32_t parent_words;
+   uint32_t first_group;
+   /* the run's words, the larger of the counters and the copy's */
+   uint32_t words;
+};
+
+struct hk_refit_args {
+   /* the batch's hk_refit_geometry (hk_refit_init under HK_REFIT_INIT), by
+    * first_group
+    */
+   VOID_REF geometries;
+   uint32_t count;
+   uint32_t padding;
+};
+
+#ifdef VULKAN
+TYPE(hk_bvh_header, 8);
+TYPE(hk_bvh_box_node, 4);
+TYPE(hk_bvh_triangle_node, 4);
+TYPE(hk_bvh_aabb_node, 4);
+TYPE(hk_bvh_instance_node, 8);
+TYPE(hk_refit_geometry, 8);
+TYPE(hk_refit_init, 8);
+
+#define HK_FLT_EPSILON 1.1920928955078125e-7
+
+/* A child's box in its parent, widened a little for watertightness
+ * (lavapipe's): the encoder's and the refit's
+ */
+vk_aabb
+hk_bvh_widen(vk_aabb box)
+{
+   box.min -= max(abs(box.min), vec3(1.0)) * HK_FLT_EPSILON;
+   box.max += max(abs(box.max), vec3(1.0)) * HK_FLT_EPSILON;
+   return box;
+}
+#endif
 
 #define HK_COPY_MODE_SERIALIZE   0
 #define HK_COPY_MODE_DESERIALIZE 1
