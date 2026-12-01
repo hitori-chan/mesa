@@ -686,6 +686,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
 
    /* ...we can distinguish the top/bottom half by an address bit */
    dev->sparse_ro_offset = user_size;
+   dev->user_va_end = user_start + 2 * user_size;
+   dev->kernel_va_start = vm_create.kernel_start;
    assert((user_start & dev->sparse_ro_offset) == 0);
    assert(((user_start + (user_size - 1)) & dev->sparse_ro_offset) == 0);
 
