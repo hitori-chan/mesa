@@ -60,12 +60,13 @@ struct hk_g15_unit {
 /* G15's ray-unit SCS in Metal's layout (spec agx-g15c/ray-tracing.md, SCS
  * memory): 96 cliques of 32 rays; the traversal stacks from 0x58000, 8 bytes
  * a level a ray, then the driver payload, the per-ray record (DriverData).
- * 232 levels and 92 bytes are Metal's with one instance level, the layout
- * the replays ran (Run 1, #706).
+ * 232 levels are Metal's with one instance level, as the replays ran (Run 1,
+ * #706); the record is Metal's 92 bytes then the candidates' segment of our
+ * own (HK_RAY_HITS), 860 bytes a ray.
  */
 #define HK_RAY_CLIQUES     96
 #define HK_RAY_DEPTH       232
-#define HK_RAY_DRIVER_DATA 92
+#define HK_RAY_DRIVER_DATA (92 + HK_RAY_HIT_SLOTS * 4 * 8)
 #define HK_RAY_STACKS      0x58000
 #define HK_RAY_RECORDS                                                         \
    (HK_RAY_STACKS + 8 * HK_RAY_DEPTH * HK_RAY_CLIQUES * 32)
@@ -88,21 +89,35 @@ struct hk_g15_unit {
 #define HK_RAY_INSTANCE    0x780
 #define HK_RAY_LEAF        0xA00
 
-/* The candidate path (HK_HWRT_CAND, not the default yet): the quad leaves of
- * non-opaque triangles a group's program met, handed back to the issuing
- * kernel (reply code 3 with CommittedCommon bit 62, as the unit's own
- * request for the ray back), which tests them, hands each hit to the shader
- * as a candidate and resumes the walk. Their low words, five a ray, and a
- * word of the count (3:0, 15 an overflow) and the leaves' bits 47:32 (31:16)
- * lie in segments our programs leave unused (Metal's
- * CommittedPerPrimitiveData, IntersectionFunctionBufferData and its user
- * data), so the layout stays Metal's: 0x400, 0x404, 0x500, 0x504, 0x604 a
- * lane's 8 bytes on, the word at 0x600.
+/* The candidate path: the hits the quad and box programs find on
+ * non-opaque triangles and on boxes, kept in the record as Metal's query
+ * keeps them in RayQueryCandidates (agx.commit_parallel.triangle, the
+ * runtime library: the count in its metadata word, the ray handed back,
+ * code 3, once the count + 8 passes the compiler's capacity): each program
+ * appends its hits and the walk goes on; once more than eight wait, the next
+ * group could overflow, so the ray is handed back (CommittedCommon bit 62,
+ * as the unit's own request for it). A group adds HK_RAY_HIT_GROUP at most:
+ * a node's eight leaf children, each a quad of two triangles a ray may both
+ * hit (Metal's eight are a triangle a leaf, inferred): the slots are the
+ * eight kept and a group's sixteen (with sixteen slots, a group with more
+ * hits than the slots left lost the rest: dEQP-VK.ray_query.stress's
+ * stacked triangles, inferred). The issuing kernel hands each hit to the
+ * shader as a candidate, as tested, and resumes the walk, or, the walk
+ * over, hands on what is left. 24 hits a ray, four 8-byte rows each, a
+ * lane's 8 bytes on: hit j's row r at HK_RAY_HITS + 0x400 j + 0x100 r:
+ * t and u; v and the primitive ID; the geometry ID with bit 31 a triangle's
+ * front facing or a box's opacity, and the leaf's low word with the
+ * triangle in bit 0 (bit 1 a box); the instance leaf's low word, and the
+ * leaf's bits 47:32 with the instance leaf's in 31:16. Their count is the
+ * word at 0x600 (Metal's IntersectionFunctionBufferUserData, which our
+ * programs leave unused).
  */
 #define HK_RAY_HB_META     0x600
-#define HK_RAY_HB_LEAVES   5
-#define HK_RAY_HB_AT(k)                                                        \
-   ((k) < 2 ? 0x400 + 4 * (k) : (k) < 4 ? 0x500 + 4 * ((k) - 2) : 0x604)
+#define HK_RAY_HIT_GROUP   16
+#define HK_RAY_HIT_SLOTS   (8 + HK_RAY_HIT_GROUP)
+#define HK_RAY_HITS        (92 * 32)
+#define HK_RAY_HIT_ROW     0x100
+#define HK_RAY_HIT_STRIDE  (4 * HK_RAY_HIT_ROW)
 
 /* The committed triangle's quad leaf, for its vertex positions: the address's
  * low word with the triangle in bit 0 (a leaf is 64-byte aligned), and bits
