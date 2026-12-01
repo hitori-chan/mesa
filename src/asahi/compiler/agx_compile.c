@@ -6064,14 +6064,19 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
     * should not hit any disassembler errors.
     */
    bool dump_shaders = agx_should_dump(nir, AGX_DBG_SHADERS);
+   FILE *fp = dump_shaders ? stdout : NULL;
 #ifndef NDEBUG
-   bool selftest = !dump_shaders;
+   /* A sandbox may refuse /dev/null (Chromium's GPU process): no self-test
+    * there, where the disassembler would print to NULL
+    */
+   if (!dump_shaders)
+      fp = fopen("/dev/null", "w");
+   bool selftest = !dump_shaders && fp;
 #else
    bool selftest = false;
 #endif
 
-   if (dump_shaders || selftest) {
-      FILE *fp = selftest ? fopen("/dev/null", "w") : stdout;
+   if (fp) {
       bool g15 = key->dev.gpu_generation >= 15;
       bool errors = g15 ? agx3_disassemble(binary->data + offset,
                                            binary->size - offset, fp)
