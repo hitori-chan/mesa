@@ -218,6 +218,41 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
    libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL, address, value);
 }
 
+/* VK_AMD_buffer_marker (vkCmdWriteBufferMarker{,2}AMD reach this through the
+ * runtime). A marker orders only after the earlier commands' stage and the
+ * earlier markers, and its write is a transfer write that nothing inside a
+ * render pass can wait on: in a pass it goes behind the render with the
+ * queries' writes, and the pass goes on. vkd3d-proton writes Direct3D 12's
+ * WriteBufferImmediate markers with it; without it, a MARKER_IN ends the pass
+ * and the next one loads its targets again. The writes behind a render run in
+ * parallel, so a later marker to an address takes the earlier one's place; the
+ * next render waits for them, as a barrier may order a marker before it.
+ */
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
+                             const VkMemoryMarkerInfoAMD *pInfo)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   uint64_t address = pInfo->dstRange.address;
+   bool after_gfx = cmd->current_cs.gfx != NULL;
+
+   if (after_gfx && cmd->current_cs.post_gfx) {
+      util_dynarray_foreach(&cmd->current_cs.post_gfx->imm_writes,
+                            struct libagx_imm_write, w) {
+         if (w->address == address) {
+            w->value = pInfo->marker;
+            cmd->current_cs.post_gfx->marker = true;
+            return;
+         }
+      }
+   }
+
+   hk_queue_write(cmd, address, pInfo->marker, after_gfx);
+
+   if (after_gfx && cmd->current_cs.post_gfx)
+      cmd->current_cs.post_gfx->marker = true;
+}
+
 static void
 emit_zero_queries(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
                   uint32_t first_index, uint32_t num_queries,
