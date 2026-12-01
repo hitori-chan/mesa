@@ -6,6 +6,7 @@
 
 #include "compiler/nir/nir_builder.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
 #include "agx_nir_texture.h"
@@ -127,8 +128,10 @@ shader_cost(nir_def *def, const void *data)
    nir_preamble_class class;
    def_size(def, &size, &align, &class);
 
-   return PRELIVE_COST * size * MIN2(last - at, PRELIVE_SPAN) /
-          (float)PRELIVE_SPAN;
+   /* [tr] cp77-fs-spills: AGX_TR_PRELIVE_K, the cost a half in hundredths */
+   float k = debug_get_num_option("AGX_TR_PRELIVE_K", (long)(PRELIVE_COST * 100)) /
+             100.0f;
+   return k * size * MIN2(last - at, PRELIVE_SPAN) / (float)PRELIVE_SPAN;
 }
 
 /* Whether the main program's blocks' live-in values pass G15's register file

@@ -21,6 +21,7 @@
  * IN THE SOFTWARE.
  */
 
+#include <stdlib.h>
 #include "util/set.h"
 #include "nir.h"
 #include "nir_builder.h"
@@ -947,6 +948,27 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
    }
 
    free(candidates);
+
+   /* [tr] cp77-fs-spills: each candidate the knapsack weighed */
+   if (getenv("NIR_TR_PREAMBLE")) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (!def)
+               continue;
+
+            def_state *st = &ctx.states[def->index];
+            if (!st->candidate || !st->size)
+               continue;
+
+            fprintf(stderr, "[tr] preamble: %s size %u value %.2f per half %.2f ",
+                    st->replace ? "in " : "out", st->size, st->value,
+                    st->value / st->size);
+            nir_print_instr(instr, stderr);
+            fprintf(stderr, "\n");
+         }
+      }
+   }
 
    /* Determine which if's need to be reconstructed, based on the replacements
     * we did.
