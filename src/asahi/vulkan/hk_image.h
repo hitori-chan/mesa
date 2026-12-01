@@ -11,6 +11,7 @@
 #include "vulkan/vulkan_core.h"
 
 #include "hk_private.h"
+#include "hk_video.h"
 
 #include "vk_format.h"
 #include "vk_image.h"
@@ -82,6 +83,13 @@ struct hk_image {
 
    uint8_t plane_count;
    struct hk_image_plane planes[3];
+
+   /* A decode picture (hk_video.c): linear NV12 as the AVD's CAPTURE format
+    * lays it out, the memory it is bound to and where */
+   bool video;
+   struct hk_video_layout video_layout;
+   struct hk_device_memory *video_mem;
+   uint64_t video_offset;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
