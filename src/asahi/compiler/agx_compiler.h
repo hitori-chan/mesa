@@ -1092,6 +1092,13 @@ void agx_reindex_ssa(agx_context *ctx);
 void agx_ra(agx_context *ctx);
 void agx_lower_64bit_postra(agx_context *ctx);
 void agx_insert_waits(agx_context *ctx);
+
+/* The scoreboard slots agx_insert_waits assigns: two, or on G15 with
+ * AGX_G15_LAT=groups the free result groups (agx3_assign_groups): 3, 4 and 5,
+ * and 1 in fragment and compute shaders (st_vary's, A3_VARY_G, elsewhere) */
+#define AGX_MAX_SLOTS 4
+
+unsigned agx_num_slots(const agx_context *ctx);
 void agx_opt_empty_else(agx_context *ctx);
 void agx_opt_register_cache(agx_context *ctx);
 void agx_opt_break_if(agx_context *ctx);
