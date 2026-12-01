@@ -50,11 +50,14 @@ agx_num_slots(const agx_context *ctx)
        !(agx_g15_latency() & AGX_G15_LAT_GROUPS))
       return 2;
 
-   return (ctx->stage == MESA_SHADER_FRAGMENT ||
-           ctx->stage == MESA_SHADER_COMPUTE ||
-           ctx->stage == MESA_SHADER_KERNEL)
-             ? 4
-             : 3;
+   /* Spills through the stack registers keep group 5 (A3_SPILL_G) to
+    * themselves: a slot fewer, not a fill waiting for a load in flight */
+   return ((ctx->stage == MESA_SHADER_FRAGMENT ||
+            ctx->stage == MESA_SHADER_COMPUTE ||
+            ctx->stage == MESA_SHADER_KERNEL)
+              ? 4
+              : 3) -
+          ctx->g15_st_spills;
 }
 
 /*
