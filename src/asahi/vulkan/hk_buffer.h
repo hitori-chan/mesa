@@ -18,6 +18,11 @@ struct hk_physical_device;
 struct hk_buffer {
    struct vk_buffer vk;
 
+   /* The memory bound and where, for the CPU's reads (a video decode's
+    * bitstream); NULL for a sparse buffer */
+   struct hk_device_memory *mem;
+   uint64_t mem_offset;
+
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 
