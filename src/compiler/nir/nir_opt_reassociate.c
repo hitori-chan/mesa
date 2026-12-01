@@ -445,7 +445,14 @@ find_best_pair_in_chain(struct chain *c, void *pair_freq)
    return best_freq > 1 ? best : (struct pair){0};
 }
 
-/* Compare ranks. Tie break to ensure the sort-by-rank sort is stable */
+/* Compare ranks. Tie break to ensure the sort-by-rank sort is stable: on the
+ * definition, then the component, so that the components of one vector are
+ * ordered as separate definitions would be and a duplicated component lies
+ * next to its copy, where reassociate_chain groups the pair. Without the
+ * component, qsort left the components of one vector in any order: a
+ * vectorized load of reflect's I and N turned (N * N) * (2 * I) into
+ * ((2 * N) * N) * I, which overflows for |N| near 2^63.
+ */
 static int
 cmp_rank(const void *a_, const void *b_, void *ctx)
 {
@@ -455,8 +462,10 @@ cmp_rank(const void *a_, const void *b_, void *ctx)
 
    if (ra != rb)
       return ra - rb;
-   else
+   else if (a->def->index != b->def->index)
       return a->def->index - b->def->index;
+   else
+      return a->comp - b->comp;
 }
 
 /* An operand of the tree reassociate_chain builds: a source, or a source
