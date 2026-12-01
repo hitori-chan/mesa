@@ -992,7 +992,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                cmd.flags |= DRM_ASAHI_COMPUTE_WAIT_STORES;
 
             queue->vertex_stores = false;
-            queue->compute_pending |= !cs->post_gfx;
+            queue->compute_pending |= !cs->post_gfx || cs->marker;
             util_dynarray_append(&payload, cmd);
             nr_cdm++;
          } else {
