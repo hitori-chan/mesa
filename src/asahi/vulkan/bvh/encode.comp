@@ -6,7 +6,9 @@
  * Invocation i writes box node i and leaf i: box i is the intermediate tree's
  * internal node (count - 1 - i), so the root, which the builder writes last,
  * is box 0, and leaves keep their index, the primitive's (inactive ones
- * included: the builder does not compact them). No invocation waits on another.
+ * included: the builder does not compact them). An updatable structure's box
+ * i also writes its children's parent links (HK_BVH_PARENTS), the root's
+ * its own. No invocation waits on another.
  */
 
 #version 460
@@ -31,8 +33,6 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform CONSTS {
    hk_encode_args args;
 };
-
-#define FLT_EPSILON 1.1920928955078125e-7
 
 /* The builder writes no triangle pairs (VK_BUILD_FLAG_HAS_QUADS) for us */
 uint32_t
@@ -137,18 +137,12 @@ encode_leaf(uint32_t i, uint32_t leaf_nodes_offset)
    }
 }
 
-/* Widens a child's box a little, for watertightness (lavapipe's) */
-vk_aabb
-widen(vk_aabb box)
-{
-   box.min -= max(abs(box.min), vec3(1.0)) * FLT_EPSILON;
-   box.max += max(abs(box.max), vec3(1.0)) * FLT_EPSILON;
-   return box;
-}
-
 void
 encode_box(uint32_t i, uint32_t internal_count, uint32_t leaf_nodes_offset)
 {
+   REF(uint32_t) parents = REF(uint32_t)(OFFSET(
+      args.output_bvh, HK_BVH_PARENTS(leaf_nodes_offset, args.leaf_node_count, leaf_size())));
+
    uint32_t root_offset = args.leaf_node_count * ir_leaf_size();
    vk_ir_box_node src = DEREF(INDEX(vk_ir_box_node, OFFSET(args.intermediate_bvh, root_offset),
                                     internal_count - 1 - i));
@@ -164,17 +158,26 @@ encode_box(uint32_t i, uint32_t internal_count, uint32_t leaf_nodes_offset)
       }
 
       uint32_t offset = ir_id_to_offset(child);
-      node.bounds[c] = widen(DEREF(REF(vk_ir_node)(OFFSET(args.intermediate_bvh, offset))).aabb);
+      node.bounds[c] = hk_bvh_widen(DEREF(REF(vk_ir_node)(OFFSET(args.intermediate_bvh, offset))).aabb);
 
+      uint32_t link;
       if (offset < root_offset) {
          uint32_t leaf = offset / ir_leaf_size();
          node.children[c] = (leaf_nodes_offset + leaf * leaf_size()) | leaf_type();
+         link = leaf;
       } else {
          uint32_t box = internal_count - 1 - (offset - root_offset) / SIZEOF(vk_ir_box_node);
          node.children[c] =
             (HK_BVH_ROOT_NODE_OFFSET + box * SIZEOF(hk_bvh_box_node)) | hk_bvh_node_internal;
+         link = args.leaf_node_count + box;
       }
+
+      if (args.updatable != 0)
+         DEREF(INDEX(uint32_t, parents, link)) = (i << 1) | c;
    }
+
+   if (args.updatable != 0 && i == 0)
+      DEREF(INDEX(uint32_t, parents, args.leaf_node_count)) = HK_BVH_INVALID_NODE;
 
    DEREF(INDEX(hk_bvh_box_node, OFFSET(args.output_bvh, HK_BVH_ROOT_NODE_OFFSET), i)) = node;
 }
