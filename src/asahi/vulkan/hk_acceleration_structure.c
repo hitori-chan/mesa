@@ -1572,30 +1572,69 @@ hk_ray_unit_init(struct hk_device *dev)
    return VK_SUCCESS;
 }
 
-/* [tr] rt-utable: the log, a line a record (hk_ray_programs.c, rp_tr_log) */
+/* [tr] rt-utable: the log (hk_ray_programs.c, rp_tr_log): the starts by
+ * kind and entry, by ray, then a line a record
+ */
 static void
 hk_tr_utable_print(struct hk_device *dev)
 {
-   const uint32_t *w = agx_bo_map(dev->ray_unit.tr_log);
-   uint32_t n = w[0];
+   static const char kinds[HK_TR_KINDS] = {'M', 'Q', 'P', 'O'};
+   const uint8_t *m = agx_bo_map(dev->ray_unit.tr_log);
+   const uint32_t *hist = (const uint32_t *)(m + HK_TR_LOG_HIST);
+   const uint32_t *cnt = (const uint32_t *)(m + HK_TR_LOG_CNT);
+   const uint32_t *recs = (const uint32_t *)(m + HK_TR_LOG_REC);
+   unsigned starts = 0, rays = 0, nrec = 0;
 
-   fprintf(stderr, "hk-utable: log %u records%s\n", n,
-           n > HK_TR_LOG_RECORDS ? " (the first kept)" : "");
-   for (unsigned k = 0; k < MIN2(n, HK_TR_LOG_RECORDS); ++k) {
-      const uint32_t *r = w + 16 + 16 * k;
+   for (unsigned i = 0; i < HK_TR_KINDS * 2 * 1025; ++i)
+      starts += hist[i];
+   for (unsigned r = 0; r < HK_TR_RAYS; ++r) {
+      unsigned n = 0;
+      for (unsigned k = 0; k < HK_TR_KINDS; ++k)
+         n += cnt[r * HK_TR_KINDS + k];
+      rays += n != 0;
+   }
+   for (unsigned i = 0; i < HK_TR_RAYS * HK_TR_KINDS * HK_TR_LANES; ++i)
+      nrec += recs[16 * i] != 0;
+   fprintf(stderr, "hk-utable: log %u starts, %u rays, %u records\n", starts,
+           rays, nrec);
+
+   for (unsigned i = 0; i < HK_TR_KINDS * 2 * 1025; ++i) {
+      if (!hist[i])
+         continue;
+      unsigned k = i / (2 * 1025), g = (i / 1025) % 2, e = i % 1025;
       char entry[16];
-      if ((r[0] & 0xffff) == 0xffff)
+      if (e == 1024)
          snprintf(entry, sizeof(entry), "stray");
       else
-         snprintf(entry, sizeof(entry), "%u", r[0] & 0xffff);
+         snprintf(entry, sizeof(entry), "%u", e);
+      fprintf(stderr, "hk-utable: starts %c%u:%s %u\n", kinds[k], g, entry,
+              hist[i]);
+   }
+
+   for (unsigned r = 0; r < HK_TR_RAYS; ++r) {
+      const uint32_t *c = cnt + r * HK_TR_KINDS;
+      if (c[0] | c[1] | c[2] | c[3])
+         fprintf(stderr, "hk-utable: ray %u starts M %u Q %u P %u O %u\n", r,
+                 c[0], c[1], c[2], c[3]);
+   }
+
+   for (unsigned i = 0; i < HK_TR_RAYS * HK_TR_KINDS * HK_TR_LANES; ++i) {
+      const uint32_t *w = recs + 16 * i;
+      if (!w[0])
+         continue;
+      char entry[16];
+      if ((w[0] & 0xffff) == 0xffff)
+         snprintf(entry, sizeof(entry), "stray");
+      else
+         snprintf(entry, sizeof(entry), "%u", w[0] & 0xffff);
       fprintf(stderr,
               "hk-utable: rec %u %c%u:%s sr105 %#x w80 %#x leaf %#06x:%08x "
               "w0 %#x geom %#x lane %u/%u/%u tok %#x c4 %#x hdr %#x inst %#x "
-              "%#x e %#x %#x c0 %#x%s\n",
-              k, (char)(r[0] >> 24), (r[0] >> 16) & 0xff, entry, r[1], r[2],
-              r[5] & 0xffff, r[4], r[3], r[11], r[6] & 0xff, (r[6] >> 8) & 0xff,
-              r[6] >> 16, r[7], r[5], r[8], r[9], r[10], r[12], r[13], r[14],
-              r[15] == k ? "" : " (not written)");
+              "%#x e %#x %#x c0 %#x ray %u\n",
+              i, (char)(w[0] >> 24), (w[0] >> 16) & 0xff, entry, w[1], w[2],
+              w[5] & 0xffff, w[4], w[3], w[11], w[6] & 0xff, (w[6] >> 8) & 0xff,
+              w[6] >> 16, w[7], w[5], w[8], w[9], w[10], w[12], w[13], w[14],
+              i / (HK_TR_KINDS * HK_TR_LANES));
    }
 }
 

@@ -229,68 +229,95 @@ hk_tr_utable_set(uint32_t c_val, uint64_t log)
  */
 static uint32_t rp_tr_tag;
 
-/* A start logged, a lane a record (64 bytes at log + 64 + 64 k, k the
- * log's count, taken atomically): the tag; sr105; the token's +0x80 word
- * for the lane; the leaf's word 0 (its type, bits 15:8 the geometry's
- * function-table offset; ~0 with no leaf address); the leaf's low word;
- * the token's +0xC4 word (the leaves' bits 47:32, the unit's request for
- * the ray in 31:16); lane | count << 8 | index << 16; the token's ID
- * (sr104); the record's Header, InstanceData's two words; the leaf's word
- * 13 (the geometry); e0, e1 (a marker's sample); the token's +0xC0 word;
- * k
+/* A start logged (hk_nir_ray_tracing.h), with no atomic's result (G15
+ * returns it through the stack, which a ray program does not have): the
+ * start counted by its kind, page and entry, and by its ray and kind; the
+ * record of (ray, kind, lane index in the ray's group) written over: the
+ * tag; sr105; the token's +0x80 word for the lane; the leaf's word 0 (its
+ * type, bits 15:8 the geometry's function-table offset; ~0 with no leaf
+ * address); the leaf's low word; the token's +0xC4 word (the leaves' bits
+ * 47:32, the unit's request for the ray in 31:16); lane | count << 8 |
+ * index << 16; the token's ID (sr104); the record's Header, InstanceData's
+ * two words; the leaf's word 13 (the geometry); e0, e1 (a marker's
+ * sample); the token's +0xC0 word; 0
  */
+static unsigned
+rp_tr_kind(uint32_t tag)
+{
+   switch (tag >> 24) {
+   case 'M':
+      return 0;
+   case 'Q':
+      return 1;
+   case 'P':
+      return 2;
+   default:
+      return 3;
+   }
+}
+
 static void
 rp_tr_log(nir_builder *b, struct hk_rp *p, uint32_t tag, nir_def *e0,
           nir_def *e1)
 {
-   nir_def *log = nir_imm_int64(b, hk_tr_utable()->log);
-   nir_def *k = nir_global_atomic(b, 32, log, nir_imm_int(b, 1),
-                                  .atomic_op = nir_atomic_op_iadd);
+   uint64_t log = hk_tr_utable()->log;
+   unsigned kind = rp_tr_kind(tag), page = (tag >> 16) & 1;
+   unsigned entry = tag & 0xffff;
+   unsigned slot = (kind * 2 + page) * 1025 + (entry == 0xffff ? 1024 : MIN2(entry, 1023));
+   nir_def *one = nir_imm_int(b, 1);
+   nir_def *ray = nir_u2u64(b, p->vrid);
 
-   nir_push_if(b, nir_ult_imm(b, k, HK_TR_LOG_RECORDS));
+   nir_global_atomic(b, 32, nir_imm_int64(b, log + HK_TR_LOG_HIST + 4 * slot), one,
+                     .atomic_op = nir_atomic_op_iadd);
+   nir_global_atomic(b, 32,
+                     nir_iadd(b, nir_imm_int64(b, log + HK_TR_LOG_CNT + 4 * kind),
+                              nir_imul_imm(b, ray, 4 * HK_TR_KINDS)),
+                     one, .atomic_op = nir_atomic_op_iadd);
+
+   nir_def *at = nir_iadd(b, p->token, nir_imul_imm(b, p->lane, 4));
+   nir_def *lo = nir_load_scs_agx(b, 1, 32, at, .base = 0x40);
+   nir_def *w80 = nir_load_scs_agx(b, 1, 32, at, .base = 0x80);
+   nir_def *wc0 = nir_load_scs_agx(b, 1, 32, p->token, .base = 0xc0);
+   nir_def *hi = nir_iand_imm(b, p->word, 0xffff);
+   nir_def *leaf = nir_pack_64_2x32_split(b, lo, hi);
+   nir_def *none = nir_imm_int(b, ~0);
+
+   nir_push_if(b, nir_ine_imm(b, hi, 0));
+   nir_def *w0a, *w13a;
    {
-      nir_def *at = nir_iadd(b, p->token, nir_imul_imm(b, p->lane, 4));
-      nir_def *lo = nir_load_scs_agx(b, 1, 32, at, .base = 0x40);
-      nir_def *w80 = nir_load_scs_agx(b, 1, 32, at, .base = 0x80);
-      nir_def *wc0 = nir_load_scs_agx(b, 1, 32, p->token, .base = 0xc0);
-      nir_def *hi = nir_iand_imm(b, p->word, 0xffff);
-      nir_def *leaf = nir_pack_64_2x32_split(b, lo, hi);
-      nir_def *none = nir_imm_int(b, ~0);
-
-      nir_push_if(b, nir_ine_imm(b, hi, 0));
-      nir_def *w0a, *w13a;
-      {
-         w0a = nir_load_global(b, 1, 32, leaf, .align_mul = 4);
-         w13a = nir_load_global(b, 1, 32, nir_iadd_imm(b, leaf, 0x34),
-                                .align_mul = 4);
-      }
-      nir_pop_if(b, NULL);
-      nir_def *w0 = nir_if_phi(b, w0a, none);
-      nir_def *w13 = nir_if_phi(b, w13a, none);
-
-      nir_def *rec8 = rp_rec8(b, p);
-      nir_def *hdr = nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_HEADER);
-      nir_def *inst = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_INSTANCE);
-      nir_def *ptr = nir_u2u32(b, nir_load_ray_pointer_agx(b));
-      nir_def *lanes =
-         nir_ior(b, p->lane,
-                 nir_ior(b, nir_ishl_imm(b, p->count, 8), nir_ishl_imm(b, p->index, 16)));
-
-      nir_def *rec = nir_iadd(b, nir_iadd_imm(b, log, 64),
-                              nir_u2u64(b, nir_imul_imm(b, k, 64)));
-      nir_store_global(b, nir_vec4(b, nir_imm_int(b, tag), ptr, w80, w0), rec,
-                       .align_mul = 16);
-      nir_store_global(b,
-                       nir_vec4(b, lo, p->word, lanes, nir_ushr_imm(b, p->token, 9)),
-                       nir_iadd_imm(b, rec, 16), .align_mul = 16);
-      nir_store_global(b,
-                       nir_vec4(b, hdr, nir_channel(b, inst, 0),
-                                nir_channel(b, inst, 1), w13),
-                       nir_iadd_imm(b, rec, 32), .align_mul = 16);
-      nir_store_global(b, nir_vec4(b, e0, e1, wc0, k), nir_iadd_imm(b, rec, 48),
-                       .align_mul = 16);
+      w0a = nir_load_global(b, 1, 32, leaf, .align_mul = 4);
+      w13a = nir_load_global(b, 1, 32, nir_iadd_imm(b, leaf, 0x34),
+                             .align_mul = 4);
    }
    nir_pop_if(b, NULL);
+   nir_def *w0 = nir_if_phi(b, w0a, none);
+   nir_def *w13 = nir_if_phi(b, w13a, none);
+
+   nir_def *rec8 = rp_rec8(b, p);
+   nir_def *hdr = nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_HEADER);
+   nir_def *inst = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_INSTANCE);
+   nir_def *ptr = nir_u2u32(b, nir_load_ray_pointer_agx(b));
+   nir_def *lanes =
+      nir_ior(b, p->lane,
+              nir_ior(b, nir_ishl_imm(b, p->count, 8), nir_ishl_imm(b, p->index, 16)));
+
+   nir_def *idx = nir_iadd(b, nir_imul_imm(b, ray, HK_TR_KINDS * HK_TR_LANES),
+                           nir_u2u64(b, nir_umin(b, p->index,
+                                                 nir_imm_int(b, HK_TR_LANES - 1))));
+   nir_def *rec =
+      nir_iadd(b, nir_imm_int64(b, log + HK_TR_LOG_REC + 64 * HK_TR_LANES * kind),
+               nir_imul_imm(b, idx, 64));
+   nir_store_global(b, nir_vec4(b, nir_imm_int(b, tag), ptr, w80, w0), rec,
+                    .align_mul = 16);
+   nir_store_global(b,
+                    nir_vec4(b, lo, p->word, lanes, nir_ushr_imm(b, p->token, 9)),
+                    nir_iadd_imm(b, rec, 16), .align_mul = 16);
+   nir_store_global(b,
+                    nir_vec4(b, hdr, nir_channel(b, inst, 0),
+                             nir_channel(b, inst, 1), w13),
+                    nir_iadd_imm(b, rec, 32), .align_mul = 16);
+   nir_store_global(b, nir_vec4(b, e0, e1, wc0, nir_imm_int(b, 0)),
+                    nir_iadd_imm(b, rec, 48), .align_mul = 16);
 }
 
 /* A marker (the replays' method, #667, as a compiled program): every lane

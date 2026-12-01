@@ -186,8 +186,14 @@ bool hk_hwrt_elect(void);
  *                       and sampler table bases are in registers
  * HK_TR_LEAFOFF=MASK (hk_acceleration_structure.c) gives the quad leaves of
  * the geometries in MASK (0-3) bits 15:8 = 1, Metal's geometry
- * function-table offset 1. The log: a u32 count at +0, 64-byte records from
- * +64 (rp_tr_log), printed by hk_ray_unit_finish.
+ * function-table offset 1.
+ *
+ * The log (rp_tr_log) takes no atomic's result: G15 returns a device
+ * atomic's result through the thread-private stack (agx3_stack_size), which
+ * a ray program's stub does not give it. Starts counted by kind, page and
+ * entry, and by ray (sr105 11:0) and kind, with result-less atomics; a
+ * record for each (ray, kind, lane index in the ray's group), its last
+ * start's. hk_ray_unit_finish prints them.
  */
 struct hk_tr_utable {
    bool on, c, idata, hdr, tex;
@@ -198,15 +204,23 @@ struct hk_tr_utable {
    uint64_t log;
 };
 
-#define HK_TR_LOG_RECORDS 4096
+/* the kinds: a marker, the quad's program, the push, the pop */
+#define HK_TR_KINDS       4
+#define HK_TR_RAYS        4096
+#define HK_TR_LANES       4
+/* u32 [kind][page][1025], entry 1024 the page's stray marker */
+#define HK_TR_LOG_HIST    0x0
+/* u32 [ray][kind] */
+#define HK_TR_LOG_CNT     0x10000
+/* 64 bytes [ray][kind][lane] */
+#define HK_TR_LOG_REC     0x20000
 /* a 32-byte texture descriptor, a 32-byte sampler entry, the texels: an
- * RGBA32F row of AGX_TEXTURE_BUFFER_WIDTH, texel i (100 + i, 200 + i,
- * 300 + i, 400 + i)
+ * RGBA32F row, texel i (100 + i, 200 + i, 300 + i, 400 + i)
  */
-#define HK_TR_LOG_TEX     0x41000
-#define HK_TR_LOG_SMP     0x41040
-#define HK_TR_LOG_TEXELS  0x42000
-#define HK_TR_LOG_SIZE    0x80000
+#define HK_TR_LOG_TEX     0x430000
+#define HK_TR_LOG_SMP     0x430040
+#define HK_TR_LOG_TEXELS  0x431000
+#define HK_TR_LOG_SIZE    0x440000
 /* record word 0: the start's kind in 31:24 (M a marker, P the push, O the
  * pop, Q the quad's program), the table page in 23:16, the entry in 15:0
  * (0xFFFF for a stray marker, one past the distinct ones)
