@@ -16,6 +16,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include "hk_video.h"
 #include "hk_buffer.h"
 
 #include "agx_bg_eot.h"
@@ -1190,6 +1191,28 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
       priority_info ? priority_info->globalPriority
                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
 
+   /* A decode queue runs on the CPU and the AVD: no GPU command queue */
+   if (pdev->video.present &&
+       pCreateInfo->queueFamilyIndex == pdev->video.queue_family) {
+      result =
+         vk_queue_init(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
+      if (result != VK_SUCCESS) {
+         vk_free(&dev->vk.alloc, queue);
+         return result;
+      }
+
+      queue->video = true;
+      queue->vk.driver_submit = hk_video_queue_submit;
+
+      /* A decode waits for the AVD on the CPU */
+      result = vk_queue_enable_submit_thread(&queue->vk);
+      if (result != VK_SUCCESS) {
+         vk_queue_finish(&queue->vk);
+         vk_free(&dev->vk.alloc, queue);
+      }
+      return result;
+   }
+
    /* HIGH and REALTIME need CAP_SYS_NICE or the DRM master: the kernel says
     * EACCES otherwise.
     */
@@ -1239,8 +1262,10 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
 void
 hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
-   drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
-   agx_destroy_command_queue(&dev->dev, queue->drm.id);
+   if (!queue->video) {
+      drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
+      agx_destroy_command_queue(&dev->dev, queue->drm.id);
+   }
    vk_queue_finish(&queue->vk);
    vk_free(&dev->vk.alloc, queue);
 }

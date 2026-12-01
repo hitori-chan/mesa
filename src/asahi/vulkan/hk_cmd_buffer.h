@@ -40,6 +40,8 @@ struct hk_cmd_bo;
 struct hk_cmd_pool;
 struct hk_image_view;
 struct hk_push_descriptor_set;
+struct hk_video_session;
+struct vk_video_session_parameters;
 struct hk_shader;
 struct hk_linked_shader;
 struct agx_usc_builder;
@@ -773,6 +775,15 @@ struct hk_cmd_buffer {
 
    /* Owned large BOs */
    struct util_dynarray large_bos;
+
+   /* Video coding commands for the video queue (hk_video.c), and the
+    * session and parameters being recorded with */
+   struct {
+      void *ctx;
+      struct list_head ops;
+      struct hk_video_session *session;
+      struct vk_video_session_parameters *params;
+   } video;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_cmd_buffer, vk.base, VkCommandBuffer,
