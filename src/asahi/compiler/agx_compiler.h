@@ -1110,6 +1110,19 @@ void agx_opt_promote_constants(agx_context *ctx);
 void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
+
+/* The registers agx_spill holds back below those it fills, in 16-bit halves:
+ * its temporaries for memory-memory swaps, or G15's table base pairs, which RA
+ * reserves with everything below their end */
+static inline unsigned
+agx_spill_reserved(const agx_context *ctx, bool remat_only)
+{
+   if (ctx->g15_tex_base)
+      return AGX_G15_TEX_BASE_REG + 8;
+   else
+      return remat_only ? 2 : 8;
+}
+
 void agx_repair_ssa(agx_context *ctx);
 void agx_reindex_ssa(agx_context *ctx);
 void agx_ra(agx_context *ctx);
