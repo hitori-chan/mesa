@@ -441,7 +441,7 @@ hk_get_pipeline(struct hk_device *dev, const char *name, const uint32_t *spv,
  * eight leaves holds them all, and one over more has eight children, each
  * over a leaf at least (the common builder's inner nodes have two children
  * over its active leaves), the largest over n - 7 at most: 24 from 169
- * leaves. A build past HK_G15_GROUP_LEAVES takes a dispatch and a barrier a
+ * leaves. A build past HK_G15_GROUP_BOUND takes a dispatch and a barrier a
  * level, and every barrier starts the next dispatch in a new control stream
  * (64 KiB of the command pool), held until the command buffer is reset; the
  * smaller ones take one workgroup each of one dispatch (hk_encode_g15_group).
@@ -483,11 +483,11 @@ hk_encode_g15_args(struct hk_device *dev,
    };
 }
 
-/* Whether a build is encoded whole by one workgroup (HK_G15_GROUP_LEAVES) */
+/* Whether a build is encoded whole by one workgroup (HK_G15_GROUP_BOUND) */
 static bool
 hk_g15_one_group(const struct vk_acceleration_structure_build_state *state)
 {
-   return state->leaf_node_count <= HK_G15_GROUP_LEAVES;
+   return state->leaf_node_count <= HK_G15_GROUP_BOUND;
 }
 
 /* The small builds, one workgroup each in one dispatch: each clears its
