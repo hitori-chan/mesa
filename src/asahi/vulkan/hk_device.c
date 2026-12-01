@@ -447,6 +447,16 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (result != VK_SUCCESS)
       goto fail_internal_shaders;
 
+   /* The video queue blocks in its submits, on a thread (hk_video.c); a
+    * GPU queue that waits on its semaphores then waits for their submit */
+   for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
+      if (pdev->video.present && pCreateInfo->pQueueCreateInfos[i].queueFamilyIndex ==
+                                    pdev->video.queue_family) {
+         vk_device_enable_threaded_submit(&dev->vk);
+         break;
+      }
+   }
+
    for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
       for (unsigned q = 0; q < pCreateInfo->pQueueCreateInfos[i].queueCount;
            q++) {
