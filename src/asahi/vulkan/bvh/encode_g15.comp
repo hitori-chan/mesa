@@ -43,6 +43,7 @@
 #include "hk_bvh_g15.h"
 #define VK_USED_BUILD_FLAGS 0
 #include "vk_bvh_helpers.h"
+#include "hk_bvh_g15_quant.h"
 
 #ifdef HK_G15_ONE_GROUP
 layout(local_size_x = HK_G15_GROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
@@ -107,75 +108,6 @@ area(vk_aabb b)
    vec3 d = max(b.max - b.min, vec3(0.0));
    return d.x * d.y + d.y * d.z + d.z * d.x;
 }
-
-/* The float's top 16 bits, rounded toward -infinity */
-float
-bf16_down(float x)
-{
-   uint32_t b = floatBitsToUint(x) & 0xffff0000u;
-   float lo = uintBitsToFloat(b);
-   if (lo > x)
-      lo = uintBitsToFloat(b + 0x10000u);
-   return lo;
-}
-
-float
-scale(uint32_t e)
-{
-   return exp2(float(int(e) - 127));
-}
-
-/* The smallest exponent whose grid spans origin to hi, 1 for a flat axis */
-uint32_t
-exponent(float origin, float hi)
-{
-   float span = hi - origin;
-   if (!(span > 0.0))
-      return 1;
-
-   int e = max(1, int(ceil(log2(span / 127.0))) + 127);
-   while (e < 254 && origin + 127.0 * scale(e) < hi)
-      e++;
-   while (e > 1 && origin + 127.0 * scale(e - 1) >= hi)
-      e--;
-   return e;
-}
-
-uint32_t
-lo_code(float v, float origin, float sc)
-{
-   int c = clamp(int(floor((v - origin) / sc)), 0, 127);
-   while (c > 0 && origin + float(c) * sc > v)
-      c--;
-   return c;
-}
-
-uint32_t
-hi_code(float v, float origin, float sc)
-{
-   int c = clamp(int(ceil((v - origin) / sc)), 0, 127);
-   while (c < 127 && origin + float(c) * sc < v)
-      c++;
-   return c;
-}
-
-/* A child's box in its word's bits 63-22: low x, y, z, then high x, y, z */
-uint64_t
-box_word(vk_aabb b, vec3 origin, vec3 sc)
-{
-   uint64_t w = 0;
-   w |= uint64_t(lo_code(b.min.x, origin.x, sc.x)) << 57;
-   w |= uint64_t(lo_code(b.min.y, origin.y, sc.y)) << 50;
-   w |= uint64_t(lo_code(b.min.z, origin.z, sc.z)) << 43;
-   w |= uint64_t(hi_code(b.max.x, origin.x, sc.x)) << 36;
-   w |= uint64_t(hi_code(b.max.y, origin.y, sc.y)) << 29;
-   w |= uint64_t(hi_code(b.max.z, origin.z, sc.z)) << 22;
-   return w;
-}
-
-/* A child that cannot be hit: low codes 127, high codes 0 */
-#define HK_G15_NO_BOX                                                         \
-   ((uint64_t(127) << 57) | (uint64_t(127) << 50) | (uint64_t(127) << 43))
 
 void
 store_block(uint32_t block, uint64_t w[8])
@@ -346,13 +278,15 @@ task_base(uint32_t level)
 }
 
 void
-push_task(uint32_t level, uint32_t base, uint32_t ir_offset, uint32_t block)
+push_task(uint32_t level, uint32_t base, uint32_t ir_offset, uint32_t block,
+          uint32_t parent)
 {
    REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
    uint32_t i = atomicAdd(DEREF(state).count[level], 1);
    hk_g15_task t;
    t.ir_offset = ir_offset;
    t.block = block;
+   t.parent = parent;
    DEREF(INDEX(hk_g15_task, args.tasks, base + i)) = t;
    atomicMax(DEREF(state).dispatch[level][0], i / 64 + 1);
 }
@@ -380,8 +314,12 @@ write_empty_root()
    store_block(b, w);
 }
 
+/* An inner node: its IR node, its block, its level and its parent link
+ * (hk_g15_refit_node)
+ */
 void
-encode_node(uint32_t ir_offset, uint32_t block, uint32_t level)
+encode_node(uint32_t ir_offset, uint32_t block, uint32_t level,
+            uint32_t parent)
 {
    REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
 
@@ -449,7 +387,17 @@ encode_node(uint32_t ir_offset, uint32_t block, uint32_t level)
                    atomicAdd(DEREF(state).blocks,
                              inner + (leaves * es + HK_G15_BLOCK - 1) /
                                         HK_G15_BLOCK);
-   atomicAdd(DEREF(state).nodes, 1);
+   uint32_t index = atomicAdd(DEREF(state).nodes, 1);
+
+   /* An updatable structure's node table (the bound is never reached) */
+   if (args.updatable != 0 && index < HK_G15_REFIT_NODES(leaf_count_bound())) {
+      hk_g15_refit_node r;
+      r.block = block;
+      r.parent = parent;
+      DEREF(INDEX(hk_g15_refit_node,
+                  OFFSET(args.output_bvh, HK_G15_FIRST_BLOCK * HK_G15_BLOCK),
+                  index)) = r;
+   }
 
    vk_aabb boxes[HK_G15_FANOUT];
    vk_aabb all;
@@ -508,7 +456,7 @@ encode_node(uint32_t ir_offset, uint32_t block, uint32_t level)
    if (inner > 0 && level + 1 < HK_G15_MAX_LEVELS) {
       uint32_t next = task_base(level + 1);
       for (uint32_t i = 0; i < inner; i++)
-         push_task(level + 1, next, sorted[i], base + i);
+         push_task(level + 1, next, sorted[i], base + i, (index << 3) | i);
       atomicMax(DEREF(state).depth, level + 2);
    }
 }
@@ -549,7 +497,9 @@ finish()
    DEREF(REF(vk_aabb)(OFFSET(args.output_bvh, HK_G15_B1_BOUNDS))) = bounds;
    store_u64(HK_G15_B1_TRANSFORMS, uint64_t(xforms));
    store_u64(HK_G15_B1_HEADER, uint64_t(hdr));
-   store_u64(HK_G15_B1_REFIT, uint64_t(hdr));
+   store_u64(HK_G15_B1_REFIT,
+             uint64_t(args.updatable != 0 ? HK_G15_FIRST_BLOCK * HK_G15_BLOCK
+                                          : hdr));
    store_u64(HK_G15_B1_INSTANCES, uint64_t(map));
    store_u64(HK_G15_B1_OFFSET_88, uint64_t(xforms));
    store_u64(HK_G15_B1_VA, args.output_bvh);
@@ -616,6 +566,10 @@ encode_root()
       DEREF(state).dispatch[l][2] = 1;
    }
 
+   /* the node table's blocks first, in front of the tree's */
+   if (args.updatable != 0)
+      atomicAdd(DEREF(state).blocks, HK_G15_REFIT_BLOCKS(leaf_count_bound()));
+
    uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
    if (internal_count == 0) {
       write_empty_root();
@@ -623,7 +577,7 @@ encode_root()
    }
 
    encode_node(internal_offset() + (internal_count - 1) * SIZEOF(vk_ir_box_node),
-               0, 0);
+               0, 0, HK_BVH_INVALID_NODE);
 }
 
 #ifdef HK_G15_ONE_GROUP
@@ -671,7 +625,7 @@ main()
       uint32_t base = task_base(level);
       for (uint32_t i = lid; i < n; i += HK_G15_GROUP_SIZE) {
          hk_g15_task t = DEREF(INDEX(hk_g15_task, args.tasks, base + i));
-         encode_node(t.ir_offset, t.block, level);
+         encode_node(t.ir_offset, t.block, level, t.parent);
       }
    }
 
@@ -703,6 +657,6 @@ main()
 
    hk_g15_task t =
       DEREF(INDEX(hk_g15_task, args.tasks, task_base(args.level) + i));
-   encode_node(t.ir_offset, t.block, args.level);
+   encode_node(t.ir_offset, t.block, args.level, t.parent);
 }
 #endif

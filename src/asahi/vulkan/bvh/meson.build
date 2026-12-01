@@ -4,9 +4,13 @@ hk_bvh_include_dir = dir_source_root + '/src/asahi/vulkan/bvh'
 
 hk_bvh_spv = []
 # [name, source, defines]: encode_g15_group is encode_g15.comp encoding a
-# build in one workgroup
+# build in one workgroup, refit_init refit.comp's preparation (refit_g15's
+# too)
 foreach s : [['copy', 'copy', []], ['copy_g15', 'copy_g15', []],
              ['encode', 'encode', []], ['encode_g15', 'encode_g15', []],
+             ['refit', 'refit', []],
+             ['refit_init', 'refit', ['-DHK_REFIT_INIT=1']],
+             ['refit_g15', 'refit_g15', []],
              ['encode_g15_group', 'encode_g15', ['-DHK_G15_ONE_GROUP=1']]]
   hk_bvh_spv += custom_target(
     s[0] + '.spv.h',
@@ -17,6 +21,6 @@ foreach s : [['copy', 'copy', []], ['copy_g15', 'copy_g15', []],
       '--target-env', 'spirv1.5', '-x', '-o', '@OUTPUT@', '@INPUT@',
       glslang_quiet, vk_glsl_shader_preamble, s[2],
     ],
-    depend_files : [vk_bvh_includes, files('hk_bvh_defines.h', 'hk_bvh_g15.h')],
+    depend_files : [vk_bvh_includes, files('hk_bvh_defines.h', 'hk_bvh_g15.h', 'hk_bvh_g15_quant.h')],
   )
 endforeach
