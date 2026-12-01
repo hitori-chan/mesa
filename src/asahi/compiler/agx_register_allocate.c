@@ -1651,6 +1651,88 @@ agx_g15_max_regs(agx_context *ctx)
                ALIGN_POT(fixed, max_ncomps));
 }
 
+/* Whether an export before I in its run of exports reads v */
+static bool
+agx_exported_before(agx_block *block, agx_instr *I, agx_index v)
+{
+   agx_instr *first = agx_first_instr(block);
+
+   while (I != first) {
+      I = agx_prev_op(I);
+
+      if (I->op != AGX_OPCODE_EXPORT)
+         return false;
+      else if (agx_is_equiv(I->src[0], v))
+         return true;
+   }
+
+   return false;
+}
+
+/*
+ * The most registers one instruction's operands hold at once, as
+ * agx_calc_register_demand counts them: its sources, each once, live until
+ * after it, beside its destinations, each rounded up to a power of two. The
+ * spiller keeps them all in registers (limit() makes room for the sources,
+ * then for the destinations), so it can bring the demand no lower than this
+ * past the registers it holds back. A run of exports counts as one
+ * instruction: they happen in parallel, and the spiller reloads all their
+ * sources before the first (agx_before_instr_logical).
+ */
+static unsigned
+agx_max_operand_demand(agx_context *ctx)
+{
+   uint8_t *widths = calloc(ctx->alloc, sizeof(uint8_t));
+   unsigned max = 0;
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d) {
+         widths[I->dest[d].value] =
+            util_next_power_of_two(agx_index_size_16(I->dest[d]));
+      }
+   }
+
+   agx_foreach_block(ctx, block) {
+      unsigned exported = 0;
+
+      agx_foreach_instr_in_block(block, I) {
+         /* A phi's sources are read on the edges, its destination live-in */
+         if (I->op == AGX_OPCODE_PHI)
+            continue;
+
+         if (I->op == AGX_OPCODE_EXPORT) {
+            if (I->src[0].type == AGX_INDEX_NORMAL &&
+                !agx_exported_before(block, I, I->src[0]))
+               exported += widths[I->src[0].value];
+
+            max = MAX2(max, exported);
+            continue;
+         }
+
+         unsigned n = 0;
+         exported = 0;
+
+         agx_foreach_ssa_src(I, s) {
+            bool dupe = false;
+
+            for (unsigned t = 0; t < s; ++t)
+               dupe |= agx_is_equiv(I->src[t], I->src[s]);
+
+            if (!dupe)
+               n += widths[I->src[s].value];
+         }
+
+         agx_foreach_ssa_dest(I, d)
+            n += widths[I->dest[d].value];
+
+         max = MAX2(max, n);
+      }
+   }
+
+   free(widths);
+   return max;
+}
+
 void
 agx_ra(agx_context *ctx)
 {
@@ -1719,6 +1801,17 @@ agx_ra(agx_context *ctx)
             max_ncomps = MAX2(max_ncomps, agx_index_size_16(I->dest[v]));
          }
       }
+
+      /* ...and for every instruction's operands past what the spiller holds
+       * back: with fewer, no spilling brings the demand under the file. On
+       * G15 the table base pairs hold back 16 halves, past which a texture
+       * load with its sampler's base in registers takes 20 (12 of sources, a
+       * vec4 result); a sparse vec8's split takes 26. The exports' end
+       * above bounds their registers, not the reserve beside their values:
+       * two 32-bit colours and the sample mask, 17 halves ending at r11,
+       * leave the spiller 16.
+       */
+      d = MAX2(d, agx_spill_reserved(ctx, false) + agx_max_operand_demand(ctx));
 
       max_possible_regs = ALIGN_POT(d, util_next_power_of_two(max_ncomps));
    } else if (ctx->key->is_helper) {
