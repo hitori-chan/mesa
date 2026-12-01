@@ -1,0 +1,361 @@
+/*
+ * Copyright 2026 hitori1403
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+/* An update of a G15 bottom level (hk_bvh_g15.h): a refit over the tree its
+ * last build made, a batch's updates in one dispatch. Invocation i takes
+ * node i of the structure's node table (hk_g15_refit_node). A node with leaf
+ * entries rewrites them from the geometries' new vertices or boxes, leaves
+ * their boxes in the update scratch and counts itself in; then it climbs as
+ * refit.comp's leaves do: the last arrival at a node (of its inner children
+ * and its own leaves' invocation) quantizes the node's children's boxes anew
+ * by the encoder's rules (hk_bvh_g15_quant.h), keeps the node's other bits,
+ * writes it, leaves the union in its parent's slot and counts itself in
+ * there. The root's last writes block 1's bounds and Honeykrisp's header's.
+ * No invocation waits on another. A quad keeps its triangles and their
+ * shared edge (an updatable build pairs none, hk_get_build_config); an
+ * inactive triangle (a NaN coordinate) is a zero one, and a child with
+ * nothing active gets the box no ray enters.
+ */
+
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_EXT_control_flow_attributes : require
+
+#include "hk_bvh_g15.h"
+#define VK_USED_BUILD_FLAGS 0
+#include "vk_bvh_helpers.h"
+#include "hk_bvh_g15_quant.h"
+
+/* NaNs and infinities kept: an inactive primitive is a NaN (leaf.h's) */
+#define SpvCapabilitySignedZeroInfNanPreserve 4466
+#define SpvExecutionModeSignedZeroInfNanPreserve 4461
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
+                     capabilities = [SpvCapabilitySignedZeroInfNanPreserve],
+                     SpvExecutionModeSignedZeroInfNanPreserve, 32);
+
+layout(local_size_x = HK_REFIT_WORKGROUP, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform CONSTS {
+   hk_refit_args args;
+};
+
+/* The last update whose first workgroup is at or before group's */
+uint32_t
+find_entry(uint32_t group)
+{
+   uint32_t lo = 0;
+   uint32_t hi = args.count - 1;
+
+   while (lo < hi) {
+      uint32_t mid = (lo + hi + 1) / 2;
+      if (DEREF(INDEX(hk_refit_g15, args.geometries, mid)).first_group <= group)
+         lo = mid;
+      else
+         hi = mid - 1;
+   }
+
+   return lo;
+}
+
+vk_aabb
+empty_box()
+{
+   vk_aabb box;
+   box.min = vec3(INFINITY);
+   box.max = vec3(-INFINITY);
+   return box;
+}
+
+bool
+live(vk_aabb box)
+{
+   return box.min.x <= box.max.x;
+}
+
+void
+add(inout vk_aabb box, vec3 v)
+{
+   box.min = min(box.min, v);
+   box.max = max(box.max, v);
+}
+
+/* A node's inner and leaf children from its word 7's bits 5:0 (the
+ * encoder's: 0 eight inner, 63 eight leaves)
+ */
+uvec2
+node_counts(uint64_t w7)
+{
+   uint32_t c = uint32_t(w7) & 0x3fu;
+   if (c == 0)
+      return uvec2(8, 0);
+   if (c == 0x3f)
+      return uvec2(0, 8);
+   return uvec2(c & 7u, c >> 3);
+}
+
+/* A triangle's vertices (leaf.h's build_triangle), and whether it is active */
+triangle_vertices
+load_triangle(vk_bvh_geometry_data geom, uint32_t prim, out bool alive)
+{
+   triangle_indices indices = load_indices(geom.indices, geom.index_format, prim);
+   triangle_vertices vertices = load_vertices(geom.data, indices, geom.vertex_format, geom.stride);
+
+   if (geom.transform != NULL) {
+      mat4 transform = mat4(1.0);
+
+      for (uint32_t col = 0; col < 4; col++)
+         for (uint32_t row = 0; row < 3; row++)
+            transform[col][row] = DEREF(INDEX(float, geom.transform, col + row * 4));
+
+      for (uint32_t i = 0; i < 3; i++)
+         vertices.vertex[i] = transform * vertices.vertex[i];
+   }
+
+   alive = !(any(isnan(vertices.vertex[0])) || any(isnan(vertices.vertex[1])) ||
+              any(isnan(vertices.vertex[2])));
+   return vertices;
+}
+
+/* A quad leaf's vertices anew (encode_g15.comp's write_leaf): T0 = (v0, v1,
+ * v2) is triangle ID0 rotated by r0, T1 = (v2, v1, v3) triangle ID1 rotated by
+ * its shared edge e1 (word 15's bits 31:30), so v3 is its vertex e1 + 2; a
+ * lone triangle has ID1 = ID0 and v3 = v2. An inactive T1 becomes (v2, v1,
+ * v2), an inactive T0 (v1, v1, v2) beside an active T1; with neither, the
+ * leaf is zero. Returns the box of the active ones. One load a triangle, in
+ * a loop kept rolled: the vertex formats' code once.
+ */
+vk_aabb
+refit_quad(VOID_REF entry, VOID_REF geometries)
+{
+   uint32_t g = DEREF(INDEX(uint32_t, entry, 13)) & 0xffffffu;
+   uint32_t w14 = DEREF(INDEX(uint32_t, entry, 14));
+   uint32_t w15 = DEREF(INDEX(uint32_t, entry, 15));
+   vk_bvh_geometry_data geom = DEREF(INDEX(vk_bvh_geometry_data, geometries, g));
+
+   uint32_t id0 = w14 & 0x3fffffffu;
+   uint32_t r0 = w14 >> 30;
+   uint32_t e1 = w15 >> 30;
+   uint32_t count = (w15 & 0x3fffffffu) != id0 ? 2 : 1;
+
+   vec3 v[4];
+   bool live0 = false, live1 = false;
+   [[dont_unroll]]
+   for (uint32_t t = 0; t < count; t++) {
+      bool alive;
+      triangle_vertices tv = load_triangle(geom, t == 0 ? id0 : w15 & 0x0fffffffu, alive);
+      if (t == 0) {
+         live0 = alive;
+         for (uint32_t k = 0; k < 3; k++)
+            v[k] = tv.vertex[(k + r0) % 3].xyz;
+         v[3] = v[2];
+      } else if (alive) {
+         live1 = true;
+         v[1] = tv.vertex[(e1 + 1) % 3].xyz;
+         v[2] = tv.vertex[e1].xyz;
+         v[3] = tv.vertex[(e1 + 2) % 3].xyz;
+         if (!live0)
+            v[0] = v[1];
+      }
+   }
+
+   vk_aabb box = empty_box();
+   if (live0) {
+      for (uint32_t k = 0; k < 3; k++)
+         add(box, v[k]);
+   }
+   if (live1) {
+      add(box, v[1]);
+      add(box, v[2]);
+      add(box, v[3]);
+   }
+   if (!live0 && !live1) {
+      for (uint32_t k = 0; k < 4; k++)
+         v[k] = vec3(0.0);
+   }
+
+   for (uint32_t axis = 0; axis < 3; axis++) {
+      for (uint32_t k = 0; k < 4; k++)
+         DEREF(INDEX(float, entry, 1 + axis * 4 + k)) = v[k][axis];
+   }
+
+   return box;
+}
+
+/* A box leaf's box anew (encode_g15.comp's write_box_leaf, leaf.h's
+ * build_aabb), zero when inactive
+ */
+vk_aabb
+refit_box_leaf(VOID_REF entry, VOID_REF geometries)
+{
+   uint32_t g = DEREF(INDEX(uint32_t, entry, 7)) & 0xffffffu;
+   uint32_t prim = DEREF(INDEX(uint32_t, entry, 8));
+   vk_bvh_geometry_data geom = DEREF(INDEX(vk_bvh_geometry_data, geometries, g));
+
+   VOID_REF src = OFFSET(geom.data, uint64_t(prim) * geom.stride);
+   vk_aabb box;
+   for (uint32_t c = 0; c < 3; c++) {
+      box.min[c] = DEREF(INDEX(float, src, c));
+      box.max[c] = DEREF(INDEX(float, src, 3 + c));
+   }
+
+   bool alive = !(any(isnan(box.min)) || any(isnan(box.max)));
+   for (uint32_t c = 0; c < 3; c++) {
+      DEREF(INDEX(float, entry, 1 + c)) = alive ? box.min[c] : 0.0;
+      DEREF(INDEX(float, entry, 4 + c)) = alive ? box.max[c] : 0.0;
+   }
+
+   return alive ? box : empty_box();
+}
+
+/* A node anew from its children's boxes: their codes on the grid of their
+ * union, its origin and exponents (encode_g15.comp's encode_node); every
+ * other bit kept. The boxes are read from the scratch twice and the words
+ * rewritten one by one, in loops kept rolled. Returns the union, empty when
+ * no child is active.
+ */
+vk_aabb
+write_node(VOID_REF at, VOID_REF boxes)
+{
+   uvec2 c = node_counts(DEREF(INDEX(uint64_t, at, 7)));
+   uint32_t n = c.x + c.y;
+
+   vk_aabb all = empty_box();
+   [[dont_unroll]]
+   for (uint32_t i = 0; i < n; i++) {
+      vk_aabb b = DEREF(INDEX(vk_aabb, boxes, i));
+      if (live(b)) {
+         all.min = min(all.min, b.min);
+         all.max = max(all.max, b.max);
+      }
+   }
+
+   vec3 origin = vec3(bf16_down(all.min.x), bf16_down(all.min.y),
+                      bf16_down(all.min.z));
+   uvec3 e = uvec3(exponent(origin.x, all.max.x),
+                   exponent(origin.y, all.max.y),
+                   exponent(origin.z, all.max.z));
+   vec3 sc = vec3(scale(e.x), scale(e.y), scale(e.z));
+   uvec3 o16 = uvec3(floatBitsToUint(origin.x), floatBitsToUint(origin.y),
+                     floatBitsToUint(origin.z)) >> 16;
+
+   const uint64_t codes = ~((uint64_t(1) << 22) - 1);
+   [[dont_unroll]]
+   for (uint32_t i = 0; i < 8; i++) {
+      uint64_t w = DEREF(INDEX(uint64_t, at, i));
+      if (i < n) {
+         vk_aabb b = DEREF(INDEX(vk_aabb, boxes, i));
+         w = (w & ~codes) |
+             (live(all) && live(b) ? box_word(b, origin, sc) : HK_G15_NO_BOX);
+      }
+      if (live(all)) {
+         if (i == 0)
+            w = (w & ~uint64_t(0xff00)) | uint64_t(e.x << 8);
+         else if (i <= 3)
+            w = (w & ~uint64_t(0xffff)) | uint64_t(o16[i - 1]);
+         else if (i == 4)
+            w = (w & ~uint64_t(0xffff)) | uint64_t((e.y << 8) | e.z);
+      }
+      DEREF(INDEX(uint64_t, at, i)) = w;
+   }
+
+   return all;
+}
+
+/* The arrivals that complete a node: its inner children's and, with leaves,
+ * its own invocation's
+ */
+uint32_t
+arrivals(uint64_t w7)
+{
+   uvec2 c = node_counts(w7);
+   return c.x + (c.y != 0 ? 1 : 0);
+}
+
+void
+main()
+{
+   hk_refit_g15 e = DEREF(INDEX(hk_refit_g15, args.geometries, find_entry(gl_WorkGroupID.x)));
+   uint32_t index = (gl_WorkGroupID.x - e.first_group) * HK_REFIT_WORKGROUP + gl_LocalInvocationID.x;
+
+   VOID_REF tree = hk_g15_tree(e.dst);
+   uint64_t hdr = DEREF(REF(uint64_t)(OFFSET(tree, HK_G15_B1_HEADER)));
+   uint32_t nodes = DEREF(INDEX(uint32_t, OFFSET(tree, hdr), 4));
+   if (index >= min(nodes, e.node_bound))
+      return;
+
+   VOID_REF table = OFFSET(tree, DEREF(REF(uint64_t)(OFFSET(tree, HK_G15_B1_REFIT))));
+   VOID_REF counters = e.scratch;
+   VOID_REF boxes = OFFSET(e.scratch, e.node_bound * 4);
+
+   hk_g15_refit_node node = DEREF(INDEX(hk_g15_refit_node, table, index));
+   VOID_REF at = OFFSET(tree, node.block * HK_G15_BLOCK);
+   uint64_t w7 = DEREF(INDEX(uint64_t, at, 7));
+   uvec2 c = node_counts(w7);
+   if (c.y == 0)
+      return;
+
+   /* The node's leaf entries, after its inner children's blocks */
+   uint32_t base = ((uint32_t(DEREF(INDEX(uint64_t, at, 5))) & 0xffffu) << 16) |
+                   (uint32_t(DEREF(INDEX(uint64_t, at, 6))) & 0xffffu);
+   bool triangles = e.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+   uint32_t es = triangles ? HK_G15_BLOCK : 48;
+   for (uint32_t j = 0; j < c.y; j++) {
+      VOID_REF entry = OFFSET(tree, (base + c.x) * HK_G15_BLOCK + j * es);
+      vk_aabb box = triangles ? refit_quad(entry, e.geometries)
+                              : refit_box_leaf(entry, e.geometries);
+      DEREF(INDEX(vk_aabb, boxes, index * 8 + c.x + j)) = box;
+   }
+
+   /* Up the tree: count in at node p, which needs arrivals(p) */
+   uint32_t p = index;
+   uint32_t need = arrivals(w7);
+   while (true) {
+      /* The boxes left before the count, as lbvh_generate_ir's: the
+       * barrier, then the counter's release; the last's acquire
+       */
+      memoryBarrierBuffer();
+      uint32_t arrived = atomicAdd(DEREF(INDEX(uint32_t, counters, p)), 1, gl_ScopeDevice,
+                                   gl_StorageSemanticsBuffer,
+                                   gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                                      gl_SemanticsMakeVisible);
+      if (arrived + 1 != need)
+         return;
+
+      hk_g15_refit_node pn = DEREF(INDEX(hk_g15_refit_node, table, p));
+      vk_aabb box = write_node(OFFSET(tree, pn.block * HK_G15_BLOCK),
+                               OFFSET(boxes, p * 8 * SIZEOF(vk_aabb)));
+
+      /* The root: the structure's bounds, what a top level's build and the
+       * queries read (zero with nothing active, as an empty build's)
+       */
+      if (pn.parent == HK_BVH_INVALID_NODE) {
+         if (!live(box)) {
+            box.min = vec3(0.0);
+            box.max = vec3(0.0);
+         }
+         DEREF(REF(vk_aabb)(OFFSET(tree, HK_G15_B1_BOUNDS))) = box;
+         DEREF(REF(vk_aabb)(e.dst)) = box;
+         return;
+      }
+
+      uint32_t q = pn.parent >> 3;
+      DEREF(INDEX(vk_aabb, boxes, q * 8 + (pn.parent & 7u))) = box;
+      hk_g15_refit_node qn = DEREF(INDEX(hk_g15_refit_node, table, q));
+      need = arrivals(DEREF(INDEX(uint64_t, OFFSET(tree, qn.block * HK_G15_BLOCK), 7)));
+      p = q;
+   }
+}
