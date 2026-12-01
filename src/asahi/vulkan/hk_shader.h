@@ -486,12 +486,8 @@ enum hk_g15_robust {
    HK_G15_ROB_ATOMIC = BITFIELD_BIT(3),
 };
 
-/* vec is off by default: vectorizing the plain storage loads of
- * dEQP-VK.glsl.builtin.precision.reflect.highp.scalar changes how NIR
- * reassociates reflect's products, and 6 of its values leave the precision
- * bound (2026-12-01; not root-caused) */
 #define HK_G15_ROB_DEFAULT                                                     \
-   (HK_G15_ROB_LOAD | HK_G15_ROB_STORE | HK_G15_ROB_ATOMIC)
+   (HK_G15_ROB_VEC | HK_G15_ROB_LOAD | HK_G15_ROB_STORE | HK_G15_ROB_ATOMIC)
 
 uint32_t hk_g15_robust(void);
 
