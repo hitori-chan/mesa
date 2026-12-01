@@ -9,20 +9,31 @@
 
 #define AGX_MAX_PENDING (8)
 
-/* G15's groups count more: Apple's code issues up to 25 device loads into one
+/* G15's groups count more device loads: Apple's code issues up to 25 into one
  * group before its wait (Cyberpunk 2077's compute 5c9016566d3a1dc4, D3DMetal's
- * shader cache, macOS 27.2.1; 273 of 3,882 such binaries past 8). 24 stays
- * under what Apple's code shows; the counter's width is not traced.
+ * shader cache, macOS 27.2.1; 273 of 3,882 such binaries past 8), but never more
+ * than 7 textures (its 40 most textured). So a device load may join a group
+ * that holds no texture up to 24 ops, under what Apple's code shows; anything
+ * else, or into a group with a texture pending, up to 8. The counter's width is
+ * not traced.
  */
 #define AGX_G15_MAX_PENDING (24)
 
 static unsigned
-agx_max_pending(const agx_context *ctx)
+agx_max_pending(const agx_context *ctx, const agx_instr *I, bool tex_pending)
 {
    return (ctx->key->dev.gpu_generation >= 15 &&
-           (agx_g15_latency() & AGX_G15_LAT_DEEP))
+           (agx_g15_latency() & AGX_G15_LAT_DEEP) &&
+           I->op == AGX_OPCODE_DEVICE_LOAD && !tex_pending)
              ? AGX_G15_MAX_PENDING
              : AGX_MAX_PENDING;
+}
+
+static bool
+agx_is_texture_op(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
 }
 
 /*
@@ -42,6 +53,9 @@ struct slot {
     * agx_max_pending for correct results.
     */
    uint8_t nr_pending;
+
+   /* Of them, textures (agx_max_pending) */
+   uint8_t nr_tex;
 };
 
 /*
@@ -202,7 +216,8 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 
       /* Check for slot overflow */
       if (instr_is_async(I) &&
-          slots[I->scoreboard].nr_pending >= agx_max_pending(ctx))
+          slots[I->scoreboard].nr_pending >=
+             agx_max_pending(ctx, I, slots[I->scoreboard].nr_tex))
          wait_mask |= BITSET_BIT(I->scoreboard);
 
       /* Insert the appropriate waits, clearing the slots */
@@ -212,6 +227,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
 
          BITSET_ZERO(slots[slot].writes);
          slots[slot].nr_pending = 0;
+         slots[slot].nr_tex = 0;
       }
 
       /* Record access */
@@ -226,6 +242,7 @@ agx_insert_waits_local(agx_context *ctx, agx_block *block)
          }
 
          slots[I->scoreboard].nr_pending++;
+         slots[I->scoreboard].nr_tex += agx_is_texture_op(I);
       }
    }
 
@@ -319,6 +336,9 @@ struct xb_state {
    BITSET_WORD writes[XB_SLOTS][BITSET_WORDS(AGX_NUM_REGS)];
    uint8_t nr[XB_SLOTS];
 
+   /* Of them, textures (agx_max_pending) */
+   uint8_t tex[XB_SLOTS];
+
    /* Slots holding an instruction issued in another block */
    uint8_t outside;
 };
@@ -350,7 +370,7 @@ static bool
 xb_equal(const struct xb_state *a, const struct xb_state *b)
 {
    for (unsigned i = 0; i < XB_SLOTS; ++i) {
-      if (a->nr[i] != b->nr[i] ||
+      if (a->nr[i] != b->nr[i] || a->tex[i] != b->tex[i] ||
           !BITSET_EQUAL(a->writes[i], b->writes[i]))
          return false;
    }
@@ -364,6 +384,7 @@ xb_union(struct xb_state *d, const struct xb_state *s)
    for (unsigned i = 0; i < XB_SLOTS; ++i) {
       BITSET_OR(d->writes[i], d->writes[i], s->writes[i]);
       d->nr[i] = MAX2(d->nr[i], s->nr[i]);
+      d->tex[i] = MAX2(d->tex[i], s->tex[i]);
    }
 
    d->outside |= s->outside;
@@ -404,6 +425,7 @@ xb_wait(agx_context *ctx, struct xb_state *st, agx_cursor cursor,
 
    BITSET_ZERO(st->writes[slot]);
    st->nr[slot] = 0;
+   st->tex[slot] = 0;
    st->outside &= ~BITFIELD_BIT(slot);
 }
 
@@ -450,7 +472,7 @@ xb_choose(agx_context *ctx, struct xb_state *st, agx_block *block,
    for (unsigned i = 0; i < n; ++i) {
       key[i] = st->nr[i] ? need[i] : (uint64_t)UINT32_MAX + 1;
 
-      if (st->nr[i] < agx_max_pending(ctx) &&
+      if (st->nr[i] < agx_max_pending(ctx, I, st->tex[i]) &&
           (best < 0 || key[i] > key[best] ||
            (key[i] == key[best] && last[i] > last[best])))
          best = i;
@@ -522,6 +544,7 @@ xb_block(agx_context *ctx, agx_block *block, struct xb_state *st,
          }
 
          st->nr[slot]++;
+         st->tex[slot] += agx_is_texture_op(I);
       } else if (agx_opcodes_info[I->op].immediates & AGX_IMMEDIATE_SCOREBOARD) {
          /* A store or an atomic: G15 delivers it in group 0 or 2 */
          I->scoreboard = 0;
@@ -701,7 +724,14 @@ wc_block(struct wc *c, agx_block *block, BITSET_WORD *cur, BITSET_WORD *skip,
 
       if (xb_async(I)) {
          assert(c->ops[id].I == I);
-         if (++cnt[I->scoreboard] > agx_max_pending(c->ctx) && report)
+
+         bool tex = false;
+         BITSET_FOREACH_SET(p, cur, nr_ops) {
+            tex |= c->ops[p].I->scoreboard == I->scoreboard &&
+                   agx_is_texture_op(c->ops[p].I);
+         }
+
+         if (++cnt[I->scoreboard] > agx_max_pending(c->ctx, I, tex) && report)
             wc_report(c, I, "slot past its pending maximum", id);
 
          BITSET_SET(cur, id);
