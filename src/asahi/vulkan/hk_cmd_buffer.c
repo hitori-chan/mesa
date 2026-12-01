@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_cmd_buffer.h"
+#include "hk_video.h"
 
 #include "agx_abi.h"
 #include "agx_bo.h"
@@ -67,6 +68,8 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
       hk_cs_destroy(it);
    }
 
+   hk_video_cmd_free(cmd);
+
    util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, bo) {
       agx_bo_unreference(&dev->dev, *bo);
    }
@@ -123,6 +126,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    list_inithead(&cmd->uploader.main.bos);
    list_inithead(&cmd->uploader.usc.bos);
    list_inithead(&cmd->control_streams);
+   list_inithead(&cmd->video.ops);
 
    *cmd_buffer_out = &cmd->vk;
 
@@ -558,6 +562,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   /* The video queue runs on the CPU in submission order: its decodes and
+    * queries finish before the next command */
+   if (hk_cmd_buffer_is_video(cmd))
+      return;
 
    hk_cmd_buffer_dependency(cmd, pDependencyInfo);
 

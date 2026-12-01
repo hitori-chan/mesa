@@ -13,6 +13,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_shader.h"
+#include "hk_video.h"
 #include "vk_acceleration_structure.h"
 
 #include "bvh/hk_bvh_defines.h"
@@ -60,6 +61,8 @@ hk_reports_per_query(struct hk_query_pool *pool)
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
    case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+   /* The status, written by the video queue on the CPU (hk_video.c) */
+   case VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR:
       return 1;
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
       return util_bitcount(pool->vk.pipeline_statistics);
@@ -372,6 +375,23 @@ hk_DestroyQueryPool(VkDevice device, VkQueryPool queryPool,
    vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
 }
 
+/* A query's report and availability, from the video queue's thread */
+void
+hk_query_pool_write_cpu(struct hk_device *dev, struct hk_query_pool *pool,
+                        uint32_t query, uint64_t value, bool available)
+{
+   struct hk_query_report *report = hk_query_report_map(dev, pool, query);
+   uint32_t *avail = hk_query_available_map(pool, query);
+
+   if (!available)
+      __atomic_store_n(avail, 0, __ATOMIC_RELAXED);
+
+   report->value = value;
+
+   if (available)
+      __atomic_store_n(avail, 1, __ATOMIC_RELEASE);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_ResetQueryPool(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
                   uint32_t queryCount)
@@ -388,6 +408,11 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+
+   if (hk_cmd_buffer_is_video(cmd)) {
+      hk_video_cmd_reset_query_pool(cmd, queryPool, firstQuery, queryCount);
+      return;
+   }
 
    hk_flush_if_timestamp(cmd, pool);
 
@@ -594,6 +619,11 @@ hk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
+   if (hk_cmd_buffer_is_video(cmd)) {
+      hk_video_cmd_query(cmd, queryPool, query, true);
+      return;
+   }
+
    hk_cmd_begin_end_query(cmd, pool, query, index, flags, false);
 }
 
@@ -603,6 +633,11 @@ hk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
+
+   if (hk_cmd_buffer_is_video(cmd)) {
+      hk_video_cmd_query(cmd, queryPool, query, false);
+      return;
+   }
 
    hk_cmd_begin_end_query(cmd, pool, query, index, 0, true);
 
