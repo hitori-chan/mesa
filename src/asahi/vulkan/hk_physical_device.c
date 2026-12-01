@@ -28,11 +28,15 @@
 #include "vk_drm_syncobj.h"
 #include "vk_physical_device.h"
 #include "vk_shader_module.h"
+#include "util/log.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <string.h>
 #include <xf86drm.h>
 #include <sys/stat.h>
+#include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
 
 static uint32_t
@@ -1329,8 +1333,23 @@ hk_get_sysmem_heap_size(struct hk_physical_device *pdev)
       return pdev->sysmem;
 
    struct hk_instance *instance = hk_physical_device_instance(pdev);
-   return os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
-                               &instance->drirc.misc.heap_memory_percent);
+   float *percent = &instance->drirc.misc.heap_memory_percent;
+
+   /* glibc's sysconf(_SC_PHYS_PAGES) calls sysinfo, ignores its failure and
+    * reads the struct it left unset: a sandbox that answers sysinfo with EPERM
+    * (Firefox's RDD) would size the heap from the stack. Ask sysinfo first;
+    * without it, the smallest Apple silicon Mac's memory, an estimate. */
+   struct sysinfo info;
+   if (sysinfo(&info) != 0) {
+      const uint64_t estimate = 8ull << 30;
+
+      mesa_logw("hk: sysinfo: %s: the memory heap is sized for %" PRIu64
+                " GiB, an estimate (HK_SYSMEM sets it)",
+                strerror(errno), estimate >> 30);
+      return os_gpu_heap_size_calculate(estimate, *percent, percent);
+   }
+
+   return os_get_gpu_heap_size(*percent, percent);
 }
 
 static uint64_t
@@ -1423,6 +1442,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(&pdev->dev, instance, &supported_extensions);
 
+   /* Vulkan Video decode on the AVD's V4L2 node (hk_video.c) */
+   hk_video_probe(pdev);
+   supported_extensions.KHR_video_queue = pdev->video.present;
+   supported_extensions.KHR_video_decode_queue = pdev->video.present;
+   supported_extensions.KHR_video_decode_h264 = pdev->video.present;
+
    struct vk_features supported_features;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,
                           &supported_features);
@@ -1482,6 +1507,14 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       .heapIndex = sysmem_heap_idx,
    };
 
+   /* Decode pictures: the first type's, its memory a dma-buf the AVD can
+    * write (hk_AllocateMemory). An image with a decode usage takes it alone:
+    * the image cannot know at creation which memory it will get. */
+   if (pdev->video.present) {
+      pdev->video.mem_type = pdev->mem_type_count;
+      pdev->mem_types[pdev->mem_type_count++] = pdev->mem_types[0];
+   }
+
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 
@@ -1495,6 +1528,14 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
 
       .queue_count = 1,
    };
+
+   if (pdev->video.present) {
+      pdev->video.queue_family = pdev->queue_family_count;
+      pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
+         .queue_flags = VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+         .queue_count = 1,
+      };
+   }
 
    /* A compute family beside the graphics queue, as macOS's Direct3D 12
     * runtime runs one compute queue beside 3D: each queue a kernel queue of
@@ -1561,6 +1602,7 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
       close(pdev->master_fd);
 
    simple_mtx_destroy(&pdev->debug_compile_lock);
+   hk_video_finish_pdev(pdev);
    hk_physical_device_free_disk_cache(pdev);
    agx_close_device(&pdev->dev);
    vk_physical_device_finish(&pdev->vk);
@@ -1671,9 +1713,13 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
 
       vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p)
       {
+         const bool video = queue_family->queue_flags &
+                            VK_QUEUE_VIDEO_DECODE_BIT_KHR;
+
          p->queueFamilyProperties.queueFlags = queue_family->queue_flags;
          p->queueFamilyProperties.queueCount = queue_family->queue_count;
-         p->queueFamilyProperties.timestampValidBits = 64;
+         /* The video queue runs on the CPU and writes no timestamp */
+         p->queueFamilyProperties.timestampValidBits = video ? 0 : 64;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};
 
@@ -1686,6 +1732,18 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
             memcpy(&prio->priorities, hk_global_queue_priorities,
                    sizeof(hk_global_queue_priorities));
          }
+
+         VkQueueFamilyVideoPropertiesKHR *vid =
+            vk_find_struct(p->pNext, QUEUE_FAMILY_VIDEO_PROPERTIES_KHR);
+         if (vid) {
+            vid->videoCodecOperations =
+               video ? VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR : 0;
+         }
+
+         VkQueueFamilyQueryResultStatusPropertiesKHR *status = vk_find_struct(
+            p->pNext, QUEUE_FAMILY_QUERY_RESULT_STATUS_PROPERTIES_KHR);
+         if (status)
+            status->queryResultStatusSupport = video;
 
          /* An image is the same on every queue: hk keeps no state of a
           * family's in it, and makes nothing of an ownership transfer.

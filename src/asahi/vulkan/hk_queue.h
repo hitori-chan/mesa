@@ -15,6 +15,10 @@ struct hk_device;
 struct hk_queue {
    struct vk_queue vk;
 
+   /* The video decode queue: no GPU queue, its work run by its submit
+    * thread on the CPU (hk_video.c) */
+   bool video;
+
    struct {
       /* Asahi kernel queue ID */
       uint32_t id;
