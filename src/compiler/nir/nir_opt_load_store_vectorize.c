@@ -100,6 +100,8 @@ get_info(nir_intrinsic_op op)
       STORE(nir_var_mem_global, global, -1, 1, -1, 0, 1)
       LOAD(nir_var_mem_global, global_constant, -1, 0, -1, 1)
       LOAD(nir_var_mem_global, global_offset, 0, 1, -1, 1)
+      /* As global_offset, its bound (src 2) equal (can_vectorize) */
+      LOAD(nir_var_mem_global, global_bounded, 0, 1, -1, 1)
       STORE(nir_var_mem_global, global_offset, 1, 2, -1, 0, 1)
       LOAD(nir_var_mem_task_payload, task_payload, -1, 0, -1, 1)
       STORE(nir_var_mem_task_payload, task_payload, -1, 1, -1, 0, 1)
@@ -1505,6 +1507,11 @@ can_vectorize(struct vectorize_ctx *ctx, struct entry *first, struct entry *seco
 
    /* We can't change the bit size of atomic load/store */
    if ((first->access & ACCESS_ATOMIC) && get_bit_size(first) != get_bit_size(second))
+      return false;
+
+   /* A bounded load checks its offset against its own bound */
+   if (first->intrin->intrinsic == nir_intrinsic_load_global_bounded &&
+       !nir_srcs_equal(first->intrin->src[2], second->intrin->src[2]))
       return false;
 
    if (first->intrin->intrinsic == nir_intrinsic_load_buffer_amd ||

@@ -475,6 +475,31 @@ extern const struct vk_device_shader_ops hk_device_shader_ops;
 uint64_t
 hk_physical_device_compiler_flags(const struct hk_physical_device *pdev);
 
+/* G15 storage buffer access as Apple's compiler does it, read once from
+ * HK_G15_ROBUST (named in hk_shader.c), every arm on by default; each stays a
+ * switch for an A/B. They change the code, so the value goes into the cache
+ * keys (hk_physical_device_init_pipeline_cache). */
+enum hk_g15_robust {
+   HK_G15_ROB_VEC = BITFIELD_BIT(0),
+   HK_G15_ROB_LOAD = BITFIELD_BIT(1),
+   HK_G15_ROB_STORE = BITFIELD_BIT(2),
+   HK_G15_ROB_ATOMIC = BITFIELD_BIT(3),
+};
+
+/* vec is off by default: vectorizing the plain storage loads of
+ * dEQP-VK.glsl.builtin.precision.reflect.highp.scalar changes how NIR
+ * reassociates reflect's products, and 6 of its values leave the precision
+ * bound (2026-12-01; not root-caused) */
+#define HK_G15_ROB_DEFAULT                                                     \
+   (HK_G15_ROB_LOAD | HK_G15_ROB_STORE | HK_G15_ROB_ATOMIC)
+
+uint32_t hk_g15_robust(void);
+
+struct agx_device;
+struct agx_bo;
+uint32_t hk_g15_robust_in_force(const struct agx_device *dev);
+bool hk_g15_robust_bind_sink(struct agx_device *dev, struct agx_bo **sink);
+
 static inline nir_address_format
 hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
 {
@@ -500,7 +525,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
                          bool g15, bool d3d_nearest_mip,
-                         bool border_without_format);
+                         bool border_without_format, bool buffer_w_zero);
 
 bool hk_nir_lower_image_loads_g15(nir_shader *nir);
 bool hk_nir_lower_sparse_texel_buffers_g15(nir_shader *nir);
