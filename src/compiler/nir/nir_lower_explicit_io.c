@@ -1501,9 +1501,15 @@ nir_lower_explicit_io_instr(nir_builder *b,
       deref->modes == nir_var_mem_ubo &&
       addr_format == nir_address_format_64bit_bounded_global &&
       b->shader->options->has_load_global_constant_bounded_vectors;
+   bool bounded_ssbo_vector =
+      intrin->intrinsic == nir_intrinsic_load_deref &&
+      deref->modes == nir_var_mem_ssbo &&
+      addr_format == nir_address_format_64bit_bounded_global &&
+      b->shader->options->has_load_global_bounded &&
+      b->shader->options->has_load_global_bounded_vectors;
    bool scalarize = vec_stride > scalar_size ||
                     (addr_format_needs_bounds_check(addr_format) &&
-                     !bounded_ubo_vector);
+                     !bounded_ubo_vector && !bounded_ssbo_vector);
 
    switch (intrin->intrinsic) {
    case nir_intrinsic_load_deref: {
