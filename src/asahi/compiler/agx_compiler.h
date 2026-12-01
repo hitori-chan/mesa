@@ -474,6 +474,14 @@ typedef struct {
    /* G15: an array read with a bias and a minimum LOD whose layer is 0 by
     * construction, the layer F28's immediate (AGX_G15_MINLOD's imm) */
    bool g15_layer_imm : 1;
+
+   /* G15: a spill or fill (stack_store, stack_load) through the stack
+    * registers, not the thread-private stack (agx_lower_spill under
+    * AGX_G15_SPILL=st, a3_stack_reg) */
+   bool g15_st : 1;
+
+   /* G15: such a fill waits for the spills still in flight (agx3_wait_spills) */
+   bool g15_st_wait : 1;
 } agx_instr;
 
 static inline void
@@ -603,6 +611,10 @@ typedef struct {
    /* G15: a texture or sampler table base in registers, which goes through
     * the reserved pairs at AGX_G15_TEX_BASE_REG */
    bool g15_tex_base;
+
+   /* G15: a spill or fill through the stack registers (g15_st), whose writes
+    * take group 5 (A3_SPILL_G): no load slot does then (agx_num_slots) */
+   bool g15_st_spills;
 
    /* Beginning of stack allocation used for parallel copy lowering */
    bool has_spill_pcopy_reserved;
@@ -1126,6 +1138,7 @@ void agx3_assign_groups(agx_context *ctx);
 void agx3_assign_crs(agx_context *ctx);
 void agx3_wait_tile_loads(agx_context *ctx);
 void agx3_fold_waits(agx_context *ctx);
+void agx3_wait_spills(agx_context *ctx);
 void agx3_end_helpers(agx_context *ctx);
 
 #ifndef NDEBUG
@@ -1173,6 +1186,12 @@ struct agx_copy {
 
 void agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
                               unsigned n);
+
+/* As agx_emit_parallel_copies, with temp (a 32-bit aligned pair of halves no
+ * copy reads or writes and that holds nothing live, or ~0 for none) free to
+ * break a register cycle with */
+void agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
+                                   unsigned n, unsigned temp);
 
 void agx_compute_liveness(agx_context *ctx);
 void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
