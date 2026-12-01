@@ -104,9 +104,21 @@ enum agx_g15_minlod {
 
 uint32_t agx_g15_minlod(void);
 
+/* AGX_G15_SPILL, register pressure's code (default st,swap): st, spills
+ * and fills through the stack registers (mov stN, get_stack), not ldtps and
+ * sttps (agx_lower_spill, a3_stack_reg); swap, a parallel copy's cycle
+ * through a free register (agx_lower_parallel_copy) */
+enum agx_g15_spill {
+   AGX_G15_SPILL_ST   = BITFIELD_BIT(0),
+   AGX_G15_SPILL_SWAP = BITFIELD_BIT(1),
+};
+
+#define AGX_G15_SPILL_DEFAULT (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP)
+
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
 uint32_t agx_g15_texops(void);
+uint32_t agx_g15_spill(void);
 uint64_t agx_g15_latency_key(void);
 
 #ifdef __cplusplus
