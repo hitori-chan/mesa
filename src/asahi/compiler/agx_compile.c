@@ -14,6 +14,8 @@
 #include "compiler/nir/nir_format_convert.h"
 #include "util/bitset.h"
 #include "util/glheader.h"
+#include "util/hash_table.h"
+#include "util/os_misc.h"
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/u_debug.h"
@@ -5018,6 +5020,122 @@ agx_calc_stats(agx_context *ctx, unsigned size, struct agx2_stats *stats)
    }
 }
 
+/* [tr] AGX_TR_EARLY=FILE: one line a program: its stats and where its reads
+ * issue and are waited for. Straight program order, so a loop counts once. */
+static void
+tr_early(agx_context *ctx, const struct agx2_stats *st, const void *key,
+         size_t key_size)
+{
+   static FILE *fp;
+   static bool init;
+   if (!init) {
+      const char *f = os_get_option("AGX_TR_EARLY");
+      fp = f ? fopen(f, "a") : NULL;
+      init = true;
+   }
+
+   if (!fp)
+      return;
+
+   /* G15's waits are on groups: take an op as waited for at the first
+    * instruction that waits for its group */
+   unsigned issue[16][512], nr[16] = {0}, ip = 0, peak = 0, live = 0;
+   unsigned dist[4096], nd = 0, ntex = 0, nload = 0, ntile = 0, nwaits = 0;
+   unsigned first_async = ~0, last_async = 0, b0_async = 0, pix = 0, smask = 0;
+   unsigned stall = 0;
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         unsigned mask = I->g15_wait;
+         if (I->op == AGX_OPCODE_WAIT)
+            mask |= BITFIELD_BIT(I->scoreboard);
+
+         u_foreach_bit(g, mask & 0xffff) {
+            nwaits++;
+            unsigned close = ~0;
+            for (unsigned k = 0; k < nr[g]; ++k) {
+               unsigned d = ip - issue[g][k];
+               close = MIN2(close, d);
+               if (nd < ARRAY_SIZE(dist))
+                  dist[nd++] = d;
+            }
+            if (nr[g] && close <= 8)
+               stall++;
+            live -= nr[g];
+            nr[g] = 0;
+         }
+
+         switch (I->op) {
+         case AGX_OPCODE_TEXTURE_SAMPLE:
+         case AGX_OPCODE_TEXTURE_LOAD:
+         case AGX_OPCODE_IMAGE_LOAD:
+            ntex++;
+            break;
+         case AGX_OPCODE_DEVICE_LOAD:
+            nload++;
+            break;
+         case AGX_OPCODE_LD_TILE:
+            ntile++;
+            break;
+         case AGX_OPCODE_WAIT_PIX:
+            pix++;
+            break;
+         case AGX_OPCODE_SAMPLE_MASK:
+         case AGX_OPCODE_ZS_EMIT:
+            smask++;
+            break;
+         default:
+            break;
+         }
+
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+             I->op == AGX_OPCODE_TEXTURE_LOAD ||
+             I->op == AGX_OPCODE_IMAGE_LOAD || I->op == AGX_OPCODE_DEVICE_LOAD) {
+            unsigned g = I->scoreboard & 15;
+            if (nr[g] < 512)
+               issue[g][nr[g]++] = ip;
+            live++;
+            peak = MAX2(peak, live);
+            first_async = MIN2(first_async, ip);
+            last_async = ip;
+            if (block == agx_start_block(ctx))
+               b0_async++;
+         }
+
+         ip++;
+      }
+   }
+
+   unsigned med = 0, near = 0;
+   for (unsigned i = 0; i < nd; ++i)
+      near += dist[i] <= 2;
+   for (unsigned i = 1; i < nd; ++i) {
+      unsigned x = dist[i];
+      int j = i - 1;
+      for (; j >= 0 && dist[j] > x; --j)
+         dist[j + 1] = dist[j];
+      dist[j + 1] = x;
+   }
+   med = nd ? dist[nd / 2] : 0;
+
+   uint64_t h = _mesa_hash_data(key, key_size);
+   h = h * 31 + _mesa_hash_data(ctx->nir->info.source_blake3,
+                                sizeof(ctx->nir->info.source_blake3));
+
+   fprintf(fp,
+           "%s %016" PRIx64 " pre=%u sec=%u ins=%u thr=%u gprs=%u spill=%u "
+           "tex=%u load=%u tile=%u pixf=%u mask=%u blocks=%u loops=%u "
+           "first=%u last=%u b0=%u wait=%u med=%u near=%u nd=%u peak=%u "
+           "stall=%u scr=%u code=%u pres=%d bud=%d alu=%u\n",
+           _mesa_shader_stage_to_abbrev(ctx->stage), h, ctx->is_preamble,
+           ctx->key->secondary, st->instrs, st->threads, st->gprs,
+           st->spills + st->fills, ntex, nload, ntile, pix, smask,
+           ctx->num_blocks, st->loops, first_async, last_async, b0_async,
+           nwaits, med, near, nd, peak, stall, st->scratch, st->code_size,
+           ctx->tr_pressure, ctx->tr_budget, st->alu);
+   fflush(fp);
+}
+
 static bool
 agx_lower_sincos_filter(const nir_instr *instr, UNUSED const void *_)
 {
@@ -6308,6 +6426,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       ctx->out->stats.preamble_inst = instrs;
    } else {
       agx_calc_stats(ctx, binary->size, &ctx->out->stats);
+      tr_early(ctx, &ctx->out->stats, ctx->key, sizeof(*ctx->key));
    }
 
    /*
