@@ -21,6 +21,19 @@
 
 struct agx_tilebuffer_layout;
 
+/* The entry programs built for one shader, to be copied and patched (agx_esl.c,
+ * "Templates"). Owned by the shader the programs run: zero it with the shader,
+ * free it with agx_esl_cache_fini when the shader goes. Draws on several
+ * threads share it. */
+struct agx_esl_tmpl;
+
+struct agx_esl_cache {
+   struct agx_esl_tmpl *head;
+   int count;
+};
+
+void agx_esl_cache_fini(struct agx_esl_cache *cache);
+
 /* The code a USC word list refers to: the shader binary at its GPU
  * address, the main shader's size (ldshdr's size class), its stack
  * registers in bytes per thread and its coordinate registers
@@ -46,6 +59,11 @@ struct agx_esl_code {
     * USC SHARED word cannot hold G15's samples and tiles. NULL, or a layout
     * without samples yet, gives demo15's 32x32 tile of one 8 B sample. */
    const struct agx_tilebuffer_layout *tib;
+
+   /* The shader's cache of entry programs (agx_esl_from_usc takes a program from
+    * it when the USC words differ from one built before only in their buffers),
+    * NULL to build each. AGX_G15_ESL=off builds each. */
+   struct agx_esl_cache *cache;
 };
 
 /* The most thread-private stack a specTPR gives a thread, in bytes: its word
