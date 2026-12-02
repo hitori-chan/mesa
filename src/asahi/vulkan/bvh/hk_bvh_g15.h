@@ -61,12 +61,13 @@ struct hk_g15_unit {
  * memory): 96 cliques of 32 rays; the traversal stacks from 0x58000, 8 bytes
  * a level a ray, then the driver payload, the per-ray record (DriverData).
  * 232 levels are Metal's with one instance level, as the replays ran (Run 1,
- * #706); the record is Metal's 92 bytes then the candidates' segment of our
- * own (HK_RAY_HITS), 860 bytes a ray.
+ * #706); the record is Metal's 92 bytes, the candidates' segment of our
+ * own (HK_RAY_HITS), then the payload's (HK_RAY_PAYLOAD), 892 bytes a ray.
  */
 #define HK_RAY_CLIQUES     96
 #define HK_RAY_DEPTH       232
-#define HK_RAY_DRIVER_DATA (92 + HK_RAY_HIT_SLOTS * 4 * 8)
+#define HK_RAY_DRIVER_DATA                                                     \
+   (92 + HK_RAY_HIT_SLOTS * 4 * 8 + HK_RAY_PAYLOAD_WORDS * 4)
 #define HK_RAY_STACKS      0x58000
 #define HK_RAY_RECORDS                                                         \
    (HK_RAY_STACKS + 8 * HK_RAY_DEPTH * HK_RAY_CLIQUES * 32)
@@ -113,11 +114,28 @@ struct hk_g15_unit {
  * programs leave unused).
  */
 #define HK_RAY_HB_META     0x600
+
+/* A pipeline trace's state for its user slot's program (hk_ray_user_quad),
+ * in Metal's IntersectionFunctionBufferData, which the unit and the driver
+ * programs leave unused: a lane's 8 bytes, the root descriptor table's
+ * address (bits 47:0), the trace's SBT record offset in 51:48 and stride in
+ * 55:52 (Vulkan's four bits each)
+ */
+#define HK_RAY_USER_DATA   0x500
 #define HK_RAY_HIT_GROUP   16
 #define HK_RAY_HIT_SLOTS   (8 + HK_RAY_HIT_GROUP)
 #define HK_RAY_HITS        (92 * 32)
 #define HK_RAY_HIT_ROW     0x100
 #define HK_RAY_HIT_STRIDE  (4 * HK_RAY_HIT_ROW)
+
+/* A pipeline trace's payload for its user slot's program, as Metal's
+ * air.payload is a pointer into SCS UserData (AGCLLVMUserIntersectionShader,
+ * spec ray-tracing.md): the words the program touches, which the issuing
+ * kernel copies in before the walk and back after it; 32-bit word w of a
+ * lane at HK_RAY_PAYLOAD + 0x80 w + 4 lane, after the candidates' rows
+ */
+#define HK_RAY_PAYLOAD_WORDS 8
+#define HK_RAY_PAYLOAD       ((92 + HK_RAY_HIT_SLOTS * 4 * 8) * 32)
 
 /* The committed triangle's quad leaf, for its vertex positions: the address's
  * low word with the triangle in bit 0 (a leaf is 64-byte aligned), and bits

@@ -184,6 +184,8 @@ struct ray_query_vars {
    unsigned buf_size;
    /* a pipeline's trace that meets no box (HK_RT_TRACE_QUERY_TRI_NAME) */
    bool no_boxes;
+   /* one that hands nothing back (HK_RT_TRACE_QUERY_USER_NAME) */
+   bool user;
    rq_variable *buf_count;
    rq_variable *buf_next;
    rq_variable *buf;
@@ -419,6 +421,8 @@ lower_ray_query(nir_shader *shader, nir_variable *ray_query,
                        buf_size);
    vars->no_boxes = ray_query->name &&
                     !strcmp(ray_query->name, HK_RT_TRACE_QUERY_TRI_NAME);
+   vars->user = ray_query->name &&
+                !strcmp(ray_query->name, HK_RT_TRACE_QUERY_USER_NAME);
 
    _mesa_hash_table_insert(ht, ray_query, vars);
 }
@@ -1323,9 +1327,11 @@ rq_unit_at(nir_builder *b)
  * program hands the boxes back, hk_ray_programs.c, rp_box_cand). A ray's
  * forced opacity is not in them: it is the Header's 15:14 (its copy in
  * 12:11), which the quad and box programs read with the leaf's. Without
- * bit 0 or 5 (Metal's intersector without a function table, u53 16) the
- * unit starts no program at a non-opaque leaf: Metal's intersector forces
- * opaque there, its query sets both. The Header: the flags << 1 (skip
+ * bit 0 the unit starts a non-opaque leaf's program in the user slot the
+ * token's +0x80 word names (entry 2 + 8 x slot), not the driver table's
+ * entry 2 + 8 D: Metal's intersector without a function table forces opaque
+ * (bit 0) and its query sets bits 0 and 5; a pipeline trace with a user
+ * slot clears them (HK_RQ_USER_FLAG). The Header: the flags << 1 (skip
  * triangles in 4:3, which the quad program reads too), bit 8 (the
  * barycentrics), the forced opacity, 18:17 the ray's opacity cull alone
  * (1 opaque, 2 non-opaque: Metal's cull mode there, which the box program
@@ -1333,7 +1339,8 @@ rq_unit_at(nir_builder *b)
  * boxes (Metal's).
  */
 static void
-rq_unit_flags(nir_builder *b, nir_def *flags, nir_def **header, nir_def **u53)
+rq_unit_flags(nir_builder *b, nir_def *flags, nir_def *user, nir_def **header,
+              nir_def **u53)
 {
    nir_def *z = nir_imm_int(b, 0);
    nir_def *opq = nir_test_mask(b, flags, SpvRayFlagsOpaqueKHRMask);
@@ -1348,6 +1355,15 @@ rq_unit_flags(nir_builder *b, nir_def *flags, nir_def **header, nir_def **u53)
     * culled every one (#757: cull opaque, 0 candidates of 10)
     */
    nir_def *u = nir_bcsel(b, skip, nir_imm_int(b, 0x2d), nir_imm_int(b, 0x21));
+   /* A pipeline trace with a user slot: Metal's flags with a function table
+    * (0; 2 forcing non-opaque, 1 opaque), so a leaf the unit does not take
+    * as opaque starts the slot's program (spec ray-tracing.md, User
+    * intersection functions)
+    */
+   nir_def *uu = nir_bcsel(b, skip, nir_imm_int(b, 0x0c), z);
+   uu = nir_ior(b, uu, nir_bcsel(b, opq, nir_imm_int(b, 1), z));
+   uu = nir_ior(b, uu, nir_bcsel(b, noopq, nir_imm_int(b, 2), z));
+   u = nir_bcsel(b, user, uu, u);
    u = nir_ior(b, u, nir_bcsel(b, skip_boxes, nir_imm_int(b, 0x10), z));
 
    nir_def *h = nir_ior_imm(b, nir_ishl_imm(b, u, 1), 0x100);
@@ -1393,8 +1409,10 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
 
    rq_unit_params(b, heap, u->slot, z, z4);
 
+   /* a pipeline trace with a user slot (HK_RQ_USER_FLAG) */
+   nir_def *user = nir_test_mask(b, flags, HK_RQ_USER_FLAG);
    nir_def *header, *u53;
-   rq_unit_flags(b, flags, &header, &u53);
+   rq_unit_flags(b, flags, user, &header, &u53);
    nir_def *h = rq_scs_load(b, u->rec8, HK_RAY_HEADER, 1);
    h = nir_ior(b, nir_iand_imm(b, h, 0x1F010000), header);
    rq_scs_store(b, nir_vec2(b, h, tmin), u->rec8, HK_RAY_HEADER);
@@ -1406,7 +1424,23 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
    rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u->rec8, HK_RAY_HB_META);
    nir_def *inst = rq_scs_load(b, u->rec8, HK_RAY_INSTANCE, 1);
    inst = nir_ior(b, nir_iand_imm(b, inst, ~0x100FFu), mask);
-   rq_scs_store(b, nir_vec2(b, inst, z), u->rec8, HK_RAY_INSTANCE);
+   /* the slot in InstanceData +4, which the push makes the token's +0x80
+    * word; the root table and the trace's SBT offset and stride for the
+    * slot's program. The slot is not in the flags: there an unknown word
+    * would hide which of them are constant.
+    */
+   nir_def *slot = nir_bcsel(b, user, nir_load_rt_user_agx(b), z);
+   rq_scs_store(b, nir_vec2(b, inst, slot), u->rec8, HK_RAY_INSTANCE);
+   nir_push_if(b, user);
+   {
+      nir_def *root = nir_load_root_agx(b);
+      nir_def *hi = nir_ior(
+         b, nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, root), 0xffff),
+         nir_iand_imm(b, flags, 0xff0000));
+      rq_scs_store(b, nir_vec2(b, nir_unpack_64_2x32_split_x(b, root), hi),
+                   u->rec8, HK_RAY_USER_DATA);
+   }
+   nir_pop_if(b, NULL);
 
    nir_def *options = nir_imm_int(b, 0);
    options = nir_bcsel(
@@ -1691,6 +1725,27 @@ rq_unit_drain(nir_builder *b, const struct rq_unit_at *u)
    nir_pop_loop(b, NULL);
 }
 
+/* A walk with no candidates runs to its end: each time the unit asks for its
+ * ray back (a ray program's code 3, CommittedCommon's bit 62) it is resumed,
+ * as Metal's kernel waits with a function table. No program leaves a hit in
+ * the record here, so its count stays 0: cleared, a stray one cannot have
+ * every later group hand the ray back
+ */
+static void
+rq_unit_resume(nir_builder *b, const struct rq_unit_at *u)
+{
+   nir_push_loop(b);
+   {
+      nir_def *w = rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
+      nir_break_if(b, nir_inot(b, nir_test_mask(b, w, 1u << 30)));
+      rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u->rec8, HK_RAY_HB_META);
+      rq_scs_store(b, nir_iand_imm(b, w, ~(1u << 30)), u->rec8,
+                   HK_RAY_COMMITTED + 4);
+      nir_continue_ray_agx(b, u->slot);
+   }
+   nir_pop_loop(b, NULL);
+}
+
 /* The shader leaves a walk (terminate, or accept-first after a confirm):
  * no release, as Metal's abort; a walk that waits on a hand-back drained
  */
@@ -1721,6 +1776,24 @@ static nir_def *
 lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
                            struct ray_query_vars *vars)
 {
+   /* a pipeline trace with a user slot: no candidate, the walk ends within
+    * the first call; its epoch marks another query's waiting walk lost
+    */
+   if (vars->user) {
+      nir_push_if(b, rq_load_var(b, index, vars->incomplete));
+      {
+         struct rq_unit_at u = rq_unit_at(b);
+         rq_unit_start(b, index, vars, &u);
+         nir_store_var(b, vars->epoch,
+                       nir_iadd_imm(b, nir_load_var(b, vars->epoch), 1), 1);
+         rq_unit_resume(b, &u);
+         rq_unit_read_committed(b, index, vars, &u);
+         rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
+      }
+      nir_pop_if(b, NULL);
+      return nir_imm_false(b);
+   }
+
    nir_variable *found =
       nir_local_variable_create(b->impl, glsl_bool_type(), "rq_found");
    nir_store_var(b, found, nir_imm_false(b), 1);
