@@ -1285,6 +1285,13 @@ hk_ray_unit_init(struct hk_device *dev)
       {HK_RAY_PROGRAM_QUAD, 'q', HK_RAY_QUAD, HK_RAY_W1_SLOT},
       {HK_RAY_PROGRAM_BOX, 'b', HK_RAY_BOX, HK_RAY_W1_SLOT},
    };
+   /* [tr] HK_TR_PUSHCOUNT: the counters, before the push is built */
+   if (debug_get_bool_option("HK_TR_PUSHCOUNT", false)) {
+      dev->ray_unit.counts =
+         agx_bo_create(&dev->dev, 0x4000, 0, 0, "[tr] push counters");
+      if (dev->ray_unit.counts)
+         memset(agx_bo_map(dev->ray_unit.counts), 0, 0x4000);
+   }
    const char *want = os_get_option("HK_HWRT_PROGRAMS");
    struct agx_shader_part bins[ARRAY_SIZE(ours)] = {0};
    bool on[ARRAY_SIZE(ours)];
@@ -1388,6 +1395,7 @@ hk_ray_unit_finish(struct hk_device *dev)
       agx_bo_unreference(&dev->dev, dev->ray_unit.heap);
    }
 
+   agx_bo_unreference(&dev->dev, dev->ray_unit.counts);
    agx_bo_unreference(&dev->dev, dev->ray_unit.table);
    agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
 }

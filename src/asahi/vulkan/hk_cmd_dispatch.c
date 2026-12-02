@@ -23,6 +23,7 @@
 #include "pool.h"
 
 #include <stdlib.h>
+#include "util/u_debug.h"
 
 void
 hk_cmd_buffer_begin_compute(struct hk_cmd_buffer *cmd,
@@ -385,6 +386,14 @@ trace_rays(struct hk_cmd_buffer *cmd, uint64_t params, struct agx_grid grid)
    if (k == ARRAY_SIZE(cs->stats.tr_cs))
       cs->stats.tr_cs_other++;
 
+   /* [tr] HK_TR_SPLIT=1: each trace ends its compute command: a job of its
+    * own, so the pass log times each ray-tracing kernel apart
+    */
+   static int split = -1;
+   if (split < 0)
+      split = debug_get_bool_option("HK_TR_SPLIT", false);
+   if (split)
+      hk_cmd_buffer_end_compute(cmd);
 }
 
 static uint64_t

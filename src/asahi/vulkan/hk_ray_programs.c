@@ -384,6 +384,89 @@ rp_instance_miss(nir_builder *b, const struct hk_ray_axes *a, nir_def *const d[3
    return miss;
 }
 
+/* [tr] HK_TR_PUSHCOUNT=1: what the pushes do, counted in a buffer (the atomics
+ * slow them: not timed). Words: 0 launches; 1 rays the mask lets in; 2 of
+ * them, rays the box test rejects (with the test off too, then entered); 3
+ * launches whose every ray let in is rejected; 4 rays the mask skips; 5 to 7
+ * launches a quarter, a half and three quarters of whose rays are rejected
+ */
+#define HK_TR_PUSH_WORDS 8
+
+static uint64_t rp_count_va;
+
+static void
+rp_count(nir_builder *b, unsigned word, nir_def *n)
+{
+   nir_global_atomic(b, 32, nir_imm_int64(b, rp_count_va + word * 4), n,
+                     .atomic_op = nir_atomic_op_iadd);
+}
+
+static nir_def *
+rp_count_votes(nir_builder *b, nir_def *cond)
+{
+   return nir_bit_count(b, nir_ballot(b, 1, 32, cond));
+}
+
+static void
+rp_count_push(nir_builder *b, nir_def *miss)
+{
+   nir_def *lanes = rp_count_votes(b, nir_imm_true(b));
+   nir_def *out = rp_count_votes(b, miss);
+   nir_def *one = nir_imm_int(b, 1), *none = nir_imm_int(b, 0);
+
+   nir_push_if(b, nir_elect(b, 1));
+   {
+      rp_count(b, 0, one);
+      rp_count(b, 1, lanes);
+      rp_count(b, 2, out);
+      rp_count(b, 3, nir_bcsel(b, nir_ieq(b, lanes, out), one, none));
+      for (unsigned q = 1; q <= 3; ++q) {
+         rp_count(b, 4 + q,
+                  nir_bcsel(b, nir_uge(b, nir_imul_imm(b, out, 4), nir_imul_imm(b, lanes, q)),
+                            one, none));
+      }
+   }
+   nir_pop_if(b, NULL);
+}
+
+static void
+rp_count_masked(nir_builder *b)
+{
+   nir_def *lanes = rp_count_votes(b, nir_imm_true(b));
+   nir_push_if(b, nir_elect(b, 1));
+   rp_count(b, 4, lanes);
+   nir_pop_if(b, NULL);
+}
+
+void
+hk_tr_push_count_print(struct hk_device *dev)
+{
+   static simple_mtx_t mtx = SIMPLE_MTX_INITIALIZER;
+   static uint32_t last[HK_TR_PUSH_WORDS];
+   static uint64_t t[HK_TR_PUSH_WORDS];
+   static unsigned n;
+
+   if (!dev->ray_unit.counts)
+      return;
+   /* every 400 submissions; the counters wrap, the differences do not */
+   simple_mtx_lock(&mtx);
+   if (n++ % 400 == 399) {
+      const volatile uint32_t *w = agx_bo_map(dev->ray_unit.counts);
+      for (unsigned i = 0; i < HK_TR_PUSH_WORDS; ++i) {
+         uint32_t v = w[i];
+         t[i] += (uint32_t)(v - last[i]);
+         last[i] = v;
+      }
+      fprintf(stderr,
+              "hk-tr: pushcount: launches %" PRIu64 ", rays let in by the mask %" PRIu64
+              ", rejected by the box %" PRIu64 ", masked %" PRIu64
+              ", launches all rejected %" PRIu64 ", a quarter or more %" PRIu64
+              ", a half %" PRIu64 ", three quarters %" PRIu64 "\n",
+              t[0], t[1], t[2], t[4], t[3], t[5], t[6], t[7]);
+   }
+   simple_mtx_unlock(&mtx);
+}
+
 /* What the push of an entered instance answers and records: the reply, the
  * token's +0x80 word, update_bvh, the Header and the candidate instance leaf
  */
@@ -468,6 +551,9 @@ rp_push_build(nir_builder *b, bool cull)
    nir_def *inst = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_INSTANCE);
    nir_def *mask = nir_iand(b, nir_channel(b, inst, 0), nir_channel(b, head, 3));
 
+   /* [tr] */
+   bool test = cull || rp_count_va;
+
    /* three replies share it */
    if (cull)
       p.reply = rp_reply_at(b, &p);
@@ -476,7 +562,7 @@ rp_push_build(nir_builder *b, bool cull)
    {
       nir_def *flags = nir_channel(b, head, 2);
       nir_def *hdr =
-         nir_load_scs_agx(b, cull ? 2 : 1, 32, rec8, .base = HK_RAY_HEADER);
+         nir_load_scs_agx(b, test ? 2 : 1, 32, rec8, .base = HK_RAY_HEADER);
       nir_def *h = nir_channel(b, hdr, 0);
 
       /* Without the test, Apple's order (o_push1.ll; Run 1's inst2-push-apple
@@ -497,10 +583,13 @@ rp_push_build(nir_builder *b, bool cull)
          hk_nir_ray_axes(b, nir_vec(b, x.o, 3), od, bmin, bmax);
 
       nir_if *enter = NULL;
+      nir_def *miss = test ? rp_instance_miss(b, &axes, x.d,
+                                              nir_channel(b, hdr, 1), x.tmax)
+                           : NULL;
+      if (rp_count_va)
+         rp_count_push(b, miss);
       if (cull) {
-         enter = nir_push_if(b, nir_inot(b, rp_instance_miss(b, &axes, x.d,
-                                                             nir_channel(b, hdr, 1),
-                                                             x.tmax)));
+         enter = nir_push_if(b, nir_inot(b, miss));
          rp_push_enter(b, &p, leaf, rec8, head, inst, h);
       }
 
@@ -520,6 +609,8 @@ rp_push_build(nir_builder *b, bool cull)
    nir_push_else(b, NULL);
    {
       rp_reply(b, &p, nir_ior_imm(b, p.vrid, 1 << 13));
+      if (rp_count_va)
+         rp_count_masked(b);
    }
    nir_pop_if(b, NULL);
 }
@@ -1227,6 +1318,12 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
+
+   /* [tr] the arm's proof line */
+   rp_count_va = dev->ray_unit.counts ? dev->ray_unit.counts->va->addr : 0;
+   if (p == HK_RAY_PROGRAM_PUSH)
+      fprintf(stderr, "hk-tr: push program: box test %s, counters %u\n",
+              HK_PERF(dev, INSTCULL) ? "on" : "off", rp_count_va != 0);
 
    if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
       rp_quad_cand(&b);
