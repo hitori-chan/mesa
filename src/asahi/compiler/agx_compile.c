@@ -186,13 +186,31 @@ agx_g15_spill(void)
    return debug_get_option_agx_g15_spill();
 }
 
+/* clang-format off */
+static const struct debug_named_value agx_g15_loads_options[] = {
+   {"byte", AGX_G15_LOADS_BYTE, "G15: a load's register index shifted by 0 to 4, not only by its format's shift and up (agx_nir_lower_address)"},
+   {"imm",  AGX_G15_LOADS_IMM,  "G15: a constant in a load's byte offset (agx_nir_lower_address)"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_loads_opt, "AGX_G15_LOADS",
+                            agx_g15_loads_options, AGX_G15_LOADS_DEFAULT)
+
+uint32_t
+agx_g15_loads(void)
+{
+   return debug_get_option_agx_g15_loads_opt();
+}
+
 /* The arms in force, for the drivers' cache keys: AGX_G15_LAT in bits 0 up,
- * AGX_G15_SPILL 8 up, AGX_G15_TEXOPS 16 up, AGX_G15_MINLOD 24 up and the
- * budget 32 up */
+ * AGX_G15_SPILL 8 up, AGX_G15_LOADS 12 up, AGX_G15_TEXOPS 16 up,
+ * AGX_G15_MINLOD 24 up and the budget 32 up */
 uint64_t
 agx_g15_latency_key(void)
 {
    return agx_g15_latency() | ((uint64_t)agx_g15_spill() << 8) |
+          ((uint64_t)agx_g15_loads() << 12) |
           ((uint64_t)agx_g15_texops() << 16) |
           ((uint64_t)agx_g15_minlod() << 24) |
           ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
@@ -1602,19 +1620,31 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
    agx_index addr = agx_src_index(&instr->src[0]);
    agx_index offset = agx_src_index(&instr->src[1]);
    enum agx_format fmt = agx_format_for_pipe(nir_intrinsic_format(instr));
-   unsigned shift = nir_intrinsic_base(instr);
+   bool g15 = b->shader->key->dev.gpu_generation >= 15;
+   int shift = nir_intrinsic_base(instr);
+   unsigned imm = nir_intrinsic_byte_offset_agx(instr);
 
-   assert(shift <= 3);
+   /* G15's index is shifted in bytes: less than the format's shift too */
+   bool byte_shift = shift < 0;
+   if (byte_shift) {
+      shift += util_logbase2(
+         util_format_get_blocksize(nir_intrinsic_format(instr)));
+   }
+
+   assert(shift >= 0 && shift <= (g15 ? 4 : 3));
+   assert(g15 || (!byte_shift && imm == 0));
 
    unsigned nr = instr->def.num_components;
    bool sign_extend = nir_intrinsic_sign_extend(instr);
+   agx_instr *I;
 
    /* G15's device_load packs i8 data two bytes to a 16-bit register (AGX3.xml
     * memreg), where G13's zero-extends each component to its register. Such a
     * load is one load per component into the low half of the component's
     * register, masked.
     */
-   if (b->shader->key->dev.gpu_generation >= 15 && fmt == AGX_FORMAT_I8) {
+   if (g15 && fmt == AGX_FORMAT_I8) {
+      bool imms = agx_g15_loads() & AGX_G15_LOADS_IMM;
       agx_index comps[4];
       unsigned mask = 0xff;
 
@@ -1624,7 +1654,9 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
          unsigned idx_shift = shift;
 
          /* Component c is at element (offset << shift) + c */
-         if (c > 0 && offset.type == AGX_INDEX_IMMEDIATE) {
+         if (c > 0 && imms) {
+            /* in the load's byte offset */
+         } else if (c > 0 && offset.type == AGX_INDEX_IMMEDIATE) {
             idx = agx_immediate((offset.value << shift) + c);
             idx_shift = 0;
          } else if (c > 0) {
@@ -1635,8 +1667,9 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
          }
 
          agx_index tmp = agx_temp(b->shader, dest.size);
-         agx_device_load_to(b, tmp, addr, sign_extend ? idx : agx_abs(idx), fmt,
-                            0x1, idx_shift, nir_is_coherent(instr));
+         I = agx_device_load_to(b, tmp, addr, sign_extend ? idx : agx_abs(idx),
+                                fmt, 0x1, idx_shift, nir_is_coherent(instr));
+         I->imm = imm + (imms ? c : 0);
          comps[c] = agx_and(b, tmp, agx_immediate(mask));
       }
 
@@ -1653,14 +1686,15 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
     * where G13's zero-extends each component to its register. A 16-bit load
     * into 32-bit registers loads 16-bit components and zero-extends them.
     */
-   if (b->shader->key->dev.gpu_generation >= 15 && fmt == AGX_FORMAT_I16 &&
-       dest.size == AGX_SIZE_32) {
+   if (g15 && fmt == AGX_FORMAT_I16 && dest.size == AGX_SIZE_32) {
       agx_index halves = agx_vec_temp(b->shader, AGX_SIZE_16, nr);
       agx_index comps[4];
 
       assert(nr <= 4);
-      agx_device_load_to(b, halves, addr, offset, fmt, BITFIELD_MASK(nr), shift,
-                         nir_is_coherent(instr));
+      I = agx_device_load_to(b, halves, addr, offset, fmt, BITFIELD_MASK(nr),
+                             shift, nir_is_coherent(instr));
+      I->imm = imm;
+      I->g15_byte_shift = byte_shift;
       agx_emit_split(b, comps, halves, nr);
 
       for (unsigned c = 0; c < nr; ++c) {
@@ -1674,8 +1708,10 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
       return;
    }
 
-   agx_device_load_to(b, dest, addr, offset, fmt, BITFIELD_MASK(nr), shift,
-                      nir_is_coherent(instr));
+   I = agx_device_load_to(b, dest, addr, offset, fmt, BITFIELD_MASK(nr), shift,
+                          nir_is_coherent(instr));
+   I->imm = imm;
+   I->g15_byte_shift = byte_shift;
    agx_emit_cached_split(b, dest, nr);
 }
 
@@ -1756,16 +1792,18 @@ lower_load_format_g15(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    enum gl_access_qualifier access = nir_intrinsic_access(intr);
    unsigned shift = nir_intrinsic_base(intr);
    bool sign_extend = nir_intrinsic_sign_extend(intr);
+   unsigned imm = nir_intrinsic_byte_offset_agx(intr);
    nir_def *raw;
 
    if (intr->intrinsic == nir_intrinsic_load_agx) {
       raw = nir_load_agx(b, raw_comps, raw_bits, addr, index, .access = access,
                          .base = shift, .format = raw_format,
-                         .sign_extend = sign_extend);
+                         .sign_extend = sign_extend, .byte_offset_agx = imm);
    } else {
       raw = nir_load_constant_agx(
          b, raw_comps, raw_bits, addr, index, .access = access, .base = shift,
-         .format = raw_format, .sign_extend = sign_extend);
+         .format = raw_format, .sign_extend = sign_extend,
+         .byte_offset_agx = imm);
    }
 
    /* The conversion of a tile load (agx_nir_lower_tile_raw) */
@@ -5304,7 +5342,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     * want to vectorize first since nir_opt_load_store_vectorize doesn't know
     * how to handle our loads. Likewise for uniform atomic optimization.
     */
-   NIR_PASS(_, nir, agx_nir_lower_address);
+   NIR_PASS(_, nir, agx_nir_lower_address, g15 ? agx_g15_loads() : 0);
 
    NIR_PASS(progress, nir, nir_opt_uniform_subgroup, &subgroups_options);
    if (progress) {

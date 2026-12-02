@@ -1588,12 +1588,20 @@ hk_ubo_dyn_lower(nir_builder *b, nir_intrinsic_instr *intrin,
    if (select_base)
       base = hk_rob_base(b, base, valid, HK_G15_OOB_HI);
 
+   /* k into the load's byte offset (agx_nir_lower_address): 64 bits wide, as
+    * the 32-bit sum does not carry */
    nir_def *offset = d.stride ? nir_amul_imm(b, idx, d.stride) : idx;
-   offset = nir_iadd_imm(b, offset, d.k);
+   bool imm = (agx_g15_loads() & AGX_G15_LOADS_IMM) &&
+              d.k <= AGX_G15_MAX_LOAD_OFFSET;
+   if (!imm)
+      offset = nir_iadd_imm(b, offset, d.k);
+
+   nir_def *addr = nir_iadd(b, base, nir_u2u64(b, offset));
+   if (imm)
+      addr = nir_iadd_imm(b, addr, d.k);
 
    nir_def *val = nir_load_global_constant(
-      b, intrin->def.num_components, intrin->def.bit_size,
-      nir_iadd(b, base, nir_u2u64(b, offset)),
+      b, intrin->def.num_components, intrin->def.bit_size, addr,
       .align_mul = nir_intrinsic_align_mul(intrin),
       .align_offset = nir_intrinsic_align_offset(intrin),
       .access = nir_intrinsic_access(intrin));

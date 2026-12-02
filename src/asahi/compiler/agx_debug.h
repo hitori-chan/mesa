@@ -116,6 +116,23 @@ enum agx_g15_spill {
 
 #define AGX_G15_SPILL_DEFAULT (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP)
 
+/* AGX_G15_LOADS, a device load's address as Apple's (agx_nir_lower_address;
+ * default byte,imm): byte, a register index shifted by any amount up to 4, so
+ * in bytes too, not only by the format's shift and up; imm, a constant in the
+ * load's byte offset */
+enum agx_g15_loads {
+   AGX_G15_LOADS_BYTE = BITFIELD_BIT(0),
+   AGX_G15_LOADS_IMM  = BITFIELD_BIT(1),
+};
+
+#define AGX_G15_LOADS_DEFAULT (AGX_G15_LOADS_BYTE | AGX_G15_LOADS_IMM)
+
+/* The largest byte offset a load takes: 15 bits, less what a byte vector's
+ * last component adds */
+#define AGX_G15_MAX_LOAD_OFFSET 0x7ffc
+
+uint32_t agx_g15_loads(void);
+
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
 uint32_t agx_g15_texops(void);

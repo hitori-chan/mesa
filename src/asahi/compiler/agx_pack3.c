@@ -1841,8 +1841,15 @@ a3_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_set(a, MEM_REG, a3_memreg(a, MEM_REG, reg, type, a3_mem_mask[I->mask]));
    a3_set(a, MEM_BASE, a3_membase(a, MEM_BASE, base));
    a3_set(a, MEM_INDEX, a3_memidx(a, MEM_INDEX, index));
-   a3_set(a, MEM_SHIFT, a3_memshift(a, I->shift + a3_format_shift(I->format)));
-   a3_set(a, MEM_OFFSET, 0);
+   a3_set(a, MEM_SHIFT,
+          a3_memshift(a, I->shift +
+                            (I->g15_byte_shift ? 0 : a3_format_shift(I->format))));
+
+   /* A signed 16-bit count of bytes, not shifted (Apple's code: 12 and 48 B
+    * apart on one index with lsl 2). A negative one is not verified. */
+   if (store ? I->imm != 0 : I->imm > 0x7fff)
+      a3_fail(a, "memory offset out of range");
+   a3_set(a, MEM_OFFSET, I->imm);
    a3_emit(a, emission);
 }
 

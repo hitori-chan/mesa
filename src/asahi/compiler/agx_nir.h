@@ -15,7 +15,7 @@ struct nir_def;
 struct nir_intrinsic_instr;
 struct nir_tex_instr;
 
-bool agx_nir_lower_address(struct nir_shader *shader);
+bool agx_nir_lower_address(struct nir_shader *shader, uint32_t g15_loads);
 bool agx_nir_lower_algebraic_late(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
 bool agx_nir_fuse_lea(struct nir_shader *shader);
