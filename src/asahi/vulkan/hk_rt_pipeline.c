@@ -13,6 +13,7 @@
  */
 
 #include "agx_esl.h"
+#include "bvh/hk_bvh_g15.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_nir_ray_tracing.h"
@@ -413,7 +414,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
    const bool hwrt = dev->dev.params.gpu_generation >= 15 &&
                      (dev->dev.debug & AGX_DBG_HWRT);
 
-   const struct hk_rt_kernel_info kernel_info = {
+   struct hk_rt_kernel_info kernel_info = {
       .stages = stages,
       .stage_count = stage_count,
       .groups = groups,
@@ -429,10 +430,58 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       .g15 = hwrt,
    };
 
-   bool dispatcher = (dev->dev.debug & AGX_DBG_RTDISPATCH) ||
-                     hk_nir_rt_needs_dispatcher(&kernel_info);
+   /* The any-hits in a user slot's program, run where the unit meets the
+    * hit, as Metal's intersection functions: no hand-back to the kernel. The
+    * payload words they touch go through the ray's SCS payload (in, out).
+    */
+   struct hk_ray_user user = {0};
+   bool user_full = false;
+   uint8_t payload_in = 0, payload_out = 0;
+   if (hwrt && hk_ray_user_enabled(dev)) {
+      const char *why = hk_nir_rt_user_refusal(&kernel_info);
+      nir_shader *p = NULL;
+      if (!why) {
+         p = hk_nir_build_rt_user_program(options, &kernel_info, &payload_in,
+                                          &payload_out, &why);
+      }
+      if (p) {
+         hk_preprocess_nir_internal(vk_dev->physical, p);
+         struct vk_pipeline_layout *layout = info->layout;
+         hk_lower_rt_user_program(dev, p, &rs,
+                                  layout != NULL ? layout->set_count : 0,
+                                  layout != NULL ? layout->set_layouts : NULL);
+         NIR_PASS(_, p, hk_ray_user_lower_uniforms);
+
+         struct agx_shader_part bin = {0};
+         why = hk_ray_user_compile(dev, p, &bin);
+         if (!why) {
+            user.code = bin.binary;
+            user.code_size = bin.info.binary_size;
+            user.cr_count = bin.info.cr_count;
+
+            /* with every slot taken the kernel runs its any-hits */
+            if (hk_ray_user_install(dev, &user)) {
+               kernel_info.ray_user = true;
+               kernel_info.ray_payload_in = payload_in;
+               kernel_info.ray_payload_out = payload_out;
+            } else {
+               hk_ray_user_release(dev, &user);
+               user_full = true;
+            }
+         } else {
+            free(bin.binary);
+         }
+         ralloc_free(p);
+      }
+   }
+
+   bool dispatcher;
    struct hk_api_shader *obj;
    struct hk_shader *s;
+
+kernel:
+   dispatcher = (dev->dev.debug & AGX_DBG_RTDISPATCH) ||
+                hk_nir_rt_needs_dispatcher(&kernel_info);
 
    for (;;) {
       nir_shader *nir = dispatcher
@@ -453,8 +502,10 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       };
 
       result = hk_compile_rt_kernel(dev, &compile_info, pAllocator, &obj);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         hk_ray_user_release(dev, &user);
          goto out;
+      }
 
       s = hk_only_variant(obj);
 
@@ -489,6 +540,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       uint64_t end =
          (uint64_t)s->info.cs.rt_stack_base + s->info.cs.rt_default_stack;
       if (end > AGX_ESL_MAX_STACK_B) {
+         hk_ray_user_release(dev, &user);
          vk_shader_destroy(vk_dev, &obj->vk, pAllocator);
          result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                             "the ray-tracing stack takes %" PRIu64
@@ -496,8 +548,22 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
                             end, AGX_ESL_MAX_STACK_B);
          goto out;
       }
+
+      /* A user slot's trace needs the payload copy's room past the frames
+       * (hk_rt_stack_end): where the default stack fits only without it,
+       * the kernel runs its any-hits itself, as with every slot taken */
+      if (user.slot && end + 4 * HK_RAY_PAYLOAD_WORDS > AGX_ESL_MAX_STACK_B) {
+         vk_shader_destroy(vk_dev, &obj->vk, pAllocator);
+         hk_ray_user_release(dev, &user);
+         kernel_info.ray_user = false;
+         kernel_info.ray_payload_in = 0;
+         kernel_info.ray_payload_out = 0;
+         goto kernel;
+      }
    }
 
+   obj->ray_user = user;
+   obj->ray_user_full = user_full;
    *shader_out = &obj->vk;
 
 out:
@@ -538,14 +604,23 @@ hk_rt_stack_end(struct hk_cmd_buffer *cmd, const struct hk_shader *s)
    if (stack == 0)
       stack = s->info.cs.rt_default_stack;
 
-   /* Linking checked the default. A size set past what a thread can have
-    * is clamped: the kernel stops a thread whose next frame would not fit
+   /* With a user slot a trace copies the payload words its program uses,
+    * up to 28 B past a small payload's end (payload_copy): hk_upload_esl
+    * gives the thread that much past the frames' end, which must fit too.
+    */
+   uint32_t max = AGX_ESL_MAX_STACK_B;
+   if (cmd->state.rt.shader->ray_user.slot)
+      max -= 4 * HK_RAY_PAYLOAD_WORDS;
+
+   /* Linking checked the default against the whole. A size set past what a
+    * thread can have is clamped, the default too when the copy's room does
+    * not fit: the kernel stops a thread whose next frame would not fit
     * (hk_nir_rt_pipeline.c, build_cases).
     */
-   if (base + stack > AGX_ESL_MAX_STACK_B) {
+   if (base + stack > max) {
       mesa_logw_once("a ray-tracing stack of %" PRIu64 " B clamped to %u B",
-                     stack, AGX_ESL_MAX_STACK_B - base);
-      stack = AGX_ESL_MAX_STACK_B - base;
+                     stack, max - base);
+      stack = max - base;
    }
 
    return base + stack;

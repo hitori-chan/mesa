@@ -19,9 +19,11 @@
  */
 
 #include "bvh/hk_bvh_defines.h"
+#include "bvh/hk_bvh_g15.h"
 #include "hk_nir_ray_tracing.h"
 
 #include "nir/nir_builder.h"
+#include "nir/nir_deref.h"
 #include "spirv/spirv.h"
 #include "util/hash_table.h"
 #include "util/u_dynarray.h"
@@ -104,6 +106,12 @@ struct rt_builder {
    uint32_t *first_case;
    uint32_t *frame;
    bool *leaf;
+
+   /* A user slot's program (hk_nir_build_rt_user_program): the any-hits'
+    * payload is the ray's in SCS, shared memory at offset 0 until
+    * user_payload_scs makes it SCS words
+    */
+   bool scs_payload;
 };
 
 /* A stage being inlined, or the kernel */
@@ -547,6 +555,26 @@ rq_hit_state(struct rt_clone *c, nir_builder *b, nir_def *q, bool committed)
  * its rays are opaque but where an opacity cull needs the difference: the
  * unit then walks to the end without handing a leaf back.
  */
+/* The payload words in mask between the trace's scratch (at call_data) and
+ * the ray's SCS payload (ray its sr106), to SCS or from it
+ */
+static void
+payload_copy(nir_builder *b, nir_def *ray, nir_def *call_data, unsigned mask,
+             bool to_scs)
+{
+   u_foreach_bit(w, mask) {
+      nir_def *at = hk_ray_payload_addr(b, ray, w);
+      nir_def *off = nir_iadd_imm(b, call_data, 4 * w);
+      if (to_scs) {
+         nir_store_scs_agx(b, nir_load_scratch(b, 1, 32, off, .align_mul = 4), at,
+                           .base = 0, .write_mask = 0x1);
+      } else {
+         nir_store_scratch(b, nir_load_scs_agx(b, 1, 32, at, .base = 0), off,
+                           .align_mul = 4);
+      }
+   }
+}
+
 static void
 build_walk_query(struct rt_clone *c, nir_builder *b)
 {
@@ -564,8 +592,9 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
 
    if (!c->rq) {
       c->rq = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
-                                        no_boxes ? HK_RT_TRACE_QUERY_TRI_NAME
-                                                 : HK_RT_TRACE_QUERY_NAME);
+                                        info->ray_user ? HK_RT_TRACE_QUERY_USER_NAME
+                                        : no_boxes     ? HK_RT_TRACE_QUERY_TRI_NAME
+                                                       : HK_RT_TRACE_QUERY_NAME);
       c->rq->data.ray_query = true;
       c->aabb_kind =
          nir_local_variable_create(b->impl, glsl_uint_type(), "trace.aabb_kind");
@@ -605,15 +634,45 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
    nir_store_var(b, v->sbt_index, nir_imm_int(b, 0), 0x1);
    nir_store_var(b, c->aabb_kind, nir_imm_int(b, 0), 0x1);
 
+   /* with a user-slot program, the trace's SBT offset and stride for the
+    * query's issue (HK_RQ_USER_FLAG)
+    */
+   nir_def *rq_flags = flags;
+   if (info->ray_user) {
+      nir_def *sbt = nir_ior(
+         b, nir_ishl_imm(b, nir_iand_imm(b, nir_load_var(b, v->sbt_offset), 0xf), 16),
+         nir_ishl_imm(b, nir_iand_imm(b, nir_load_var(b, v->sbt_stride), 0xf), 20));
+      rq_flags = nir_ior(b, nir_iand_imm(b, flags, 0xffff), sbt);
+      rq_flags = nir_ior_imm(b, rq_flags, HK_RQ_USER_FLAG);
+   }
+
+   /* the payload words the slot's program reads or writes, in the ray's SCS
+    * payload for the walk (Metal's air.payload in SCS UserData), at the
+    * issuing thread's slot (sr106), which the walk's ray keeps
+    */
+   nir_def *ray_id = NULL;
+   if (info->ray_user && (info->ray_payload_in | info->ray_payload_out))
+      ray_id = nir_u2u32(b, nir_load_ray_slot_agx(b));
+
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
    {
+      if (ray_id) {
+         payload_copy(b, ray_id, nir_load_var(b, v->call_data),
+                      info->ray_payload_in, true);
+      }
+
       nir_def *q = &nir_build_deref_var(b, c->rq)->def;
-      nir_rq_initialize(b, q, accel_struct, flags, nir_load_var(b, v->cull_mask),
+      nir_rq_initialize(b, q, accel_struct, rq_flags, nir_load_var(b, v->cull_mask),
                         nir_load_var(b, v->origin), nir_load_var(b, v->tmin),
                         nir_load_var(b, v->dir), nir_load_var(b, v->tmax));
 
-      nir_push_loop(b);
-      {
+      /* with a user-slot program the unit runs the any-hits: one proceed walks
+       * to the end and no candidate comes back, so the loop is not built
+       */
+      if (info->ray_user)
+         nir_rq_proceed(b, 1, q);
+      nir_loop *loop = info->ray_user ? NULL : nir_push_loop(b);
+      if (loop) {
          q = &nir_build_deref_var(b, c->rq)->def;
          nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
 
@@ -753,8 +812,13 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
          }
          nir_pop_if(b, NULL);
 
+         nir_pop_loop(b, loop);
       }
-      nir_pop_loop(b, NULL);
+
+      if (ray_id) {
+         payload_copy(b, ray_id, nir_load_var(b, v->call_data),
+                      info->ray_payload_out, false);
+      }
 
       /* The committed hit: 1 a triangle, 2 a generated (AABB) one */
       q = &nir_build_deref_var(b, c->rq)->def;
@@ -1284,7 +1348,8 @@ is_entry_value(nir_intrinsic_op op)
 }
 
 /* The payloads this stage passes go to scratch at frame; those it receives
- * are at call_data's offset, the hit attributes at 0.
+ * are at call_data's offset, the hit attributes at 0. In a user slot's
+ * program the payload it receives is shared memory at 0 (rb->scs_payload).
  */
 static nir_variable *
 lower_payloads(struct rt_clone *c, unsigned frame)
@@ -1325,14 +1390,16 @@ lower_payloads(struct rt_clone *c, unsigned frame)
 
          bool is_call_data =
             nir_deref_mode_is(deref, nir_var_shader_call_data_in);
-         deref->modes = nir_var_shader_temp;
+         bool scs = is_call_data && c->rb->scs_payload;
+         nir_variable_mode mode = scs ? nir_var_mem_shared : nir_var_shader_temp;
+         deref->modes = mode;
 
          if (deref->deref_type == nir_deref_type_var) {
             b.cursor = nir_before_instr(&deref->instr);
-            nir_def *offset =
-               is_call_data ? nir_load_var(&b, call_data) : nir_imm_int(&b, 0);
-            nir_deref_instr *cast = nir_build_deref_cast(
-               &b, offset, nir_var_shader_temp, deref->var->type, 0);
+            nir_def *offset = is_call_data && !scs ? nir_load_var(&b, call_data)
+                                                   : nir_imm_int(&b, 0);
+            nir_deref_instr *cast =
+               nir_build_deref_cast(&b, offset, mode, deref->var->type, 0);
             nir_def_replace(&deref->def, &cast->def);
          }
       }
@@ -1342,10 +1409,84 @@ lower_payloads(struct rt_clone *c, unsigned frame)
 
    NIR_PASS(_, s, nir_lower_explicit_io, nir_var_shader_temp,
             nir_address_format_32bit_offset);
+   if (c->rb->scs_payload) {
+      NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_shared,
+               nir_address_format_32bit_offset);
+   }
 
    c->frame_end = ALIGN_POT(s->scratch_size, 16);
    c->rb->scratch_end = MAX2(c->rb->scratch_end, c->frame_end);
    return call_data;
+}
+
+/* The payload stores that store back what was loaded from the same place,
+ * removed when they are the payload's only writes: then the payload never
+ * changes, so each stores the value it holds. Cyberpunk 2077's alpha tests
+ * load their payload and store it back on both exits (OpIgnoreIntersectionKHR
+ * on one), which nir_opt_copy_prop_vars keeps: it takes the ignore for a
+ * write of the payload (gather_vars_written).
+ */
+static bool
+remove_payload_self_stores(nir_shader *s)
+{
+   struct util_dynarray stores;
+   util_dynarray_init(&stores, NULL);
+   bool only_self = true;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_call) {
+               only_self = false;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_store_deref: {
+               nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+               if (!nir_deref_mode_may_be(dst, nir_var_shader_call_data_in))
+                  break;
+               nir_def *v = intr->src[1].ssa;
+               nir_intrinsic_instr *load =
+                  nir_def_is_intrinsic(v) ? nir_def_as_intrinsic(v) : NULL;
+               if (load && load->intrinsic == nir_intrinsic_load_deref &&
+                   !(nir_intrinsic_access(intr) & ACCESS_VOLATILE) &&
+                   (nir_compare_derefs(nir_src_as_deref(load->src[0]), dst) &
+                    nir_derefs_equal_bit))
+                  util_dynarray_append(&stores, intr);
+               else
+                  only_self = false;
+               break;
+            }
+            case nir_intrinsic_copy_deref:
+            case nir_intrinsic_memcpy_deref:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap:
+               if (nir_deref_mode_may_be(nir_src_as_deref(intr->src[0]),
+                                         nir_var_shader_call_data_in))
+                  only_self = false;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   bool progress = only_self && util_dynarray_num_elements(
+                                   &stores, nir_intrinsic_instr *) > 0;
+   if (progress) {
+      util_dynarray_foreach(&stores, nir_intrinsic_instr *, st)
+         nir_instr_remove(&(*st)->instr);
+   }
+   util_dynarray_fini(&stores);
+
+   nir_foreach_function_impl(impl, s)
+      nir_progress(progress, impl, nir_metadata_control_flow);
+   return progress;
 }
 
 static void
@@ -1361,6 +1502,13 @@ inline_stage(struct rt_clone *parent, nir_builder *pb, uint32_t index)
       .stage = s->info.stage,
       .index = index,
    };
+
+   /* a slot's program keeps in SCS only the payload its any-hits change */
+   if (rb->scs_payload) {
+      NIR_PASS(_, s, remove_payload_self_stores);
+      NIR_PASS(_, s, nir_opt_dce);
+      NIR_PASS(_, s, nir_remove_dead_derefs);
+   }
 
    nir_variable *call_data = lower_payloads(&c, parent->frame_end);
 
@@ -1609,6 +1757,346 @@ hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,
    NIR_PASS(_, s, nir_lower_continue_constructs);
    NIR_PASS(_, s, nir_lower_returns);
 
+   /* A trace copies the payload words that any of the pipeline's any-hits
+    * touches, which can pass a smaller payload's end (payload_copy)
+    */
+   s->scratch_size = rb.scratch_end;
+   if (info->ray_user && (info->ray_payload_in | info->ray_payload_out))
+      s->scratch_size += 4 * HK_RAY_PAYLOAD_WORDS;
+   unrestrict_shared_bindings(s);
+   NIR_PASS(_, s, nir_lower_global_vars_to_local);
+   NIR_PASS(_, s, nir_lower_vars_to_ssa);
+   NIR_PASS(_, s, nir_lower_scratch_to_var);
+   NIR_PASS(_, s, nir_remove_dead_variables,
+            nir_var_shader_temp | nir_var_function_temp, NULL);
+
+   return s;
+}
+
+/* Whether a payload fits the ray's SCS payload: HK_RAY_PAYLOAD_WORDS words
+ * at most, each a 32-bit value (natural layout)
+ */
+static bool
+payload_type_fits(const struct glsl_type *t)
+{
+   if (glsl_type_is_array_or_matrix(t))
+      return payload_type_fits(glsl_get_array_element(t));
+   if (glsl_type_is_struct_or_ifc(t)) {
+      for (unsigned i = 0; i < glsl_get_length(t); i++) {
+         if (!payload_type_fits(glsl_get_struct_field(t, i)))
+            return false;
+      }
+      return true;
+   }
+   return glsl_type_is_vector_or_scalar(t) &&
+          (glsl_type_is_boolean(t) || glsl_get_bit_size(t) == 32);
+}
+
+/* Why an any-hit cannot run in a user slot's program, or NULL: what a
+ * program the unit starts has no value for (the launch, the ray flags and
+ * cull mask, which the record does not keep), a payload the ray's SCS
+ * payload cannot hold (its words are copied there and back around the walk,
+ * Metal's air.payload in SCS UserData), calls, hit objects and subgroup
+ * operations (its lanes are other rays' leaves). Nor a ray query: the program
+ * runs inside a walk, and starting a second one hung the GPU (Metal forbids
+ * it: an intersection function can't start new rays, MSL 5.1.6).
+ */
+static const char *
+anyhit_user_refusal(const nir_shader *nir)
+{
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_call_data_in) {
+      unsigned size, align;
+      glsl_get_natural_size_align_bytes(var->type, &size, &align);
+      if (size > 4 * HK_RAY_PAYLOAD_WORDS || !payload_type_fits(var->type))
+         return "a payload over 32 B or not of 32-bit words";
+   }
+
+   nir_shader *s = nir_shader_clone(NULL, nir);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, s, nir_opt_copy_prop_vars);
+      NIR_PASS(progress, s, nir_opt_dead_write_vars);
+      NIR_PASS(progress, s, nir_opt_dce);
+      NIR_PASS(progress, s, nir_opt_dead_cf);
+      NIR_PASS(progress, s, nir_remove_dead_derefs);
+   } while (progress);
+
+   const char *why = NULL;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (nir_intrinsic_is_ray_query(op)) {
+               why = "a ray query";
+               continue;
+            }
+
+            switch (op) {
+            case nir_intrinsic_load_ray_launch_id:
+            case nir_intrinsic_load_ray_launch_size:
+               why = "the launch ID";
+               break;
+            case nir_intrinsic_load_ray_flags:
+            case nir_intrinsic_load_cull_mask:
+               why = "the ray flags";
+               break;
+            case nir_intrinsic_trace_ray:
+            case nir_intrinsic_execute_callable:
+            case nir_intrinsic_report_ray_intersection:
+               why = "a call";
+               break;
+            case nir_intrinsic_load_hit_state_agx:
+            case nir_intrinsic_store_hit_state_agx:
+            case nir_intrinsic_hit_object_trace_ray_agx:
+            case nir_intrinsic_hit_object_execute_agx:
+               why = "hit objects";
+               break;
+            case nir_intrinsic_ballot:
+            case nir_intrinsic_read_invocation:
+            case nir_intrinsic_read_first_invocation:
+            case nir_intrinsic_shuffle:
+            case nir_intrinsic_shuffle_xor:
+            case nir_intrinsic_shuffle_up:
+            case nir_intrinsic_shuffle_down:
+            case nir_intrinsic_vote_all:
+            case nir_intrinsic_vote_any:
+            case nir_intrinsic_vote_feq:
+            case nir_intrinsic_vote_ieq:
+            case nir_intrinsic_reduce:
+            case nir_intrinsic_inclusive_scan:
+            case nir_intrinsic_exclusive_scan:
+            case nir_intrinsic_elect:
+            case nir_intrinsic_first_invocation:
+            case nir_intrinsic_load_subgroup_invocation:
+            case nir_intrinsic_load_subgroup_eq_mask:
+            case nir_intrinsic_load_subgroup_lt_mask:
+            case nir_intrinsic_load_subgroup_le_mask:
+            case nir_intrinsic_load_subgroup_gt_mask:
+            case nir_intrinsic_load_subgroup_ge_mask:
+            case nir_intrinsic_load_subgroup_size:
+            case nir_intrinsic_load_subgroup_id:
+            case nir_intrinsic_load_num_subgroups:
+            case nir_intrinsic_inverse_ballot:
+            case nir_intrinsic_ballot_bitfield_extract:
+            case nir_intrinsic_ballot_bit_count_reduce:
+            case nir_intrinsic_ballot_bit_count_inclusive:
+            case nir_intrinsic_ballot_bit_count_exclusive:
+            case nir_intrinsic_ballot_find_lsb:
+            case nir_intrinsic_ballot_find_msb:
+            case nir_intrinsic_rotate:
+            case nir_intrinsic_quad_broadcast:
+            case nir_intrinsic_quad_swap_horizontal:
+            case nir_intrinsic_quad_swap_vertical:
+            case nir_intrinsic_quad_swap_diagonal:
+            case nir_intrinsic_quad_vote_any:
+            case nir_intrinsic_quad_vote_all:
+               why = "subgroup operations";
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   ralloc_free(s);
+   return why;
+}
+
+const char *
+hk_nir_rt_user_refusal(const struct hk_rt_kernel_info *info)
+{
+   if (info->trace != HK_RT_TRACE_QUERY || !info->g15 || info->skip_triangles)
+      return "not the unit's trace";
+
+   bool ahits = false;
+   for (uint32_t i = 0; i < info->stage_count; i++) {
+      const nir_shader *nir = info->stages[i].nir;
+      if (nir->info.stage == MESA_SHADER_INTERSECTION)
+         return "intersection shaders";
+      if (nir->info.stage != MESA_SHADER_ANY_HIT)
+         continue;
+
+      ahits = true;
+      const char *why = anyhit_user_refusal(nir);
+      if (why)
+         return why;
+   }
+
+   return ahits ? NULL : "no any-hit";
+}
+
+/* A non-opaque hit in the slot's program (hk_ray_user_quad): the hit state
+ * as handle_triangle sets it, the hit group's index from the instance leaf's
+ * SBT offset (+0x08 >> 4, encode_g15.comp's write_instance_leaf) and the
+ * trace's offset and stride (HK_RAY_USER_DATA), and the any-hit ladder
+ */
+static void
+user_hit(nir_builder *b, void *data, const struct hk_ray_user_hit *h,
+         nir_def **accept, nir_def **terminate)
+{
+   struct rt_clone *c = data;
+   union rt_vars *v = &c->vars;
+
+   nir_store_var(b, v->accept, nir_imm_true(b), 0x1);
+   nir_store_var(b, v->terminate, nir_imm_false(b), 0x1);
+   nir_store_var(b, v->tmin, h->tmin, 0x1);
+   nir_store_var(b, v->tmax, h->t, 0x1);
+   nir_store_var(b, v->origin, h->origin, 0x7);
+   nir_store_var(b, v->dir, h->dir, 0x7);
+   nir_store_var(b, v->instance_addr, h->inst, 0x1);
+   nir_store_var(b, v->primitive_id, h->prim, 0x1);
+   nir_store_var(b, v->geometry_id_and_flags, h->geom, 0x1);
+   nir_store_var(b, v->hit_kind,
+                 nir_bcsel(b, h->front, nir_imm_int(b, 0xFE),
+                           nir_imm_int(b, 0xFF)),
+                 0x1);
+   nir_store_var(b, v->primitive_addr, h->leaf, 0x1);
+   nir_store_scratch(b, nir_vec2(b, h->u, h->v), nir_imm_int(b, 0),
+                     .align_mul = 4);
+
+   nir_def *hi = nir_channel(b, h->udata, 1);
+   nir_def *sbt_offset = nir_ubitfield_extract_imm(b, hi, 16, 4);
+   nir_def *sbt_stride = nir_ubitfield_extract_imm(b, hi, 20, 4);
+   nir_store_var(b, v->sbt_offset, sbt_offset, 0x1);
+   nir_store_var(b, v->sbt_stride, sbt_stride, 0x1);
+
+   nir_def *inst_word =
+      nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, h->inst, 0x08));
+   nir_def *instance_offset =
+      nir_iand_imm(b, nir_ushr_imm(b, inst_word, 4), 0xffffff);
+   nir_def *index = nir_iadd(
+      b, nir_iadd(b, sbt_offset, instance_offset),
+      nir_imul(b, sbt_stride, nir_iand_imm(b, h->geom, 0xfffffff)));
+
+   nir_def *id = sbt_lookup(
+      c, b, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
+      index, 1);
+   build_stage_ladder(c, b, id, MESA_SHADER_ANY_HIT);
+
+   *accept = nir_load_var(b, v->accept);
+   *terminate = nir_load_var(b, v->terminate);
+}
+
+/* The payload's shared memory in a slot's program (lower_payloads) to the
+ * ray's SCS payload words, each 32-bit word w at hk_ray_payload_addr; the
+ * words read or written (in) and written (out)
+ */
+struct user_payload {
+   nir_def *ray;
+   uint8_t in, out;
+   const char *why;
+};
+
+static bool
+user_payload_scs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct user_payload *u = data;
+   bool load = intr->intrinsic == nir_intrinsic_load_shared;
+   if (!load && intr->intrinsic != nir_intrinsic_store_shared)
+      return false;
+
+   nir_src *off = &intr->src[load ? 0 : 1];
+   unsigned bits = load ? intr->def.bit_size : intr->src[0].ssa->bit_size;
+   unsigned n = load ? intr->def.num_components : intr->src[0].ssa->num_components;
+   unsigned base = nir_intrinsic_base(intr);
+   if (!nir_src_is_const(*off)) {
+      u->why = "an indirect payload index";
+      return false;
+   }
+   unsigned at = nir_src_as_uint(*off) + base;
+   if (bits != 32 || (at % 4) || at / 4 + n > HK_RAY_PAYLOAD_WORDS) {
+      u->why = "a payload over 32 B or not of 32-bit words";
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   if (!u->ray) {
+      nir_builder rb = nir_builder_at(nir_before_impl(b->impl));
+      u->ray = nir_iand_imm(&rb, nir_u2u32(&rb, nir_load_ray_pointer_agx(&rb)), 0xfff);
+   }
+
+   if (load) {
+      nir_def *w[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < n; i++) {
+         w[i] = nir_load_scs_agx(b, 1, 32, hk_ray_payload_addr(b, u->ray, at / 4 + i),
+                                 .base = 0);
+         u->in |= BITFIELD_BIT(at / 4 + i);
+      }
+      nir_def_replace(&intr->def, nir_vec(b, w, n));
+   } else {
+      unsigned mask = nir_intrinsic_write_mask(intr);
+      u_foreach_bit(i, mask) {
+         nir_store_scs_agx(b, nir_channel(b, intr->src[0].ssa, i),
+                           hk_ray_payload_addr(b, u->ray, at / 4 + i), .base = 0,
+                           .write_mask = 0x1);
+         u->in |= BITFIELD_BIT(at / 4 + i);
+         u->out |= BITFIELD_BIT(at / 4 + i);
+      }
+      nir_instr_remove(&intr->instr);
+   }
+   return true;
+}
+
+nir_shader *
+hk_nir_build_rt_user_program(const nir_shader_compiler_options *options,
+                             const struct hk_rt_kernel_info *info,
+                             uint8_t *payload_in, uint8_t *payload_out,
+                             const char **why)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
+                                                  "hk-ray-user-quad");
+   nir_shader *s = b.shader;
+   s->info.workgroup_size[0] = 32;
+   s->info.workgroup_size[1] = 1;
+   s->info.workgroup_size[2] = 1;
+
+   struct rt_builder rb = {
+      .info = info,
+      .scratch_end = HIT_ATTRIBS_SIZE,
+      .scs_payload = true,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(rb.by_stage); i++)
+      util_dynarray_init(&rb.by_stage[i], NULL);
+
+   for (uint32_t i = 0; i < info->stage_count; i++) {
+      mesa_shader_stage stage = info->stages[i].nir->info.stage;
+      util_dynarray_append(&rb.by_stage[stage], i);
+   }
+
+   struct rt_clone c = {
+      .rb = &rb,
+      .shader = s,
+      .stage = MESA_SHADER_COMPUTE,
+      .index = HK_RT_UNUSED,
+      .frame_end = HIT_ATTRIBS_SIZE,
+   };
+   rt_vars_create(s, &c.vars);
+
+   hk_ray_user_quad(&b, user_hit, &c);
+
+   /* the payload's offsets constants (lower_payloads' casts at 0) */
+   NIR_PASS(_, s, nir_opt_copy_prop);
+   NIR_PASS(_, s, nir_opt_constant_folding);
+   struct user_payload u = {0};
+   NIR_PASS(_, s, nir_shader_intrinsics_pass, user_payload_scs,
+            nir_metadata_control_flow, &u);
+   *payload_in = u.in;
+   *payload_out = u.out;
+   *why = u.why;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(rb.by_stage); i++)
+      util_dynarray_fini(&rb.by_stage[i]);
+
+   NIR_PASS(_, s, nir_lower_continue_constructs);
+   NIR_PASS(_, s, nir_lower_returns);
+
+   /* the barycentrics' scratch back to a variable: the program has none */
    s->scratch_size = rb.scratch_end;
    unrestrict_shared_bindings(s);
    NIR_PASS(_, s, nir_lower_global_vars_to_local);
@@ -1617,6 +2105,10 @@ hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,
    NIR_PASS(_, s, nir_remove_dead_variables,
             nir_var_shader_temp | nir_var_function_temp, NULL);
 
+   if (u.why) {
+      ralloc_free(s);
+      return NULL;
+   }
    return s;
 }
 
