@@ -2092,6 +2092,7 @@ static VkResult
 hk_init_link_ht(struct hk_shader *shader, mesa_shader_stage sw_stage)
 {
    simple_mtx_init(&shader->linked.lock, mtx_plain);
+   shader->linked.last = NULL;
 
    bool multiple_variants =
       sw_stage == MESA_SHADER_VERTEX || sw_stage == MESA_SHADER_FRAGMENT;
