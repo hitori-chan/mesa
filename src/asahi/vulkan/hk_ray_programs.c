@@ -1154,7 +1154,7 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
 
-   rp_user = hk_ray_user_enabled(dev);
+   rp_user = hk_ray_user_enabled(dev) && !(hk_tr_ahu() & 128);
    if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
       rp_quad_cand(&b);
    else
@@ -1353,7 +1353,8 @@ hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data)
                              1);
                nir_store_var(b, x_has[0], nir_imm_true(b), 1);
                nir_store_var(b, x_has[1], nir_iand(b, h0, h1), 1);
-               nir_store_var(b, x_opaque, opaque, 1);
+               nir_store_var(b, x_opaque,
+                             (hk_tr_ahu() & 8) ? nir_imm_true(b) : opaque, 1);
             }
             nir_pop_if(b, NULL);
          }

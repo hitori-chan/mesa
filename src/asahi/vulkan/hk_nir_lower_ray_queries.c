@@ -1063,6 +1063,8 @@ rq_unit_params(nir_builder *b, nir_def *heap, nir_def *slot, nir_def *z,
       nir_pop_if(b, NULL);
 }
 
+unsigned hk_tr_ahu(void); /* [tr] hk_device.h */
+
 /* Metal's intersector Header and cr4096 flags (spec, The options: u52, u53)
  * for its default: every triangle forced opaque, no function table
  */
@@ -1359,10 +1361,14 @@ rq_unit_flags(nir_builder *b, nir_def *flags, nir_def *user, nir_def **header,
    nir_def *uu = nir_bcsel(b, skip, nir_imm_int(b, 0x0c), z);
    uu = nir_ior(b, uu, nir_bcsel(b, opq, nir_imm_int(b, 1), z));
    uu = nir_ior(b, uu, nir_bcsel(b, noopq, nir_imm_int(b, 2), z));
+   if (hk_tr_ahu() & 4)
+      uu = nir_ior_imm(b, uu, 0x20);
+   nir_def *u_old = u;
    u = nir_bcsel(b, user, uu, u);
    u = nir_ior(b, u, nir_bcsel(b, skip_boxes, nir_imm_int(b, 0x10), z));
 
-   nir_def *h = nir_ior_imm(b, nir_ishl_imm(b, u, 1), 0x100);
+   nir_def *h = nir_ior_imm(
+      b, nir_ishl_imm(b, (hk_tr_ahu() & 16) ? u_old : u, 1), 0x100);
    h = nir_ior(b, h, nir_bcsel(b, skip_boxes, nir_imm_int(b, 1u << 31), z));
    h = nir_ior(b, h, nir_bcsel(b, opq, nir_imm_int(b, 0x4800), z));
    h = nir_ior(b, h, nir_bcsel(b, noopq, nir_imm_int(b, 0x9000), z));
@@ -1426,6 +1432,8 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
     */
    nir_def *slot = nir_bcsel(
       b, user, nir_iadd_imm(b, nir_ushr_imm(b, flags, 25), HK_RQ_USER_FIRST), z);
+   if (hk_tr_ahu() & 32)
+      slot = z;
    rq_scs_store(b, nir_vec2(b, inst, slot), u->rec8, HK_RAY_INSTANCE);
    nir_push_if(b, user);
    {

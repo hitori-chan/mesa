@@ -1265,6 +1265,13 @@ hk_ray_stub(uint8_t *out, uint64_t body, size_t size, unsigned crs)
  */
 static_assert(HK_RQ_USER_FIRST == HK_RAY_USER_FIRST, "one first slot");
 
+unsigned
+hk_tr_ahu(void)
+{
+   const char *e = getenv("HK_AHU");
+   return e ? atoi(e) : 0;
+}
+
 bool
 hk_ray_user_enabled(const struct hk_device *dev)
 {
@@ -1304,8 +1311,10 @@ hk_ray_user_install(struct hk_device *dev, const struct agx_shader_part *bin,
       dev->ray_unit.user[s / 32] |= BITFIELD_BIT(s % 32);
       uint64_t *table = agx_bo_map(dev->ray_unit.table);
       uint64_t *e = table + 2 * (8 * (HK_RAY_USER_FIRST + s) + 2);
-      e[0] = bo->va->addr;
-      e[1] = HK_RAY_W1_SLOT;
+      if (!(hk_tr_ahu() & 2)) {
+         e[0] = bo->va->addr;
+         e[1] = HK_RAY_W1_SLOT;
+      }
    }
    simple_mtx_unlock(&dev->ray_unit.lock);
 
@@ -1451,6 +1460,11 @@ hk_ray_unit_init(struct hk_device *dev)
          memcpy(table + 2 * (8 * (HK_RAY_USER_FIRST + s) + 2),
                 table + 2 * HK_RAY_QUAD, 16);
       }
+   }
+   /* [tr] every row's quad entry the driver's, whatever the slot */
+   if (hk_tr_ahu() & 64) {
+      for (unsigned r = 0; 8 * r + 2 < HK_RAY_TABLE_SIZE / 16; ++r)
+         memcpy(table + 2 * (8 * r + 2), table + 2 * HK_RAY_QUAD, 16);
    }
    static_assert(8 * (HK_RAY_USER_FIRST + HK_RAY_USER_SLOTS - 1) + 2 <
                     HK_RAY_TABLE_SIZE / 16,

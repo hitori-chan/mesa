@@ -479,8 +479,8 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
          ralloc_free(p);
       }
       hk_tr_ray_user(why, user.slot, size, payload_in, payload_out);
-      kernel_info.ray_slot = user.slot;
-      if (user.slot) {
+      kernel_info.ray_slot = (hk_tr_ahu() & 1) ? 0 : user.slot;
+      if (kernel_info.ray_slot) {
          kernel_info.ray_payload_in = payload_in;
          kernel_info.ray_payload_out = payload_out;
       }

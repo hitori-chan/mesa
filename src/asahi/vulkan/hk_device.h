@@ -256,6 +256,14 @@ struct hk_ray_user {
 
 /* Whether pipelines run their any-hits in a slot's program */
 bool hk_ray_user_enabled(const struct hk_device *dev);
+
+/* [tr] HK_AHU: 1 the kernel without the slot, 2 the slot's entry left the
+ * driver's quad program, 4 u53 bit 5 set, 8 the slot's program commits every
+ * hit (no any-hit), 16 the Header's flags without the user form (0x21's),
+ * 32 InstanceData +4 0, 64 every row's quad entry the driver's, 128 the push
+ * Apple's slot word
+ */
+unsigned hk_tr_ahu(void);
 bool hk_ray_user_install(struct hk_device *dev,
                          const struct agx_shader_part *bin,
                          struct hk_ray_user *out);
