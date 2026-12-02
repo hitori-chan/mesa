@@ -2692,6 +2692,7 @@ agx_delete_compiled_shader(struct agx_device *dev,
    if (so->gs_copy)
       agx_delete_compiled_shader(dev, so->gs_copy);
 
+   agx_esl_cache_fini(&so->esl);
    free(so->b.binary);
    agx_bo_unreference(dev, so->bo);
    FREE(so);
@@ -2710,6 +2711,7 @@ agx_delete_uncompiled_shader(struct agx_device *dev,
    if (so->linked_shaders) {
       hash_table_foreach(so->linked_shaders, ent) {
          struct agx_linked_shader *link = ent->data;
+         agx_esl_cache_fini(&link->esl);
          agx_bo_unreference(dev, link->bo);
       }
 
@@ -3381,6 +3383,10 @@ agx_build_pipeline(struct agx_batch *batch, struct agx_compiled_shader *cs,
       if (stage == MESA_SHADER_FRAGMENT)
          code.tib = &batch->tilebuffer_layout;
 
+      /* A shader without a linked program keeps its programs itself */
+      if (!code.cache)
+         code.cache = &cs->esl;
+
       uint64_t esl =
          agx_upload_esl(batch, t.cpu, &code, agx_esl_stage_for(phys_stage));
       return esl ? agx_usc_addr(dev, esl) : 0;
@@ -3456,7 +3462,8 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
    uint32_t usc;
    if (dev->params.gpu_generation >= 15) {
       struct agx_esl_code code =
-         agx_esl_code_for_precomp(cs->ptr, dev->libagx_programs[program]);
+         agx_esl_code_for_precomp(cs->ptr, dev->libagx_programs[program],
+                                  &cs->esl);
 
       uint64_t esl = agx_upload_esl(batch, t.cpu, &code, AGX_ESL_COMPUTE);
       usc = esl ? agx_usc_addr(dev, esl) : 0;

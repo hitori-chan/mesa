@@ -5843,6 +5843,44 @@ agx3_mov_imm_fields(uint8_t *start, uint8_t *size, uint8_t *vpos, unsigned max)
    return n;
 }
 
+/* Replace the immediate of the mov_imm that agx3_emit_mov_imm packed at code
+ * (an entry program template's address: lib/agx_esl.c patches them a draw), as
+ * a new agx3_emit_mov_imm would: the fields' bits cleared, then the new ones
+ * deposited. The fields are tabulated once. */
+static struct {
+   uint64_t clear;
+   unsigned n;
+   uint8_t start[8], size[8], vpos[8];
+} a3_mi;
+static util_once_flag a3_mi_once = UTIL_ONCE_FLAG_INIT;
+
+static void
+a3_mi_init(void)
+{
+   a3_mi.n = agx3_mov_imm_fields(a3_mi.start, a3_mi.size, a3_mi.vpos,
+                                 ARRAY_SIZE(a3_mi.start));
+
+   for (unsigned f = 0; f < a3_mi.n; f++)
+      a3_mi.clear |= BITFIELD64_RANGE(a3_mi.start[f], a3_mi.size[f]);
+}
+
+void
+agx3_mov_imm_patch(uint8_t *code, uint32_t imm)
+{
+   util_call_once(&a3_mi_once, a3_mi_init);
+
+   uint64_t word;
+   memcpy(&word, code, sizeof(word));
+   word &= ~a3_mi.clear;
+
+   for (unsigned f = 0; f < a3_mi.n; f++) {
+      word |= (uint64_t)((imm >> a3_mi.vpos[f]) & BITFIELD_MASK(a3_mi.size[f]))
+              << a3_mi.start[f];
+   }
+
+   memcpy(code, &word, sizeof(word));
+}
+
 void
 agx3_emit_load(struct util_dynarray *out, unsigned slot, unsigned dst,
                unsigned base, unsigned index16, unsigned count)
