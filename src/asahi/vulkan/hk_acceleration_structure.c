@@ -1597,6 +1597,10 @@ hk_tr_utable_print(struct hk_device *dev)
       nrec += recs[16 * i] != 0;
    fprintf(stderr, "hk-utable: log %u starts, %u rays, %u records\n", starts,
            rays, nrec);
+   if (hk_tr_utable()->tex) {
+      const uint32_t *ks = (const uint32_t *)(m + HK_TR_LOG_KSAMPLE);
+      fprintf(stderr, "hk-utable: kernel sample %#x %#x\n", ks[0], ks[1]);
+   }
 
    for (unsigned i = 0; i < HK_TR_KINDS * 2 * 1025; ++i) {
       if (!hist[i])

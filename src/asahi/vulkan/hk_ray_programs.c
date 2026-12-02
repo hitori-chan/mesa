@@ -208,7 +208,8 @@ hk_tr_utable(void)
       tr_utable.u53 = os_get_option("HK_TR_UTABLE_U53")
                          ? (int)(tr_env("HK_TR_UTABLE_U53", 0) & 0xffff)
                          : -1;
-      tr_utable.idata = tr_env("HK_TR_UTABLE_ID4", 0) != 0;
+      tr_utable.id4 = tr_env("HK_TR_UTABLE_ID4", 0);
+      tr_utable.idata = tr_utable.id4 != 0;
       tr_utable.hdr = tr_env("HK_TR_UTABLE_HDR", 0) != 0;
       tr_utable.tex = tr_env("HK_TR_UTABLE_TEX", 0) != 0;
       tr_utable_read = 1;

@@ -1409,8 +1409,27 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
       }
       if (tr->c)
          c = nir_imm_int(b, tr->c_val);
+      uint32_t id4 = tr->id4 == 1 ? tr->c_val : tr->id4;
       if (tr->idata)
-         idata = nir_imm_int(b, tr->c_val);
+         idata = nir_imm_int(b, id4);
+      /* the kernel's own sample of the markers' texel, through the same
+       * table bases in registers: the control for a unit-started program's
+       */
+      if (tr->tex) {
+         nir_def *th = nir_bindless_image_base_agx(
+            b, nir_imm_int(b, 0), nir_imm_int64(b, tr->log + HK_TR_LOG_TEX));
+         nir_def *sh = nir_bindless_image_base_agx(
+            b, nir_imm_int(b, 0), nir_imm_int64(b, tr->log + HK_TR_LOG_SMP));
+         nir_def *s = nir_build_tex(b, nir_texop_txl,
+                                    .coord = nir_imm_vec2(b, 3.5f, 0.5f),
+                                    .lod = nir_imm_float(b, 0.0f),
+                                    .texture_handle = th, .sampler_handle = sh,
+                                    .dim = GLSL_SAMPLER_DIM_2D,
+                                    .dest_type = nir_type_float32);
+         nir_store_global(b, nir_channels(b, s, 0x3),
+                          nir_imm_int64(b, tr->log + HK_TR_LOG_KSAMPLE),
+                          .align_mul = 8);
+      }
       d = nir_imm_int(b, tr->d);
       char u53s[16];
       if (tr->u53 < 0)
@@ -1419,7 +1438,7 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
          snprintf(u53s, sizeof(u53s), "%#x", tr->u53);
       fprintf(stderr,
               "hk-utable: intersect_ray C %#x D %u u53 %s InstanceData+4 %#x\n",
-              tr->c ? tr->c_val : 0, tr->d, u53s, tr->idata ? tr->c_val : 0);
+              tr->c ? tr->c_val : 0, tr->d, u53s, tr->idata ? id4 : 0);
    }
 
    nir_def *h = rq_scs_load(b, u->rec8, HK_RAY_HEADER, 1);

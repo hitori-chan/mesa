@@ -198,6 +198,10 @@ bool hk_hwrt_elect(void);
 struct hk_tr_utable {
    bool on, c, idata, hdr, tex;
    unsigned d;
+   /* HK_TR_UTABLE_ID4: 1 the user table's C, else the value itself (a
+    * slot count: 0x80 the window's page 1)
+    */
+   uint32_t id4;
    int u53;
    /* set by hk_ray_unit_init */
    uint32_t c_val;
@@ -220,6 +224,8 @@ struct hk_tr_utable {
 #define HK_TR_LOG_TEX     0x430000
 #define HK_TR_LOG_SMP     0x430040
 #define HK_TR_LOG_TEXELS  0x431000
+/* the issuing kernel's own sample of texel 3 (HK_TR_UTABLE_TEX), x and y */
+#define HK_TR_LOG_KSAMPLE 0x430100
 #define HK_TR_LOG_SIZE    0x440000
 /* record word 0: the start's kind in 31:24 (M a marker, P the push, O the
  * pop, Q the quad's program), the table page in 23:16, the entry in 15:0
