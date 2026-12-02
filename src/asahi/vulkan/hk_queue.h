@@ -9,6 +9,7 @@
 
 #include "hk_private.h"
 #include "vk_queue.h"
+#include "util/u_dynarray.h"
 
 struct hk_device;
 
@@ -48,6 +49,9 @@ struct hk_queue {
    /* G15: compute work no later render has waited for, a report behind a
     * render not counted */
    bool compute_pending;
+
+   /* The arrays of render chains in flight (struct hk_chain_bo, hk_queue.c) */
+   struct util_dynarray chain_bos;
 };
 
 static inline struct hk_device *
@@ -61,3 +65,5 @@ VkResult hk_queue_init(struct hk_device *dev,
                        uint32_t index_in_family);
 
 void hk_queue_finish(struct hk_device *dev, struct hk_queue *queue);
+
+void hk_queue_free_chain_bos(struct hk_device *dev, struct hk_queue *queue);

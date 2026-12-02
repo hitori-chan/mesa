@@ -521,6 +521,13 @@ enum hk_cs_type {
    HK_CS_VDM,
 };
 
+/* A Depth bias/Scissor word in a VDM stream's PPP state: where it is and its
+ * value as recorded (hk_flush_vp_state) */
+struct hk_vp_word {
+   uint32_t *map;
+   uint32_t value;
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -606,6 +613,37 @@ struct hk_cs {
     */
    bool marker;
 
+   /* CDM: the launches that may run after a later render (hk_queue.c's render
+    * chains): a post_gfx stream's, which report what the render before them
+    * did, and buffer markers' writes. A stream whose launches are all such
+    * moves behind a render chain it sits in.
+    */
+   uint32_t movable_cmds;
+
+   /* VDM, G15: the stream is the last of a render pass instance that
+    * suspends (VK_RENDERING_SUSPENDING_BIT), or the first of one that resumes
+    * (VK_RENDERING_RESUMING_BIT): at submission a suspending stream and the
+    * resuming one after it run as one render (hk_queue.c)
+    */
+   bool suspends, resumes;
+
+   /* VDM: where the stream's terminate is, which a render chain makes a link
+    * to the next stream (term_linked until the next submission)
+    */
+   uint32_t *terminate;
+   bool term_linked;
+
+   /* VDM: the render pass instance's image views, colour then depth and
+    * stencil, which the streams of a render chain share */
+   const void *att_views[HK_MAX_RTS + 2];
+
+   /* VDM: every Depth bias/Scissor word the stream wrote (struct hk_vp_word),
+    * its indices into this stream's arrays; a render chain adds the arrays'
+    * offsets in the chain's (vp_rebased until the next submission)
+    */
+   struct util_dynarray vp_words;
+   bool vp_rebased;
+
    /* G15 CDM: a launch since the last barrier. Launches between Vulkan's
     * barriers run unordered (as Metal's concurrent encoder's); a stream's end
     * and an ordered launch after them emit the barrier (hk_cdm_order).
@@ -678,6 +716,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->cr.wait_cdm_ts |= b->cr.wait_cdm_ts;
    a->post_gfx &= b->post_gfx;
    a->marker |= b->marker;
+   a->movable_cmds += b->movable_cmds;
    a->cdm_unordered = b->cdm_unordered;
 
    a->stats.calls += b->stats.calls;
@@ -727,6 +766,12 @@ struct hk_cmd_buffer {
 
    /* Recording a resolve pass (of a render pass or vkCmdResolveImage) */
    bool resolving;
+
+   /* VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT: the command buffer may be
+    * pending more than once, so a submission does not patch its streams
+    * (hk_queue.c's render chains)
+    */
+   bool simultaneous;
 
    /* The next render's vertex_dep, vertex_dep_image and vertex_dep_exec
     * (struct hk_render_registers) */
@@ -969,6 +1014,7 @@ hk_cs_destroy(struct hk_cs *cs)
    if (cs->type == HK_CS_VDM) {
       util_dynarray_fini(&cs->scissor);
       util_dynarray_fini(&cs->depth_bias);
+      util_dynarray_fini(&cs->vp_words);
    } else {
       util_dynarray_fini(&cs->imm_writes);
    }
@@ -1003,6 +1049,11 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
       if (cs->imm_writes.size) {
          hk_dispatch_imm_writes(cmd, cs);
       }
+
+      /* What a post_gfx stream runs reports the render before it, and may run
+       * later (hk_queue.c's render chains) */
+      if (cs->post_gfx)
+         cs->movable_cmds = cs->stats.cmds;
 
       /* What reads this stream's writes follows a barrier, also when a merge
        * makes it a later stream's start (merge_control_streams)
@@ -1067,7 +1118,9 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
       cs->uploaded_zbias =
          hk_pool_upload(cmd, cs->depth_bias.data, cs->depth_bias.size, 64);
 
-      /* TODO: maybe free scissor/depth_bias now? */
+      /* The arrays stay on the CPU too: a render chain copies them into its
+       * own (hk_queue.c) */
+      cs->terminate = cs->current;
       cs->current = agx_vdm_terminate(cs->current);
    }
 
