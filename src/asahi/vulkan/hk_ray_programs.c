@@ -84,10 +84,23 @@ struct hk_rp {
  */
 static bool rp_user;
 
-static struct hk_rp
-rp_begin(nir_builder *b)
+/* The ray's record, a clique's 32 rays together (8 bytes a lane in the
+ * segments the programs touch but the instance leaves')
+ */
+static void
+rp_record(nir_builder *b, struct hk_rp *p)
 {
-   struct hk_rp p;
+   p->rec = nir_iadd_imm(
+      b, nir_imul_imm(b, nir_iand_imm(b, p->vrid, 0xfe0), HK_RAY_DRIVER_DATA),
+      HK_RAY_RECORDS);
+   p->rl = nir_iand_imm(b, p->vrid, 31);
+}
+
+/* The inputs without the record */
+static struct hk_rp
+rp_begin_lane(nir_builder *b)
+{
+   struct hk_rp p = {0};
    p.token = nir_imul_imm(b, nir_u2u32(b, nir_load_ray_token_agx(b)), 512);
    p.lane = nir_load_subgroup_invocation(b);
 
@@ -100,14 +113,14 @@ rp_begin(nir_builder *b)
 
    nir_def *ptr = nir_u2u32(b, nir_load_ray_pointer_agx(b));
    p.vrid = nir_iand_imm(b, ptr, 0xfff);
+   return p;
+}
 
-   /* The ray's record, a clique's 32 rays together (8 bytes a lane in the
-    * segments the programs touch but the instance leaves')
-    */
-   p.rec = nir_iadd_imm(
-      b, nir_imul_imm(b, nir_iand_imm(b, p.vrid, 0xfe0), HK_RAY_DRIVER_DATA),
-      HK_RAY_RECORDS);
-   p.rl = nir_iand_imm(b, p.vrid, 31);
+static struct hk_rp
+rp_begin(nir_builder *b)
+{
+   struct hk_rp p = rp_begin_lane(b);
+   rp_record(b, &p);
    return p;
 }
 
@@ -1127,7 +1140,8 @@ static const char *const rp_name[HK_RAY_PROGRAMS] = {
 };
 
 /* Compiles program p into bin (bin->binary malloc'ed). Its stub gives it no
- * stack: the compiler neither spills nor goes past r63 for a ray program.
+ * stack, and the compiler keeps a ray program within r63: a driver program
+ * that spilled would fail the assertion here.
  */
 void
 hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
@@ -1161,6 +1175,46 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
    assert(bin->info.nr_gprs <= 128);
 }
 
+/* A quad leaf's two triangles against a ray, the four vertices loaded once */
+static void
+rp_quad_test(nir_builder *b, nir_def *leaf, const struct hk_g15_wbw *r,
+             nir_def *tmin, nir_def *tmax, struct rp_hit x[2])
+{
+   nir_def *v[4][3];
+   nir_def *axis[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *at =
+         nir_iadd(b, leaf, nir_u2u64(b, nir_iadd_imm(b, r->row[i], 4)));
+      axis[i] =
+         nir_fsub(b, nir_load_global(b, 4, 32, at, .align_mul = 4), r->o[i]);
+   }
+   for (unsigned n = 0; n < 4; ++n) {
+      nir_def *c[3];
+      for (unsigned i = 0; i < 3; ++i)
+         c[i] = nir_channel(b, axis[i], n);
+      v[n][0] = nir_ffma(b, nir_fneg(b, r->s[0]), c[2], c[0]);
+      v[n][1] = nir_ffma(b, nir_fneg(b, r->s[1]), c[2], c[1]);
+      v[n][2] = nir_fmul(b, r->s[2], c[2]);
+   }
+   x[0] = rp_triangle(b, v[0], v[1], v[2], tmin, tmax, r->cull_back,
+                      r->cull_front, r->flip);
+   x[1] = rp_triangle(b, v[2], v[1], v[3], tmin, tmax, r->cull_back,
+                      r->cull_front, r->flip);
+}
+
+/* A leaf's inputs read again, the record's address with them, for a block no
+ * earlier computation of them dominates (CSE would merge them with it and
+ * hold its registers until here)
+ */
+static struct hk_rp
+rp_again(nir_builder *b, const struct hk_rp *p)
+{
+   struct hk_rp q = *p;
+   rp_record(b, &q);
+   q.word = nir_load_scs_agx(b, 1, 32, q.token, .base = 0xc4);
+   return q;
+}
+
 /* A ray-tracing pipeline's user-slot program (hk_rt_pipeline.c): the quad
  * leaf's test as rp_quad_cand's, but a non-opaque leaf's hit nearer than the
  * nearest committed runs the pipeline's any-hit here (hit, the pipeline's
@@ -1170,62 +1224,41 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
  * Nothing is handed back. The unit starts it at a leaf it does not take as
  * opaque, so the Header's forced opacity (15:14) and culls (17, 18, 4:3)
  * are read again here: a leaf forced opaque commits without the any-hit.
+ *
+ * Metal's form, which keeps the ray in SCS memory around the body, not in
+ * registers (agx.ray_driver_test_hit, has_more_results, commit_parallel):
+ * both triangles tested, the nearer first, the other only if that one is
+ * ignored; the any-hit's values read where it starts; a commit writes t over
+ * the ray's tmax, which the next leaf's test reads. Held across the any-hit:
+ * the token, the lane, the ray's slot, the loop's counter, the two hits'
+ * t, u and v. The earlier form held the ray, its test's shear, the record's
+ * addresses and the descriptor sets' (92 registers with Cyberpunk 2077's
+ * alpha tests against r0-r63).
  */
 void
 hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data)
 {
-   struct hk_rp p = rp_begin(b);
+   struct hk_rp p = rp_begin_lane(b);
 
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
-      nir_def *rec8 = rp_rec8(b, &p);
-      nir_def *rec6 = rp_rec6(b, &p);
-      nir_def *world = rp_ray(b, &p);
-      nir_def *ray = nir_iadd_imm(b, world, HK_RAY_OBJECT);
-      nir_def *hdr = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_HEADER);
-      nir_def *h = nir_channel(b, hdr, 0);
-      nir_def *tmin = nir_channel(b, hdr, 1);
-      nir_def *r0 = nir_load_scs_agx(b, 4, 32, ray, .base = 0);
-      nir_def *r1 = nir_load_scs_agx(b, 4, 32, ray, .base = 0x10);
-      nir_def *o = nir_vec3(b, nir_channel(b, r0, 0), nir_channel(b, r0, 2),
-                            nir_channel(b, r1, 0));
-      nir_def *d = nir_vec3(b, nir_channel(b, r0, 1), nir_channel(b, r0, 3),
-                            nir_channel(b, r1, 1));
-      nir_def *w7 = nir_channel(b, r1, 3);
-      struct hk_g15_wbw r;
-      hk_g15_wbw_init(b, o, d, w7, h, &r);
+      p.index = nir_imm_int(b, 0);
 
-      /* the world ray, the trace's state and the instance leaf, for the
-       * any-hit's builtins
-       */
-      nir_def *w0 = nir_load_scs_agx(b, 4, 32, world, .base = 0);
-      nir_def *w1 = nir_load_scs_agx(b, 4, 32, world, .base = 0x10);
-      nir_def *wo = nir_vec3(b, nir_channel(b, w0, 0), nir_channel(b, w0, 2),
-                             nir_channel(b, w1, 0));
-      nir_def *wd = nir_vec3(b, nir_channel(b, w0, 1), nir_channel(b, w0, 3),
-                             nir_channel(b, w1, 1));
-      nir_def *udata = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_USER_DATA);
-      nir_def *halves[3];
-      for (unsigned j = 0; j < 3; ++j) {
-         halves[j] = nir_u2u64(
-            b, nir_load_scs_agx(b, 1, 16, rec6, .base = HK_RAY_LEAF + 0xc0 + 2 * j));
-      }
-      nir_def *inst = nir_ior(
-         b, nir_ior(b, halves[0], nir_ishl_imm(b, halves[1], 16)),
-         nir_ishl_imm(b, halves[2], 32));
-
-      nir_def *forced = nir_iand_imm(b, h, 0xc000);
-
-      nir_variable *best =
-         nir_local_variable_create(b->impl, glsl_float_type(), "best");
+      nir_function_impl *impl = b->impl;
       nir_variable *hit =
-         nir_local_variable_create(b->impl, glsl_bool_type(), "hit");
+         nir_local_variable_create(impl, glsl_bool_type(), "hit");
       nir_variable *end =
-         nir_local_variable_create(b->impl, glsl_bool_type(), "end");
-      nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "i");
-      nir_variable *ti =
-         nir_local_variable_create(b->impl, glsl_uint_type(), "tri");
-      nir_store_var(b, best, nir_channel(b, r1, 2), 1);
+         nir_local_variable_create(impl, glsl_bool_type(), "end");
+      nir_variable *i = nir_local_variable_create(impl, glsl_uint_type(), "i");
+      /* the leaf's hits: t, u, v; the triangle (bit 0), the front face (1) */
+      nir_variable *x_tuv[2], *x_info[2], *x_has[2], *x_opaque;
+      for (unsigned j = 0; j < 2; ++j) {
+         x_tuv[j] = nir_local_variable_create(impl, glsl_vec_type(3), "tuv");
+         x_info[j] = nir_local_variable_create(impl, glsl_uint_type(), "info");
+         x_has[j] = nir_local_variable_create(impl, glsl_bool_type(), "has");
+      }
+      x_opaque = nir_local_variable_create(impl, glsl_bool_type(), "opaque");
+
       nir_store_var(b, hit, nir_imm_false(b), 1);
       nir_store_var(b, end, nir_imm_false(b), 1);
       nir_store_var(b, i, nir_imm_int(b, 0), 1);
@@ -1236,108 +1269,219 @@ hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data)
          nir_def *n = nir_load_var(b, i);
          nir_break_if(b, nir_ior(b, nir_uge(b, n, count), nir_load_var(b, end)));
          nir_store_var(b, i, nir_iadd_imm(b, n, 1), 1);
+         nir_def *lane = nir_iadd(b, p.lane, n);
 
-         nir_def *leaf = rp_leaf(b, &p, nir_iadd(b, p.lane, n));
-         nir_def *type = nir_load_global(b, 1, 32, leaf, .align_mul = 64);
-         nir_def *opaque = nir_iand(
-            b,
-            nir_ior(b, nir_ieq_imm(b, nir_iand_imm(b, type, 31), 8),
-                    nir_ieq_imm(b, forced, 0x4000)),
-            nir_ine_imm(b, forced, 0x8000));
-         nir_def *culled = nir_bcsel(b, opaque, nir_test_mask(b, h, 1 << 17),
-                                     nir_test_mask(b, h, 1 << 18));
-         culled = nir_ior(b, culled, nir_ieq_imm(b, nir_iand_imm(b, h, 0x18), 0x18));
+         for (unsigned j = 0; j < 2; ++j) {
+            nir_store_var(b, x_has[j], nir_imm_false(b), 1);
+            nir_store_var(b, x_tuv[j], nir_undef(b, 3, 32), 7);
+            nir_store_var(b, x_info[j], nir_undef(b, 1, 32), 1);
+         }
+         nir_store_var(b, x_opaque, nir_undef(b, 1, 1), 1);
 
-         nir_push_if(b, nir_inot(b, culled));
+         /* The test, in a block of its own (a quad leaf's type is 8 or 16 in
+          * 4:0, so it always runs): nothing it computes is held past it
+          */
+         struct hk_rp l = p;
+         l.word = nir_load_scs_agx(b, 1, 32, p.token, .base = 0xc4);
+         nir_def *leaf1 = rp_leaf(b, &l, lane);
+         nir_def *type = nir_load_global(b, 1, 32, leaf1, .align_mul = 64);
+         nir_push_if(b, nir_test_mask(b, type, 0x18));
          {
-            /* the two triangles, a loop so the any-hit is inlined once */
-            nir_store_var(b, ti, nir_imm_int(b, 0), 1);
-            nir_push_loop(b);
+            struct hk_rp q = rp_again(b, &p);
+            nir_def *rec8 = rp_rec8(b, &q);
+            nir_def *ray = nir_iadd_imm(b, rp_ray(b, &q), HK_RAY_OBJECT);
+            nir_def *hdr =
+               nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_HEADER);
+            nir_def *h = nir_channel(b, hdr, 0);
+            nir_def *tmin = nir_channel(b, hdr, 1);
+            nir_def *r0 = nir_load_scs_agx(b, 4, 32, ray, .base = 0);
+            nir_def *r1 = nir_load_scs_agx(b, 4, 32, ray, .base = 0x10);
+            nir_def *o = nir_vec3(b, nir_channel(b, r0, 0),
+                                  nir_channel(b, r0, 2), nir_channel(b, r1, 0));
+            nir_def *d = nir_vec3(b, nir_channel(b, r0, 1),
+                                  nir_channel(b, r0, 3), nir_channel(b, r1, 1));
+            struct hk_g15_wbw r;
+            hk_g15_wbw_init(b, o, d, nir_channel(b, r1, 3), h, &r);
+
+            nir_def *forced = nir_iand_imm(b, h, 0xc000);
+            nir_def *opaque =
+               nir_iand(b,
+                        nir_ior(b, nir_ieq_imm(b, nir_iand_imm(b, type, 31), 8),
+                                nir_ieq_imm(b, forced, 0x4000)),
+                        nir_ine_imm(b, forced, 0x8000));
+            nir_def *culled = nir_bcsel(b, opaque, nir_test_mask(b, h, 1 << 17),
+                                        nir_test_mask(b, h, 1 << 18));
+            culled = nir_ior(b, culled,
+                             nir_ieq_imm(b, nir_iand_imm(b, h, 0x18), 0x18));
+
+            struct rp_hit x[2];
+            rp_quad_test(b, leaf1, &r, tmin, nir_channel(b, r1, 2), x);
+            nir_def *h0 = nir_iand(b, x[0].hit, nir_inot(b, culled));
+            nir_def *h1 = nir_iand(b, x[1].hit, nir_inot(b, culled));
+
+            nir_push_if(b, nir_ior(b, h0, h1));
             {
-               nir_def *tri = nir_load_var(b, ti);
-               nir_break_if(b, nir_ior(b, nir_uge_imm(b, tri, 2),
-                                       nir_load_var(b, end)));
-               nir_store_var(b, ti, nir_iadd_imm(b, tri, 1), 1);
-
-               struct hk_g15_tri x = hk_g15_tri_test(b, leaf, tri, &r, tmin,
-                                                     nir_load_var(b, best));
-               nir_push_if(b, x.hit);
-               {
-                  nir_def *accept = nir_imm_true(b), *term = nir_imm_false(b);
-                  nir_push_if(b, nir_inot(b, opaque));
-                  nir_def *ah_accept, *ah_term;
-                  {
-                     struct hk_ray_user_hit uh = {
-                        .t = x.t,
-                        .u = x.u,
-                        .v = x.v,
-                        .prim = x.prim,
-                        .geom = x.geom,
-                        .front = x.front,
-                        .leaf = nir_ior(b, leaf, nir_u2u64(b, tri)),
-                        .inst = inst,
-                        .tmin = tmin,
-                        .origin = wo,
-                        .dir = wd,
-                        .udata = udata,
-                     };
-                     hit_fn(b, data, &uh, &ah_accept, &ah_term);
-                  }
-                  nir_pop_if(b, NULL);
-                  accept = nir_if_phi(b, ah_accept, accept);
-                  term = nir_if_phi(b, ah_term, term);
-
-                  nir_push_if(b, accept);
-                  {
-                     nir_store_var(b, best, x.t, 1);
-                     nir_store_var(b, hit, nir_imm_true(b), 1);
-                     nir_store_var(b, end, term, 1);
-                     rp_store(b,
-                              nir_vec2(b, nir_ior_imm(b, x.prim, 1u << 30),
-                                       nir_ior(b, x.geom,
-                                               nir_bcsel(b, x.front,
-                                                         nir_imm_int(b, 1u << 31),
-                                                         nir_imm_int(b, 0)))),
-                              rec8, HK_RAY_COMMITTED);
-                     rp_store(b, nir_vec2(b, x.u, x.v), rec8, HK_RAY_TRIANGLE);
-                     nir_def *rec4 = rp_rec4(b, &p);
-                     rp_store(b,
-                              nir_ior(b, nir_unpack_64_2x32_split_x(b, leaf), tri),
-                              rec4, HK_RAY_PRIM_LO);
-                     rp_store(b,
-                              nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, leaf),
-                                           0xffff),
-                              rec4, HK_RAY_PRIM_HI);
-                  }
-                  nir_pop_if(b, NULL);
+               /* Vulkan's (u, v), as hk_g15_tri_test's */
+               nir_def *ids = nir_load_global(
+                  b, 3, 32, nir_iadd_imm(b, leaf1, 0x34), .align_mul = 4);
+               nir_def *tuv[2], *info[2];
+               for (unsigned j = 0; j < 2; ++j) {
+                  nir_def *rot =
+                     nir_ushr_imm(b, nir_channel(b, ids, 1 + j), 30);
+                  nir_def *is0 = nir_ieq_imm(b, rot, 0),
+                          *is1 = nir_ieq_imm(b, rot, 1);
+                  nir_def *u =
+                     nir_bcsel(b, is0, x[j].w[1],
+                               nir_bcsel(b, is1, x[j].w[0], x[j].w[2]));
+                  nir_def *v =
+                     nir_bcsel(b, is0, x[j].w[2],
+                               nir_bcsel(b, is1, x[j].w[1], x[j].w[0]));
+                  tuv[j] = nir_vec3(b, x[j].t, u, v);
+                  info[j] = nir_bcsel(b, x[j].front, nir_imm_int(b, 2 | j),
+                                      nir_imm_int(b, j));
                }
-               nir_pop_if(b, NULL);
+               nir_def *swap = nir_iand(
+                  b, h1,
+                  nir_ior(b, nir_inot(b, h0), nir_flt(b, x[1].t, x[0].t)));
+               nir_store_var(b, x_tuv[0], nir_bcsel(b, swap, tuv[1], tuv[0]),
+                             7);
+               nir_store_var(b, x_tuv[1], nir_bcsel(b, swap, tuv[0], tuv[1]),
+                             7);
+               nir_store_var(b, x_info[0], nir_bcsel(b, swap, info[1], info[0]),
+                             1);
+               nir_store_var(b, x_info[1], nir_bcsel(b, swap, info[0], info[1]),
+                             1);
+               nir_store_var(b, x_has[0], nir_imm_true(b), 1);
+               nir_store_var(b, x_has[1], nir_iand(b, h0, h1), 1);
+               nir_store_var(b, x_opaque, opaque, 1);
             }
-            nir_pop_loop(b, NULL);
+            nir_pop_if(b, NULL);
          }
          nir_pop_if(b, NULL);
+
+         /* the hits, the nearer first, until one is accepted: a loop, so the
+          * any-hit is inlined once
+          */
+         nir_push_loop(b);
+         {
+            nir_break_if(b, nir_inot(b, nir_load_var(b, x_has[0])));
+            nir_def *tuv = nir_load_var(b, x_tuv[0]);
+            nir_def *info = nir_load_var(b, x_info[0]);
+
+            nir_def *accept = nir_imm_true(b), *term = nir_imm_false(b);
+            nir_def *ah_accept, *ah_term;
+            nir_push_if(b, nir_inot(b, nir_load_var(b, x_opaque)));
+            {
+               struct hk_rp q = rp_again(b, &p);
+               nir_def *leaf = rp_leaf(b, &q, lane);
+               nir_def *rec8 = rp_rec8(b, &q), *rec6 = rp_rec6(b, &q);
+               nir_def *world = rp_ray(b, &q);
+               nir_def *ids = nir_load_global(
+                  b, 3, 32, nir_iadd_imm(b, leaf, 0x34), .align_mul = 4);
+               nir_def *tri = nir_iand_imm(b, info, 1);
+               nir_def *id =
+                  nir_bcsel(b, nir_ieq_imm(b, tri, 0), nir_channel(b, ids, 1),
+                            nir_channel(b, ids, 2));
+
+               nir_def *w0 = nir_load_scs_agx(b, 4, 32, world, .base = 0);
+               nir_def *w1 = nir_load_scs_agx(b, 4, 32, world, .base = 0x10);
+               nir_def *halves[3];
+               for (unsigned j = 0; j < 3; ++j) {
+                  halves[j] = nir_u2u64(
+                     b, nir_load_scs_agx(b, 1, 16, rec6,
+                                         .base = HK_RAY_LEAF + 0xc0 + 2 * j));
+               }
+               struct hk_ray_user_hit uh = {
+                  .t = nir_channel(b, tuv, 0),
+                  .u = nir_channel(b, tuv, 1),
+                  .v = nir_channel(b, tuv, 2),
+                  .prim = nir_iand_imm(b, id, 0x3fffffff),
+                  .geom = nir_iand_imm(b, nir_channel(b, ids, 0), 0x3fffffff),
+                  .front = nir_test_mask(b, info, 2),
+                  .leaf = nir_ior(b, leaf, nir_u2u64(b, tri)),
+                  .inst = nir_ior(
+                     b, nir_ior(b, halves[0], nir_ishl_imm(b, halves[1], 16)),
+                     nir_ishl_imm(b, halves[2], 32)),
+                  .tmin = nir_load_scs_agx(b, 1, 32, rec8,
+                                           .base = HK_RAY_HEADER + 4),
+                  .origin =
+                     nir_vec3(b, nir_channel(b, w0, 0), nir_channel(b, w0, 2),
+                              nir_channel(b, w1, 0)),
+                  .dir = nir_vec3(b, nir_channel(b, w0, 1),
+                                  nir_channel(b, w0, 3), nir_channel(b, w1, 1)),
+                  .udata =
+                     nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_USER_DATA),
+               };
+               hit_fn(b, data, &uh, &ah_accept, &ah_term);
+            }
+            nir_pop_if(b, NULL);
+            accept = nir_if_phi(b, ah_accept, accept);
+            term = nir_if_phi(b, ah_term, term);
+
+            nir_push_if(b, accept);
+            {
+               struct hk_rp q = rp_again(b, &p);
+               nir_def *leaf = rp_leaf(b, &q, lane);
+               nir_def *rec8 = rp_rec8(b, &q), *rec4 = rp_rec4(b, &q);
+               nir_def *ray = nir_iadd_imm(b, rp_ray(b, &q), HK_RAY_OBJECT);
+               nir_def *ids = nir_load_global(
+                  b, 3, 32, nir_iadd_imm(b, leaf, 0x34), .align_mul = 4);
+               nir_def *tri = nir_iand_imm(b, info, 1);
+               nir_def *id =
+                  nir_bcsel(b, nir_ieq_imm(b, tri, 0), nir_channel(b, ids, 1),
+                            nir_channel(b, ids, 2));
+               nir_def *prim = nir_iand_imm(b, id, 0x3fffffff);
+               nir_def *geom =
+                  nir_iand_imm(b, nir_channel(b, ids, 0), 0x3fffffff);
+               nir_def *front = nir_ishl_imm(b, nir_iand_imm(b, info, 2), 30);
+
+               rp_store(b, nir_channel(b, tuv, 0), ray, 0x18);
+               rp_store(b,
+                        nir_vec2(b, nir_ior_imm(b, prim, 1u << 30),
+                                 nir_ior(b, geom, front)),
+                        rec8, HK_RAY_COMMITTED);
+               rp_store(b, nir_channels(b, tuv, 6), rec8, HK_RAY_TRIANGLE);
+               rp_store(b, nir_ior(b, nir_unpack_64_2x32_split_x(b, leaf), tri),
+                        rec4, HK_RAY_PRIM_LO);
+               rp_store(
+                  b,
+                  nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, leaf), 0xffff),
+                  rec4, HK_RAY_PRIM_HI);
+
+               nir_def *w7 = nir_load_scs_agx(b, 1, 32, ray, .base = 0x1c);
+               nir_store_var(b, hit, nir_imm_true(b), 1);
+               nir_store_var(
+                  b, end, nir_ior(b, term, nir_test_mask(b, w7, 1 << 16)), 1);
+               nir_jump(b, nir_jump_break);
+            }
+            nir_pop_if(b, NULL);
+
+            nir_store_var(b, x_tuv[0], nir_load_var(b, x_tuv[1]), 7);
+            nir_store_var(b, x_info[0], nir_load_var(b, x_info[1]), 1);
+            nir_store_var(b, x_has[0], nir_load_var(b, x_has[1]), 1);
+            nir_store_var(b, x_has[1], nir_imm_false(b), 1);
+         }
+         nir_pop_loop(b, NULL);
       }
       nir_pop_loop(b, NULL);
 
-      nir_def *found = nir_load_var(b, hit);
-      nir_def *code = nir_imm_int(b, 1);
-      nir_push_if(b, found);
-      nir_def *hit_code;
+      nir_def *code = nir_imm_int(b, 1), *hit_code;
+      nir_push_if(b, nir_load_var(b, hit));
       {
-         rp_store(b, nir_load_var(b, best), ray, 0x18);
+         struct hk_rp q = rp_again(b, &p);
+         nir_def *rec8 = rp_rec8(b, &q), *rec6 = rp_rec6(b, &q);
          for (unsigned j = 0; j < 3; ++j) {
             rp_store(b,
                      nir_load_scs_agx(b, 1, 16, rec6,
                                       .base = HK_RAY_LEAF + 0xc0 + 2 * j),
                      rec6, HK_RAY_LEAF + 2 * j);
          }
+         nir_def *h = nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_HEADER);
          rp_store(b,
                   nir_ior_imm(b, nir_iand_imm(b, h, ~0x1f000000u), 0x01000000),
                   rec8, HK_RAY_HEADER);
-         hit_code = nir_bcsel(b,
-                              nir_ior(b, nir_test_mask(b, w7, 1 << 16),
-                                      nir_load_var(b, end)),
-                              nir_imm_int(b, 2), nir_imm_int(b, 0));
+         hit_code = nir_bcsel(b, nir_load_var(b, end), nir_imm_int(b, 2),
+                              nir_imm_int(b, 0));
       }
       nir_pop_if(b, NULL);
       code = nir_if_phi(b, hit_code, code);
@@ -1353,25 +1497,45 @@ hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data)
  * table's address from the record (HK_RAY_USER_DATA, the issuing kernel's),
  * a descriptor set's from the root table, and a texture's or sampler's
  * handle as G15's table base in registers (lower_wide_texture_index_g15's
- * form), the set's entries 32 bytes each.
+ * form), the set's entries 32 bytes each. Each is loaded at its uses' common
+ * dominator, inside the any-hit, so the leaf's test and the commit do not
+ * hold it.
  */
 struct rp_user_uniforms {
-   nir_def *root;
-   nir_def *sets[HK_MAX_SETS];
+   struct util_dynarray root_uses, set_uses[HK_MAX_SETS];
+   nir_def *root, *sets[HK_MAX_SETS];
 };
 
-static nir_def *
-rp_user_set(nir_builder *b, struct rp_user_uniforms *u, unsigned set)
+/* Before the first of the instructions, or at the end of their dominator */
+static nir_cursor
+rp_before_uses(struct util_dynarray *uses)
 {
-   assert(set < HK_MAX_SETS);
-   if (!u->sets[set]) {
-      nir_builder sb = nir_builder_at(nir_after_def(u->root));
-      u->sets[set] = nir_load_global_constant(
-         &sb, 1, 64,
-         nir_iadd_imm(&sb, u->root,
-                      hk_root_descriptor_offset(sets) + 8 * set));
+   nir_block *lca = NULL;
+   util_dynarray_foreach(uses, nir_instr *, I)
+      lca = nir_dominance_lca(lca, (*I)->block);
+
+   nir_foreach_instr(instr, lca) {
+      util_dynarray_foreach(uses, nir_instr *, I) {
+         if (*I == instr)
+            return nir_before_instr(instr);
+      }
    }
-   return u->sets[set];
+   return nir_after_block_before_jump(lca);
+}
+
+static bool
+rp_user_uniform_set(nir_intrinsic_instr *intr, unsigned *set)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_descriptor_set_agx:
+   case nir_intrinsic_bindless_image_agx:
+   case nir_intrinsic_bindless_sampler_agx:
+      *set = nir_intrinsic_desc_set(intr);
+      assert(*set < HK_MAX_SETS);
+      return true;
+   default:
+      return false;
+   }
 }
 
 static bool
@@ -1385,15 +1549,14 @@ rp_user_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def_replace(&intr->def, u->root);
       return true;
    case nir_intrinsic_load_descriptor_set_agx:
-      nir_def_replace(&intr->def,
-                      rp_user_set(b, u, nir_intrinsic_desc_set(intr)));
+      nir_def_replace(&intr->def, u->sets[nir_intrinsic_desc_set(intr)]);
       return true;
    case nir_intrinsic_bindless_image_agx:
    case nir_intrinsic_bindless_sampler_agx: {
       /* the entry: a sampler's second source */
       unsigned s = intr->intrinsic == nir_intrinsic_bindless_sampler_agx;
       nir_def *idx = nir_u2u32(b, intr->src[s].ssa);
-      nir_def *base = rp_user_set(b, u, nir_intrinsic_desc_set(intr));
+      nir_def *base = u->sets[nir_intrinsic_desc_set(intr)];
       nir_def *high = nir_ishl_imm(b, nir_iand_imm(b, idx, 0xffff0000), 5);
       base = nir_iadd(b, base, nir_u2u64(b, high));
       nir_def_replace(&intr->def, nir_bindless_image_base_agx(b, idx, base));
@@ -1408,18 +1571,67 @@ bool
 hk_ray_user_lower_uniforms(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_builder b = nir_builder_at(nir_before_impl(impl));
-   struct hk_rp p = rp_begin(&b);
-   nir_def *ud = nir_load_scs_agx(&b, 2, 32, rp_rec8(&b, &p),
-                                  .base = HK_RAY_USER_DATA);
-   struct rp_user_uniforms u = {
-      .root = nir_pack_64_2x32_split(
-         &b, nir_channel(&b, ud, 0),
-         nir_iand_imm(&b, nir_channel(&b, ud, 1), 0xffff)),
-   };
+   struct rp_user_uniforms u = {0};
 
-   return nir_shader_intrinsics_pass(nir, rp_user_uniform,
-                                     nir_metadata_control_flow, &u);
+   util_dynarray_init(&u.root_uses, NULL);
+   for (unsigned s = 0; s < HK_MAX_SETS; ++s)
+      util_dynarray_init(&u.set_uses[s], NULL);
+
+   nir_metadata_require(impl, nir_metadata_dominance_lca);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         unsigned set;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         bool is_set = rp_user_uniform_set(intr, &set);
+         if (is_set)
+            util_dynarray_append(&u.set_uses[set], instr);
+         if (is_set || intr->intrinsic == nir_intrinsic_load_root_agx)
+            util_dynarray_append(&u.root_uses, instr);
+      }
+   }
+
+   if (util_dynarray_num_elements(&u.root_uses, nir_instr *)) {
+      nir_cursor at[HK_MAX_SETS];
+      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         if (util_dynarray_num_elements(&u.set_uses[s], nir_instr *))
+            at[s] = rp_before_uses(&u.set_uses[s]);
+      }
+
+      nir_builder b = nir_builder_at(rp_before_uses(&u.root_uses));
+      struct hk_rp p = {
+         .vrid = nir_iand_imm(&b, nir_u2u32(&b, nir_load_ray_pointer_agx(&b)),
+                              0xfff),
+      };
+      rp_record(&b, &p);
+      nir_def *ud =
+         nir_load_scs_agx(&b, 2, 32, rp_rec8(&b, &p), .base = HK_RAY_USER_DATA);
+      u.root = nir_pack_64_2x32_split(
+         &b, nir_channel(&b, ud, 0),
+         nir_iand_imm(&b, nir_channel(&b, ud, 1), 0xffff));
+
+      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         if (!util_dynarray_num_elements(&u.set_uses[s], nir_instr *))
+            continue;
+         nir_builder sb = nir_builder_at(nir_cursor_current_block(at[s]) ==
+                                               nir_def_block(u.root)
+                                            ? nir_after_def(u.root)
+                                            : at[s]);
+         u.sets[s] = nir_load_global_constant(
+            &sb, 1, 64,
+            nir_iadd_imm(&sb, u.root, hk_root_descriptor_offset(sets) + 8 * s));
+      }
+
+      nir_shader_intrinsics_pass(nir, rp_user_uniform,
+                                 nir_metadata_control_flow, &u);
+   }
+
+   util_dynarray_fini(&u.root_uses);
+   for (unsigned s = 0; s < HK_MAX_SETS; ++s)
+      util_dynarray_fini(&u.set_uses[s]);
+   return u.root != NULL;
 }
 
 /* Compiles a user-slot program as the driver programs are; NULL when it
