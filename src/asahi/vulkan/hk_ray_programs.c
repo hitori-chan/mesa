@@ -329,6 +329,7 @@ static void
 rp_push(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   hk_tr_count(b, 0, nir_imm_int(b, 1));
    nir_def *leaf = rp_leaf(b, &p, p.lane);
    nir_def *rec8 = rp_rec8(b, &p);
    nir_def *head = nir_load_global(b, 4, 32, leaf, .align_mul = 64);
@@ -367,6 +368,7 @@ rp_push(nir_builder *b)
        */
       nir_def *f6 = nir_iand_imm(b, nir_ushr_imm(b, h, 1), 0x3f);
       nir_def *ray_flags = nir_ishl_imm(b, f6, 16);
+      hk_tr_count(b, 1, nir_imm_int(b, 1));
       rp_reply(b, &p, nir_ior(b, ray_flags, nir_ior_imm(b, p.vrid, 0x1000)));
       rp_store(b, slot_word, nir_iadd(b, p.token, nir_imul_imm(b, p.lane, 4)),
                0x80);
@@ -852,6 +854,7 @@ static void
 rp_quad_cand(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   hk_tr_count(b, 3, nir_imm_int(b, 1));
 
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
@@ -956,6 +959,7 @@ rp_quad_cand(nir_builder *b)
       nir_push_if(b, found);
       nir_def *hit_code;
       {
+         hk_tr_count(b, 5, nir_imm_int(b, 1));
          rp_store(b, nir_load_var(b, best), ray, 0x18);
          for (unsigned j = 0; j < 3; ++j) {
             rp_store(b,
@@ -1239,10 +1243,12 @@ void
 hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data)
 {
    struct hk_rp p = rp_begin_lane(b);
+   hk_tr_count(b, 6, nir_imm_int(b, 1));
 
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
       p.index = nir_imm_int(b, 0);
+      hk_tr_count(b, 7, nir_imm_int(b, 1));
 
       nir_function_impl *impl = b->impl;
       nir_variable *hit =
@@ -1319,8 +1325,10 @@ hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data)
             nir_def *h0 = nir_iand(b, x[0].hit, nir_inot(b, culled));
             nir_def *h1 = nir_iand(b, x[1].hit, nir_inot(b, culled));
 
+            hk_tr_count(b, 8, nir_imm_int(b, 1));
             nir_push_if(b, nir_ior(b, h0, h1));
             {
+               hk_tr_count(b, 9, nir_imm_int(b, 1));
                /* Vulkan's (u, v), as hk_g15_tri_test's */
                nir_def *ids = nir_load_global(
                   b, 3, 32, nir_iadd_imm(b, leaf1, 0x34), .align_mul = 4);
@@ -1449,6 +1457,7 @@ hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data)
                   nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, leaf), 0xffff),
                   rec4, HK_RAY_PRIM_HI);
 
+               hk_tr_count(b, 10, nir_imm_int(b, 1));
                nir_def *w7 = nir_load_scs_agx(b, 1, 32, ray, .base = 0x1c);
                nir_store_var(b, hit, nir_imm_true(b), 1);
                nir_store_var(

@@ -1826,6 +1826,11 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
             nir_def *w = nir_load_var(b, answer);
             /* both answers read the committed hit: once, before the branch */
             rq_unit_read_committed(b, index, vars, &u);
+            hk_tr_count(b, 12, nir_imm_int(b, 1));
+            hk_tr_count(b, 13, nir_b2i32(b, nir_test_mask(b, rq_load_var(b, index, vars->flags), HK_RQ_USER_FLAG)));
+            hk_tr_count(b, 14, nir_ubitfield_extract_imm(b, w, 30, 1));
+            hk_tr_count(b, 15, nir_iand_imm(b, rq_scs_load(b, u.rec8, HK_RAY_HB_META, 1), 0x1f));
+            hk_tr_count(b, 16, nir_ushr_imm(b, rq_scs_load(b, u.rec8, HK_RAY_COMMITTED, 1), 30));
             /* the hits the programs left in the record (hk_bvh_g15.h,
              * HK_RAY_HITS)
              */

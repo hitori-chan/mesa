@@ -227,6 +227,17 @@ void hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data);
  */
 nir_def *hk_ray_payload_addr(nir_builder *b, nir_def *ray, unsigned w);
 bool hk_ray_user_lower_uniforms(nir_shader *nir);
+
+/* [tr] a counter (hk_device.h), v added */
+extern uint64_t hk_tr_cnt_va;
+static inline void
+hk_tr_count(nir_builder *b, unsigned k, nir_def *v)
+{
+   if (hk_tr_cnt_va) {
+      nir_global_atomic(b, 32, nir_imm_int64(b, hk_tr_cnt_va + 4 * k), v,
+                        .atomic_op = nir_atomic_op_iadd);
+   }
+}
 struct hk_device;
 struct agx_shader_part;
 const char *hk_ray_user_compile(struct hk_device *dev, nir_shader *nir,

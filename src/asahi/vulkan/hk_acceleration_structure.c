@@ -1265,6 +1265,42 @@ hk_ray_stub(uint8_t *out, uint64_t body, size_t size, unsigned crs)
  */
 static_assert(HK_RQ_USER_FIRST == HK_RAY_USER_FIRST, "one first slot");
 
+uint64_t hk_tr_cnt_va;
+static struct agx_bo *hk_tr_cnt_bo;
+
+static void
+hk_tr_cnt_init(struct hk_device *dev)
+{
+   if (!getenv("HK_AHU"))
+      return;
+   hk_tr_cnt_bo = agx_bo_create(&dev->dev, 0x4000, 0, 0, "[tr] counters");
+   if (!hk_tr_cnt_bo)
+      return;
+   memset(agx_bo_map(hk_tr_cnt_bo), 0, 0x4000);
+   hk_tr_cnt_va = hk_tr_cnt_bo->va->addr;
+}
+
+static void
+hk_tr_cnt_print(struct hk_device *dev)
+{
+   static const char *const n[] = {
+      "push", "push-down", "pop", "quad", "quad-opaque", "quad-hit", "slot",
+      "slot-first", "slot-tested", "slot-hit", "slot-accept", "slot-commit",
+      "k-issue", "k-user", "k-handback", "k-waiting", "k-committed",
+      "k-flags-or", "k-meta", "miss"};
+   if (!hk_tr_cnt_bo)
+      return;
+   uint32_t *c = agx_bo_map(hk_tr_cnt_bo);
+   fprintf(stderr, "hk-tr: counts");
+   for (unsigned i = 0; i < ARRAY_SIZE(n); ++i)
+      fprintf(stderr, " %s %u", n[i], c[i]);
+   fprintf(stderr, "\nhk-tr: last token %08x %08x %08x %08x\n", c[32], c[33],
+           c[34], c[35]);
+   agx_bo_unreference(&dev->dev, hk_tr_cnt_bo);
+   hk_tr_cnt_bo = NULL;
+   hk_tr_cnt_va = 0;
+}
+
 unsigned
 hk_tr_ahu(void)
 {
@@ -1359,6 +1395,8 @@ hk_ray_user_release(struct hk_device *dev, struct hk_ray_user *u)
 VkResult
 hk_ray_unit_init(struct hk_device *dev)
 {
+   hk_tr_cnt_init(dev);
+
    if (!hk_hwrt(dev) ||
        !(dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY))
       return VK_SUCCESS;
@@ -1497,6 +1535,8 @@ hk_ray_unit_init(struct hk_device *dev)
 void
 hk_ray_unit_finish(struct hk_device *dev)
 {
+   hk_tr_cnt_print(dev);
+
    if (dev->ray_unit.heap) {
       /* an acceleration structure the application left behind */
       assert(dev->ray_unit.live == 0);
