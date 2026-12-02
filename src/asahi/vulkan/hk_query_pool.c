@@ -247,10 +247,19 @@ hk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
       }
    }
 
+   struct hk_cs *before = after_gfx ? NULL : cmd->current_cs.cs;
+   uint32_t cmds = before ? before->stats.cmds : 0;
+
    hk_queue_write(cmd, address, pInfo->marker, after_gfx);
 
    if (after_gfx && cmd->current_cs.post_gfx)
       cmd->current_cs.post_gfx->marker = true;
+
+   /* Outside a pass the write is a launch of its own, which may run later: a
+    * stream of these alone moves behind a render chain (hk_queue.c) */
+   struct hk_cs *cs = after_gfx ? NULL : cmd->current_cs.cs;
+   if (cs)
+      cs->movable_cmds += cs->stats.cmds - (cs == before ? cmds : 0);
 }
 
 static void
