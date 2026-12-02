@@ -1504,6 +1504,19 @@ hk_ray_unit_init(struct hk_device *dev)
       for (unsigned r = 0; 8 * r + 2 < HK_RAY_TABLE_SIZE / 16; ++r)
          memcpy(table + 2 * (8 * r + 2), table + 2 * HK_RAY_QUAD, 16);
    }
+   /* [tr] HK_AHU_FILL=LO:HI: every entry in [LO, HI) the driver's quad
+    * program, which counts, but the push's, the pop's and the box's
+    */
+   const char *fill = getenv("HK_AHU_FILL");
+   unsigned lo, hi;
+   if (fill && sscanf(fill, "%u:%u", &lo, &hi) == 2) {
+      for (unsigned i = lo; i < hi && i < 0x4000 / 16; ++i) {
+         if (i != HK_RAY_PUSH && i != HK_RAY_POP && i != HK_RAY_BOX &&
+             i != HK_RAY_BOX + 1)
+            memcpy(table + 2 * i, table + 2 * HK_RAY_QUAD, 16);
+      }
+      fprintf(stderr, "hk-tr: fill %u:%u\n", lo, hi);
+   }
    static_assert(8 * (HK_RAY_USER_FIRST + HK_RAY_USER_SLOTS - 1) + 2 <
                     HK_RAY_TABLE_SIZE / 16,
                  "the user slots' entries in the driver table");
