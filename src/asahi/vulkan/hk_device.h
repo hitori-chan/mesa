@@ -264,6 +264,8 @@ bool hk_ray_user_enabled(const struct hk_device *dev);
  * Apple's slot word
  */
 unsigned hk_tr_ahu(void);
+/* [tr] the driver table's low word */
+extern uint32_t hk_tr_table_low;
 /* [tr] the counters' address (0 with none), printed at the device's end */
 extern uint64_t hk_tr_cnt_va;
 bool hk_ray_user_install(struct hk_device *dev,

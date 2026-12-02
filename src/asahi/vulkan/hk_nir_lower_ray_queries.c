@@ -1336,6 +1336,8 @@ rq_unit_at(nir_builder *b)
  * reads as Apple's does, so a box keeps it under skip triangles), 31 skip
  * boxes (Metal's).
  */
+extern uint32_t hk_tr_table_low;
+
 static void
 rq_unit_flags(nir_builder *b, nir_def *flags, nir_def *user, nir_def **header,
               nir_def **u53)
@@ -1472,7 +1474,11 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
 
    nir_def *cr4096 = nir_ior(b, nir_iand_imm(b, u->slot, 0xFFFF),
                              nir_ishl_imm(b, u53, 16));
-   nir_intersect_ray_agx(b, heap, as_slot, z, nir_imm_int(b, 1), cr4096, z);
+   /* [tr] 1024: C the table's low word, Metal's, for a trace with a slot */
+   nir_def *c = z;
+   if (hk_tr_ahu() & 1024)
+      c = nir_bcsel(b, user, nir_imm_int(b, hk_tr_table_low), z);
+   nir_intersect_ray_agx(b, heap, as_slot, c, nir_imm_int(b, 1), cr4096, z);
    return rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
 }
 

@@ -1301,6 +1301,8 @@ hk_tr_cnt_print(struct hk_device *dev)
    hk_tr_cnt_va = 0;
 }
 
+uint32_t hk_tr_table_low;
+
 unsigned
 hk_tr_ahu(void)
 {
@@ -1463,14 +1465,28 @@ hk_ray_unit_init(struct hk_device *dev)
    uint64_t miss_va = on[0] ? at[0] : code_va;
 
    const bool user = hk_ray_user_enabled(dev);
-   dev->ray_unit.table =
-      agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
+   /* [tr] 512: the table at a 4 GiB boundary, as rt-utable's window was */
+   if (hk_tr_ahu() & 512) {
+      dev->ray_unit.table =
+         dev->dev.ops.bo_alloc(&dev->dev, 0x4000, 1ull << 32, 0);
+      if (dev->ray_unit.table) {
+         p_atomic_set(&dev->ray_unit.table->refcnt, 1);
+         dev->ray_unit.table->label = "Ray unit driver table";
+      }
+   } else {
+      dev->ray_unit.table =
+         agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
+   }
    if (!dev->ray_unit.table) {
       agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
       dev->ray_unit.programs = NULL;
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
+   hk_tr_table_low = (uint32_t)dev->ray_unit.table->va->addr;
+   if (getenv("HK_AHU"))
+      fprintf(stderr, "hk-tr: table %#" PRIx64 "\n",
+              (uint64_t)dev->ray_unit.table->va->addr);
    uint64_t *table = agx_bo_map(dev->ray_unit.table);
    memset(table, 0, 0x4000);
    for (unsigned i = 0; i < HK_RAY_TABLE_SIZE / 16; ++i) {
