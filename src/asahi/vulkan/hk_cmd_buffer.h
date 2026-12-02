@@ -130,6 +130,12 @@ struct hk_root_descriptor_table {
           * frames take, the specTPR's end (hk_rt_pipeline.c)
           */
          uint32_t rt_stack[2];
+
+         /* The pipeline's user slot as its traces' ray flags hold it
+          * (hk_ray_user_flags), 0 for none
+          */
+         uint32_t rt_user;
+         uint32_t _pad2;
       } cs;
    };
 

@@ -204,7 +204,7 @@ struct hk_g15_tri hk_g15_tri_test(nir_builder *b, nir_def *leaf, nir_def *tri,
  */
 /* A pipeline trace with a user slot (build_walk_query): bits past Vulkan's
  * in its query's ray flags, 24 set, the slot less HK_RQ_USER_FIRST in
- * 31:25, the trace's SBT record offset in 19:16 and stride in 23:20, which
+ * 31:25 (both the root table's rt_user), the trace's SBT record offset in 19:16 and stride in 23:20, which
  * rq_unit_start puts in the record (InstanceData +4, HK_RAY_USER_DATA)
  */
 #define HK_RQ_USER_FLAG  (1u << 24)
@@ -296,12 +296,12 @@ struct hk_rt_kernel_info {
    /* maxPipelineRayRecursionDepth */
    uint32_t max_recursion_depth;
 
-   /* The pipeline's user slot (hk_ray_user_install), 0 for none: its
-    * traces' any-hits run in the slot's program
+   /* Whether the pipeline has a user-slot program (hk_ray_user_install): its
+    * traces' any-hits run there while it holds a slot (load_rt_user_agx)
     */
-   uint16_t ray_slot;
+   bool ray_user;
 
-   /* With a slot, the payload words its program reads or writes, which the
+   /* With a program, the payload words its program reads or writes, which the
     * trace copies to the ray's SCS payload before the walk (in), and those
     * it writes, copied back after it (out): a bit a 32-bit word
     */

@@ -1283,14 +1283,16 @@ hk_ray_user_enabled(const struct hk_device *dev)
 
 /* A pipeline's program in a free user slot: its stub and body in a code BO
  * of their own, the slot's entry 8 s + 2 (a quad leaf's) its stub with the
- * quad program's word 1, as the driver table's entry 10. False when every
- * slot is taken or the BO cannot be made.
+ * quad program's word 1, as the driver table's entry 10. False, with no slot,
+ * when every slot is taken, the BO cannot be made or the device has no slots.
  */
 bool
-hk_ray_user_install(struct hk_device *dev, const struct agx_shader_part *bin,
-                    struct hk_ray_user *out)
+hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u)
 {
-   unsigned len = bin->info.binary_size;
+   if (!hk_ray_user_enabled(dev) || !dev->ray_unit.table)
+      return false;
+
+   unsigned len = u->code_size;
    struct agx_bo *bo =
       agx_bo_create(&dev->dev, ALIGN_POT(64 + ALIGN_POT(len, 64), 0x4000), 0,
                     AGX_BO_EXEC | AGX_BO_LOW_VA, "Ray unit user program");
@@ -1299,8 +1301,8 @@ hk_ray_user_install(struct hk_device *dev, const struct agx_shader_part *bin,
 
    uint8_t *code = agx_bo_map(bo);
    memset(code, 0, 64);
-   memcpy(code + 64, bin->binary, len);
-   hk_ray_stub(code, bo->va->addr + 64, len, bin->info.cr_count);
+   memcpy(code + 64, u->code, len);
+   hk_ray_stub(code, bo->va->addr + 64, len, u->cr_count);
 
    simple_mtx_lock(&dev->ray_unit.lock);
    int s = -1;
@@ -1322,27 +1324,39 @@ hk_ray_user_install(struct hk_device *dev, const struct agx_shader_part *bin,
       return false;
    }
 
-   *out = (struct hk_ray_user){.bo = bo, .slot = HK_RAY_USER_FIRST + s};
+   u->bo = bo;
+   u->slot = HK_RAY_USER_FIRST + s;
    return true;
 }
 
-/* The slot back to the driver's quad entry, then free: no command that uses
- * the pipeline runs any more (vkDestroyPipeline's rule)
+/* A pipeline's slot as its traces' ray flags hold it (HK_RQ_USER_FLAG) */
+uint32_t
+hk_ray_user_flags(const struct hk_ray_user *u)
+{
+   if (!u->slot)
+      return 0;
+
+   return HK_RQ_USER_FLAG | ((uint32_t)(u->slot - HK_RQ_USER_FIRST) << 25);
+}
+
+/* The program freed, its slot back to the driver's quad entry, then free: no
+ * command that uses the pipeline runs any more (vkDestroyPipeline's rule)
  */
 void
 hk_ray_user_release(struct hk_device *dev, struct hk_ray_user *u)
 {
-   if (!u->bo)
-      return;
+   if (u->bo) {
+      unsigned s = u->slot - HK_RAY_USER_FIRST;
+      simple_mtx_lock(&dev->ray_unit.lock);
+      uint64_t *table = agx_bo_map(dev->ray_unit.table);
+      memcpy(table + 2 * (8 * u->slot + 2), table + 2 * HK_RAY_QUAD, 16);
+      dev->ray_unit.user[s / 32] &= ~BITFIELD_BIT(s % 32);
+      simple_mtx_unlock(&dev->ray_unit.lock);
 
-   unsigned s = u->slot - HK_RAY_USER_FIRST;
-   simple_mtx_lock(&dev->ray_unit.lock);
-   uint64_t *table = agx_bo_map(dev->ray_unit.table);
-   memcpy(table + 2 * (8 * u->slot + 2), table + 2 * HK_RAY_QUAD, 16);
-   dev->ray_unit.user[s / 32] &= ~BITFIELD_BIT(s % 32);
-   simple_mtx_unlock(&dev->ray_unit.lock);
+      agx_bo_unreference(&dev->dev, u->bo);
+   }
 
-   agx_bo_unreference(&dev->dev, u->bo);
+   free(u->code);
    *u = (struct hk_ray_user){0};
 }
 

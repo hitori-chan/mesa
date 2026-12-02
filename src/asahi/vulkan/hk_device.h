@@ -242,23 +242,28 @@ struct agx_shader_part;
 void hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
                             struct agx_shader_part *bin);
 
-/* A ray-tracing pipeline's user slot (hk_acceleration_structure.c): the
- * unit starts the table's entry 8 slot + 2 at a quad leaf it does not take
+/* A ray-tracing pipeline's user slot (hk_acceleration_structure.c): the unit
+ * starts the table's entry 8 slot + 2 at a quad leaf it does not take
  * as opaque, slot the token's +0x80 word (the push's: the record's
  * InstanceData +4) plus the leaf's bits 15:8 (spec ray-tracing.md, User
  * intersection functions). The slots are rows of the driver table; bo holds
- * the program and its stub.
+ * the program and its stub. The kernel reads its slot from the root table
+ * (rt_user), so it and the program are cached together, and a pipeline that
+ * found no free slot (slot 0) hands its hits back to its kernel.
  */
 struct hk_ray_user {
    struct agx_bo *bo;
    uint16_t slot;
+
+   /* The program, and the coordinate registers its stub backs */
+   void *code;
+   uint32_t code_size, cr_count;
 };
 
 /* Whether pipelines run their any-hits in a slot's program */
 bool hk_ray_user_enabled(const struct hk_device *dev);
-bool hk_ray_user_install(struct hk_device *dev,
-                         const struct agx_shader_part *bin,
-                         struct hk_ray_user *out);
+bool hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u);
+uint32_t hk_ray_user_flags(const struct hk_ray_user *u);
 void hk_ray_user_release(struct hk_device *dev, struct hk_ray_user *u);
 void hk_ray_unit_finish(struct hk_device *dev);
 void hk_device_finish_meta(struct hk_device *dev);

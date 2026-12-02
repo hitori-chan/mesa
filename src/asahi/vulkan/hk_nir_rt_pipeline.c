@@ -633,18 +633,17 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
    nir_store_var(b, v->sbt_index, nir_imm_int(b, 0), 0x1);
    nir_store_var(b, c->aabb_kind, nir_imm_int(b, 0), 0x1);
 
-   /* with a user slot, the slot and the trace's SBT offset and stride for
-    * the query's issue (HK_RQ_USER_FLAG)
+   /* with a user-slot program, the slot and the trace's SBT offset and stride
+    * for the query's issue (HK_RQ_USER_FLAG); with no slot the flag is clear,
+    * the rest unused, and the any-hits run here
     */
    nir_def *rq_flags = flags;
-   if (info->ray_slot) {
+   if (info->ray_user) {
       nir_def *sbt = nir_ior(
          b, nir_ishl_imm(b, nir_iand_imm(b, nir_load_var(b, v->sbt_offset), 0xf), 16),
          nir_ishl_imm(b, nir_iand_imm(b, nir_load_var(b, v->sbt_stride), 0xf), 20));
       rq_flags = nir_ior(b, nir_iand_imm(b, flags, 0xffff), sbt);
-      rq_flags = nir_ior_imm(b, rq_flags,
-                             HK_RQ_USER_FLAG |
-                                ((uint32_t)(info->ray_slot - HK_RQ_USER_FIRST) << 25));
+      rq_flags = nir_ior(b, rq_flags, nir_load_rt_user_agx(b));
    }
 
    /* the payload words the slot's program reads or writes, in the ray's SCS
@@ -652,7 +651,7 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
     * issuing thread's slot (sr106), which the walk's ray keeps
     */
    nir_def *ray_id = NULL;
-   if (info->ray_slot && (info->ray_payload_in | info->ray_payload_out))
+   if (info->ray_user && (info->ray_payload_in | info->ray_payload_out))
       ray_id = nir_u2u32(b, nir_load_ray_slot_agx(b));
 
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
