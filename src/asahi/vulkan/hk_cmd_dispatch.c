@@ -308,6 +308,7 @@ trace_rays(struct hk_cmd_buffer *cmd, uint64_t params, struct agx_grid grid)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
    desc->root.cs.rt_params = params;
+   desc->root.cs.rt_user = hk_ray_user_flags(&cmd->state.rt.shader->ray_user);
 
    if (s->info.cs.rt_stack) {
       desc->root.cs.rt_stack[0] = s->info.cs.rt_stack_base;
