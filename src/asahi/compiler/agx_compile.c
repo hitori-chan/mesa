@@ -128,6 +128,8 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"crloop", AGX_G15_LAT_CRLOOP, "G15: a loop header's busy coordinate registers from its back edge, not all of them (agx3_assign_crs)"},
    {"fit",    AGX_G15_LAT_FIT,    "G15: an early schedule past the budget retried under a lower target, not dropped (agx_pressure_schedule)"},
    {"groups", AGX_G15_LAT_GROUPS, "G15: loads and textures in result groups 3, 4 and 5, and 1 in fragment and compute shaders, not 3 and 4 alone (agx_insert_waits)"},
+   {"spilled", AGX_G15_LAT_SPILLED, "G15: early issue in a shader whose pressure is over the registers too (agx_pressure_schedule)"},
+   {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, where no inactive lane needs the register (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -136,6 +138,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
 DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
                             AGX_G15_LAT_DEFAULT)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_spill_budget, "AGX_G15_SPILL_BUDGET", 0)
 
 /* clang-format off */
 static const struct debug_named_value agx_g15_spill_options[] = {
@@ -180,6 +183,12 @@ agx_g15_tex_budget(void)
    return debug_get_option_agx_g15_tex_budget();
 }
 
+int32_t
+agx_g15_spill_budget(void)
+{
+   return debug_get_option_agx_g15_spill_budget();
+}
+
 uint32_t
 agx_g15_spill(void)
 {
@@ -187,15 +196,16 @@ agx_g15_spill(void)
 }
 
 /* The arms in force, for the drivers' cache keys: AGX_G15_LAT in bits 0 up,
- * AGX_G15_SPILL 8 up, AGX_G15_TEXOPS 16 up, AGX_G15_MINLOD 24 up and the
- * budget 32 up */
+ * AGX_G15_SPILL 8 up, AGX_G15_TEXOPS 16 up, AGX_G15_MINLOD 24 up, the
+ * budget 32 up and the spill budget 48 up */
 uint64_t
 agx_g15_latency_key(void)
 {
    return agx_g15_latency() | ((uint64_t)agx_g15_spill() << 8) |
           ((uint64_t)agx_g15_texops() << 16) |
           ((uint64_t)agx_g15_minlod() << 24) |
-          ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
+          ((uint64_t)(uint16_t)agx_g15_tex_budget() << 32) |
+          ((uint64_t)(uint16_t)agx_g15_spill_budget() << 48);
 }
 
 static agx_index

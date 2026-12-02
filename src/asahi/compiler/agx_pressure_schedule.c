@@ -443,8 +443,21 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
       }
    }
 
-   if (ctx->key->is_helper || max > AGX_G15_MAX_HALFREGS)
+   if (ctx->key->is_helper)
       return -1;
+
+   /* A shader that will spill has no tier of its own: its blocks under the
+    * register file still have room, and a block over it keeps its own peak
+    * (pressure_schedule_block), so the early issue adds no demand there */
+   if (max > AGX_G15_MAX_HALFREGS) {
+      if (!(agx_g15_latency() & AGX_G15_LAT_SPILLED))
+         return -1;
+
+      /* AGX_G15_SPILL_BUDGET=N sets the target, past the registers too: the
+       * spiller then pays for it. 0 keeps it within them. */
+      signed n = agx_g15_spill_budget();
+      return (n > 0 ? n : AGX_G15_MAX_HALFREGS) - 16;
+   }
 
    signed regs =
       agx_occupancy_for_register_count(ALIGN_POT(MAX2(max, 1), 8)).max_registers;
