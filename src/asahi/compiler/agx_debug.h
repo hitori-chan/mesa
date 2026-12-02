@@ -61,6 +61,9 @@ uint64_t agx_get_compiler_debug(void);
  * load,xblock,crloop,groups,fit), and AGX_G15_TEX_BUDGET, the occupancy tiers
  * the early issue may take (agx_pressure_schedule; default -2). check, debug
  * builds only, verifies every wait (agx_check_waits) and is off by default.
+ * fence and xfence (off) undo a cost of xblock: a shader that waits for the
+ * texture fence before each texture inside an if had its reads waited for one
+ * at a time, as xblock waits for every read at a fence.
  */
 enum agx_g15_lat {
    AGX_G15_LAT_LOAD   = BITFIELD_BIT(0),
@@ -71,6 +74,8 @@ enum agx_g15_lat {
    AGX_G15_LAT_GROUPS = BITFIELD_BIT(5),
    AGX_G15_LAT_UNILOAD = BITFIELD_BIT(6),
    AGX_G15_LAT_GCM    = BITFIELD_BIT(7),
+   AGX_G15_LAT_FENCE  = BITFIELD_BIT(8),
+   AGX_G15_LAT_XFENCE = BITFIELD_BIT(9),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
