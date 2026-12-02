@@ -702,6 +702,9 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
       }
    }
 
+   ctx->tr_pressure = max; /* [tr] */
+   ctx->tr_budget = -1;
+
    if (ctx->key->is_helper)
       return -1;
 
@@ -715,7 +718,8 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
       /* AGX_G15_SPILL_BUDGET=N sets the target, past the registers too: the
        * spiller then pays for it. 0 keeps it within them. */
       signed n = agx_g15_spill_budget();
-      return (n > 0 ? n : AGX_G15_MAX_HALFREGS) - 16;
+      ctx->tr_budget = (n > 0 ? n : AGX_G15_MAX_HALFREGS) - 16; /* [tr] */
+      return ctx->tr_budget;
    }
 
    signed regs =
@@ -742,7 +746,9 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
    }
 
    signed slack = agx_g15_tex_slack();
-   return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
+   signed budget = MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
+   ctx->tr_budget = budget; /* [tr] */
+   return budget;
 }
 
 /* The block by schedule_preamble_block where that takes less than time: the

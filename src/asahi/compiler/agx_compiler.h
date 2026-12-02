@@ -629,6 +629,9 @@ typedef struct {
     * take group 5 (A3_SPILL_G): no load slot does then (agx_num_slots) */
    bool g15_st_spills;
 
+   /* [tr] the scheduler's pressure and budget */
+   int tr_pressure, tr_budget;
+
    /* Beginning of stack allocation used for parallel copy lowering */
    bool has_spill_pcopy_reserved;
    unsigned spill_pcopy_base;
