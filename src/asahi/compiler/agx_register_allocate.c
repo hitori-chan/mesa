@@ -1615,6 +1615,14 @@ DEBUG_GET_ONCE_NUM_OPTION(agx_g15_max_reg, "AGX_G15_MAX_REG", 0)
  * verified on the hardware). */
 DEBUG_GET_ONCE_BOOL_OPTION(agx_g15_wg_cap, "AGX_G15_WG_CAP", true)
 
+/* AGX_G15_MAX_REG, 0 for none: in the drivers' cache keys
+ * (agx_g15_latency_key) */
+unsigned
+agx_g15_max_reg(void)
+{
+   return debug_get_option_agx_g15_max_reg();
+}
+
 bool
 agx_g15_wg_cap(void)
 {
@@ -1627,7 +1635,7 @@ agx_g15_max_regs(agx_context *ctx)
    unsigned halfregs = AGX_G15_MAX_HALFREGS;
    unsigned max_ncomps = 8;
 
-   unsigned max_reg = debug_get_option_agx_g15_max_reg();
+   unsigned max_reg = agx_g15_max_reg();
    if (max_reg)
       halfregs = MIN2(2 * (max_reg + 1), AGX_NUM_REGS);
 
