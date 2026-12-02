@@ -250,8 +250,8 @@ void hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
  * InstanceData +4) plus the leaf's bits 15:8 (spec ray-tracing.md, User
  * intersection functions). The slots are rows of the driver table; bo holds
  * the program and its stub. The kernel reads its slot from the root table
- * (rt_user), so it and the program are cached together; slot 0 is no slot
- * (HK_RAY_USER_FIRST's row), the hits handed back to the kernel.
+ * (rt_user), so it and the program are cached together; slot 0 is no slot:
+ * HK_RAY_USER_FIRST's row, whose hits come back to the kernel.
  */
 struct hk_ray_user {
    struct agx_bo *bo;
@@ -265,7 +265,6 @@ struct hk_ray_user {
 /* Whether pipelines run their any-hits in a slot's program */
 bool hk_ray_user_enabled(const struct hk_device *dev);
 bool hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u);
-uint32_t hk_ray_user_flags(const struct hk_ray_user *u);
 void hk_ray_user_release(struct hk_device *dev, struct hk_ray_user *u);
 void hk_ray_unit_finish(struct hk_device *dev);
 void hk_device_finish_meta(struct hk_device *dev);

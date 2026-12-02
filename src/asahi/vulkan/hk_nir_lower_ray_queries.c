@@ -1422,10 +1422,10 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
    inst = nir_ior(b, nir_iand_imm(b, inst, ~0x100FFu), mask);
    /* the slot in InstanceData +4, which the push makes the token's +0x80
     * word; the root table and the trace's SBT offset and stride for the
-    * slot's program
+    * slot's program. The slot is not in the flags: there an unknown word
+    * would hide which of them are constant.
     */
-   nir_def *slot = nir_bcsel(
-      b, user, nir_iadd_imm(b, nir_ushr_imm(b, flags, 25), HK_RQ_USER_FIRST), z);
+   nir_def *slot = nir_bcsel(b, user, nir_load_rt_user_agx(b), z);
    rq_scs_store(b, nir_vec2(b, inst, slot), u->rec8, HK_RAY_INSTANCE);
    nir_push_if(b, user);
    {
