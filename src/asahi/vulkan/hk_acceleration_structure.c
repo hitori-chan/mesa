@@ -1183,6 +1183,14 @@ hk_device_init_accel_struct(struct hk_device *dev)
  */
 #define HK_RAY_TABLE_SIZE    0x3800
 
+/* The user slots' window, 16 KiB pages. The unit starts a user slot's entry
+ * only on a page below the window's last (the last page itself starts
+ * nothing: at last page 0 a leaf the unit does not take as opaque started no
+ * program at all and its hits were lost, at 1 the first page's slots start
+ * and the second's do not), so the table's page needs one after it.
+ */
+#define HK_RAY_WINDOW_PAGES  2
+
 /* The ray unit's state for a compute command (the kernel's
  * DRM_ASAHI_COMPUTE_RAY_QUERY): the SCS's 4 KiB pages per core are its
  * layout's end rounded up plus one, their list's a 256th of them, as Metal
@@ -1200,7 +1208,7 @@ hk_ray_unit_state(uint64_t table, uint64_t default_entry[2])
       .table = table,
       .table_size = HK_RAY_TABLE_SIZE,
       .window = table,
-      .window_last_page = 0,
+      .window_last_page = HK_RAY_WINDOW_PAGES - 1,
       .default_entry = {default_entry[0], default_entry[1]},
       .scs_pages = pages,
       .scs_list_pages = DIV_ROUND_UP(pages, 256),
@@ -1417,7 +1425,8 @@ hk_ray_unit_init(struct hk_device *dev)
 
    const bool user = hk_ray_user_enabled(dev);
    dev->ray_unit.table =
-      agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
+      agx_bo_create(&dev->dev, HK_RAY_WINDOW_PAGES * 0x4000, 0x4000, 0,
+                    "Ray unit driver table");
    if (!dev->ray_unit.table) {
       agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
       dev->ray_unit.programs = NULL;
@@ -1425,7 +1434,7 @@ hk_ray_unit_init(struct hk_device *dev)
    }
 
    uint64_t *table = agx_bo_map(dev->ray_unit.table);
-   memset(table, 0, 0x4000);
+   memset(table, 0, HK_RAY_WINDOW_PAGES * 0x4000);
    for (unsigned i = 0; i < HK_RAY_TABLE_SIZE / 16; ++i) {
       table[2 * i + 0] = miss_va;
       table[2 * i + 1] = HK_RAY_W1_SLOT;
