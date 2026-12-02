@@ -3533,10 +3533,14 @@ a3_live_after(agx_block *block, const agx_instr *I, BITSET_WORD *live)
 static bool
 a3_is_mov32(const agx_instr *J)
 {
+   /* Any writer of a register comes here: a fill has one source */
+   if (J->op != AGX_OPCODE_BITOP)
+      return false;
+
    agx_index x = J->src[0], y = J->src[1];
 
-   return J->op == AGX_OPCODE_BITOP && (J->truth_table & 0xf) == 0xa &&
-          J->nr_dests == 1 && J->dest[0].type == AGX_INDEX_REGISTER &&
+   return (J->truth_table & 0xf) == 0xa && J->nr_dests == 1 &&
+          J->dest[0].type == AGX_INDEX_REGISTER &&
           J->dest[0].size == AGX_SIZE_32 && !J->g15_cr_dst &&
           (x.type == AGX_INDEX_REGISTER || x.type == AGX_INDEX_UNIFORM) &&
           x.size == AGX_SIZE_32 && !x.abs && !x.neg &&
