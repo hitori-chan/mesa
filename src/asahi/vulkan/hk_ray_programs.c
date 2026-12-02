@@ -302,6 +302,7 @@ static void
 rp_miss(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   hk_tr_count(b, 19, nir_imm_int(b, 1));
 
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
@@ -466,6 +467,7 @@ static void
 rp_pop(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   hk_tr_count(b, 2, nir_imm_int(b, 1));
    nir_def *rec8 = rp_rec8(b, &p);
    nir_def *world = rp_ray(b, &p);
    nir_def *t = nir_load_scs_agx(b, 1, 32, nir_iadd_imm(b, world, HK_RAY_OBJECT),
