@@ -4255,7 +4255,9 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       if (code_size) {
          memcpy(u->code, code, code_size);
          u->code_size = code_size;
-         if (!hk_ray_user_install(dev, u)) {
+         bool in = hk_ray_user_install(dev, u);
+         hk_tr_ray_user(in ? NULL : "no free slot", u->slot, u->code_size, "read back");
+         if (!in) {
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
             return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
          }
