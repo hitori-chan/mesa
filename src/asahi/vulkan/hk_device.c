@@ -62,6 +62,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"cdmserial", HK_PERF_CDMSERIAL, "G15: a barrier after every compute launch, as Metal's serial encoder"},
    {"noupdate",  HK_PERF_NOUPDATE, "Build an acceleration structure's update whole, not refit"},
    {"nochain",   HK_PERF_NOCHAIN,  "G15: a suspended render pass and the one resuming it run as two renders"},
+   {"noahunit",  HK_PERF_NOAHUNIT, "G15: a non-opaque triangle's any-hit runs in the issuing kernel after a hand-back, not in the ray unit's program"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
