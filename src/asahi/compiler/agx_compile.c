@@ -128,6 +128,8 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"crloop", AGX_G15_LAT_CRLOOP, "G15: a loop header's busy coordinate registers from its back edge, not all of them (agx3_assign_crs)"},
    {"fit",    AGX_G15_LAT_FIT,    "G15: an early schedule past the budget retried under a lower target, not dropped (agx_pressure_schedule)"},
    {"groups", AGX_G15_LAT_GROUPS, "G15: loads and textures in result groups 3, 4 and 5, and 1 in fragment and compute shaders, not 3 and 4 alone (agx_insert_waits)"},
+   {"fence",  AGX_G15_LAT_FENCE,  "G15: in control flow, the texture fence is waited for once on a path, not before each texture (agx_wait_pixel_mask)"},
+   {"xfence", AGX_G15_LAT_XFENCE, "G15: with xblock, a pixel fence waits for reads of other blocks only (agx_insert_waits)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -1141,6 +1143,13 @@ agx_wait_pixel_mask(agx_builder *b, uint32_t mask)
     */
    if (b->shader->total_nesting == 0) {
       b->shader->already_pixel_waited |= mask;
+   } else if (b->shader->key->dev.gpu_generation >= 15 &&
+              (agx_g15_latency() & AGX_G15_LAT_FENCE)) {
+      /* Fence 0x200 is released at the program's end only, so a wait holds
+       * for the rest of this path (emit_if and emit_loop scope it). The
+       * others are left alone: fence 1 is released by the tests.
+       */
+      b->shader->already_pixel_waited |= mask & 0x200;
    }
 }
 
@@ -4601,14 +4610,20 @@ emit_if(agx_context *ctx, nir_if *nif)
    ctx->loop_nesting++;
    ctx->total_nesting++;
 
+   /* A wait on one side holds on that side; after the if, what both hold */
+   uint16_t waited = ctx->already_pixel_waited;
+
    /* Emit the two subblocks. */
    agx_block *if_block = emit_cf_list(ctx, &nif->then_list);
    agx_block *end_then = ctx->current_block;
+   uint16_t waited_then = ctx->already_pixel_waited;
 
    _b.cursor = agx_after_block(ctx->current_block);
+   ctx->already_pixel_waited = waited;
 
    agx_block *else_block = emit_cf_list(ctx, &nif->else_list);
    agx_block *end_else = ctx->current_block;
+   ctx->already_pixel_waited &= waited_then;
 
    /* If the "if" fails, we fallthrough to the else */
    if_->target = else_block;
@@ -4649,6 +4664,9 @@ emit_loop(agx_context *ctx, nir_loop *nloop)
    ctx->loop_nesting = 0;
    ctx->total_nesting++;
 
+   /* A wait in the loop holds in the loop: a thread may leave before it */
+   uint16_t waited = ctx->already_pixel_waited;
+
    agx_block *popped_break = ctx->break_block;
 
    ctx->break_block = agx_create_block(ctx);
@@ -4688,6 +4706,7 @@ emit_loop(agx_context *ctx, nir_loop *nloop)
    /* Restore loop nesting (we might be inside an if inside an outer loop) */
    ctx->loop_nesting = pushed_nesting;
    ctx->total_nesting--;
+   ctx->already_pixel_waited = waited;
 
    /* The break block, made inside the loop's nesting, runs after it, all its
     * threads active again after the pop_exec
