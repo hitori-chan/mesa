@@ -584,10 +584,10 @@ enum esl_mode {
    ESL_MODE_OFF = BITFIELD_BIT(0),
 
    /* check: build every program that a template gave too and compare the two,
-    * abort on a difference (and count at exit) */
+    * abort on a difference */
    ESL_MODE_CHECK = BITFIELD_BIT(1),
 
-   /* stats: count at exit */
+   /* stats: count at exit (a client's last line is then the count) */
    ESL_MODE_STATS = BITFIELD_BIT(2),
 };
 
@@ -614,24 +614,26 @@ esl_stats_print(void)
            esl_stats.checked);
 }
 
-/* The first count says which arm this is, then a line every 2^20 counts and one
- * at exit, for a run that ends without it */
+/* The first count says which arm this is (the proof that a run took it); with
+ * stats a line every 2^20 counts, and one at exit */
 static void
 esl_count(int *counter)
 {
    static int registered;
+   uint64_t mode = debug_get_option_esl_mode();
 
    if (p_atomic_cmpxchg(&registered, 0, 1) == 0) {
-      uint64_t mode = debug_get_option_esl_mode();
-
       fprintf(stderr, "G15 entry programs: %s\n",
               (mode & ESL_MODE_OFF)     ? "built every time (AGX_G15_ESL=off)"
               : (mode & ESL_MODE_CHECK) ? "from templates, each compared"
                                         : "from templates");
-      atexit(esl_stats_print);
+
+      if (mode & ESL_MODE_STATS)
+         atexit(esl_stats_print);
    }
 
-   if (!(p_atomic_inc_return(counter) & BITFIELD_MASK(20)))
+   if (!(p_atomic_inc_return(counter) & BITFIELD_MASK(20)) &&
+       (mode & ESL_MODE_STATS))
       esl_stats_print();
 }
 
