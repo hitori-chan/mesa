@@ -3165,6 +3165,7 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
       hk_shader_destroy(dev, shader);
    }
 
+   hk_ray_user_release(dev, &obj->ray_user);
    free(obj->debug_nir_dump);
    free(obj->debug_agx_dump);
 
@@ -4127,6 +4128,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
    return hk_compile_shaders_now(dev, shader_count, infos, state, features,
                                  pAllocator, shaders_out, false);
+}
+
+void
+hk_lower_rt_user_program(struct hk_device *dev, nir_shader *nir,
+                         const struct vk_pipeline_robustness_state *rs,
+                         uint32_t set_layout_count,
+                         struct vk_descriptor_set_layout *const *set_layouts)
+{
+   hk_lower_nir(dev, nir, rs, false, set_layout_count, set_layouts,
+                hk_make_feature_key(&dev->vk.enabled_features));
 }
 
 /* A ray-tracing pipeline's kernel (hk_rt_pipeline.c), lowered as an API

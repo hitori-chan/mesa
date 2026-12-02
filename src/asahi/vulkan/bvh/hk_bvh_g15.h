@@ -113,6 +113,14 @@ struct hk_g15_unit {
  * programs leave unused).
  */
 #define HK_RAY_HB_META     0x600
+
+/* A pipeline trace's state for its user slot's program (hk_ray_user_quad),
+ * in Metal's IntersectionFunctionBufferData, which the unit and the driver
+ * programs leave unused: a lane's 8 bytes, the root descriptor table's
+ * address (bits 47:0), the trace's SBT record offset in 51:48 and stride in
+ * 55:52 (Vulkan's four bits each)
+ */
+#define HK_RAY_USER_DATA   0x500
 #define HK_RAY_HIT_GROUP   16
 #define HK_RAY_HIT_SLOTS   (8 + HK_RAY_HIT_GROUP)
 #define HK_RAY_HITS        (92 * 32)
