@@ -363,9 +363,21 @@ rp_push(nir_builder *b)
        * intersection functions): with flags 1:0 = 2 and the word Apple's,
        * an instance at SBT offset k started the miss in entry 2 + 8 k and
        * its triangles were lost (#757: 27 of 35 rays right with an instance
-       * of each kind)
+       * of each kind). A pipeline trace with a user slot names it in
+       * the +0x80 word, so its instances force their opacity in the flags as
+       * Apple's: the leaves of one forced non-opaque start the slot's
+       * program, the opaque ones too, and none is handed back.
        */
       nir_def *f6 = nir_iand_imm(b, nir_ushr_imm(b, h, 1), 0x3f);
+      if (rp_user) {
+         nir_def *force = nir_bcsel(
+            b, nir_test_mask(b, flags, 8), nir_imm_int(b, 2),
+            nir_bcsel(b, nir_test_mask(b, flags, 4), nir_imm_int(b, 1),
+                      nir_imm_int(b, 0)));
+         nir_def *keep = nir_ior(b, nir_test_mask(b, h, 0xc000),
+                                 nir_ieq_imm(b, nir_channel(b, inst, 1), 0));
+         f6 = nir_bcsel(b, keep, f6, nir_ior(b, f6, force));
+      }
       nir_def *ray_flags = nir_ishl_imm(b, f6, 16);
       rp_reply(b, &p, nir_ior(b, ray_flags, nir_ior_imm(b, p.vrid, 0x1000)));
       rp_store(b, slot_word, nir_iadd(b, p.token, nir_imul_imm(b, p.lane, 4)),
