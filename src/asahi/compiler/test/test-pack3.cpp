@@ -121,11 +121,11 @@ TEST_F(Pack3, LoadByteIndexAndOffset)
    /* The shift without the flag is past the format's, as before: i32 lsl 4 */
    agx_instr *I = agx_device_load_to(b, dst, base, agx_abs(r32(6)),
                                      AGX_FORMAT_I32, 0xf, 2, false);
-   EXPECT_EQ(load_fields(pack(I)), "fmt 1f shift 0 offset 0");
+   EXPECT_EQ(load_fields(pack(I)), "fmt 17 shift 0 offset 0");
 
    /* The largest offset */
    I->imm = 0x7fff;
-   EXPECT_EQ(load_fields(pack(I)), "fmt 1f shift 0 offset 32767");
+   EXPECT_EQ(load_fields(pack(I)), "fmt 17 shift 0 offset 32767");
 }
 
 TEST_F(Pack3, LoadScs)
