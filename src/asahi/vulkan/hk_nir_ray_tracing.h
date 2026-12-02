@@ -203,12 +203,11 @@ struct hk_g15_tri hk_g15_tri_test(nir_builder *b, nir_def *leaf, nir_def *tri,
  * world ray and the trace's HK_RAY_USER_DATA words
  */
 /* A pipeline trace with a user slot (build_walk_query): bits past Vulkan's
- * in its query's ray flags, 24 set, the slot less HK_RQ_USER_FIRST in
- * 31:25 (the root table's rt_user), the trace's SBT record offset in 19:16 and stride in 23:20, which
- * rq_unit_start puts in the record (InstanceData +4, HK_RAY_USER_DATA)
+ * in its query's ray flags, 24 set, the trace's SBT record offset in 19:16
+ * and stride in 23:20, which rq_unit_start puts in the record
+ * (HK_RAY_USER_DATA), the slot (load_rt_user_agx) in InstanceData +4
  */
-#define HK_RQ_USER_FLAG  (1u << 24)
-#define HK_RQ_USER_FIRST 2
+#define HK_RQ_USER_FLAG (1u << 24)
 
 struct hk_ray_user_hit {
    nir_def *t, *u, *v, *prim, *geom, *front;
@@ -297,7 +296,7 @@ struct hk_rt_kernel_info {
    uint32_t max_recursion_depth;
 
    /* Whether the pipeline has a user-slot program (hk_ray_user_install): its
-    * traces' any-hits run there in the slot it holds (load_rt_user_agx)
+    * traces' any-hits run there, in the slot it holds (load_rt_user_agx)
     */
    bool ray_user;
 
