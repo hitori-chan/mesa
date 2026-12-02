@@ -317,6 +317,11 @@ agx_bg_eot_init(struct agx_bg_eot_cache *cache, struct agx_device *dev)
 void
 agx_bg_eot_cleanup(struct agx_bg_eot_cache *cache)
 {
+   for (unsigned i = 0; i < ARRAY_SIZE(cache->precomp); ++i) {
+      if (cache->precomp[i])
+         agx_esl_cache_fini(&cache->precomp[i]->esl);
+   }
+
    agx_pool_cleanup(&cache->pool);
    _mesa_hash_table_destroy(cache->ht, NULL);
    simple_mtx_destroy(&cache->lock);
@@ -343,7 +348,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
 
    /* Otherwise, we need to upload. */
    struct agx_precompiled_shader *p =
-      ralloc(cache->ht, struct agx_precompiled_shader);
+      rzalloc(cache->ht, struct agx_precompiled_shader);
 
    const struct agx_precompiled_kernel_info *info = (void *)bin;
    const void *binary = (const uint8_t *)bin + sizeof(*info);
