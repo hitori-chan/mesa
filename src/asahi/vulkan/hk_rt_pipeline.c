@@ -448,15 +448,19 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
 
          struct agx_shader_part bin = {0};
          why = hk_ray_user_compile(dev, p, &bin);
-         if (!why && !hk_ray_user_install(dev, &bin, &user))
-            why = "no free slot";
-         free(bin.binary);
+         if (!why) {
+            user.code = bin.binary;
+            user.code_size = bin.info.binary_size;
+            user.cr_count = bin.info.cr_count;
+            hk_ray_user_install(dev, &user);
+
+            kernel_info.ray_user = true;
+            kernel_info.ray_payload_in = payload_in;
+            kernel_info.ray_payload_out = payload_out;
+         } else {
+            free(bin.binary);
+         }
          ralloc_free(p);
-      }
-      kernel_info.ray_slot = user.slot;
-      if (user.slot) {
-         kernel_info.ray_payload_in = payload_in;
-         kernel_info.ray_payload_out = payload_out;
       }
    }
 
