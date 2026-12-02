@@ -262,6 +262,7 @@ struct hk_ray_user {
 /* Whether pipelines run their any-hits in a slot's program */
 bool hk_ray_user_enabled(const struct hk_device *dev);
 bool hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u);
+void hk_tr_ray_user(const char *why, unsigned slot, unsigned size, const char *from);
 void hk_ray_user_release(struct hk_device *dev, struct hk_ray_user *u);
 void hk_ray_unit_finish(struct hk_device *dev);
 void hk_device_finish_meta(struct hk_device *dev);
