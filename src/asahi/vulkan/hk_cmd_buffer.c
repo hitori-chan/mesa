@@ -559,6 +559,66 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
    }
 }
 
+/*
+ * The stages whose work never runs in the open compute stream
+ * (current_cs.cs): a render's fixed-function and shader stages, and the
+ * host's. That stream holds what was recorded since the last render began
+ * (each render's begin ends it): the application's dispatches, transfers,
+ * clears, query copies and acceleration-structure work. A render's own
+ * compute (geometry, tessellation, its index fetch) runs in streams of its
+ * own beside the render. Indirect parameters (a dispatch's too), conditional
+ * rendering, task and mesh shaders and transform feedback count as compute.
+ */
+#define HK_NOT_CDM_STAGES                                                      \
+   (VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | \
+    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |                           \
+    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |                                    \
+    VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |                      \
+    VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |                   \
+    VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |                        \
+    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |                             \
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |                              \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |                          \
+    VK_PIPELINE_STAGE_2_HOST_BIT)
+
+/*
+ * Whether a barrier orders the open compute stream's launches: a barrier of
+ * it names a stage that runs there in its first scope and one in its second.
+ * The first scope's TOP_OF_PIPE and the second's BOTTOM_OF_PIPE name no stage;
+ * the first's BOTTOM_OF_PIPE and the second's TOP_OF_PIPE name all of them.
+ */
+static bool
+hk_barrier_orders_cdm(const VkDependencyInfo *info)
+{
+   const VkPipelineStageFlags2 src_none =
+      HK_NOT_CDM_STAGES | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   const VkPipelineStageFlags2 dst_none =
+      HK_NOT_CDM_STAGES | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+
+#define HK_ORDERS(b)                                                           \
+   (((b)->srcStageMask & ~src_none) && ((b)->dstStageMask & ~dst_none))
+
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      if (HK_ORDERS(&info->pMemoryBarriers[i]))
+         return true;
+   }
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      if (HK_ORDERS(&info->pBufferMemoryBarriers[i]))
+         return true;
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      if (HK_ORDERS(&info->pImageMemoryBarriers[i]))
+         return true;
+   }
+
+#undef HK_ORDERS
+   return false;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
@@ -580,11 +640,23 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    perf_debug(cmd, "Pipeline barrier");
 
-   /* The big hammer. We end both compute and graphics batches. Ending compute
-    * here is necessary to properly handle graphics->compute dependencies.
-    *
-    * XXX: perf. */
-   hk_cmd_buffer_end_compute(cmd);
+   /* A barrier ends the compute stream: the launches after it follow those
+    * before it (hk_cdm_order). One from or to the render stages alone orders
+    * none of them: the next render ends the stream and waits for it, and the
+    * stream waits for every render before it (hk_queue.c), so its launches
+    * around such a barrier may overlap. D3DMetal likewise encodes a Direct3D
+    * 12 barrier only where a later command uses its resource, in concurrent
+    * compute encoders (D3DMetal 4.0b3: D3DMCommandEncoder::GetComputeEncoder
+    * 0x18ca70, setDispatchType: ForceSerialCompute ^ 1; ResolveBarriers'
+    * memoryBarrierWithScope: 0x18faab; its skipped-global-barrier count).
+    * HK_PERFTEST=cdmbarrier ends the stream at every barrier.
+    */
+   if (dev->dev.params.gpu_generation < 15 || HK_PERF(dev, CDMBARRIER) ||
+       hk_barrier_orders_cdm(pDependencyInfo))
+      hk_cmd_buffer_end_compute(cmd);
+   else if (cmd->current_cs.cs)
+      perf_debug(cmd, "Barrier past the compute stream");
+
    hk_cmd_buffer_end_graphics(cmd);
    hk_zero_initialized_transitions(cmd, pDependencyInfo);
 }
