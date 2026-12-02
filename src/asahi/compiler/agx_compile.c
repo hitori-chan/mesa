@@ -188,14 +188,31 @@ agx_g15_spill(void)
 
 /* The arms in force, for the drivers' cache keys: AGX_G15_LAT in bits 0 up,
  * AGX_G15_SPILL 8 up, AGX_G15_TEXOPS 16 up, AGX_G15_MINLOD 24 up and the
- * budget 32 up */
+ * budget 32 up. The register file's bound (AGX_G15_MAX_REG), the compute
+ * programs' bound by their workgroup (AGX_G15_WG_CAP) and the early samples'
+ * slack (AGX_G15_TEX_SLACK) change the code too, and no bit is left: each is
+ * a 64-bit tag mixed in when it is not its default, so that the default's key,
+ * and the caches made under it, stay as they were. */
 uint64_t
 agx_g15_latency_key(void)
 {
-   return agx_g15_latency() | ((uint64_t)agx_g15_spill() << 8) |
-          ((uint64_t)agx_g15_texops() << 16) |
-          ((uint64_t)agx_g15_minlod() << 24) |
-          ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
+   uint64_t key = agx_g15_latency() | ((uint64_t)agx_g15_spill() << 8) |
+                  ((uint64_t)agx_g15_texops() << 16) |
+                  ((uint64_t)agx_g15_minlod() << 24) |
+                  ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
+
+   if (agx_g15_max_reg())
+      key ^= 0x9e3779b97f4a7c15ull * (1 + (uint64_t)agx_g15_max_reg());
+
+   if (!agx_g15_wg_cap())
+      key ^= 0xc2b2ae3d27d4eb4full;
+
+   if (agx_g15_tex_slack() != AGX_G15_MAX_HALFREGS) {
+      key ^= 0x165667b19e3779f9ull *
+             (1 + (uint64_t)(uint32_t)agx_g15_tex_slack());
+   }
+
+   return key;
 }
 
 static agx_index
