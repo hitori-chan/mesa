@@ -7,6 +7,7 @@
 
 #include "asahi/compiler/agx_compile.h"
 #include "util/simple_mtx.h"
+#include "agx_esl.h"
 #include "agx_tilebuffer.h"
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
@@ -16,6 +17,9 @@ struct agx_precompiled_shader {
    struct agx_shader b;
    struct agx_bo *bo;
    uint64_t ptr;
+
+   /* G15: the entry programs built for the kernel */
+   struct agx_esl_cache esl;
 };
 
 struct agx_bg_eot_cache {
