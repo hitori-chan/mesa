@@ -4285,6 +4285,9 @@ static bool
 hk_api_shader_serialize_compiled(struct vk_device *vk_dev,
                                  struct hk_api_shader *obj, struct blob *blob)
 {
+   if (obj->ray_user_full)
+      return false;
+
    blob_write_uint8(blob, obj->vk.stage);
 
    hk_foreach_variant(obj, shader) {
