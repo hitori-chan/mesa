@@ -70,9 +70,13 @@ struct hk_result_cache {
    size_t bytes;
 };
 
-/* The user slots: the window's second 16 KiB page, 128 bytes a slot */
-#define HK_RAY_USER_SLOTS 128
-#define HK_RAY_USER_FIRST 128
+/* The user slots: the driver table's rows 2-111, a slot's entry 8 s + 2 (a
+ * quad leaf's), which no driver program takes (spec ray-tracing.md, User
+ * intersection functions: slot 2 started its entry; 0x80, in the window's
+ * page 1, started nothing). Rows 0 and 1 are D 0's and D 1's.
+ */
+#define HK_RAY_USER_SLOTS 110
+#define HK_RAY_USER_FIRST 2
 
 struct hk_device {
    struct vk_device vk;
@@ -132,10 +136,10 @@ struct hk_device {
       simple_mtx_t lock;
       struct util_idalloc slots;
       unsigned live;
-      /* the user slots in the window's second page (hk_ray_user_install), a
-       * bit each in use, under lock; their table entries 0x400 + 8 s on
+      /* the user slots (hk_ray_user_install), a bit each in use, under
+       * lock; slot s's entry the table's 8 s + 2
        */
-      uint32_t user[HK_RAY_USER_SLOTS / 32];
+      uint32_t user[DIV_ROUND_UP(HK_RAY_USER_SLOTS, 32)];
    } ray_unit;
 
    uint32_t perftest;
@@ -239,11 +243,11 @@ void hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
                             struct agx_shader_part *bin);
 
 /* A ray-tracing pipeline's user slot (hk_acceleration_structure.c): the
- * unit starts entry 2 of slot (the window's 128-byte slot index) at a quad
- * leaf it does not take as opaque, slot the token's +0x80 word (the push's:
- * the record's InstanceData +4) plus the leaf's bits 15:8 (spec
- * ray-tracing.md, User intersection functions). The slots are the window's
- * second page; bo holds the program and its stub.
+ * unit starts the table's entry 8 slot + 2 at a quad leaf it does not take
+ * as opaque, slot the token's +0x80 word (the push's: the record's
+ * InstanceData +4) plus the leaf's bits 15:8 (spec ray-tracing.md, User
+ * intersection functions). The slots are rows of the driver table; bo holds
+ * the program and its stub.
  */
 struct hk_ray_user {
    struct agx_bo *bo;
