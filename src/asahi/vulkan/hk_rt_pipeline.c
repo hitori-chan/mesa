@@ -452,7 +452,8 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
             user.code = bin.binary;
             user.code_size = bin.info.binary_size;
             user.cr_count = bin.info.cr_count;
-            hk_ray_user_install(dev, &user);
+            if (!hk_ray_user_install(dev, &user))
+               why = "no free slot";
 
             kernel_info.ray_user = true;
             kernel_info.ray_payload_in = payload_in;
@@ -462,6 +463,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
          }
          ralloc_free(p);
       }
+      hk_tr_ray_user(why, user.slot, user.code_size, "linked");
    }
 
    bool dispatcher = (dev->dev.debug & AGX_DBG_RTDISPATCH) ||
