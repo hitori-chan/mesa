@@ -443,6 +443,9 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
       }
    }
 
+   ctx->tr_pressure = max; /* [tr] */
+   ctx->tr_budget = -1;
+
    if (ctx->key->is_helper || max > AGX_G15_MAX_HALFREGS)
       return -1;
 
@@ -470,7 +473,9 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
    }
 
    signed slack = debug_get_option_agx_g15_tex_slack();
-   return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
+   signed budget = MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
+   ctx->tr_budget = budget; /* [tr] */
+   return budget;
 }
 
 void
