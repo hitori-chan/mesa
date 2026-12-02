@@ -197,6 +197,36 @@ struct hk_g15_tri hk_g15_tri_test(nir_builder *b, nir_def *leaf, nir_def *tri,
                                   const struct hk_g15_wbw *r, nir_def *tmin,
                                   nir_def *tmax);
 
+/* A non-opaque hit in a user-slot program (hk_ray_user_quad): t, the
+ * barycentrics, the primitive and geometry IDs, the front face, the quad
+ * leaf with the triangle in bit 0, the instance leaf, the ray's tmin, the
+ * world ray and the trace's HK_RAY_USER_DATA words
+ */
+/* A pipeline trace with a user slot (build_walk_query): bits past Vulkan's
+ * in its query's ray flags, 24 set, the slot less HK_RQ_USER_FIRST in
+ * 31:25, the trace's SBT record offset in 19:16 and stride in 23:20, which
+ * rq_unit_start puts in the record (InstanceData +4, HK_RAY_USER_DATA)
+ */
+#define HK_RQ_USER_FLAG  (1u << 24)
+#define HK_RQ_USER_FIRST 128
+
+struct hk_ray_user_hit {
+   nir_def *t, *u, *v, *prim, *geom, *front;
+   nir_def *leaf, *inst, *tmin, *origin, *dir, *udata;
+};
+
+/* The pipeline's any-hit on a hit: accept and terminate, booleans */
+typedef void (*hk_ray_user_hit_fn)(nir_builder *b, void *data,
+                                   const struct hk_ray_user_hit *hit,
+                                   nir_def **accept, nir_def **terminate);
+
+void hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data);
+bool hk_ray_user_lower_uniforms(nir_shader *nir);
+struct hk_device;
+struct agx_shader_part;
+const char *hk_ray_user_compile(struct hk_device *dev, nir_shader *nir,
+                                struct agx_shader_part *bin);
+
 /* A box leaf against a ray (inv the direction's reciprocal, FLT_MAX for a
  * zero component), the box program's test and the issuing kernel's: a hit,
  * the entry t (hk_ray_programs.c); its opacity and whether the ray's flags
@@ -260,6 +290,11 @@ struct hk_rt_kernel_info {
 
    /* maxPipelineRayRecursionDepth */
    uint32_t max_recursion_depth;
+
+   /* The pipeline's user slot (hk_ray_user_install), 0 for none: its
+    * traces' any-hits run in the slot's program
+    */
+   uint16_t ray_slot;
 };
 
 /* Whether a pipeline needs the dispatcher (tier 2) rather than one inlined
@@ -267,6 +302,13 @@ struct hk_rt_kernel_info {
  * or miss shader that traces deeper than the first level.
  */
 bool hk_nir_rt_needs_dispatcher(const struct hk_rt_kernel_info *info);
+
+/* Why a pipeline's any-hits cannot run in a user slot's program, or NULL */
+const char *hk_nir_rt_user_refusal(const struct hk_rt_kernel_info *info);
+
+/* The user slot's program: the quad leaf's test with the any-hits inlined */
+nir_shader *hk_nir_build_rt_user_program(const nir_shader_compiler_options *options,
+                                         const struct hk_rt_kernel_info *info);
 
 /* Tier 1: every stage inlined where it is called */
 nir_shader *hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,
