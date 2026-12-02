@@ -2381,6 +2381,7 @@ hk_get_fast_linked_locked_vs(struct hk_device *dev, struct hk_shader *shader,
    linked->sw_indexing = !key->prolog.hw || key->prolog.adjacency;
    linked->b.uses_base_param |= linked->sw_indexing;
 
+   linked->key = key_clone;
    _mesa_hash_table_insert(shader->linked.ht, key_clone, linked);
    return linked;
 }
@@ -2441,6 +2442,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    struct hk_fast_link_key *key_clone =
       ralloc_memdup(shader->linked.ht, key, sizeof(*key));
 
+   linked->key = key_clone;
    _mesa_hash_table_insert(shader->linked.ht, key_clone, linked);
    return linked;
 }
@@ -2452,7 +2454,17 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
 static struct hk_linked_shader *
 hk_get_fast_linked(struct hk_device *dev, struct hk_shader *shader, void *key)
 {
-   struct hk_linked_shader *linked;
+   size_t key_size = shader->info.stage == MESA_SHADER_VERTEX
+                        ? sizeof(struct hk_fast_link_key_vs)
+                        : sizeof(struct hk_fast_link_key_fs);
+
+   /* Most draws want the variant of the shader's last one. The comparison is
+    * the hash table's.
+    */
+   struct hk_linked_shader *linked = p_atomic_read(&shader->linked.last);
+   if (linked && !memcmp(linked->key, key, key_size))
+      return linked;
+
    simple_mtx_lock(&shader->linked.lock);
 
    struct hash_entry *ent = _mesa_hash_table_search(shader->linked.ht, key);
@@ -2466,6 +2478,7 @@ hk_get_fast_linked(struct hk_device *dev, struct hk_shader *shader, void *key)
    else
       UNREACHABLE("invalid stage");
 
+   p_atomic_set(&shader->linked.last, linked);
    simple_mtx_unlock(&shader->linked.lock);
    return linked;
 }
