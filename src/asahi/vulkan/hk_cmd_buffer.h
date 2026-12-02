@@ -131,9 +131,7 @@ struct hk_root_descriptor_table {
           */
          uint32_t rt_stack[2];
 
-         /* The pipeline's user slot, HK_RAY_USER_FIRST with none (struct
-          * hk_ray_user)
-          */
+         /* The pipeline's user slot (struct hk_ray_user) */
          uint32_t rt_user;
          uint32_t _pad2;
       } cs;

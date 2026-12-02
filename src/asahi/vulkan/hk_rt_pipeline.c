@@ -456,11 +456,15 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
             user.code = bin.binary;
             user.code_size = bin.info.binary_size;
             user.cr_count = bin.info.cr_count;
-            hk_ray_user_install(dev, &user);
 
-            kernel_info.ray_user = true;
-            kernel_info.ray_payload_in = payload_in;
-            kernel_info.ray_payload_out = payload_out;
+            /* with every slot taken the kernel runs its any-hits */
+            if (hk_ray_user_install(dev, &user)) {
+               kernel_info.ray_user = true;
+               kernel_info.ray_payload_in = payload_in;
+               kernel_info.ray_payload_out = payload_out;
+            } else {
+               hk_ray_user_release(dev, &user);
+            }
          } else {
             free(bin.binary);
          }
