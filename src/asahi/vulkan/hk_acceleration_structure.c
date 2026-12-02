@@ -1284,10 +1284,34 @@ hk_ray_user_enabled(const struct hk_device *dev)
  * quad program's word 1, as the driver table's entry 10. False, with no slot,
  * when every slot is taken, the BO cannot be made or the device has no slots.
  */
+/* [tr] rt-ahunit: a pipeline's user slot or why it has none: the first 16 of
+ * each, then the 100th, 1000th...
+ */
+void
+hk_tr_ray_user(const char *why, unsigned slot, unsigned size, const char *from)
+{
+   static unsigned n_slot, n_none;
+   unsigned n = why ? p_atomic_inc_return(&n_none) : p_atomic_inc_return(&n_slot);
+   unsigned k = n;
+   while (k % 10 == 0)
+      k /= 10;
+   if (n > 16 && k != 1)
+      return;
+   if (why)
+      fprintf(stderr, "hk-tr: ahunit: pipeline %u without a slot: %s (%s)\n", n, why, from);
+   else
+      fprintf(stderr, "hk-tr: ahunit: pipeline %u in slot %u, program %u B (%s)\n", n, slot,
+              size, from);
+}
+
 bool
 hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u)
 {
    if (!hk_ray_user_enabled(dev) || !dev->ray_unit.table)
+      return false;
+
+   /* [tr] HK_AHU_NOSLOT=1: as if every slot were taken */
+   if (debug_get_bool_option("HK_AHU_NOSLOT", false))
       return false;
 
    unsigned len = u->code_size;
