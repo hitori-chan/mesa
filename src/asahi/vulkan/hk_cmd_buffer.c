@@ -11,6 +11,7 @@
 #include "agx_bo.h"
 #include "agx_device.h"
 #include "agx_esl.h"
+#include "bvh/hk_bvh_g15.h"
 #include "agx_linker.h"
 #include "agx_tilebuffer.h"
 #include "agx_usc.h"
@@ -1040,8 +1041,17 @@ hk_upload_esl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    /* A dispatcher kernel's frames follow its own stack, up to the end its
     * dispatch set (hk_rt_pipeline.c)
     */
-   if (s->info.stage == MESA_SHADER_COMPUTE && s->info.cs.rt_stack)
-      code.stack_size = cmd->state.rt.descriptors.root.cs.rt_stack[1];
+   if (s->info.stage == MESA_SHADER_COMPUTE && s->info.cs.rt_stack) {
+      const struct hk_root_descriptor_table *root =
+         &cmd->state.rt.descriptors.root;
+
+      /* with a user slot, the payload's copy past the last frame's end */
+      code.stack_size = root->cs.rt_stack[1];
+      if (root->cs.rt_user) {
+         code.stack_size = MIN2(code.stack_size + 4 * HK_RAY_PAYLOAD_WORDS,
+                                AGX_ESL_MAX_STACK_B);
+      }
+   }
 
    return hk_upload_esl_code(cmd, &code, agx_esl_stage_for(s->b.info.stage),
                              usc);
