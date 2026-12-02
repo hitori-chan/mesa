@@ -884,8 +884,7 @@ agx_esl_from_usc(struct util_dynarray *out, const uint8_t *usc,
    struct agx_esl_cache *cache = code ? code->cache : NULL;
    uint64_t mode = debug_get_option_esl_mode();
 
-   if (!cache || (mode & ESL_MODE_OFF) ||
-       p_atomic_read(&cache->count) >= ESL_CACHE_MAX) {
+   if (!cache || (mode & ESL_MODE_OFF)) {
       if (unlikely(mode & (ESL_MODE_STATS | ESL_MODE_CHECK)))
          esl_count(&esl_stats.bypassed);
 
@@ -910,6 +909,14 @@ agx_esl_from_usc(struct util_dynarray *out, const uint8_t *usc,
          esl_check(out, at, usc, shader_base, code, stage);
 
       return true;
+   }
+
+   /* A full cache keeps its templates and takes no more */
+   if (p_atomic_read(&cache->count) >= ESL_CACHE_MAX) {
+      if (unlikely(mode & (ESL_MODE_STATS | ESL_MODE_CHECK)))
+         esl_count(&esl_stats.bypassed);
+
+      return esl_build(out, usc, shader_base, code, stage, NULL, NULL);
    }
 
    /* A new shape: build it for a template, then take the program from it */
