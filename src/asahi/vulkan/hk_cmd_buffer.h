@@ -197,6 +197,9 @@ struct hk_render_registers {
    bool process_empty_tiles;
    enum u_tristate dbias_is_int;
 
+   /* [tr] HK_TR_PASSLOG: the colour attachments the pass loads and stores */
+   uint16_t tr_cload, tr_cstore;
+
    /* G15: the pass reads what the pass before stored (a resolve pass): its
     * vertex stage waits until those stores are visible */
    bool wait_stores;
@@ -653,6 +656,38 @@ struct hk_cs {
    /* Statistics */
    struct {
       uint32_t calls, cmds, flushes, merged;
+      /* [tr] HK_TR_PASSLOG: draws by the linked fragment shader's pass type,
+       * and those blending or masking a colour attachment
+       */
+      uint32_t tr_pt[4], tr_blend, tr_mask;
+      /* [tr] HK_TR_PASSLOG: the pass's main fragment shaders with their
+       * draws, the first eight met; the draws of any other in tr_fs_other
+       */
+      struct {
+         const void *key;
+         uint32_t draws, instrs, size, threads, gprs, alu, spills;
+      } tr_fs[8];
+      uint32_t tr_fs_other;
+      /* [tr] HK_TR_PASSLOG: the compute stream's shaders with their
+       * dispatches and the invocations of the direct ones, the first eight
+       * met; the dispatches of any other in tr_cs_other
+       */
+      struct {
+         const void *key;
+         uint32_t n, indirect, instrs, size, threads, gprs, alu, spills,
+            scratch, wg;
+         uint64_t inv;
+      } tr_cs[8];
+      uint32_t tr_cs_other;
+      /* [tr] HK_TR_PASSLOG: the stream's libagx kernels by launches and
+       * the threads of the direct ones, the first eight met; the launches of
+       * any other in tr_k_other
+       */
+      struct {
+         uint32_t idx, n;
+         uint64_t threads;
+      } tr_k[8];
+      uint32_t tr_k_used, tr_k_other;
    } stats;
 
    /* Timestamp writes. Currently just compute end / fragment end. We could
@@ -722,6 +757,49 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;
    a->stats.flushes += b->stats.flushes;
+   for (unsigned i = 0; i < 4; ++i)
+      a->stats.tr_pt[i] += b->stats.tr_pt[i];
+   a->stats.tr_blend += b->stats.tr_blend;
+   a->stats.tr_mask += b->stats.tr_mask;
+
+   /* [tr] HK_TR_PASSLOG: the merged stream's shaders and kernels too, or the
+    * pass log names only the first stream's
+    */
+   for (unsigned i = 0; i < ARRAY_SIZE(b->stats.tr_cs) && b->stats.tr_cs[i].key;
+        ++i) {
+      unsigned k;
+      for (k = 0; k < ARRAY_SIZE(a->stats.tr_cs) && a->stats.tr_cs[k].key &&
+                  a->stats.tr_cs[k].key != b->stats.tr_cs[i].key;
+           ++k)
+         ;
+      if (k == ARRAY_SIZE(a->stats.tr_cs)) {
+         a->stats.tr_cs_other += b->stats.tr_cs[i].n;
+      } else if (!a->stats.tr_cs[k].key) {
+         a->stats.tr_cs[k] = b->stats.tr_cs[i];
+      } else {
+         a->stats.tr_cs[k].n += b->stats.tr_cs[i].n;
+         a->stats.tr_cs[k].indirect += b->stats.tr_cs[i].indirect;
+         a->stats.tr_cs[k].inv += b->stats.tr_cs[i].inv;
+      }
+   }
+   a->stats.tr_cs_other += b->stats.tr_cs_other;
+   for (unsigned i = 0; i < b->stats.tr_k_used; ++i) {
+      unsigned k;
+      for (k = 0; k < a->stats.tr_k_used &&
+                  a->stats.tr_k[k].idx != b->stats.tr_k[i].idx;
+           ++k)
+         ;
+      if (k < a->stats.tr_k_used) {
+         a->stats.tr_k[k].n += b->stats.tr_k[i].n;
+         a->stats.tr_k[k].threads += b->stats.tr_k[i].threads;
+      } else if (k < ARRAY_SIZE(a->stats.tr_k)) {
+         a->stats.tr_k[k] = b->stats.tr_k[i];
+         a->stats.tr_k_used++;
+      } else {
+         a->stats.tr_k_other += b->stats.tr_k[i].n;
+      }
+   }
+   a->stats.tr_k_other += b->stats.tr_k_other;
    a->stats.merged++;
 }
 
