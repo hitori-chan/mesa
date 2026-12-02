@@ -459,6 +459,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
                kernel_info.ray_payload_in = payload_in;
                kernel_info.ray_payload_out = payload_out;
             } else {
+               why = "no free slot";
                hk_ray_user_release(dev, &user);
             }
          } else {
@@ -466,6 +467,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
          }
          ralloc_free(p);
       }
+      hk_tr_ray_user(why, user.slot, user.code_size, "linked");
    }
 
    bool dispatcher = (dev->dev.debug & AGX_DBG_RTDISPATCH) ||
