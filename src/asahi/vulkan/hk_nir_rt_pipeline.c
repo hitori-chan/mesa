@@ -605,10 +605,24 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
    nir_store_var(b, v->sbt_index, nir_imm_int(b, 0), 0x1);
    nir_store_var(b, c->aabb_kind, nir_imm_int(b, 0), 0x1);
 
+   /* with a user slot, the slot and the trace's SBT offset and stride for
+    * the query's issue (HK_RQ_USER_FLAG)
+    */
+   nir_def *rq_flags = flags;
+   if (info->ray_slot) {
+      nir_def *sbt = nir_ior(
+         b, nir_ishl_imm(b, nir_iand_imm(b, nir_load_var(b, v->sbt_offset), 0xf), 16),
+         nir_ishl_imm(b, nir_iand_imm(b, nir_load_var(b, v->sbt_stride), 0xf), 20));
+      rq_flags = nir_ior(b, nir_iand_imm(b, flags, 0xffff), sbt);
+      rq_flags = nir_ior_imm(b, rq_flags,
+                             HK_RQ_USER_FLAG |
+                                ((uint32_t)(info->ray_slot - HK_RQ_USER_FIRST) << 25));
+   }
+
    nir_push_if(b, nir_ine_imm(b, accel_struct, 0));
    {
       nir_def *q = &nir_build_deref_var(b, c->rq)->def;
-      nir_rq_initialize(b, q, accel_struct, flags, nir_load_var(b, v->cull_mask),
+      nir_rq_initialize(b, q, accel_struct, rq_flags, nir_load_var(b, v->cull_mask),
                         nir_load_var(b, v->origin), nir_load_var(b, v->tmin),
                         nir_load_var(b, v->dir), nir_load_var(b, v->tmax));
 
@@ -1611,6 +1625,222 @@ hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,
 
    s->scratch_size = rb.scratch_end;
    unrestrict_shared_bindings(s);
+   NIR_PASS(_, s, nir_lower_global_vars_to_local);
+   NIR_PASS(_, s, nir_lower_vars_to_ssa);
+   NIR_PASS(_, s, nir_lower_scratch_to_var);
+   NIR_PASS(_, s, nir_remove_dead_variables,
+            nir_var_shader_temp | nir_var_function_temp, NULL);
+
+   return s;
+}
+
+/* Why an any-hit cannot run in a user slot's program, or NULL: what a
+ * program the unit starts has no value for (the payload, the launch, the ray
+ * flags and cull mask, which the record does not keep), calls, hit objects
+ * and subgroup operations (its lanes are other rays' leaves). Read after the
+ * copies are propagated: an any-hit that stores back the payload it loaded
+ * (Cyberpunk 2077's alpha tests) keeps no payload state.
+ */
+static const char *
+anyhit_user_refusal(const nir_shader *nir)
+{
+   nir_shader *s = nir_shader_clone(NULL, nir);
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, s, nir_opt_copy_prop_vars);
+      NIR_PASS(progress, s, nir_opt_dead_write_vars);
+      NIR_PASS(progress, s, nir_opt_dce);
+      NIR_PASS(progress, s, nir_opt_dead_cf);
+      NIR_PASS(progress, s, nir_remove_dead_derefs);
+   } while (progress);
+
+   const char *why = NULL;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_deref) {
+               nir_deref_instr *d = nir_instr_as_deref(instr);
+               if (nir_deref_mode_is(d, nir_var_shader_call_data_in))
+                  why = "the payload";
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_ray_launch_id:
+            case nir_intrinsic_load_ray_launch_size:
+               why = "the launch ID";
+               break;
+            case nir_intrinsic_load_ray_flags:
+            case nir_intrinsic_load_cull_mask:
+               why = "the ray flags";
+               break;
+            case nir_intrinsic_trace_ray:
+            case nir_intrinsic_execute_callable:
+            case nir_intrinsic_report_ray_intersection:
+               why = "a call";
+               break;
+            case nir_intrinsic_load_hit_state_agx:
+            case nir_intrinsic_store_hit_state_agx:
+            case nir_intrinsic_hit_object_trace_ray_agx:
+            case nir_intrinsic_hit_object_execute_agx:
+               why = "hit objects";
+               break;
+            case nir_intrinsic_ballot:
+            case nir_intrinsic_read_invocation:
+            case nir_intrinsic_read_first_invocation:
+            case nir_intrinsic_shuffle:
+            case nir_intrinsic_shuffle_xor:
+            case nir_intrinsic_shuffle_up:
+            case nir_intrinsic_shuffle_down:
+            case nir_intrinsic_vote_all:
+            case nir_intrinsic_vote_any:
+            case nir_intrinsic_vote_feq:
+            case nir_intrinsic_vote_ieq:
+            case nir_intrinsic_reduce:
+            case nir_intrinsic_inclusive_scan:
+            case nir_intrinsic_exclusive_scan:
+            case nir_intrinsic_elect:
+            case nir_intrinsic_first_invocation:
+            case nir_intrinsic_load_subgroup_invocation:
+            case nir_intrinsic_load_subgroup_eq_mask:
+            case nir_intrinsic_load_subgroup_lt_mask:
+            case nir_intrinsic_load_subgroup_le_mask:
+            case nir_intrinsic_load_subgroup_gt_mask:
+            case nir_intrinsic_load_subgroup_ge_mask:
+               why = "subgroup operations";
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   ralloc_free(s);
+   return why;
+}
+
+const char *
+hk_nir_rt_user_refusal(const struct hk_rt_kernel_info *info)
+{
+   if (info->trace != HK_RT_TRACE_QUERY || !info->g15 || info->skip_triangles)
+      return "not the unit's trace";
+
+   bool ahits = false;
+   for (uint32_t i = 0; i < info->stage_count; i++) {
+      const nir_shader *nir = info->stages[i].nir;
+      if (nir->info.stage == MESA_SHADER_INTERSECTION)
+         return "intersection shaders";
+      if (nir->info.stage != MESA_SHADER_ANY_HIT)
+         continue;
+
+      ahits = true;
+      const char *why = anyhit_user_refusal(nir);
+      if (why)
+         return why;
+   }
+
+   return ahits ? NULL : "no any-hit";
+}
+
+/* A non-opaque hit in the slot's program (hk_ray_user_quad): the hit state
+ * as handle_triangle sets it, the hit group's index from the instance leaf's
+ * SBT offset (+0x08 >> 4, encode_g15.comp's write_instance_leaf) and the
+ * trace's offset and stride (HK_RAY_USER_DATA), and the any-hit ladder
+ */
+static void
+user_hit(nir_builder *b, void *data, const struct hk_ray_user_hit *h,
+         nir_def **accept, nir_def **terminate)
+{
+   struct rt_clone *c = data;
+   union rt_vars *v = &c->vars;
+
+   nir_store_var(b, v->accept, nir_imm_true(b), 0x1);
+   nir_store_var(b, v->terminate, nir_imm_false(b), 0x1);
+   nir_store_var(b, v->tmin, h->tmin, 0x1);
+   nir_store_var(b, v->tmax, h->t, 0x1);
+   nir_store_var(b, v->origin, h->origin, 0x7);
+   nir_store_var(b, v->dir, h->dir, 0x7);
+   nir_store_var(b, v->instance_addr, h->inst, 0x1);
+   nir_store_var(b, v->primitive_id, h->prim, 0x1);
+   nir_store_var(b, v->geometry_id_and_flags, h->geom, 0x1);
+   nir_store_var(b, v->hit_kind,
+                 nir_bcsel(b, h->front, nir_imm_int(b, 0xFE),
+                           nir_imm_int(b, 0xFF)),
+                 0x1);
+   nir_store_var(b, v->primitive_addr, h->leaf, 0x1);
+   nir_store_scratch(b, nir_vec2(b, h->u, h->v), nir_imm_int(b, 0),
+                     .align_mul = 4);
+
+   nir_def *hi = nir_channel(b, h->udata, 1);
+   nir_def *sbt_offset = nir_ubitfield_extract_imm(b, hi, 16, 4);
+   nir_def *sbt_stride = nir_ubitfield_extract_imm(b, hi, 20, 4);
+   nir_store_var(b, v->sbt_offset, sbt_offset, 0x1);
+   nir_store_var(b, v->sbt_stride, sbt_stride, 0x1);
+
+   nir_def *inst_word =
+      nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, h->inst, 0x08));
+   nir_def *instance_offset =
+      nir_iand_imm(b, nir_ushr_imm(b, inst_word, 4), 0xffffff);
+   nir_def *index = nir_iadd(
+      b, nir_iadd(b, sbt_offset, instance_offset),
+      nir_imul(b, sbt_stride, nir_iand_imm(b, h->geom, 0xfffffff)));
+
+   nir_def *id = sbt_lookup(
+      c, b, offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
+      index, 1);
+   build_stage_ladder(c, b, id, MESA_SHADER_ANY_HIT);
+
+   *accept = nir_load_var(b, v->accept);
+   *terminate = nir_load_var(b, v->terminate);
+}
+
+nir_shader *
+hk_nir_build_rt_user_program(const nir_shader_compiler_options *options,
+                             const struct hk_rt_kernel_info *info)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
+                                                  "hk-ray-user-quad");
+   nir_shader *s = b.shader;
+   s->info.workgroup_size[0] = 32;
+   s->info.workgroup_size[1] = 1;
+   s->info.workgroup_size[2] = 1;
+
+   struct rt_builder rb = {
+      .info = info,
+      .scratch_end = HIT_ATTRIBS_SIZE,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(rb.by_stage); i++)
+      util_dynarray_init(&rb.by_stage[i], NULL);
+
+   for (uint32_t i = 0; i < info->stage_count; i++) {
+      mesa_shader_stage stage = info->stages[i].nir->info.stage;
+      util_dynarray_append(&rb.by_stage[stage], i);
+   }
+
+   struct rt_clone c = {
+      .rb = &rb,
+      .shader = s,
+      .stage = MESA_SHADER_COMPUTE,
+      .index = HK_RT_UNUSED,
+      .frame_end = HIT_ATTRIBS_SIZE,
+   };
+   rt_vars_create(s, &c.vars);
+
+   hk_ray_user_quad(&b, user_hit, &c);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(rb.by_stage); i++)
+      util_dynarray_fini(&rb.by_stage[i]);
+
+   NIR_PASS(_, s, nir_lower_continue_constructs);
+   NIR_PASS(_, s, nir_lower_returns);
+
+   /* the barycentrics' scratch back to a variable: the program has none */
+   s->scratch_size = rb.scratch_end;
    NIR_PASS(_, s, nir_lower_global_vars_to_local);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
    NIR_PASS(_, s, nir_lower_scratch_to_var);

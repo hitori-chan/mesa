@@ -413,7 +413,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
    const bool hwrt = dev->dev.params.gpu_generation >= 15 &&
                      (dev->dev.debug & AGX_DBG_HWRT);
 
-   const struct hk_rt_kernel_info kernel_info = {
+   struct hk_rt_kernel_info kernel_info = {
       .stages = stages,
       .stage_count = stage_count,
       .groups = groups,
@@ -428,6 +428,31 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
                               : HK_RT_TRACE_WALK,
       .g15 = hwrt,
    };
+
+   /* The any-hits in a user slot's program, run where the unit meets the
+    * hit, as Metal's intersection functions: no hand-back to the kernel
+    */
+   struct hk_ray_user user = {0};
+   if (hwrt && hk_ray_user_enabled(dev)) {
+      const char *why = hk_nir_rt_user_refusal(&kernel_info);
+      if (!why) {
+         nir_shader *p = hk_nir_build_rt_user_program(options, &kernel_info);
+         hk_preprocess_nir_internal(vk_dev->physical, p);
+         struct vk_pipeline_layout *layout = info->layout;
+         hk_lower_rt_user_program(dev, p, &rs,
+                                  layout != NULL ? layout->set_count : 0,
+                                  layout != NULL ? layout->set_layouts : NULL);
+         NIR_PASS(_, p, hk_ray_user_lower_uniforms);
+
+         struct agx_shader_part bin = {0};
+         why = hk_ray_user_compile(dev, p, &bin);
+         if (!why && !hk_ray_user_install(dev, &bin, &user))
+            why = "no free slot";
+         free(bin.binary);
+         ralloc_free(p);
+      }
+      kernel_info.ray_slot = user.slot;
+   }
 
    bool dispatcher = (dev->dev.debug & AGX_DBG_RTDISPATCH) ||
                      hk_nir_rt_needs_dispatcher(&kernel_info);
@@ -453,8 +478,10 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       };
 
       result = hk_compile_rt_kernel(dev, &compile_info, pAllocator, &obj);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         hk_ray_user_release(dev, &user);
          goto out;
+      }
 
       s = hk_only_variant(obj);
 
@@ -489,6 +516,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       uint64_t end =
          (uint64_t)s->info.cs.rt_stack_base + s->info.cs.rt_default_stack;
       if (end > AGX_ESL_MAX_STACK_B) {
+         hk_ray_user_release(dev, &user);
          vk_shader_destroy(vk_dev, &obj->vk, pAllocator);
          result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                             "the ray-tracing stack takes %" PRIu64
@@ -498,6 +526,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       }
    }
 
+   obj->ray_user = user;
    *shader_out = &obj->vk;
 
 out:
