@@ -944,6 +944,375 @@ rp_quad_cand(nir_builder *b)
    nir_pop_if(b, NULL);
 }
 
+/* A leaf's two triangles, T0 = (v0, v1, v2) and T1 = (v2, v1, v3), as
+ * rp_triangle tests each, tested together: the four vertices sheared once,
+ * the shared edge computed once and the tie-break behind one if. The same
+ * operations in the same order, so the same hits bit for bit but the sign of a
+ * zero barycentric (W1, the shared edge, is U0 negated).
+ */
+struct rp_pair {
+   nir_def *hit[2], *t[2], *front[2], *e[2][3], *rcp[2];
+};
+
+/* rp_triangle's inside test with the tie-break, for a triangle the ray may be
+ * on an edge or a vertex of: U, V and W of one sign, the zero ones' edges and
+ * vertices this triangle's, its det not 0
+ */
+static nir_def *
+rp_inside_edge(nir_builder *b, nir_def *A[3], nir_def *B[3], nir_def *C[3],
+               nir_def *e[3], nir_def *det)
+{
+   nir_def *neg = nir_imm_false(b), *pos = nir_imm_false(b);
+   for (unsigned i = 0; i < 3; ++i) {
+      neg = nir_ior(b, neg, nir_flt_imm(b, e[i], 0.0));
+      pos = nir_ior(b, pos, nir_fgt_imm(b, e[i], 0.0));
+   }
+   nir_def *ea = nir_feq_imm(b, e[0], 0.0);
+   nir_def *eb = nir_feq_imm(b, e[1], 0.0);
+   nir_def *ec = nir_feq_imm(b, e[2], 0.0);
+   uint32_t math = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   nir_def *on_edge = nir_ior(
+      b, nir_ior(b, nir_iand(b, ea, rp_edge_ours(b, B, C)),
+                 nir_iand(b, eb, rp_edge_ours(b, C, A))),
+      nir_iand(b, ec, rp_edge_ours(b, A, B)));
+   nir_def *va = nir_iand(b, eb, ec);
+   nir_def *vb = nir_iand(b, ea, ec);
+   nir_def *vc = nir_iand(b, ea, eb);
+   nir_def *on_vertex = nir_ior(
+      b, nir_ior(b, nir_iand(b, va, rp_vertex_ours(b, A, B, C)),
+                 nir_iand(b, vb, rp_vertex_ours(b, B, C, A))),
+      nir_iand(b, vc, rp_vertex_ours(b, C, A, B)));
+   b->fp_math_ctrl = math;
+   nir_def *vertex = nir_ior(b, va, nir_ior(b, vb, vc));
+   nir_def *edge = nir_ior(b, ea, nir_ior(b, eb, ec));
+   nir_def *ours = nir_ior(b, nir_inot(b, edge),
+                           nir_iand(b, on_edge,
+                                    nir_ior(b, nir_inot(b, vertex), on_vertex)));
+   return nir_iand(b, nir_iand(b, ours, nir_fneu_imm(b, det, 0.0)),
+                   nir_inot(b, nir_iand(b, neg, pos)));
+}
+
+static struct rp_pair
+rp_triangle_pair(nir_builder *b, nir_def *leaf, const struct hk_g15_wbw *r,
+                 nir_def *tmin, nir_def *tmax)
+{
+   /* the rows of kx, ky and kz, a vertex a component */
+   nir_def *v[4][3];
+   nir_def *row[3];
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *at = nir_iadd(b, leaf, nir_u2u64(b, nir_iadd_imm(b, r->row[i], 4)));
+      row[i] = nir_load_global(b, 4, 32, at, .align_mul = 4);
+   }
+   for (unsigned n = 0; n < 4; ++n) {
+      nir_def *p[3];
+      for (unsigned i = 0; i < 3; ++i)
+         p[i] = nir_fsub(b, nir_channel(b, row[i], n), r->o[i]);
+      v[n][0] = nir_ffma(b, nir_fneg(b, r->s[0]), p[2], p[0]);
+      v[n][1] = nir_ffma(b, nir_fneg(b, r->s[1]), p[2], p[1]);
+      v[n][2] = nir_fmul(b, r->s[2], p[2]);
+   }
+
+   static const unsigned corner[2][3] = {{0, 1, 2}, {2, 1, 3}};
+   struct rp_pair x;
+
+   /* exact: rp_triangle */
+   uint32_t math = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   for (unsigned k = 0; k < 2; ++k) {
+      nir_def **A = v[corner[k][0]], **B = v[corner[k][1]], **C = v[corner[k][2]];
+      x.e[k][0] = nir_fsub(b, nir_fmul(b, C[0], B[1]), nir_fmul(b, C[1], B[0]));
+      x.e[k][1] = nir_fsub(b, nir_fmul(b, A[0], C[1]), nir_fmul(b, A[1], C[0]));
+      x.e[k][2] = k == 0 ? nir_fsub(b, nir_fmul(b, B[0], A[1]), nir_fmul(b, B[1], A[0]))
+                         : nir_fneg(b, x.e[0][0]);
+   }
+   /* W + (U + V), the order rp_triangle's is compiled to: the sum of three
+    * rounds by its order, and the hits' last bits follow it
+    */
+   nir_def *det[2];
+   for (unsigned k = 0; k < 2; ++k)
+      det[k] = nir_fadd(b, x.e[k][2], nir_fadd(b, x.e[k][0], x.e[k][1]));
+   b->fp_math_ctrl = math;
+
+   /* No edge 0: inside when the three have one sign (a NaN's t fails below), so
+    * their signs compare as bits and det is not 0. T1's W is U0 negated.
+    */
+   nir_def *U0 = x.e[0][0], *V0 = x.e[0][1], *W0 = x.e[0][2];
+   nir_def *U1 = x.e[1][0], *V1 = x.e[1][1];
+   nir_def *inside[2] = {
+      nir_ige_imm(b, nir_ior(b, nir_ixor(b, U0, V0), nir_ixor(b, U0, W0)), 0),
+      nir_ige_imm(b,
+                  nir_ior(b, nir_ixor(b, U1, V1), nir_inot(b, nir_ixor(b, U1, U0))),
+                  0),
+   };
+
+   /* the smallest of the five edges is 0: the rare case, with the tie-break */
+   nir_def *least = U0, *others[4] = {V0, W0, U1, V1};
+   for (unsigned i = 0; i < 4; ++i) {
+      least = nir_bcsel(b, nir_flt(b, nir_fabs(b, others[i]), nir_fabs(b, least)),
+                        others[i], least);
+   }
+   nir_def *exact[2];
+   nir_push_if(b, nir_feq_imm(b, least, 0.0));
+   {
+      for (unsigned k = 0; k < 2; ++k) {
+         exact[k] = rp_inside_edge(b, v[corner[k][0]], v[corner[k][1]],
+                                   v[corner[k][2]], x.e[k], det[k]);
+      }
+   }
+   nir_pop_if(b, NULL);
+   for (unsigned k = 0; k < 2; ++k)
+      inside[k] = nir_if_phi(b, exact[k], inside[k]);
+
+   for (unsigned k = 0; k < 2; ++k) {
+      nir_def **A = v[corner[k][0]], **B = v[corner[k][1]], **C = v[corner[k][2]];
+      nir_def *U = x.e[k][0], *V = x.e[k][1], *W = x.e[k][2];
+      nir_def *T = nir_ffma(b, U, A[2], nir_ffma(b, V, B[2], nir_fmul(b, W, C[2])));
+
+      x.rcp[k] = nir_frcp(b, det[k]);
+      x.t[k] = nir_fmul(b, T, x.rcp[k]);
+      x.front[k] = nir_ixor(b, nir_fgt_imm(b, det[k], 0.0), r->flip);
+      nir_def *culled = nir_bcsel(b, x.front[k], r->cull_front, r->cull_back);
+      nir_def *hit = nir_iand(b, inside[k],
+                              nir_iand(b, nir_flt(b, tmin, x.t[k]),
+                                       nir_flt(b, x.t[k], tmax)));
+      x.hit[k] = nir_iand(b, hit, nir_inot(b, culled));
+   }
+   return x;
+}
+
+/* A hit's IDs and barycentrics, as hk_g15_tri_test gives them */
+static void
+rp_hit_words(nir_builder *b, nir_def *ids, nir_def *tri1, nir_def *e[3],
+             nir_def *rcp, nir_def *front, nir_def **prim, nir_def **geom,
+             nir_def **u, nir_def **v)
+{
+   nir_def *id = nir_bcsel(b, tri1, nir_channel(b, ids, 2), nir_channel(b, ids, 1));
+   nir_def *rot = nir_ushr_imm(b, id, 30);
+   nir_def *r0 = nir_ieq_imm(b, rot, 0), *r1 = nir_ieq_imm(b, rot, 1);
+   *u = nir_fmul(b, nir_bcsel(b, r0, e[1], nir_bcsel(b, r1, e[0], e[2])), rcp);
+   *v = nir_fmul(b, nir_bcsel(b, r0, e[2], nir_bcsel(b, r1, e[1], e[0])), rcp);
+   *prim = nir_iand_imm(b, id, 0x3fffffff);
+   *geom = nir_ior(b, nir_iand_imm(b, nir_channel(b, ids, 0), 0x3fffffff),
+                   nir_bcsel(b, front, nir_imm_int(b, 1u << 31), nir_imm_int(b, 0)));
+}
+
+/* A hit appended to the record at slot k, as rp_hits_add */
+static void
+rp_hit_store(nir_builder *b, struct hk_rp *p, nir_def *rec8, nir_def *k,
+             nir_def *t, nir_def *u, nir_def *v, nir_def *prim, nir_def *geom,
+             nir_def *leaf_lo, nir_def *inst_lo, nir_def *inst_hi)
+{
+   nir_push_if(b, nir_ult_imm(b, k, HK_RAY_HIT_SLOTS));
+   {
+      nir_def *at = nir_iadd(b, rec8, nir_imul_imm(b, k, HK_RAY_HIT_STRIDE));
+      rp_store(b, nir_vec2(b, t, u), at, HK_RAY_HITS);
+      rp_store(b, nir_vec2(b, v, prim), at, HK_RAY_HITS + HK_RAY_HIT_ROW);
+      rp_store(b, nir_vec2(b, geom, leaf_lo), at, HK_RAY_HITS + 2 * HK_RAY_HIT_ROW);
+      rp_store(b,
+               nir_vec2(b, inst_lo,
+                        nir_ior(b, nir_iand_imm(b, p->word, 0xffff),
+                                nir_ishl_imm(b, inst_hi, 16))),
+               at, HK_RAY_HITS + 3 * HK_RAY_HIT_ROW);
+   }
+   nir_pop_if(b, NULL);
+}
+
+/* The smaller of two t, neither a NaN */
+static nir_def *
+rp_nearer(nir_builder *b, nir_def *x, nir_def *y)
+{
+   return nir_bcsel(b, nir_flt(b, x, y), x, y);
+}
+
+/* rp_quad_cand with a lane a leaf (HK_PERFTEST=tri4), as Apple's: the unit
+ * gives a ray up to four lanes (the entry's word, HK_RAY_W1_SLOT), next to each
+ * other, each with a leaf of its own at token + 0x40 + 4 lane and the group's
+ * count and the lane's index in it at token + 2 lane. Every lane tests its leaf
+ * against the ray's tmax, then:
+ *
+ * - Opaque hits: each lane reads the others' nearest t by shuffles (Apple's
+ *   agx.commit_parallel.triangle compares the same way). The nearest lane
+ *   commits, the first of two equal ones, which is the one rp_quad_cand keeps;
+ *   all know the group's nearest t.
+ * - Non-opaque hits nearer than that are kept in the ray's record, the lanes in
+ *   order: a lane's slot is the hits of the lanes before it (ballots).
+ *   rp_quad_cand also keeps some hits past an opaque one it meets later in the
+ *   group; the issuing kernel drops those.
+ * - The first lane answers for the ray, as rp_quad_cand.
+ *
+ * No lane reads what another lane stored: the committing lane writes the
+ * hand-back's bit itself, the first lane writes it only when no lane commits.
+ */
+static void
+rp_quad_cand4(nir_builder *b)
+{
+   struct hk_rp p = rp_begin(b);
+   nir_def *rec8 = rp_rec8(b, &p);
+   nir_def *ray = nir_iadd_imm(b, rp_ray(b, &p), HK_RAY_OBJECT);
+   nir_def *hdr = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_HEADER);
+   nir_def *h = nir_channel(b, hdr, 0);
+   nir_def *tmin = nir_channel(b, hdr, 1);
+   nir_def *r0 = nir_load_scs_agx(b, 4, 32, ray, .base = 0);
+   nir_def *r1 = nir_load_scs_agx(b, 4, 32, ray, .base = 0x10);
+   nir_def *kept = nir_iand_imm(
+      b, nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_HB_META), 0x1f);
+   nir_def *o = nir_vec3(b, nir_channel(b, r0, 0), nir_channel(b, r0, 2),
+                         nir_channel(b, r1, 0));
+   nir_def *d = nir_vec3(b, nir_channel(b, r0, 1), nir_channel(b, r0, 3),
+                         nir_channel(b, r1, 1));
+   nir_def *w7 = nir_channel(b, r1, 3);
+   nir_def *tmax = nir_channel(b, r1, 2);
+   struct hk_g15_wbw r;
+   hk_g15_wbw_init(b, o, d, w7, h, &r);
+
+   /* the leaf's opacity and culls: rp_quad_cand */
+   nir_def *leaf = rp_leaf(b, &p, p.lane);
+   nir_def *type = nir_load_global(b, 1, 32, leaf, .align_mul = 64);
+   nir_def *forced = nir_ubitfield_extract_imm(b, h, 14, 2);
+   nir_def *opaque =
+      nir_iand(b,
+               nir_ior(b, nir_ieq_imm(b, nir_iand_imm(b, type, 31), 8),
+                       nir_ieq_imm(b, forced, 1)),
+               nir_ine_imm(b, forced, 2));
+   nir_def *culled = nir_bcsel(
+      b, opaque, nir_ine_imm(b, nir_ubitfield_extract_imm(b, h, 17, 1), 0),
+      nir_ine_imm(b, nir_ubitfield_extract_imm(b, h, 18, 1), 0));
+   culled = nir_ior(b, culled, nir_ieq_imm(b, nir_iand_imm(b, h, 0x18), 0x18));
+
+   struct rp_pair x = rp_triangle_pair(b, leaf, &r, tmin, tmax);
+   for (unsigned k = 0; k < 2; ++k)
+      x.hit[k] = nir_iand(b, x.hit[k], nir_inot(b, culled));
+
+   /* this lane's nearest opaque hit, T0 of two equal ones */
+   nir_def *inf = nir_imm_float(b, INFINITY);
+   nir_def *far1 = nir_inot(b, nir_iand(b, x.hit[1], nir_flt(b, x.t[1], x.t[0])));
+   nir_def *tri1 = nir_inot(
+      b, nir_iand(b, x.hit[0], nir_ior(b, nir_inot(b, opaque), far1)));
+   nir_def *t = nir_bcsel(b, tri1, x.t[1], x.t[0]);
+   nir_def *mine = nir_bcsel(
+      b, nir_iand(b, opaque, nir_ior(b, x.hit[0], x.hit[1])), t, inf);
+
+   /* the group's, of the lanes before this one and of those after it */
+   nir_def *before = NULL, *after = NULL;
+   for (unsigned k = 1; k < 4; ++k) {
+      nir_def *up = nir_bcsel(b, nir_uge_imm(b, p.index, k),
+                              nir_simd_shuffle_up_agx(b, mine, .base = k), inf);
+      nir_def *down =
+         nir_bcsel(b, nir_ult(b, nir_iadd_imm(b, p.index, k), p.count),
+                   nir_simd_shuffle_down_agx(b, mine, .base = k), inf);
+      before = k == 1 ? up : rp_nearer(b, up, before);
+      after = k == 1 ? down : rp_nearer(b, down, after);
+   }
+   nir_def *commits = nir_iand(b, nir_flt(b, mine, before), nir_fge(b, after, mine));
+   nir_def *nearest = rp_nearer(b, mine, rp_nearer(b, before, after));
+   nir_def *found = nir_flt(b, nearest, inf);
+
+   /* the non-opaque hits to keep, and their slots */
+   nir_def *keep[2], *votes[2];
+   for (unsigned k = 0; k < 2; ++k) {
+      keep[k] = nir_iand(b, nir_iand(b, x.hit[k], nir_inot(b, opaque)),
+                         nir_flt(b, x.t[k], nearest));
+      votes[k] = nir_ballot(b, 1, 32, keep[k]);
+   }
+   nir_def *group =
+      nir_ishl(b, nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), p.count), -1),
+               nir_isub(b, p.lane, p.index));
+   nir_def *lower = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), p.lane), -1);
+   nir_def *slot = kept, *total = kept;
+   for (unsigned k = 0; k < 2; ++k) {
+      votes[k] = nir_iand(b, votes[k], group);
+      slot = nir_iadd(b, slot, nir_bit_count(b, nir_iand(b, votes[k], lower)));
+      total = nir_iadd(b, total, nir_bit_count(b, votes[k]));
+   }
+   total = nir_umin(b, total, nir_imm_int(b, HK_RAY_HIT_SLOTS));
+
+   /* the ray's answer: rp_quad_cand and rp_hits_end */
+   nir_def *ends = nir_iand(b, found, nir_ine_imm(b, nir_ubitfield_extract_imm(b, w7, 16, 1), 0));
+   nir_def *back = nir_iand(
+      b, nir_inot(b, ends),
+      nir_ior(b, nir_ugt_imm(b, total, HK_RAY_HIT_SLOTS - HK_RAY_HIT_GROUP),
+              nir_ine_imm(b, nir_ushr_imm(b, p.word, 16), 0)));
+
+   nir_push_if(b, nir_ior(b, commits, nir_ior(b, keep[0], keep[1])));
+   {
+      /* the triangle committed, or the first of those kept */
+      nir_def *two = nir_bcsel(b, opaque, tri1, nir_inot(b, keep[0]));
+      nir_def *e[3];
+      for (unsigned i = 0; i < 3; ++i)
+         e[i] = nir_bcsel(b, two, x.e[1][i], x.e[0][i]);
+      nir_def *ids =
+         nir_load_global(b, 3, 32, nir_iadd_imm(b, leaf, 0x34), .align_mul = 4);
+      nir_def *prim, *geom, *u, *v;
+      rp_hit_words(b, ids, two, e, nir_bcsel(b, two, x.rcp[1], x.rcp[0]),
+                   nir_bcsel(b, two, x.front[1], x.front[0]), &prim, &geom, &u, &v);
+      nir_def *lo = nir_unpack_64_2x32_split_x(b, leaf);
+      nir_def *leaf_tri = nir_ior(b, lo, nir_b2i32(b, two));
+
+      /* the instance leaf the walk is in */
+      nir_def *rec6 = rp_rec6(b, &p);
+      nir_def *halves[3];
+      for (unsigned i = 0; i < 3; ++i)
+         halves[i] = nir_load_scs_agx(b, 1, 16, rec6, .base = HK_RAY_LEAF + 0xc0 + 2 * i);
+
+      nir_push_if(b, opaque);
+      {
+         rp_store(b,
+                  nir_vec2(b, nir_ior_imm(b, prim, 1u << 30),
+                           nir_ior(b, geom, nir_ishl_imm(b, nir_b2i32(b, back), 30))),
+                  rec8, HK_RAY_COMMITTED);
+         rp_store(b, nir_vec2(b, u, v), rec8, HK_RAY_TRIANGLE);
+         nir_def *rec4 = rp_rec4(b, &p);
+         rp_store(b, leaf_tri, rec4, HK_RAY_PRIM_LO);
+         rp_store(b, nir_iand_imm(b, p.word, 0xffff), rec4, HK_RAY_PRIM_HI);
+         rp_store(b, mine, ray, 0x18);
+         for (unsigned i = 0; i < 3; ++i)
+            rp_store(b, halves[i], rec6, HK_RAY_LEAF + 2 * i);
+         rp_store(b, nir_ior_imm(b, nir_iand_imm(b, h, ~0x1f000000u), 0x01000000),
+                  rec8, HK_RAY_HEADER);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_def *inst_lo = nir_ior(b, nir_u2u32(b, halves[0]),
+                                    nir_ishl_imm(b, nir_u2u32(b, halves[1]), 16));
+         nir_def *inst_hi = nir_u2u32(b, halves[2]);
+         rp_hit_store(b, &p, rec8, slot, nir_bcsel(b, two, x.t[1], x.t[0]), u, v,
+                      prim, geom, leaf_tri, inst_lo, inst_hi);
+         /* both triangles of a folded quad */
+         nir_push_if(b, nir_iand(b, keep[0], keep[1]));
+         {
+            rp_hit_words(b, ids, nir_imm_true(b), x.e[1], x.rcp[1], x.front[1],
+                         &prim, &geom, &u, &v);
+            rp_hit_store(b, &p, rec8, nir_iadd_imm(b, slot, 1), x.t[1], u, v, prim,
+                         geom, nir_ior_imm(b, lo, 1), inst_lo, inst_hi);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+
+   nir_push_if(b, nir_ieq_imm(b, p.index, 0));
+   {
+      /* accept-any drops the hits kept (code 2) */
+      nir_push_if(b, nir_inot(b, ends));
+      rp_store(b, total, rec8, HK_RAY_HB_META);
+      nir_pop_if(b, NULL);
+      nir_push_if(b, nir_iand(b, back, nir_inot(b, found)));
+      {
+         nir_def *cc = nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_COMMITTED + 4);
+         rp_store(b, nir_ior_imm(b, cc, 1u << 30), rec8, HK_RAY_COMMITTED + 4);
+      }
+      nir_pop_if(b, NULL);
+      nir_def *code = nir_bcsel(b, found, nir_imm_int(b, 0), nir_imm_int(b, 1));
+      code = nir_bcsel(b, ends, nir_imm_int(b, 2), code);
+      code = nir_bcsel(b, back, nir_imm_int(b, 3), code);
+      rp_reply(b, &p,
+               nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior_imm(b, p.vrid, 0x1000)));
+   }
+   nir_pop_if(b, NULL);
+}
+
 /* A box leaf's test against a ray (o, the reciprocal of d with a zero
  * component's FLT_MAX, as the software walk's node test): the slabs' entry
  * and exit clamped to [tmin, tmax], a hit when the entry is not past the
@@ -1113,7 +1482,9 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
 
-   if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
+   if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand() && HK_PERF(dev, TRI4))
+      rp_quad_cand4(&b);
+   else if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
       rp_quad_cand(&b);
    else
       rp_build[p](&b);
