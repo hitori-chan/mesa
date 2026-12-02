@@ -374,8 +374,12 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
          if (index == stage_count) {
             stages[stage_count].id = s->id;
             holders[stage_count++] = s;
-            hk_merge_robustness(&rs, &s->rs);
          }
+
+         /* The ID leaves the robustness out: the same shader may come again
+          * with a stronger one
+          */
+         hk_merge_robustness(&rs, &s->rs);
 
          switch (s->vk.stage) {
          case MESA_SHADER_CLOSEST_HIT:
