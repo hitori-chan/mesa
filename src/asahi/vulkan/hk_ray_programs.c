@@ -1233,9 +1233,11 @@ rp_again(nir_builder *b, const struct hk_rp *p)
  * builder), as Metal's intersection function wraps its body
  * (AGCLLVMUserIntersectionShaderPass): accepted, it commits as an opaque
  * hit does; with terminate (or the ray's accept-first) the ray ends, code 2.
- * Nothing is handed back. The unit starts it at a leaf it does not take as
- * opaque, so the Header's forced opacity (15:14) and culls (17, 18, 4:3)
- * are read again here: a leaf forced opaque commits without the any-hit.
+ * No hit is handed back; the unit's own request for the ray is answered
+ * (rp_hand_back), but for an ended ray. The unit starts it at a leaf it does
+ * not take as opaque, so the Header's forced opacity (15:14) and culls (17,
+ * 18, 4:3) are read again here: a leaf forced opaque commits without the
+ * any-hit.
  *
  * Metal's form, which keeps the ray in SCS memory around the body, not in
  * registers (agx.ray_driver_test_hit, has_more_results, commit_parallel):
@@ -1497,6 +1499,12 @@ hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data)
       }
       nir_pop_if(b, NULL);
       code = nir_if_phi(b, hit_code, code);
+
+      nir_push_if(b, nir_ine_imm(b, code, 2));
+      struct hk_rp r = rp_again(b, &p);
+      nir_def *code2 = rp_hand_back(b, &r, rp_rec8(b, &r), code);
+      nir_pop_if(b, NULL);
+      code = nir_if_phi(b, code2, code);
 
       rp_reply(b, &p,
                nir_ior(b, nir_ishl_imm(b, code, 13), nir_ior_imm(b, p.vrid, 0x1000)));
