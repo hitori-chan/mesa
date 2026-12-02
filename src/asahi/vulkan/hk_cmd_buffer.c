@@ -277,6 +277,9 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
    perf_debug(cmd, "Begin command buffer");
 
+   cmd->simultaneous =
+      pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+
    /* What the command buffers before this one recorded is not known here */
    cmd->vertex_dep = true;
    cmd->avail_mem = cmd->avail_img = 0;
@@ -1389,7 +1392,17 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    uint8_t *map = cs->current;
 
    cs->tib = render->tilebuffer;
+
+   /* The first stream of a render pass instance that resumes one suspended
+    * before it: a submission may run the two as one render (hk_queue.c) */
+   cs->resumes = (render->flags & VK_RENDERING_RESUMING_BIT) &&
+                 render->nr_gfx_cs == 0;
    render->nr_gfx_cs++;
+
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      cs->att_views[i] = render->color_att[i].iview;
+   cs->att_views[HK_MAX_RTS] = render->depth_att.iview;
+   cs->att_views[HK_MAX_RTS + 1] = render->stencil_att.iview;
 
    /* Assume this is not the first control stream of the render pass, so
     * initially use the partial background/EOT program and ZLS control.
@@ -1444,6 +1457,7 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    cs->scissor = UTIL_DYNARRAY_INIT;
    cs->depth_bias = UTIL_DYNARRAY_INIT;
+   cs->vp_words = UTIL_DYNARRAY_INIT;
 
    /* All graphics state must be reemited in each control stream */
    hk_cmd_buffer_dirty_all(cmd);
