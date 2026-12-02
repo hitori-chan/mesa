@@ -37,6 +37,7 @@
 #include "nir_builtin_builder.h"
 #include "nir_intrinsics.h"
 #include "nir_intrinsics_indices.h"
+#include "nir_range_analysis.h"
 #include "nir_xfb_info.h"
 #include "shader_enums.h"
 #include "vk_graphics_state.h"
@@ -668,6 +669,8 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
  *    store   robust stores without their branch, out of bounds to the sink
  *            (the base and the index selected)
  *    atomic  robust atomics the same
+ *    ubo     robust uniform buffer loads at a dynamic offset: the base
+ *            selected, one check for the loads it holds for (hk_ubo_dyn)
  */
 /* clang-format off */
 static const struct debug_named_value hk_g15_robust_options[] = {
@@ -675,6 +678,7 @@ static const struct debug_named_value hk_g15_robust_options[] = {
    {"load",   HK_G15_ROB_LOAD,   "G15, soft faults: a robust load out of bounds reads unmapped memory, one select of its base"},
    {"store",  HK_G15_ROB_STORE,  "G15: a robust store out of bounds goes to a sink page, no branch"},
    {"atomic", HK_G15_ROB_ATOMIC, "G15: a robust atomic out of bounds goes to a sink page, no branch"},
+   {"ubo",    HK_G15_ROB_UBO,    "G15, soft faults: a robust uniform load out of bounds reads unmapped memory, a check shared by the loads it holds for"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -731,7 +735,7 @@ hk_g15_robust_in_force(const struct agx_device *dev)
       return flags & HK_G15_ROB_VEC;
 
    if (!agx_has_soft_fault((struct agx_device *)dev))
-      flags &= ~HK_G15_ROB_LOAD;
+      flags &= ~(HK_G15_ROB_LOAD | HK_G15_ROB_UBO);
 
    return flags;
 }
@@ -1161,6 +1165,11 @@ struct hk_ubo_lower {
    bool soft_fault;
    struct util_dynarray granules;
 
+   /* HK_G15_ROBUST=ubo: robust UBO loads at a dynamic offset lowered by
+    * hk_ubo_dyn_lower, the checks they share counted by hk_ubo_count_checks */
+   bool g15_rob_ubo;
+   struct util_dynarray checks;
+
    /* HK_G15_ROBUST=load: robust SSBO loads lowered by
     * lower_load_global_bounded_g15 */
    bool g15_rob_load;
@@ -1271,6 +1280,312 @@ hk_ubo_count_granules(nir_shader *nir, struct hk_ubo_lower *ctx)
    }
 }
 
+/* HK_G15_ROBUST=ubo: a robust uniform load at a dynamic offset, as its check
+ * and its address see it. The offset's 32-bit sum is split into
+ *
+ *    (the terms + add) [* stride] + k
+ *
+ * where the first part is a multiple of 2^n whatever the terms' values and
+ * k < 2^n, so that k is added without a carry: the 32-bit sum wraps exactly
+ * where the first part's does. With a stride the one term counts elements: the
+ * offset was amul(term, stride), which does not wrap in bounds
+ * (check_in_bounds' rule).
+ *
+ * The check is end <= the range rounded up to 64 B, end the load's last byte
+ * plus one from the first part, rounded up to a multiple of 2^n (at most 64).
+ * The first part and the rounded range are multiples of that, so the rounded
+ * end passes exactly where the exact one does, and the loads of one block of
+ * 2^n bytes share the check. A vector lies in one 64-B granule
+ * (split_ubo_vector), so it is in bounds or out as a whole, as each of its
+ * words is; a null descriptor's range is 0 and its loads all read zero.
+ */
+#define HK_UBO_TERMS 4
+
+struct hk_ubo_dyn {
+   nir_def *base, *bound;
+   nir_scalar term[HK_UBO_TERMS];
+   unsigned nr_terms;
+   uint32_t stride, add, k, end;
+};
+
+struct hk_ubo_check {
+   struct hk_ubo_dyn d;
+   unsigned selects;
+};
+
+/* The terms of a 32-bit sum, its constants summed in k and the descriptor's
+ * offset word (zero) left out */
+static bool
+hk_ubo_sum(nir_scalar s, nir_scalar zero, struct hk_ubo_dyn *d, uint32_t *k)
+{
+   s = nir_scalar_chase_movs(s);
+
+   if (nir_scalar_is_const(s)) {
+      *k += nir_scalar_as_uint(s);
+      return true;
+   }
+
+   if (zero.def && nir_scalar_equal(s, zero))
+      return true;
+
+   if (is_op(s, nir_op_iadd)) {
+      return hk_ubo_sum(nir_scalar_chase_alu_src(s, 0), zero, d, k) &&
+             hk_ubo_sum(nir_scalar_chase_alu_src(s, 1), zero, d, k);
+   }
+
+   if (d->nr_terms == HK_UBO_TERMS)
+      return false;
+
+   d->term[d->nr_terms++] = s;
+   return true;
+}
+
+/* The known zero low bits of a term; amul's (which NIR's analysis does not
+ * know) as a product without wrap */
+static unsigned
+hk_ubo_term_lsb(nir_scalar s, struct hash_table *ht)
+{
+   if (is_op(s, nir_op_amul)) {
+      unsigned n = nir_def_num_lsb_zero(ht, nir_scalar_chase_alu_src(s, 0)) +
+                   nir_def_num_lsb_zero(ht, nir_scalar_chase_alu_src(s, 1));
+      return MIN2(n, 32);
+   }
+
+   return nir_def_num_lsb_zero(ht, s);
+}
+
+static bool
+hk_ubo_dyn_init(nir_intrinsic_instr *intrin, struct hk_ubo_dyn *d)
+{
+   nir_scalar offset = nir_scalar_resolved(intrin->src[1].ssa, 0);
+   if (nir_scalar_is_const(offset))
+      return false;
+
+   *d = (struct hk_ubo_dyn){
+      .base = intrin->src[0].ssa,
+      .bound = intrin->src[2].ssa,
+   };
+
+   /* A buffer descriptor is an hk_buffer_address: the address, the range, and
+    * a word that is always zero, which a mutable binding's load reads as the
+    * offset (try_lower_load_vulkan_descriptor). It is the word after the
+    * range's in the load the range comes from. */
+   nir_scalar zero = {NULL, 0}, range = nir_scalar_resolved(d->bound, 0);
+   if (nir_scalar_is_intrinsic(range) && range.comp == 2 &&
+       range.def->num_components == 4 && range.def->bit_size == 32)
+      zero = nir_get_scalar(range.def, 3);
+
+   uint32_t k = 0;
+   if (!hk_ubo_sum(offset, zero, d, &k)) {
+      d->nr_terms = 1;
+      d->term[0] = offset;
+      k = 0;
+   }
+
+   /* The offset is a constant but for the word that is zero: a uniform load,
+    * left as it is */
+   if (!d->nr_terms)
+      return false;
+
+   struct hash_table ht;
+   _mesa_pointer_hash_table_init(&ht, NULL);
+   unsigned n = 32;
+
+   if (d->nr_terms == 1 && is_op(d->term[0], nir_op_amul)) {
+      nir_scalar srcs[] = {nir_scalar_chase_alu_src(d->term[0], 0),
+                           nir_scalar_chase_alu_src(d->term[0], 1)};
+      unsigned i = nir_scalar_is_const(srcs[0]) ? 1 : 0;
+
+      if (nir_scalar_is_const(srcs[1 - i]) &&
+          nir_scalar_as_uint(srcs[1 - i]) != 0) {
+         uint32_t stride = nir_scalar_as_uint(srcs[1 - i]);
+         nir_scalar x = nir_scalar_chase_movs(srcs[i]);
+
+         /* x | c, c in x's zero low bits, is x + c (Direct3D 12's records of
+          * vec4s) */
+         uint32_t c = 0;
+         if (is_op(x, nir_op_ior)) {
+            nir_scalar ors[] = {nir_scalar_chase_alu_src(x, 0),
+                                nir_scalar_chase_alu_src(x, 1)};
+            unsigned j = nir_scalar_is_const(ors[0]) ? 1 : 0;
+
+            if (nir_scalar_is_const(ors[1 - j])) {
+               uint32_t v = nir_scalar_as_uint(ors[1 - j]);
+               unsigned low = nir_def_num_lsb_zero(&ht, ors[j]);
+
+               if (low >= util_last_bit(v)) {
+                  c = v;
+                  x = nir_scalar_chase_movs(ors[j]);
+               }
+            }
+         }
+
+         /* The index is moved by whole strides only */
+         unsigned nx = MIN2(nir_def_num_lsb_zero(&ht, x) + (ffs(stride) - 1), 31);
+         uint32_t sum = k + c * stride;
+         uint32_t low = sum & BITFIELD_MASK(nx);
+         int32_t high = (int32_t)(sum - low);
+
+         if (c <= UINT16_MAX && stride <= UINT16_MAX &&
+             high % (int32_t)stride == 0) {
+            d->term[0] = x;
+            d->stride = stride;
+            d->add = high / (int32_t)stride;
+            d->k = low;
+            n = nx;
+         }
+      }
+   }
+
+   if (!d->stride) {
+      for (unsigned t = 0; t < d->nr_terms; ++t)
+         n = MIN2(n, hk_ubo_term_lsb(d->term[t], &ht));
+
+      n = MIN2(n, 31);
+      d->k = k & BITFIELD_MASK(n);
+      d->add = k - d->k;
+   }
+
+   _mesa_hash_table_fini(&ht, NULL);
+
+   /* k and the end stay small (a k past a block is in the index) */
+   unsigned size = (intrin->def.bit_size / 8) * intrin->num_components;
+   if (d->k > UINT16_MAX)
+      return false;
+
+   d->end = align(d->k + size, 1u << MIN2(n, 6));
+   return true;
+}
+
+static bool
+hk_ubo_same_check(const struct hk_ubo_dyn *a, const struct hk_ubo_dyn *b)
+{
+   if (a->base != b->base || a->bound != b->bound ||
+       a->nr_terms != b->nr_terms || a->stride != b->stride ||
+       a->add != b->add || a->end != b->end)
+      return false;
+
+   for (unsigned t = 0; t < a->nr_terms; ++t) {
+      if (!nir_scalar_equal(a->term[t], b->term[t]))
+         return false;
+   }
+
+   return true;
+}
+
+static void
+hk_ubo_count_checks(nir_shader *nir, struct hk_ubo_lower *ctx)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+            struct hk_ubo_check c = {0};
+            if (intrin->intrinsic !=
+                   nir_intrinsic_load_global_constant_bounded ||
+                !hk_ubo_dyn_init(intrin, &c.d))
+               continue;
+
+            struct hk_ubo_check *found = NULL;
+            util_dynarray_foreach(&ctx->checks, struct hk_ubo_check, o) {
+               if (hk_ubo_same_check(&o->d, &c.d)) {
+                  found = o;
+                  break;
+               }
+            }
+
+            if (!found) {
+               util_dynarray_append(&ctx->checks, c);
+               found = util_dynarray_top_ptr(&ctx->checks, struct hk_ubo_check);
+            }
+
+            found->selects += intrin->num_components *
+                              DIV_ROUND_UP(intrin->def.bit_size, 32);
+         }
+      }
+   }
+}
+
+/* The limit the index is compared with: x * stride + end <= range, as
+ * x < limit, without a wrap (usub_sat) */
+static nir_def *
+hk_ubo_limit(nir_builder *b, nir_def *range, uint32_t stride, uint32_t end)
+{
+   if (!stride)
+      return nir_usub_sat(b, range, nir_imm_int(b, end - 1));
+
+   if (util_is_power_of_two_nonzero(stride) && end % stride == 0) {
+      return nir_usub_sat(b, nir_ushr_imm(b, range, util_logbase2(stride)),
+                          nir_imm_int(b, end / stride - 1));
+   }
+
+   /* ceil((range - (end - 1)) / stride); a range of 4 GiB less a stride does
+    * not exist (maxUniformBufferRange) */
+   return nir_udiv_imm(
+      b,
+      nir_iadd_imm(b, nir_usub_sat(b, range, nir_imm_int(b, end - 1)),
+                   stride - 1),
+      stride);
+}
+
+/* One select of the base (two words) where a check zeroes three words or more,
+ * else a select a word */
+static nir_def *
+hk_ubo_dyn_lower(nir_builder *b, nir_intrinsic_instr *intrin,
+                 struct hk_ubo_lower *ctx)
+{
+   struct hk_ubo_dyn d;
+   if (!hk_ubo_dyn_init(intrin, &d))
+      return NULL;
+
+   unsigned selects =
+      intrin->num_components * DIV_ROUND_UP(intrin->def.bit_size, 32);
+   util_dynarray_foreach(&ctx->checks, struct hk_ubo_check, o) {
+      if (hk_ubo_same_check(&o->d, &d)) {
+         selects = MAX2(selects, o->selects);
+         break;
+      }
+   }
+
+   nir_def *idx = NULL;
+   for (unsigned t = 0; t < d.nr_terms; ++t) {
+      nir_def *v =
+         d.stride ? nir_mov_scalar(b, d.term[t]) : hk_rob_unrelax(b, d.term[t]);
+      idx = idx ? nir_iadd(b, idx, v) : v;
+   }
+   idx = nir_iadd_imm(b, idx, d.add);
+
+   nir_def *range = nir_iand_imm(
+      b, nir_uadd_sat(b, d.bound, nir_imm_int(b, HK_MIN_UBO_ALIGNMENT - 1)),
+      ~(HK_MIN_UBO_ALIGNMENT - 1));
+   nir_def *valid = nir_ult(b, idx, hk_ubo_limit(b, range, d.stride, d.end));
+
+   bool select_base = selects >= 3;
+   nir_def *base = d.base;
+   if (select_base)
+      base = hk_rob_base(b, base, valid, HK_G15_OOB_HI);
+
+   nir_def *offset = d.stride ? nir_amul_imm(b, idx, d.stride) : idx;
+   offset = nir_iadd_imm(b, offset, d.k);
+
+   nir_def *val = nir_load_global_constant(
+      b, intrin->def.num_components, intrin->def.bit_size,
+      nir_iadd(b, base, nir_u2u64(b, offset)),
+      .align_mul = nir_intrinsic_align_mul(intrin),
+      .align_offset = nir_intrinsic_align_offset(intrin),
+      .access = nir_intrinsic_access(intrin));
+
+   if (!select_base) {
+      val = nir_bcsel(b, valid, val,
+                      nir_imm_zero(b, val->num_components, val->bit_size));
+   }
+
+   return val;
+}
+
 static bool
 lower_load_global_constant_offset_instr(nir_builder *b,
                                         nir_intrinsic_instr *intrin, void *data)
@@ -1297,6 +1612,15 @@ lower_load_global_constant_offset_instr(nir_builder *b,
       return false;
 
    b->cursor = nir_before_instr(&intrin->instr);
+
+   if (intrin->intrinsic == nir_intrinsic_load_global_constant_bounded &&
+       ctx->g15_rob_ubo) {
+      nir_def *val = hk_ubo_dyn_lower(b, intrin, ctx);
+      if (val) {
+         nir_def_replace(&intrin->def, val);
+         return true;
+      }
+   }
 
    nir_def *base_addr = intrin->src[0].ssa;
    nir_def *offset = intrin->src[1].ssa;
@@ -1934,8 +2258,10 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    struct hk_ubo_lower ubo = {
       .soft_fault = agx_has_soft_fault(&dev->dev),
       .g15_rob_load = robust_ssbo && (rob & HK_G15_ROB_LOAD),
+      .g15_rob_ubo = rob & HK_G15_ROB_UBO,
    };
    util_dynarray_init(&ubo.granules, NULL);
+   util_dynarray_init(&ubo.checks, NULL);
    bool split = false;
    NIR_PASS(split, nir, nir_shader_intrinsics_pass, split_ubo_vector,
             nir_metadata_control_flow, &ubo.soft_fault);
@@ -1949,9 +2275,13 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       hk_ubo_count_granules(nir, &ubo);
    }
 
+   if (ubo.g15_rob_ubo)
+      hk_ubo_count_checks(nir, &ubo);
+
    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
             lower_load_global_constant_offset_instr, nir_metadata_none, &ubo);
    util_dynarray_fini(&ubo.granules);
+   util_dynarray_fini(&ubo.checks);
 
    assert(nir->info.shared_size == 0);
 
