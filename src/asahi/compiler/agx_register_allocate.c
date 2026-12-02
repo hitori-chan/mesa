@@ -1751,11 +1751,15 @@ agx_ra(agx_context *ctx)
     * scratch buffer, so internal programs spill too. A preamble does not:
     * it ran inside the entry program before the specTPR, and since the entry
     * program runs it after (agx_esl.c) its spilling is not tried. Nor does a
-    * prolog or epilog, whose stack the entry program does not see. */
+    * prolog or epilog, whose stack the entry program does not see. A ray
+    * program over its registers compiles with its spills: its stub has no
+    * stack, so the driver refuses it by its stack size (hk_ray_user_compile). */
    bool can_spill =
-      g15 ? !ctx->is_preamble && !ctx->key->secondary : ctx->key->has_scratch;
+      g15 ? !ctx->is_preamble && (!ctx->key->secondary || ctx->key->ray_program)
+          : ctx->key->has_scratch;
 
-   bool force_spilling = (agx_compiler_debug & AGX_DBG_SPILL) && can_spill;
+   bool force_spilling = (agx_compiler_debug & AGX_DBG_SPILL) && can_spill &&
+                         !ctx->key->ray_program;
 
    /* Determine maximum possible registers. We won't exceed this! */
    unsigned max_possible_regs = AGX_NUM_REGS;
@@ -1830,7 +1834,7 @@ agx_ra(agx_context *ctx)
    if (g15)
       max_possible_regs = MIN2(max_possible_regs, agx_g15_max_regs(ctx));
 
-   /* A ray-unit driver program cannot spill (no stack in its stub). G15
+   /* A ray-unit program has no stack to spill to in its stub. G15
     * declares no register count anywhere (spec compute-program.md, The GPR
     * count): r63 keeps it within what Apple's compute and main programs use
     * (r39, r70). The replays' programs ran r0-r31; above is not verified.
