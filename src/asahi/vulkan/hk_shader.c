@@ -693,8 +693,9 @@ hk_g15_robust(void)
 }
 
 /* The base an out-of-bounds load takes: 256 GiB (high word 0x40, low word
- * 0). With its 32-bit offset, which the address mode shifts by up to 4
- * (agx_nir_lower_address), it lands in [256 GiB, 256 GiB + 64 GiB + its size).
+ * 0). With its 32-bit offset, which the address mode shifts by up to 4, and its
+ * constant byte offset (agx_nir_lower_address; AGX_G15_MAX_LOAD_OFFSET), it
+ * lands in [256 GiB, 256 GiB + 64 GiB + 32 KiB + its size).
  * On G15 user memory ends at 256 GiB (the read-only alias of the sparse heap,
  * agx_device.c) and the kernel's range starts at 512 GiB, so nothing is mapped
  * there; checked on the device (hk_g15_oob_free). A soft fault reads zeros
@@ -716,7 +717,8 @@ static bool
 hk_g15_oob_free(const struct agx_device *dev)
 {
    const uint64_t start = (uint64_t)HK_G15_OOB_HI << 32;
-   const uint64_t end = start + (1ull << 36) + AIL_PAGESIZE;
+   const uint64_t end = start + (1ull << 36) +
+                        align64(AGX_G15_MAX_LOAD_OFFSET + 64, AIL_PAGESIZE);
    const uint64_t sink = (uint64_t)HK_G15_SINK_HI << 32;
    return dev->user_va_end <= start && end <= sink &&
           sink + AIL_PAGESIZE <= dev->kernel_va_start;
