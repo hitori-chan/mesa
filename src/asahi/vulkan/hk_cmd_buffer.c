@@ -35,6 +35,9 @@
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/u_debug.h"
+#include "util/os_time.h" /* [tr] HK_TR_CSTBAR */
+#include "util/u_atomic.h"
+#include <inttypes.h>
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 
@@ -619,6 +622,37 @@ hk_barrier_orders_cdm(const VkDependencyInfo *info)
    return false;
 }
 
+/* [tr] HK_TR_CSTBAR=1: the pipeline barriers, those that ended an open compute
+ * stream and those that left one open, to stderr every 10 s at most
+ */
+static void
+hk_tr_cstbar(bool open_cs, bool ended)
+{
+   static int on = -1;
+   static uint64_t n_all, n_end, n_open, last;
+
+   if (on < 0)
+      on = debug_get_bool_option("HK_TR_CSTBAR", false);
+   if (!on)
+      return;
+
+   p_atomic_inc(&n_all);
+   if (ended)
+      p_atomic_inc(&n_end);
+   if (open_cs && !ended)
+      p_atomic_inc(&n_open);
+
+   uint64_t now = os_time_get_nano();
+   uint64_t l = p_atomic_read(&last);
+   if (now - l > 10000000000ull && p_atomic_cmpxchg(&last, l, now) == l) {
+      fprintf(stderr,
+              "[tr] cstbar: %" PRIu64 " barriers, %" PRIu64
+              " ended a compute stream, %" PRIu64 " left one open\n",
+              p_atomic_read(&n_all), p_atomic_read(&n_end),
+              p_atomic_read(&n_open));
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
@@ -651,11 +685,17 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     * memoryBarrierWithScope: 0x18faab; its skipped-global-barrier count).
     * HK_PERFTEST=cdmbarrier ends the stream at every barrier.
     */
+   bool tr_open = cmd->current_cs.cs != NULL; /* [tr] HK_TR_CSTBAR */
+   bool tr_end = false;
+
    if (dev->dev.params.gpu_generation < 15 || HK_PERF(dev, CDMBARRIER) ||
-       hk_barrier_orders_cdm(pDependencyInfo))
+       hk_barrier_orders_cdm(pDependencyInfo)) {
+      tr_end = tr_open;
       hk_cmd_buffer_end_compute(cmd);
-   else if (cmd->current_cs.cs)
+   } else if (cmd->current_cs.cs)
       perf_debug(cmd, "Barrier past the compute stream");
+
+   hk_tr_cstbar(tr_open, tr_end);
 
    hk_cmd_buffer_end_graphics(cmd);
    hk_zero_initialized_transitions(cmd, pDependencyInfo);
