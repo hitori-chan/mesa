@@ -148,6 +148,19 @@ bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
 nir_def *hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d,
                           nir_def *bmin, nir_def *bmax, nir_def *options);
 
+/* Its first part, what the push's test of the instance's box also reads: the
+ * origin less the bounds' corners, and reach, how far the bounds' far corner
+ * is from the origin: along kz, plus the farther of the other two axes
+ */
+struct hk_ray_axes {
+   nir_def *y, *z, *kz, *lo[3], *hi[3], *reach;
+};
+
+struct hk_ray_axes hk_nir_ray_axes(nir_builder *b, nir_def *o, nir_def *d,
+                                   nir_def *bmin, nir_def *bmax);
+nir_def *hk_nir_ray_axes_word7(nir_builder *b, const struct hk_ray_axes *a,
+                               nir_def *d, nir_def *options);
+
 /* G15's ray unit's candidate path, the default under hwrt: non-opaque
  * triangles and boxes as candidates, the ray's and the instances' forced
  * opacity and the culls. HK_HWRT_CAND=0 takes the opaque path instead, which
