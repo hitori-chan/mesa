@@ -359,6 +359,16 @@ struct hk_api_shader {
    /* Is this an internal passthrough geometry shader? */
    bool is_passthrough;
 
+   /* A ray-tracing pipeline's kernel: its any-hits' program in a user slot
+    * (hk_link_rt_pipeline), released with it
+    */
+   struct hk_ray_user ray_user;
+
+   /* Every slot was taken when it was linked, so it runs the any-hits itself:
+    * not for the caches, whose key says nothing of the slots
+    */
+   bool ray_user_full;
+
    char *debug_nir_dump;
    char *debug_agx_dump;
 
@@ -547,6 +557,14 @@ void hk_result_cache_finish(struct hk_result_cache *cache);
 
 void hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev,
                                 nir_shader *nir);
+
+/* A ray-tracing pipeline's user-slot program (hk_rt_pipeline.c), lowered as
+ * its kernel is
+ */
+void hk_lower_rt_user_program(struct hk_device *dev, nir_shader *nir,
+                              const struct vk_pipeline_robustness_state *rs,
+                              uint32_t set_layout_count,
+                              struct vk_descriptor_set_layout *const *set_layouts);
 
 void hk_api_shader_destroy(struct vk_device *vk_dev,
                            struct vk_shader *vk_shader,

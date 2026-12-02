@@ -1194,6 +1194,14 @@ hk_device_init_accel_struct(struct hk_device *dev)
  */
 #define HK_RAY_TABLE_SIZE    0x3800
 
+/* The user slots' window, 16 KiB pages. The unit starts a user slot's entry
+ * only on a page below the window's last (the last page itself starts
+ * nothing: at last page 0 a leaf the unit does not take as opaque started no
+ * program at all and its hits were lost, at 1 the first page's slots start
+ * and the second's do not), so the table's page needs one after it.
+ */
+#define HK_RAY_WINDOW_PAGES  2
+
 /* The ray unit's state for a compute command (the kernel's
  * DRM_ASAHI_COMPUTE_RAY_QUERY): the SCS's 4 KiB pages per core are its
  * layout's end rounded up plus one, their list's a 256th of them, as Metal
@@ -1211,7 +1219,7 @@ hk_ray_unit_state(uint64_t table, uint64_t default_entry[2])
       .table = table,
       .table_size = HK_RAY_TABLE_SIZE,
       .window = table,
-      .window_last_page = 0,
+      .window_last_page = HK_RAY_WINDOW_PAGES - 1,
       .default_entry = {default_entry[0], default_entry[1]},
       .scs_pages = pages,
       .scs_list_pages = DIV_ROUND_UP(pages, 256),
@@ -1243,14 +1251,21 @@ hk_ray_unit_state(uint64_t table, uint64_t default_entry[2])
 
 /* A program's stub, as Metal's compute entry's tail (the replays' hwasm.stub):
  * speclm, ldshdr of the body (64 B aligned, its size class from its size),
- * spectpr with no coordinate registers or stack, stop: 32 bytes
+ * spectpr backing the coordinate registers the body writes and no stack,
+ * stop: 32 bytes. A G15 sample writes its coordinates to coordinate registers
+ * (agx3_cr_count), which an entry program must back as intersect_ray's
+ * (#732): with none backed a user slot program's sample read 0 (rt-utable
+ * build 3's texk; build 4's texc backs them).
  */
 static void
-hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
+hk_ray_stub(uint8_t *out, uint64_t body, size_t size, unsigned crs)
 {
    static const uint8_t speclm[8] = {0x77, 0x00, 0x2a, 0x41, 0, 0, 0, 0};
-   static const uint8_t spectpr[10] = {0xf7, 0x00, 0x2a, 0, 0, 0, 0, 0, 0, 0};
    static const uint8_t stop[4] = {0x0e, 0, 0, 0};
+   struct util_dynarray spectpr;
+   util_dynarray_init(&spectpr, NULL);
+   agx3_emit_spectpr(&spectpr, crs, 0);
+   assert(spectpr.size == 10);
    static const uint8_t size_class[4] = {2, 0, 1, 3};
    uint64_t lo = 0x2A0177 | ((body >> 6) << 23);
    uint16_t hi = (size_class[MIN2(size >> 7, 3)] << 1) | ((body >> 47) & 1);
@@ -1259,8 +1274,89 @@ hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
    memcpy(out, speclm, 8);
    memcpy(out + 8, &lo, 8);
    memcpy(out + 16, &hi, 2);
-   memcpy(out + 18, spectpr, 10);
+   memcpy(out + 18, spectpr.data, 10);
    memcpy(out + 28, stop, 4);
+   util_dynarray_fini(&spectpr);
+}
+
+/* Pipelines run their any-hits in a user slot's program (hk_rt_pipeline.c)
+ * on the candidate path, unless HK_PERFTEST=noahunit
+ */
+bool
+hk_ray_user_enabled(const struct hk_device *dev)
+{
+   return hk_hwrt(dev) &&
+          (dev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY) &&
+          hk_hwrt_cand() && !HK_PERF(dev, NOAHUNIT);
+}
+
+/* A pipeline's program in a free user slot: its stub and body in a code BO
+ * of their own, the slot's entry 8 s + 2 (a quad leaf's) its stub with the
+ * quad program's word 1, as the driver table's entry 10. False, with no slot,
+ * when every slot is taken, the BO cannot be made or the device has no slots.
+ */
+bool
+hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u)
+{
+   if (!hk_ray_user_enabled(dev) || !dev->ray_unit.table)
+      return false;
+
+   unsigned len = u->code_size;
+   struct agx_bo *bo =
+      agx_bo_create(&dev->dev, ALIGN_POT(64 + ALIGN_POT(len, 64), 0x4000), 0,
+                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Ray unit user program");
+   if (!bo)
+      return false;
+
+   uint8_t *code = agx_bo_map(bo);
+   memset(code, 0, 64);
+   memcpy(code + 64, u->code, len);
+   hk_ray_stub(code, bo->va->addr + 64, len, u->cr_count);
+
+   simple_mtx_lock(&dev->ray_unit.lock);
+   int s = -1;
+   for (unsigned i = 0; i < HK_RAY_USER_SLOTS && s < 0; ++i) {
+      if (!(dev->ray_unit.user[i / 32] & BITFIELD_BIT(i % 32)))
+         s = i;
+   }
+   if (s >= 0) {
+      dev->ray_unit.user[s / 32] |= BITFIELD_BIT(s % 32);
+      uint64_t *table = agx_bo_map(dev->ray_unit.table);
+      uint64_t *e = table + 2 * (8 * (HK_RAY_USER_FIRST + s) + 2);
+      e[0] = bo->va->addr;
+      e[1] = HK_RAY_W1_SLOT;
+   }
+   simple_mtx_unlock(&dev->ray_unit.lock);
+
+   if (s < 0) {
+      agx_bo_unreference(&dev->dev, bo);
+      return false;
+   }
+
+   u->bo = bo;
+   u->slot = HK_RAY_USER_FIRST + s;
+   return true;
+}
+
+/* The program freed, its slot back to the driver's quad entry, then free: no
+ * command that uses the pipeline runs any more (vkDestroyPipeline's rule)
+ */
+void
+hk_ray_user_release(struct hk_device *dev, struct hk_ray_user *u)
+{
+   if (u->bo) {
+      unsigned s = u->slot - HK_RAY_USER_FIRST;
+      simple_mtx_lock(&dev->ray_unit.lock);
+      uint64_t *table = agx_bo_map(dev->ray_unit.table);
+      memcpy(table + 2 * (8 * u->slot + 2), table + 2 * HK_RAY_QUAD, 16);
+      dev->ray_unit.user[s / 32] &= ~BITFIELD_BIT(s % 32);
+      simple_mtx_unlock(&dev->ray_unit.lock);
+
+      agx_bo_unreference(&dev->dev, u->bo);
+   }
+
+   free(u->code);
+   *u = (struct hk_ray_user){0};
 }
 
 /* The driver table, in a 16 KiB page of its own, which is the window: its
@@ -1325,7 +1421,7 @@ hk_ray_unit_init(struct hk_device *dev)
    uint64_t at[ARRAY_SIZE(ours)];
    memset(code, 0, ALIGN_POT(size, 0x4000));
    memcpy(code + 64, hk_ray_miss, sizeof(hk_ray_miss));
-   hk_ray_stub(code, code_va + 64, sizeof(hk_ray_miss));
+   hk_ray_stub(code, code_va + 64, sizeof(hk_ray_miss), 0);
 
    size_t off = 64 + ALIGN_POT(sizeof(hk_ray_miss), 64);
    for (unsigned i = 0; i < ARRAY_SIZE(ours); ++i) {
@@ -1333,15 +1429,17 @@ hk_ray_unit_init(struct hk_device *dev)
          continue;
       unsigned len = bins[i].info.binary_size;
       memcpy(code + off + 64, bins[i].binary, len);
-      hk_ray_stub(code + off, code_va + off + 64, len);
+      hk_ray_stub(code + off, code_va + off + 64, len, bins[i].info.cr_count);
       at[i] = code_va + off;
       off += 64 + ALIGN_POT(len, 64);
       free(bins[i].binary);
    }
    uint64_t miss_va = on[0] ? at[0] : code_va;
 
+   const bool user = hk_ray_user_enabled(dev);
    dev->ray_unit.table =
-      agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
+      agx_bo_create(&dev->dev, HK_RAY_WINDOW_PAGES * 0x4000, 0x4000, 0,
+                    "Ray unit driver table");
    if (!dev->ray_unit.table) {
       agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
       dev->ray_unit.programs = NULL;
@@ -1349,7 +1447,7 @@ hk_ray_unit_init(struct hk_device *dev)
    }
 
    uint64_t *table = agx_bo_map(dev->ray_unit.table);
-   memset(table, 0, 0x4000);
+   memset(table, 0, HK_RAY_WINDOW_PAGES * 0x4000);
    for (unsigned i = 0; i < HK_RAY_TABLE_SIZE / 16; ++i) {
       table[2 * i + 0] = miss_va;
       table[2 * i + 1] = HK_RAY_W1_SLOT;
@@ -1366,10 +1464,26 @@ hk_ray_unit_init(struct hk_device *dev)
          table[2 * (ours[i].slot + 1) + 0] = at[i];
    }
 
+   /* a free user slot's entry is the quad leaf's program (entry 10's, which
+    * hands a non-opaque hit back), so a leaf that reaches one is a
+    * pipeline's without a slot
+    */
+   if (user) {
+      for (unsigned s = 0; s < HK_RAY_USER_SLOTS; ++s) {
+         memcpy(table + 2 * (8 * (HK_RAY_USER_FIRST + s) + 2),
+                table + 2 * HK_RAY_QUAD, 16);
+      }
+   }
+   static_assert(8 * (HK_RAY_USER_FIRST + HK_RAY_USER_SLOTS - 1) + 2 <
+                    HK_RAY_TABLE_SIZE / 16,
+                 "the user slots' entries in the driver table");
+
    uint64_t miss[2] = {miss_va, HK_RAY_W1_DEFAULT};
    dev->ray_unit.state = hk_ray_unit_state(dev->ray_unit.table->va->addr, miss);
-   /* Metal's 1550 with its 92-byte record; ours holds the candidates too */
-   assert(dev->ray_unit.state.scs_pages == 2126);
+   /* Metal's 1550 with its 92-byte record; ours holds the candidates and the
+    * payload too
+    */
+   assert(dev->ray_unit.state.scs_pages == 2150);
 
    dev->ray_unit.heap = agx_bo_create(&dev->dev, HK_RAY_HEAP_SLOTS * 16, 0, 0,
                                       "BVH heap");

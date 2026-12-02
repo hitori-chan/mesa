@@ -135,6 +135,11 @@ bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
  * box and G15's candidate path tests triangles alone
  */
 #define HK_RT_TRACE_QUERY_TRI_NAME "trace.query.tri"
+/* The same when the any-hits run in a user slot's program too
+ * (HK_RQ_USER_FLAG): nothing is handed back, so the first proceed walks to
+ * the end
+ */
+#define HK_RT_TRACE_QUERY_USER_NAME "trace.query.user"
 
 /* A ray's word 7 for G15's ray unit, from its origin, direction and the
  * structure's bounds (hk_nir_lower_ray_queries.c): the query's, and the
@@ -196,6 +201,40 @@ void hk_g15_wbw_init(nir_builder *b, nir_def *o, nir_def *d, nir_def *w7,
 struct hk_g15_tri hk_g15_tri_test(nir_builder *b, nir_def *leaf, nir_def *tri,
                                   const struct hk_g15_wbw *r, nir_def *tmin,
                                   nir_def *tmax);
+
+/* A non-opaque hit in a user-slot program (hk_ray_user_quad): t, the
+ * barycentrics, the primitive and geometry IDs, the front face, the quad
+ * leaf with the triangle in bit 0, the instance leaf, the ray's tmin, the
+ * world ray and the trace's HK_RAY_USER_DATA words
+ */
+/* A pipeline trace with a user slot (build_walk_query): bits past Vulkan's
+ * in its query's ray flags, 24 set, the trace's SBT record offset in 19:16
+ * and stride in 23:20, which rq_unit_start puts in the record
+ * (HK_RAY_USER_DATA), the slot (load_rt_user_agx) in InstanceData +4
+ */
+#define HK_RQ_USER_FLAG (1u << 24)
+
+struct hk_ray_user_hit {
+   nir_def *t, *u, *v, *prim, *geom, *front;
+   nir_def *leaf, *inst, *tmin, *origin, *dir, *udata;
+};
+
+/* The pipeline's any-hit on a hit: accept and terminate, booleans */
+typedef void (*hk_ray_user_hit_fn)(nir_builder *b, void *data,
+                                   const struct hk_ray_user_hit *hit,
+                                   nir_def **accept, nir_def **terminate);
+
+void hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data);
+
+/* The SCS address of word w of a ray's payload (HK_RAY_PAYLOAD), ray its
+ * 12-bit ID: a program's sr105 & 0xfff, the issuing kernel's sr106
+ */
+nir_def *hk_ray_payload_addr(nir_builder *b, nir_def *ray, unsigned w);
+bool hk_ray_user_lower_uniforms(nir_shader *nir);
+struct hk_device;
+struct agx_shader_part;
+const char *hk_ray_user_compile(struct hk_device *dev, nir_shader *nir,
+                                struct agx_shader_part *bin);
 
 /* A box leaf against a ray (inv the direction's reciprocal, FLT_MAX for a
  * zero component), the box program's test and the issuing kernel's: a hit,
@@ -260,6 +299,18 @@ struct hk_rt_kernel_info {
 
    /* maxPipelineRayRecursionDepth */
    uint32_t max_recursion_depth;
+
+   /* Whether the pipeline has a user-slot program (hk_ray_user_install): its
+    * traces' any-hits run there, in the slot it holds (load_rt_user_agx),
+    * and the kernel has none
+    */
+   bool ray_user;
+
+   /* With a program, the payload words its program reads or writes, which the
+    * trace copies to the ray's SCS payload before the walk (in), and those
+    * it writes, copied back after it (out): a bit a 32-bit word
+    */
+   uint8_t ray_payload_in, ray_payload_out;
 };
 
 /* Whether a pipeline needs the dispatcher (tier 2) rather than one inlined
@@ -267,6 +318,19 @@ struct hk_rt_kernel_info {
  * or miss shader that traces deeper than the first level.
  */
 bool hk_nir_rt_needs_dispatcher(const struct hk_rt_kernel_info *info);
+
+/* Why a pipeline's any-hits cannot run in a user slot's program, or NULL */
+const char *hk_nir_rt_user_refusal(const struct hk_rt_kernel_info *info);
+
+/* The user slot's program: the quad leaf's test with the any-hits inlined,
+ * their payload the ray's in SCS. NULL and why when it cannot be built; else
+ * the payload words it reads or writes and those it writes (in, out).
+ */
+nir_shader *hk_nir_build_rt_user_program(const nir_shader_compiler_options *options,
+                                         const struct hk_rt_kernel_info *info,
+                                         uint8_t *payload_in,
+                                         uint8_t *payload_out,
+                                         const char **why);
 
 /* Tier 1: every stage inlined where it is called */
 nir_shader *hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,
