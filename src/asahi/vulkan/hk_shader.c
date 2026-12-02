@@ -1401,32 +1401,39 @@ hk_ubo_dyn_init(nir_intrinsic_instr *intrin, struct hk_ubo_dyn *d)
          uint32_t stride = nir_scalar_as_uint(srcs[1 - i]);
          nir_scalar x = nir_scalar_chase_movs(srcs[i]);
 
-         /* x | c, c in x's zero low bits, is x + c (Direct3D 12's records of
-          * vec4s) */
-         uint32_t c = 0;
-         if (is_op(x, nir_op_ior)) {
-            nir_scalar ors[] = {nir_scalar_chase_alu_src(x, 0),
-                                nir_scalar_chase_alu_src(x, 1)};
-            unsigned j = nir_scalar_is_const(ors[0]) ? 1 : 0;
+         /* The index's own constants: x + c (as the sum wraps, so do the
+          * strides: add below), and x | c with c in x's zero low bits, which
+          * is x + c (Direct3D 12's records of vec4s) */
+         int64_t c = 0;
+         while (is_op(x, nir_op_ior) || is_op(x, nir_op_iadd)) {
+            nir_scalar xs[] = {nir_scalar_chase_alu_src(x, 0),
+                               nir_scalar_chase_alu_src(x, 1)};
+            unsigned j = nir_scalar_is_const(xs[0]) ? 1 : 0;
+            if (!nir_scalar_is_const(xs[1 - j]))
+               break;
 
-            if (nir_scalar_is_const(ors[1 - j])) {
-               uint32_t v = nir_scalar_as_uint(ors[1 - j]);
-               unsigned low = nir_def_num_lsb_zero(&ht, ors[j]);
-
-               if (low >= util_last_bit(v)) {
-                  c = v;
-                  x = nir_scalar_chase_movs(ors[j]);
-               }
+            uint32_t v = nir_scalar_as_uint(xs[1 - j]);
+            if (is_op(x, nir_op_ior)) {
+               if (v > UINT16_MAX ||
+                   nir_def_num_lsb_zero(&ht, xs[j]) < util_last_bit(v))
+                  break;
+               c += v;
+            } else {
+               if ((int32_t)v > INT16_MAX || (int32_t)v < INT16_MIN)
+                  break;
+               c += (int32_t)v;
             }
+
+            x = nir_scalar_chase_movs(xs[j]);
          }
 
          /* The index is moved by whole strides only */
          unsigned nx = MIN2(nir_def_num_lsb_zero(&ht, x) + (ffs(stride) - 1), 31);
-         uint32_t sum = k + c * stride;
+         uint32_t sum = k + (uint32_t)c * stride;
          uint32_t low = sum & BITFIELD_MASK(nx);
          int32_t high = (int32_t)(sum - low);
 
-         if (c <= UINT16_MAX && stride <= UINT16_MAX &&
+         if (stride <= UINT16_MAX / 2 && c >= INT16_MIN && c <= UINT16_MAX &&
              high % (int32_t)stride == 0) {
             d->term[0] = x;
             d->stride = stride;
@@ -1509,26 +1516,42 @@ hk_ubo_count_checks(nir_shader *nir, struct hk_ubo_lower *ctx)
    }
 }
 
+/* The range rounded up to 64 B, in units of 1 << shift bytes, after the range's
+ * definition: once a buffer, outside the loops that load from it */
+static nir_def *
+hk_ubo_range(nir_builder *b, nir_def *bound, unsigned shift)
+{
+   nir_scalar s = nir_scalar_resolved(bound, 0);
+   nir_cursor cursor = b->cursor;
+   b->cursor = nir_after_instr_and_phis(nir_def_instr(s.def));
+
+   nir_def *range = nir_uadd_sat(b, nir_mov_scalar(b, s),
+                                 nir_imm_int(b, HK_MIN_UBO_ALIGNMENT - 1));
+   range = nir_iand_imm(b, range, ~(HK_MIN_UBO_ALIGNMENT - 1));
+   range = nir_ushr_imm(b, range, shift);
+
+   b->cursor = cursor;
+   return range;
+}
+
 /* The limit the index is compared with: x * stride + end <= range, as
  * x < limit, without a wrap (usub_sat) */
 static nir_def *
-hk_ubo_limit(nir_builder *b, nir_def *range, uint32_t stride, uint32_t end)
+hk_ubo_limit(nir_builder *b, nir_def *bound, uint32_t stride, uint32_t end)
 {
    if (!stride)
-      return nir_usub_sat(b, range, nir_imm_int(b, end - 1));
+      return nir_usub_sat(b, hk_ubo_range(b, bound, 0), nir_imm_int(b, end - 1));
 
    if (util_is_power_of_two_nonzero(stride) && end % stride == 0) {
-      return nir_usub_sat(b, nir_ushr_imm(b, range, util_logbase2(stride)),
+      return nir_usub_sat(b, hk_ubo_range(b, bound, util_logbase2(stride)),
                           nir_imm_int(b, end / stride - 1));
    }
 
    /* ceil((range - (end - 1)) / stride); a range of 4 GiB less a stride does
     * not exist (maxUniformBufferRange) */
-   return nir_udiv_imm(
-      b,
-      nir_iadd_imm(b, nir_usub_sat(b, range, nir_imm_int(b, end - 1)),
-                   stride - 1),
-      stride);
+   nir_def *limit = nir_usub_sat(b, hk_ubo_range(b, bound, 0),
+                                 nir_imm_int(b, end - 1));
+   return nir_udiv_imm(b, nir_iadd_imm(b, limit, stride - 1), stride);
 }
 
 /* One select of the base (two words) where a check zeroes three words or more,
@@ -1558,10 +1581,7 @@ hk_ubo_dyn_lower(nir_builder *b, nir_intrinsic_instr *intrin,
    }
    idx = nir_iadd_imm(b, idx, d.add);
 
-   nir_def *range = nir_iand_imm(
-      b, nir_uadd_sat(b, d.bound, nir_imm_int(b, HK_MIN_UBO_ALIGNMENT - 1)),
-      ~(HK_MIN_UBO_ALIGNMENT - 1));
-   nir_def *valid = nir_ult(b, idx, hk_ubo_limit(b, range, d.stride, d.end));
+   nir_def *valid = nir_ult(b, idx, hk_ubo_limit(b, d.bound, d.stride, d.end));
 
    bool select_base = selects >= 3;
    nir_def *base = d.base;
