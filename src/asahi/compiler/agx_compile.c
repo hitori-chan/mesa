@@ -3590,6 +3590,14 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
                                      agx_immediate(3));
    }
 
+   case nir_intrinsic_simd_shuffle_up_agx:
+      return agx_shuffle_up_to(b, dst, agx_src_index(&instr->src[0]),
+                               agx_immediate(nir_intrinsic_base(instr)));
+
+   case nir_intrinsic_simd_shuffle_down_agx:
+      return agx_shuffle_down_to(b, dst, agx_src_index(&instr->src[0]),
+                                 agx_immediate(nir_intrinsic_base(instr)));
+
    case nir_intrinsic_ballot: {
       return agx_ballot_to(b, dst, agx_src_index(&instr->src[0]));
    }
