@@ -824,6 +824,19 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
                                         incomplete_render_area);
+
+   /* [tr] HK_TR_PASSLOG */
+   render->cr.tr_cload = render->cr.tr_cstore = 0;
+   for (unsigned i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
+      const VkRenderingAttachmentInfo *a =
+         &pRenderingInfo->pColorAttachments[i];
+      if (a->imageView == VK_NULL_HANDLE)
+         continue;
+      if (a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || incomplete_render_area)
+         render->cr.tr_cload |= BITFIELD_BIT(i);
+      if (is_attachment_stored(a))
+         render->cr.tr_cstore |= BITFIELD_BIT(i);
+   }
    render->cr.eot.main =
       hk_build_bg_eot(cmd, pRenderingInfo, true, false, incomplete_render_area);
 
@@ -5137,6 +5150,50 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
          continue;
 
       cs->stats.calls++;
+
+      /* [tr] HK_TR_PASSLOG */
+      struct hk_linked_shader *tr_fs =
+         cmd->state.gfx.linked[MESA_SHADER_FRAGMENT];
+      if (tr_fs) {
+         agx_unpack(NULL, &tr_fs->b.fragment_control, FRAGMENT_CONTROL, tr_fc);
+         cs->stats.tr_pt[tr_fc.pass_type & 3]++;
+      }
+      bool tr_blend = false, tr_mask = false;
+      for (uint32_t i = 0; i < cmd->state.gfx.render.color_att_count; ++i) {
+         if (cmd->state.gfx.render.color_att[i].vk_format ==
+             VK_FORMAT_UNDEFINED)
+            continue;
+         const struct vk_color_blend_attachment_state *cb =
+            &dyn->cb.attachments[i];
+         bool on = dyn->cb.color_write_enables & BITFIELD_BIT(i);
+         tr_blend |= on && cb->blend_enable;
+         tr_mask |= !on || (cb->write_mask & 0xf) != 0xf;
+      }
+      cs->stats.tr_blend += tr_blend;
+      cs->stats.tr_mask += tr_mask;
+      struct hk_shader *tr_main =
+         hk_only_variant(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]);
+      if (tr_main) {
+         unsigned k;
+         for (k = 0; k < ARRAY_SIZE(cs->stats.tr_fs); ++k) {
+            if (!cs->stats.tr_fs[k].key) {
+               cs->stats.tr_fs[k].key = tr_main;
+               cs->stats.tr_fs[k].instrs = tr_main->b.info.stats.instrs;
+               cs->stats.tr_fs[k].size = tr_main->b.info.stats.code_size;
+               cs->stats.tr_fs[k].threads = tr_main->b.info.stats.threads;
+               cs->stats.tr_fs[k].gprs = tr_main->b.info.stats.gprs;
+               cs->stats.tr_fs[k].alu = tr_main->b.info.stats.alu;
+               cs->stats.tr_fs[k].spills = tr_main->b.info.stats.spills +
+                                           tr_main->b.info.stats.fills;
+            }
+            if (cs->stats.tr_fs[k].key == tr_main) {
+               cs->stats.tr_fs[k].draws++;
+               break;
+            }
+         }
+         if (k == ARRAY_SIZE(cs->stats.tr_fs))
+            cs->stats.tr_fs_other++;
+      }
 
       if (geom || tess) {
          ccs =

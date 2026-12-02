@@ -161,6 +161,36 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
    /* vk_meta's dispatches keep their order: its operations are hk's own */
    hk_dispatch_with_local_size(cmd, cs, s, grid, local_size, cmd->in_meta);
    cs->stats.calls++;
+
+   /* [tr] HK_TR_PASSLOG: the stream's shaders, their dispatches and the
+    * invocations of the direct ones
+    */
+   unsigned k;
+   for (k = 0; k < ARRAY_SIZE(cs->stats.tr_cs); ++k) {
+      if (!cs->stats.tr_cs[k].key) {
+         cs->stats.tr_cs[k].key = s;
+         cs->stats.tr_cs[k].instrs = s->b.info.stats.instrs;
+         cs->stats.tr_cs[k].size = s->b.info.stats.code_size;
+         cs->stats.tr_cs[k].threads = s->b.info.stats.threads;
+         cs->stats.tr_cs[k].gprs = s->b.info.stats.gprs;
+         cs->stats.tr_cs[k].alu = s->b.info.stats.alu;
+         cs->stats.tr_cs[k].spills =
+            s->b.info.stats.spills + s->b.info.stats.fills;
+         cs->stats.tr_cs[k].scratch = s->b.info.stats.scratch;
+         cs->stats.tr_cs[k].wg = agx_workgroup_threads(local_size);
+      }
+      if (cs->stats.tr_cs[k].key == s) {
+         cs->stats.tr_cs[k].n++;
+         if (agx_is_indirect(grid))
+            cs->stats.tr_cs[k].indirect++;
+         else
+            cs->stats.tr_cs[k].inv += (uint64_t)grid.count[0] *
+                                      grid.count[1] * grid.count[2];
+         break;
+      }
+   }
+   if (k == ARRAY_SIZE(cs->stats.tr_cs))
+      cs->stats.tr_cs_other++;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -324,6 +354,37 @@ trace_rays(struct hk_cmd_buffer *cmd, uint64_t params, struct agx_grid grid)
 
    hk_dispatch_with_local_size(cmd, cs, s, grid, local_size, true);
    cs->stats.calls++;
+
+   /* [tr] HK_TR_PASSLOG: the stream's shaders, their dispatches and the
+    * invocations of the direct ones
+    */
+   unsigned k;
+   for (k = 0; k < ARRAY_SIZE(cs->stats.tr_cs); ++k) {
+      if (!cs->stats.tr_cs[k].key) {
+         cs->stats.tr_cs[k].key = s;
+         cs->stats.tr_cs[k].instrs = s->b.info.stats.instrs;
+         cs->stats.tr_cs[k].size = s->b.info.stats.code_size;
+         cs->stats.tr_cs[k].threads = s->b.info.stats.threads;
+         cs->stats.tr_cs[k].gprs = s->b.info.stats.gprs;
+         cs->stats.tr_cs[k].alu = s->b.info.stats.alu;
+         cs->stats.tr_cs[k].spills =
+            s->b.info.stats.spills + s->b.info.stats.fills;
+         cs->stats.tr_cs[k].scratch = s->b.info.stats.scratch;
+         cs->stats.tr_cs[k].wg = agx_workgroup_threads(local_size);
+      }
+      if (cs->stats.tr_cs[k].key == s) {
+         cs->stats.tr_cs[k].n++;
+         if (agx_is_indirect(grid))
+            cs->stats.tr_cs[k].indirect++;
+         else
+            cs->stats.tr_cs[k].inv += (uint64_t)grid.count[0] *
+                                      grid.count[1] * grid.count[2];
+         break;
+      }
+   }
+   if (k == ARRAY_SIZE(cs->stats.tr_cs))
+      cs->stats.tr_cs_other++;
+
 }
 
 static uint64_t
