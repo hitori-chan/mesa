@@ -2779,8 +2779,8 @@ system_value("rt_params_agx", 1, bit_sizes=[64])
 # its start, past the kernel's own stack, and its end
 system_value("rt_stack_agx", 2, bit_sizes=[32])
 
-# A ray-tracing pipeline's user slot as its traces' ray flags hold it, 0 for
-# none (honeykrisp's hk_ray_user_flags)
+# A ray-tracing pipeline's user slot as its traces' ray flags hold it
+# (honeykrisp's hk_ray_user_flags)
 system_value("rt_user_agx", 1, bit_sizes=[32])
 
 # Honeykrisp's hit objects (hk_nir_lower_hit_objects.c), with trace_ray's
