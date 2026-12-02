@@ -124,6 +124,8 @@ struct hk_device {
       struct agx_bo *programs;
       struct drm_asahi_cmd_compute_ray_query state;
       struct agx_bo *heap;
+      /* [tr] HK_TR_PUSHCOUNT's counters (hk_ray_programs.c) */
+      struct agx_bo *counts;
       /* the heap's slots, 0 reserved (none), and those in use */
       simple_mtx_t lock;
       struct util_idalloc slots;
@@ -231,6 +233,8 @@ struct agx_shader_part;
 void hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
                             struct agx_shader_part *bin);
 void hk_ray_unit_finish(struct hk_device *dev);
+/* [tr] HK_TR_PUSHCOUNT: the counters so far, on stderr */
+void hk_tr_push_count_print(struct hk_device *dev);
 void hk_device_finish_meta(struct hk_device *dev);
 
 VkResult hk_sampler_heap_add(struct hk_device *dev,
