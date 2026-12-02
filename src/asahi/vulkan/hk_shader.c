@@ -138,16 +138,19 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
    const uint64_t cdbg = agx_get_compiler_debug();
 
    /* under hwrt the kernel's ray-query feature picks the queries' lowering,
-    * HK_HWRT_CAND their path and HK_HWRT_PIPE the pipelines' traces. Every
+    * HK_HWRT_CAND their path, HK_HWRT_PIPE the pipelines' traces and
+    * HK_PERFTEST=noahunit their any-hits. Every
     * bit of the key is taken (the compiler's flags 0-25 and 60-61), so each of
-    * the three is a 64-bit tag XORed in, no tag in the key when it is off. */
+    * the four is a 64-bit tag XORed in, no tag in the key when it is off. */
    const uint64_t rq_unit =
       !!(pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY);
    const bool hwrt = pdev->dev.params.gpu_generation >= 15 &&
                      (pdev->dev.debug & AGX_DBG_HWRT);
    const uint64_t rq_knobs = (rq_unit ? 0x9e3779b97f4a7c15ull : 0) ^
                              (hk_hwrt_cand() ? 0xc2b2ae3d27d4eb4full : 0) ^
-                             (hk_hwrt_pipe(hwrt) ? 0x165667b19e3779f9ull : 0);
+                             (hk_hwrt_pipe(hwrt) ? 0x165667b19e3779f9ull : 0) ^
+                             (pdev->perftest & HK_PERF_NOAHUNIT
+                                 ? 0x27d4eb2f165667c5ull : 0);
 
    return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
            (perf_key << 56) | (((cdbg >> 24) & 1) << 60) |
@@ -3163,6 +3166,7 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
       hk_shader_destroy(dev, shader);
    }
 
+   hk_ray_user_release(dev, &obj->ray_user);
    free(obj->debug_nir_dump);
    free(obj->debug_agx_dump);
 
@@ -4127,6 +4131,16 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                                  pAllocator, shaders_out, false);
 }
 
+void
+hk_lower_rt_user_program(struct hk_device *dev, nir_shader *nir,
+                         const struct vk_pipeline_robustness_state *rs,
+                         uint32_t set_layout_count,
+                         struct vk_descriptor_set_layout *const *set_layouts)
+{
+   hk_lower_nir(dev, nir, rs, false, set_layout_count, set_layouts,
+                hk_make_feature_key(&dev->vk.enabled_features));
+}
+
 /* A ray-tracing pipeline's kernel (hk_rt_pipeline.c), lowered as an API
  * compute shader
  */
@@ -4217,6 +4231,36 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       }
    }
 
+   if (mesa_shader_stage_is_compute(stage)) {
+      struct hk_ray_user *u = &obj->ray_user;
+      uint32_t code_size = blob_read_uint32(blob);
+      u->cr_count = blob_read_uint32(blob);
+      const void *code = blob_read_bytes(blob, code_size);
+      VkResult result = VK_SUCCESS;
+
+      if (blob->overrun)
+         result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
+      else if (code_size && (u->code = malloc(code_size)) == NULL)
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+
+      if (result != VK_SUCCESS) {
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return vk_error(dev, result);
+      }
+
+      /* The kernel has no any-hit of its own: with every slot taken it is
+       * linked again, without the program
+       */
+      if (code_size) {
+         memcpy(u->code, code, code_size);
+         u->code_size = code_size;
+         if (!hk_ray_user_install(dev, u)) {
+            hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+            return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+         }
+      }
+   }
+
    *shader_out = &obj->vk;
    return VK_SUCCESS;
 }
@@ -4238,10 +4282,22 @@ static bool
 hk_api_shader_serialize_compiled(struct vk_device *vk_dev,
                                  struct hk_api_shader *obj, struct blob *blob)
 {
+   if (obj->ray_user_full)
+      return false;
+
    blob_write_uint8(blob, obj->vk.stage);
 
    hk_foreach_variant(obj, shader) {
       hk_shader_serialize(vk_dev, shader, blob);
+   }
+
+   /* A ray-tracing pipeline's kernel and its user-slot program, which takes a
+    * slot of this device's when it is read back
+    */
+   if (mesa_shader_stage_is_compute(obj->vk.stage)) {
+      blob_write_uint32(blob, obj->ray_user.code_size);
+      blob_write_uint32(blob, obj->ray_user.cr_count);
+      blob_write_bytes(blob, obj->ray_user.code, obj->ray_user.code_size);
    }
 
    return !blob->out_of_memory;
