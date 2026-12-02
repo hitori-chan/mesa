@@ -1802,7 +1802,9 @@ payload_type_fits(const struct glsl_type *t)
  * cull mask, which the record does not keep), a payload the ray's SCS
  * payload cannot hold (its words are copied there and back around the walk,
  * Metal's air.payload in SCS UserData), calls, hit objects and subgroup
- * operations (its lanes are other rays' leaves).
+ * operations (its lanes are other rays' leaves). Nor a ray query: the program
+ * runs inside a walk, and starting a second one hung the GPU (Metal forbids
+ * it: an intersection function can't start new rays, MSL 5.1.6).
  */
 static const char *
 anyhit_user_refusal(const nir_shader *nir)
@@ -1832,7 +1834,13 @@ anyhit_user_refusal(const nir_shader *nir)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
 
-            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (nir_intrinsic_is_ray_query(op)) {
+               why = "a ray query";
+               continue;
+            }
+
+            switch (op) {
             case nir_intrinsic_load_ray_launch_id:
             case nir_intrinsic_load_ray_launch_size:
                why = "the launch ID";
