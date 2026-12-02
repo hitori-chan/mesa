@@ -1725,6 +1725,27 @@ rq_unit_drain(nir_builder *b, const struct rq_unit_at *u)
    nir_pop_loop(b, NULL);
 }
 
+/* A walk with no candidates runs to its end: each time the unit asks for its
+ * ray back (a ray program's code 3, CommittedCommon's bit 62) it is resumed,
+ * as Metal's kernel waits with a function table. No program leaves a hit in
+ * the record here, so its count stays 0: cleared, a stray one cannot have
+ * every later group hand the ray back
+ */
+static void
+rq_unit_resume(nir_builder *b, const struct rq_unit_at *u)
+{
+   nir_push_loop(b);
+   {
+      nir_def *w = rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
+      nir_break_if(b, nir_inot(b, nir_test_mask(b, w, 1u << 30)));
+      rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u->rec8, HK_RAY_HB_META);
+      rq_scs_store(b, nir_iand_imm(b, w, ~(1u << 30)), u->rec8,
+                   HK_RAY_COMMITTED + 4);
+      nir_continue_ray_agx(b, u->slot);
+   }
+   nir_pop_loop(b, NULL);
+}
+
 /* The shader leaves a walk (terminate, or accept-first after a confirm):
  * no release, as Metal's abort; a walk that waits on a hand-back drained
  */
@@ -1765,6 +1786,7 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          rq_unit_start(b, index, vars, &u);
          nir_store_var(b, vars->epoch,
                        nir_iadd_imm(b, nir_load_var(b, vars->epoch), 1), 1);
+         rq_unit_resume(b, &u);
          rq_unit_read_committed(b, index, vars, &u);
          rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
       }
