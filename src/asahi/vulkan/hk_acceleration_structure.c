@@ -1468,14 +1468,14 @@ hk_ray_unit_init(struct hk_device *dev)
    /* [tr] 512: the table at a 4 GiB boundary, as rt-utable's window was */
    if (hk_tr_ahu() & 512) {
       dev->ray_unit.table =
-         dev->dev.ops.bo_alloc(&dev->dev, 0x4000, 1ull << 32, 0);
+         dev->dev.ops.bo_alloc(&dev->dev, 0x8000, 1ull << 32, 0);
       if (dev->ray_unit.table) {
          p_atomic_set(&dev->ray_unit.table->refcnt, 1);
          dev->ray_unit.table->label = "Ray unit driver table";
       }
    } else {
       dev->ray_unit.table =
-         agx_bo_create(&dev->dev, 0x4000, 0x4000, 0, "Ray unit driver table");
+         agx_bo_create(&dev->dev, 0x8000, 0x4000, 0, "Ray unit driver table");
    }
    if (!dev->ray_unit.table) {
       agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
@@ -1488,7 +1488,12 @@ hk_ray_unit_init(struct hk_device *dev)
       fprintf(stderr, "hk-tr: table %#" PRIx64 "\n",
               (uint64_t)dev->ray_unit.table->va->addr);
    uint64_t *table = agx_bo_map(dev->ray_unit.table);
-   memset(table, 0, 0x4000);
+   memset(table, 0, 0x8000);
+   /* [tr] the second page (2048): the miss in every entry */
+   for (unsigned i = 0x4000 / 16; i < 0x8000 / 16; ++i) {
+      table[2 * i + 0] = miss_va;
+      table[2 * i + 1] = HK_RAY_W1_SLOT;
+   }
    for (unsigned i = 0; i < HK_RAY_TABLE_SIZE / 16; ++i) {
       table[2 * i + 0] = miss_va;
       table[2 * i + 1] = HK_RAY_W1_SLOT;
@@ -1539,6 +1544,12 @@ hk_ray_unit_init(struct hk_device *dev)
 
    uint64_t miss[2] = {miss_va, HK_RAY_W1_DEFAULT};
    dev->ray_unit.state = hk_ray_unit_state(dev->ray_unit.table->va->addr, miss);
+   /* [tr] 2048: two pages and the window's last page 1 */
+   if (hk_tr_ahu() & 2048)
+      dev->ray_unit.state.window_last_page = 1;
+   if (getenv("HK_AHU"))
+      fprintf(stderr, "hk-tr: last page %u\n", (unsigned)
+              dev->ray_unit.state.window_last_page);
    /* Metal's 1550 with its 92-byte record; ours holds the candidates and the
     * payload too
     */
