@@ -951,12 +951,15 @@ rq_scs_release(nir_builder *b, nir_def *addr, unsigned offset, unsigned mask)
  * kx, ky the other two (swapped when the direction along kz is negative),
  * Woop, Benthin and Wald's watertight test's permutation; the key, a bound on
  * the error from the origin's distance to the structure's bounds; the
- * options (rt-lowering's reading of agx.intersection_query.next)
+ * options (rt-lowering's reading of agx.intersection_query.next). In two
+ * parts: the instance leaf's push tests the ray against the bounds between
+ * them (hk_ray_programs.c, rp_instance_miss).
  */
-nir_def *
-hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
-                 nir_def *bmax, nir_def *options)
+struct hk_ray_axes
+hk_nir_ray_axes(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
+                nir_def *bmax)
 {
+   struct hk_ray_axes a;
    nir_def *zero = nir_imm_float(b, 0.0);
    nir_def *below = nir_imm_float(b, uif(0x3F7FFFFE));
    nir_def *above = nir_imm_float(b, uif(0x3F800001));
@@ -967,8 +970,10 @@ hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
       ad[i] = nir_fabs(b, nir_channel(b, d, i));
 
       nir_def *lo = nir_fsub(b, oi, nir_channel(b, bmin, i));
+      a.lo[i] = lo;
       lo = nir_fmul(b, lo, nir_bcsel(b, nir_flt(b, zero, lo), below, above));
       nir_def *hi = nir_fsub(b, oi, nir_channel(b, bmax, i));
+      a.hi[i] = hi;
       hi = nir_fmul(b, hi, nir_bcsel(b, nir_flt(b, zero, hi), above, below));
 
       nir_def *v = nir_bcsel(b, nir_flt(b, nir_fabs(b, lo), nir_fabs(b, hi)),
@@ -977,37 +982,53 @@ hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
    }
 
    /* ties go to the lower axis */
-   nir_def *y = nir_flt(b, ad[0], ad[1]);
-   nir_def *a1 = nir_bcsel(b, y, ad[1], ad[0]);
-   nir_def *z = nir_flt(b, a1, ad[2]);
-   nir_def *kz = nir_bcsel(b, z, nir_imm_int(b, 2),
-                           nir_bcsel(b, y, nir_imm_int(b, 1), nir_imm_int(b, 0)));
+   a.y = nir_flt(b, ad[0], ad[1]);
+   nir_def *a1 = nir_bcsel(b, a.y, ad[1], ad[0]);
+   a.z = nir_flt(b, a1, ad[2]);
+   a.kz = nir_bcsel(b, a.z, nir_imm_int(b, 2),
+                    nir_bcsel(b, a.y, nir_imm_int(b, 1), nir_imm_int(b, 0)));
 
-   nir_def *v_kz = nir_bcsel(b, z, av[2], nir_bcsel(b, y, av[1], av[0]));
+   nir_def *v_kz = nir_bcsel(b, a.z, av[2], nir_bcsel(b, a.y, av[1], av[0]));
    nir_def *v_other =
-      nir_bcsel(b, z, nir_fmax(b, av[0], av[1]),
-                nir_bcsel(b, y, nir_fmax(b, av[2], av[0]),
+      nir_bcsel(b, a.z, nir_fmax(b, av[0], av[1]),
+                nir_bcsel(b, a.y, nir_fmax(b, av[2], av[0]),
                           nir_fmax(b, av[1], av[2])));
-   nir_def *f = nir_fmul_imm(b, nir_fadd(b, v_other, v_kz), uif(0x34A00000));
+   a.reach = nir_fadd(b, v_other, v_kz);
+   return a;
+}
+
+nir_def *
+hk_nir_ray_axes_word7(nir_builder *b, const struct hk_ray_axes *a, nir_def *d,
+                      nir_def *options)
+{
+   nir_def *f = nir_fmul_imm(b, a->reach, uif(0x34A00000));
    nir_def *key = nir_iand_imm(
       b, nir_ushr_imm(b, nir_iadd_imm(b, f, 0x1FFFF), 17), 0x3FFF);
 
    /* (kx, ky): kz 0 (1, 2), 1 (2, 0), 2 (0, 1) */
-   nir_def *kx = nir_bcsel(b, z, nir_imm_int(b, 0),
-                           nir_bcsel(b, y, nir_imm_int(b, 2), nir_imm_int(b, 1)));
-   nir_def *ky = nir_bcsel(b, z, nir_imm_int(b, 1),
-                           nir_bcsel(b, y, nir_imm_int(b, 0), nir_imm_int(b, 2)));
-   nir_def *d_kz = nir_bcsel(b, z, nir_channel(b, d, 2),
-                             nir_bcsel(b, y, nir_channel(b, d, 1),
+   nir_def *kx = nir_bcsel(b, a->z, nir_imm_int(b, 0),
+                           nir_bcsel(b, a->y, nir_imm_int(b, 2), nir_imm_int(b, 1)));
+   nir_def *ky = nir_bcsel(b, a->z, nir_imm_int(b, 1),
+                           nir_bcsel(b, a->y, nir_imm_int(b, 0), nir_imm_int(b, 2)));
+   nir_def *d_kz = nir_bcsel(b, a->z, nir_channel(b, d, 2),
+                             nir_bcsel(b, a->y, nir_channel(b, d, 1),
                                        nir_channel(b, d, 0)));
-   nir_def *neg = nir_flt(b, d_kz, zero);
+   nir_def *neg = nir_flt(b, d_kz, nir_imm_float(b, 0.0));
    nir_def *sx = nir_bcsel(b, neg, ky, kx);
    nir_def *sy = nir_bcsel(b, neg, kx, ky);
 
-   nir_def *w7 = nir_ior(b, kz, nir_ishl_imm(b, key, 2));
+   nir_def *w7 = nir_ior(b, a->kz, nir_ishl_imm(b, key, 2));
    w7 = nir_ior(b, w7, options);
    w7 = nir_ior(b, w7, nir_ishl_imm(b, sx, 20));
    return nir_ior(b, w7, nir_ishl_imm(b, sy, 22));
+}
+
+nir_def *
+hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
+                 nir_def *bmax, nir_def *options)
+{
+   struct hk_ray_axes a = hk_nir_ray_axes(b, o, d, bmin, bmax);
+   return hk_nir_ray_axes_word7(b, &a, d, options);
 }
 
 /* DriverParameters, the core's, as each of Metal's threads writes them:
