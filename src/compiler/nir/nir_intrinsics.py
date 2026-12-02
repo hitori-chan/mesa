@@ -2828,6 +2828,9 @@ system_value("rt_params_agx", 1, bit_sizes=[64])
 # its start, past the kernel's own stack, and its end
 system_value("rt_stack_agx", 2, bit_sizes=[32])
 
+# A ray-tracing pipeline's user slot (honeykrisp's hk_ray_user)
+system_value("rt_user_agx", 1, bit_sizes=[32])
+
 # Honeykrisp's hit objects (hk_nir_lower_hit_objects.c), with trace_ray's
 # sources: a trace that runs no closest-hit or miss shader, and the run of the
 # shader a hit object records, from the hit state stored before it. The state a
