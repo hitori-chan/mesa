@@ -135,6 +135,11 @@ bool hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode);
  * box and G15's candidate path tests triangles alone
  */
 #define HK_RT_TRACE_QUERY_TRI_NAME "trace.query.tri"
+/* The same when the any-hits run in a user slot's program too
+ * (HK_RQ_USER_FLAG): nothing is handed back, so the first proceed walks to
+ * the end
+ */
+#define HK_RT_TRACE_QUERY_USER_NAME "trace.query.user"
 
 /* A ray's word 7 for G15's ray unit, from its origin, direction and the
  * structure's bounds (hk_nir_lower_ray_queries.c): the query's, and the
@@ -296,7 +301,8 @@ struct hk_rt_kernel_info {
    uint32_t max_recursion_depth;
 
    /* Whether the pipeline has a user-slot program (hk_ray_user_install): its
-    * traces' any-hits run there, in the slot it holds (load_rt_user_agx)
+    * traces' any-hits run there, in the slot it holds (load_rt_user_agx),
+    * and the kernel has none
     */
    bool ray_user;
 

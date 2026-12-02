@@ -1304,7 +1304,7 @@ hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u)
 
    simple_mtx_lock(&dev->ray_unit.lock);
    int s = -1;
-   for (unsigned i = 1; i < HK_RAY_USER_SLOTS && s < 0; ++i) {
+   for (unsigned i = 0; i < HK_RAY_USER_SLOTS && s < 0; ++i) {
       if (!(dev->ray_unit.user[i / 32] & BITFIELD_BIT(i % 32)))
          s = i;
    }
