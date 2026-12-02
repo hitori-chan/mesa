@@ -1367,7 +1367,8 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
       agx_usc_words_precomp(words, &prog->b, uploaded_data, data_size);
 
       struct agx_esl_code code =
-         agx_esl_code_for_precomp(prog->ptr, dev->dev.libagx_programs[idx]);
+         agx_esl_code_for_precomp(prog->ptr, dev->dev.libagx_programs[idx],
+                                  &prog->esl);
 
       usc = hk_upload_esl_code(cmd, &code, AGX_ESL_COMPUTE,
                                (const uint8_t *)words);
