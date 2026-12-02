@@ -1796,6 +1796,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    /* [tr] HK_TR_PASSLOG */
    struct hk_tr_sub tr;
    hk_tr_submit_begin(dev, queue, &tr);
+   hk_tr_quad_hist_print(dev);
 
    /* Now setup the command structs */
    struct util_dynarray payload = UTIL_DYNARRAY_INIT;

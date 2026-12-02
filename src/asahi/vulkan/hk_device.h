@@ -132,6 +132,8 @@ struct hk_device {
       struct agx_bo *programs;
       struct drm_asahi_cmd_compute_ray_query state;
       struct agx_bo *heap;
+      /* [tr] HK_TR_QUADHIST's counters (hk_ray_programs.c) */
+      struct agx_bo *hist;
       /* the heap's slots, 0 reserved (none), and those in use */
       simple_mtx_t lock;
       struct util_idalloc slots;
@@ -268,6 +270,8 @@ bool hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u);
 void hk_tr_ray_user(const char *why, unsigned slot, unsigned size, const char *from);
 void hk_ray_user_release(struct hk_device *dev, struct hk_ray_user *u);
 void hk_ray_unit_finish(struct hk_device *dev);
+/* [tr] HK_TR_QUADHIST: the counters since the last call, on stderr */
+void hk_tr_quad_hist_print(struct hk_device *dev);
 void hk_device_finish_meta(struct hk_device *dev);
 
 VkResult hk_sampler_heap_add(struct hk_device *dev,
