@@ -236,6 +236,7 @@ struct hk_tr_utable {
 
 const struct hk_tr_utable *hk_tr_utable(void);
 void hk_tr_utable_set(uint32_t c_val, uint64_t log);
+bool hk_tr_utable_ksample(struct nir_shader *nir);
 
 /* G15's instance leaf's getters (the ray query's on the unit: instance and
  * custom index, the transforms by column, the object-space ray from the

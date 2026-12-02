@@ -1413,20 +1413,13 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
       if (tr->idata)
          idata = nir_imm_int(b, id4);
       /* the kernel's own sample of the markers' texel, through the same
-       * table bases in registers: the control for a unit-started program's
+       * table bases in registers: the control for a unit-started program's.
+       * A placeholder store here; hk_tr_utable_ksample (hk_lower_nir, after
+       * the runtime's descriptor-heap pass, which takes only derefs) puts
+       * the sample in its value
        */
       if (tr->tex) {
-         nir_def *th = nir_bindless_image_base_agx(
-            b, nir_imm_int(b, 0), nir_imm_int64(b, tr->log + HK_TR_LOG_TEX));
-         nir_def *sh = nir_bindless_image_base_agx(
-            b, nir_imm_int(b, 0), nir_imm_int64(b, tr->log + HK_TR_LOG_SMP));
-         nir_def *s = nir_build_tex(b, nir_texop_txl,
-                                    .coord = nir_imm_vec2(b, 3.5f, 0.5f),
-                                    .lod = nir_imm_float(b, 0.0f),
-                                    .texture_handle = th, .sampler_handle = sh,
-                                    .dim = GLSL_SAMPLER_DIM_2D,
-                                    .dest_type = nir_type_float32);
-         nir_store_global(b, nir_channels(b, s, 0x3),
+         nir_store_global(b, nir_imm_ivec2(b, 0x7e57, 0x7e57),
                           nir_imm_int64(b, tr->log + HK_TR_LOG_KSAMPLE),
                           .align_mul = 8);
       }
@@ -2264,4 +2257,39 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
    }
 
    return progress;
+}
+
+/* [tr] rt-utable: the kernel's sample (rq_unit_start's placeholder) */
+static bool
+tr_ksample(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct hk_tr_utable *tr = data;
+   if (intr->intrinsic != nir_intrinsic_store_global ||
+       !nir_src_is_const(intr->src[1]) ||
+       nir_src_as_uint(intr->src[1]) != tr->log + HK_TR_LOG_KSAMPLE)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *th = nir_bindless_image_base_agx(
+      b, nir_imm_int(b, 0), nir_imm_int64(b, tr->log + HK_TR_LOG_TEX));
+   nir_def *sh = nir_bindless_image_base_agx(
+      b, nir_imm_int(b, 0), nir_imm_int64(b, tr->log + HK_TR_LOG_SMP));
+   nir_def *s = nir_build_tex(b, nir_texop_txl,
+                              .coord = nir_imm_vec2(b, 3.5f, 0.5f),
+                              .lod = nir_imm_float(b, 0.0f),
+                              .texture_handle = th, .sampler_handle = sh,
+                              .dim = GLSL_SAMPLER_DIM_2D,
+                              .dest_type = nir_type_float32);
+   nir_src_rewrite(&intr->src[0], nir_channels(b, s, 0x3));
+   return true;
+}
+
+bool
+hk_tr_utable_ksample(nir_shader *nir)
+{
+   const struct hk_tr_utable *tr = hk_tr_utable();
+   if (!tr->on || !tr->tex || !tr->log)
+      return false;
+   return nir_shader_intrinsics_pass(nir, tr_ksample, nir_metadata_control_flow,
+                                     (void *)tr);
 }
