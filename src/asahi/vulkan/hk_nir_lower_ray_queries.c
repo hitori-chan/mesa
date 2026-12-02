@@ -1441,8 +1441,11 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
       nir_def *hi = nir_ior(
          b, nir_iand_imm(b, nir_unpack_64_2x32_split_y(b, root), 0xffff),
          nir_iand_imm(b, flags, 0xff0000));
-      rq_scs_store(b, nir_vec2(b, nir_unpack_64_2x32_split_x(b, root), hi),
-                   u->rec8, HK_RAY_USER_DATA);
+      /* [tr] 256: the record's 0x500 segment left as it is */
+      if (!(hk_tr_ahu() & 256)) {
+         rq_scs_store(b, nir_vec2(b, nir_unpack_64_2x32_split_x(b, root), hi),
+                      u->rec8, HK_RAY_USER_DATA);
+      }
    }
    nir_pop_if(b, NULL);
 
