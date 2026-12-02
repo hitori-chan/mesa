@@ -129,6 +129,15 @@ rp_rec4(nir_builder *b, struct hk_rp *p)
    return nir_iadd(b, p->rec, nir_imul_imm(b, p->rl, 4));
 }
 
+nir_def *
+hk_ray_payload_addr(nir_builder *b, nir_def *ray, unsigned w)
+{
+   assert(w < HK_RAY_PAYLOAD_WORDS);
+   nir_def *rec = nir_imul_imm(b, nir_iand_imm(b, ray, 0xfe0), HK_RAY_DRIVER_DATA);
+   return nir_iadd_imm(b, nir_iadd(b, rec, nir_imul_imm(b, nir_iand_imm(b, ray, 31), 4)),
+                       HK_RAY_RECORDS + HK_RAY_PAYLOAD + 0x80 * w);
+}
+
 /* The ray's world copy; the object-space copy is HK_RAY_OBJECT above it */
 static nir_def *
 rp_ray(nir_builder *b, struct hk_rp *p)
