@@ -30,10 +30,19 @@
 #include "hk_image.h"
 #include "hk_physical_device.h"
 
+#include <inttypes.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
 #include <xf86drm.h>
 #include "util/bitset.h"
+#include "util/format/u_format.h"
 #include "util/list.h"
 #include "util/macros.h"
+#include "util/os_misc.h"
+#include "util/simple_mtx.h"
+#include "util/u_atomic.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 
@@ -1194,6 +1203,36 @@ hk_chain_zls(struct agx_zls_control_packed *out,
    AGX_ZLS_CONTROL_pack((uint32_t *)out, &l);
 }
 
+/* [tr] HK_TR_PASSLOG: a chain's later stream's draws counted into the chain's
+ * render: by pass type, blending and masking, and its fragment shaders by the
+ * first eight met
+ */
+static void
+hk_tr_merge_render(struct hk_cs *merged, const struct hk_cs *cs)
+{
+   for (unsigned i = 0; i < 4; ++i)
+      merged->stats.tr_pt[i] += cs->stats.tr_pt[i];
+   merged->stats.tr_blend += cs->stats.tr_blend;
+   merged->stats.tr_mask += cs->stats.tr_mask;
+
+   for (unsigned i = 0;
+        i < ARRAY_SIZE(cs->stats.tr_fs) && cs->stats.tr_fs[i].key; ++i) {
+      unsigned k;
+      for (k = 0; k < ARRAY_SIZE(merged->stats.tr_fs) &&
+                  merged->stats.tr_fs[k].key &&
+                  merged->stats.tr_fs[k].key != cs->stats.tr_fs[i].key;
+           ++k)
+         ;
+      if (k == ARRAY_SIZE(merged->stats.tr_fs))
+         merged->stats.tr_fs_other += cs->stats.tr_fs[i].draws;
+      else if (!merged->stats.tr_fs[k].key)
+         merged->stats.tr_fs[k] = cs->stats.tr_fs[i];
+      else
+         merged->stats.tr_fs[k].draws += cs->stats.tr_fs[i].draws;
+   }
+   merged->stats.tr_fs_other += cs->stats.tr_fs_other;
+}
+
 /* A chain's render command, as one stream's: the first's, which links to the
  * others */
 static void
@@ -1239,15 +1278,276 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
       merged->stats.calls += cs->stats.calls;
       merged->stats.cmds += cs->stats.cmds;
       merged->stats.merged++;
+      hk_tr_merge_render(merged, cs);
    }
+
+   /* [tr] HK_TR_PASSLOG: the chain's stores are its last stream's */
+   merged->cr.tr_cstore = last->cr.tr_cstore;
+}
+
+/* [tr] HK_TR_PASSLOG=FILE: a line a command at each submission, in the order
+ * the commands are submitted: the submission's number and CLOCK_MONOTONIC ns,
+ * the command's index and type (R a render, C compute), a render's size,
+ * samples, colour formats with the attachments it loads (L) and stores (S),
+ * its depth/stencil load-store control word, and its draws (cmds) and calls.
+ * A render chain (hk_merge_chain) is one render, as the hardware runs it: its
+ * loads the first stream's, its stores the last's, its draws all the streams',
+ * and chain=N the number of streams it joined. One file a process; the
+ * kernel's asahi/jobs times the same jobs in order.
+ */
+static FILE *tr_passlog;
+static int tr_passlog_init;
+static uint64_t tr_submit;
+/* [tr] several queues submit from their own threads (vkd3d-proton's): the
+ * set-up and the timestamp drain under tr_mtx, each submission's lines under
+ * the file's lock, slots and submission numbers taken atomically
+ */
+static simple_mtx_t tr_mtx = SIMPLE_MTX_INITIALIZER;
+/* [tr] HK_TR_PASSTS=1, with the pass log: each render's own TA and 3D start
+ * and end, from the firmware. A render's pass-log line gains ts=SLOT, and
+ * FILE.ts a line per finished slot: SLOT ta_start ta_end 3d_start 3d_end, ns.
+ * A compute stream that launches something gets a slot too, its start and end
+ * in the 3D fields and 0 in the TA's.
+ */
+enum { TR_TS_SLOTS = 1 << 16 };
+static struct agx_bo *tr_ts_bo;
+static uint64_t *tr_ts_map;
+static uint32_t tr_ts_handle, tr_ts_w, tr_ts_r;
+/* the slots whose end the application's timestamp takes: finished at their
+ * start, their end printed 0
+ */
+static uint8_t tr_ts_open[TR_TS_SLOTS];
+static FILE *tr_tslog;
+
+/* One submission's: its number and the next command's index */
+struct hk_tr_sub {
+   uint64_t sub;
+   unsigned idx;
+};
+
+/* One command's slot: ts if it has one, open if the end is the
+ * application's */
+struct hk_tr_slot {
+   bool ts, open;
+   uint32_t slot;
+};
+
+/* The set-up, the timestamps finished so far, and the submission's line; the
+ * file's lock held until hk_tr_submit_end
+ */
+static void
+hk_tr_submit_begin(struct hk_device *dev, struct hk_queue *queue,
+                   struct hk_tr_sub *s)
+{
+   s->idx = 0;
+   s->sub = 0;
+
+   if (unlikely(!p_atomic_read(&tr_passlog_init))) {
+      simple_mtx_lock(&tr_mtx);
+      const char *path =
+         p_atomic_read(&tr_passlog_init) ? NULL : getenv("HK_TR_PASSLOG");
+      /* a %p in the path: the process's ID, so that a helper process of the
+       * game's does not truncate the game's log
+       */
+      char pid_path[4096];
+      const char *pp = path ? strstr(path, "%p") : NULL;
+      if (pp) {
+         snprintf(pid_path, sizeof(pid_path), "%.*s%d%s", (int)(pp - path),
+                  path, (int)getpid(), pp + 2);
+         path = pid_path;
+      }
+      if (path)
+         tr_passlog = fopen(path, "w");
+      if (tr_passlog && debug_get_bool_option("HK_TR_PASSTS", false)) {
+         char name[4096];
+         snprintf(name, sizeof(name), "%s.ts", path);
+         tr_tslog = fopen(name, "w");
+         tr_ts_bo = agx_bo_create(&dev->dev, TR_TS_SLOTS * 4 * sizeof(uint64_t),
+                                  0, AGX_BO_WRITEBACK | AGX_BO_SHARED,
+                                  "[tr] pass timestamps");
+         if (tr_ts_bo &&
+             agx_bind_timestamps(&dev->dev, tr_ts_bo, &tr_ts_handle))
+            tr_ts_bo = NULL;
+         if (tr_ts_bo)
+            tr_ts_map = agx_bo_map(tr_ts_bo);
+         if (tr_ts_map)
+            memset(tr_ts_map, 0, TR_TS_SLOTS * 4 * sizeof(uint64_t));
+         else
+            tr_ts_bo = NULL;
+         if (tr_tslog)
+            fprintf(tr_tslog, "# %s\n",
+                    tr_ts_bo ? "slot ta_start ta_end 3d_start 3d_end, ns"
+                             : "no timestamp buffer");
+         if (!tr_tslog)
+            tr_ts_bo = NULL;
+      }
+      p_atomic_set(&tr_passlog_init, 1);
+      simple_mtx_unlock(&tr_mtx);
+   }
+
+   /* The slots finished so far, in order. One that never finishes is passed
+    * over once half the ring is behind it.
+    */
+   if (unlikely(tr_ts_bo)) {
+      simple_mtx_lock(&tr_mtx);
+      uint32_t w = p_atomic_read(&tr_ts_w);
+      while (tr_ts_r != w) {
+         uint64_t *t = tr_ts_map + (tr_ts_r % TR_TS_SLOTS) * 4;
+         bool open = tr_ts_open[tr_ts_r % TR_TS_SLOTS];
+         if (t[3] || (open && t[2])) {
+            fprintf(tr_tslog,
+                    "%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+                    tr_ts_r, t[0] ? agx_gpu_timestamp_to_ns(&dev->dev, t[0]) : 0,
+                    t[1] ? agx_gpu_timestamp_to_ns(&dev->dev, t[1]) : 0,
+                    agx_gpu_timestamp_to_ns(&dev->dev, t[2]),
+                    t[3] ? agx_gpu_timestamp_to_ns(&dev->dev, t[3]) : 0);
+         } else if (w - tr_ts_r < TR_TS_SLOTS / 2) {
+            break;
+         }
+         /* zeroed for its next use: a slot is taken zeroed, unfinished until
+          * the firmware writes its last word
+          */
+         memset(t, 0, 4 * sizeof(uint64_t));
+         tr_ts_open[tr_ts_r % TR_TS_SLOTS] = 0;
+         p_atomic_set(&tr_ts_r, tr_ts_r + 1);
+      }
+      fflush(tr_tslog);
+      simple_mtx_unlock(&tr_mtx);
+   }
+
+   if (unlikely(tr_passlog)) {
+      struct timespec ts;
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      s->sub = p_atomic_inc_return(&tr_submit) - 1;
+      flockfile(tr_passlog);
+      fprintf(tr_passlog, "# submit %" PRIu64 " %" PRIu64 " q%u.%u\n", s->sub,
+              (uint64_t)((uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec),
+              queue->vk.queue_family_index, queue->vk.index_in_family);
+   }
+}
+
+/* The submission's lines whole */
+static void
+hk_tr_submit_end(void)
+{
+   if (unlikely(tr_passlog)) {
+      fflush(tr_passlog);
+      funlockfile(tr_passlog);
+   }
+}
+
+/* A command's slot (HK_TR_PASSTS: not one the ring has no free slot for; one
+ * the application timestamps itself, its end the application's, is open: its
+ * other times only, its end printed 0) and its line
+ */
+static struct hk_tr_slot
+hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
+{
+   struct hk_tr_slot r = {0};
+
+   r.ts = unlikely(tr_ts_bo) && (cs->type == HK_CS_VDM || cs->stats.cmds) &&
+          p_atomic_read(&tr_ts_w) - p_atomic_read(&tr_ts_r) < TR_TS_SLOTS;
+   r.open = r.ts && cs->timestamp.end.handle;
+   r.slot = r.ts ? p_atomic_inc_return(&tr_ts_w) - 1 : 0;
+   if (r.open)
+      tr_ts_open[r.slot % TR_TS_SLOTS] = 1;
+
+   if (likely(!tr_passlog))
+      return r;
+
+   fprintf(tr_passlog, "%" PRIu64 " %u %c", s->sub, s->idx++,
+           cs->type == HK_CS_VDM ? 'R' : 'C');
+   if (cs->type == HK_CS_VDM) {
+      uint32_t zls;
+      memcpy(&zls, &cs->cr.zls_control, sizeof(zls));
+      fprintf(tr_passlog, " %ux%u s%u", cs->cr.width, cs->cr.height,
+              cs->tib.nr_samples);
+      for (unsigned i = 0; i < AGX_MAX_RENDER_TARGETS; ++i) {
+         if (cs->tib.logical_format[i] == PIPE_FORMAT_NONE)
+            continue;
+         fprintf(tr_passlog, " %s%s%s",
+                 util_format_short_name(cs->tib.logical_format[i]),
+                 (cs->cr.tr_cload & BITFIELD_BIT(i)) ? ":L" : ":",
+                 (cs->cr.tr_cstore & BITFIELD_BIT(i)) ? "S" : "");
+      }
+      fprintf(tr_passlog, " zls=%x", zls);
+   }
+   fprintf(tr_passlog, " cmds=%u calls=%u", cs->stats.cmds, cs->stats.calls);
+   if (cs->type == HK_CS_VDM)
+      fprintf(tr_passlog, " pt=%u/%u/%u/%u blend=%u mask=%u", cs->stats.tr_pt[0],
+              cs->stats.tr_pt[1], cs->stats.tr_pt[2], cs->stats.tr_pt[3],
+              cs->stats.tr_blend, cs->stats.tr_mask);
+   /* [tr] the main fragment shaders:
+    * instructions/bytes/threads/registers/ALU cycles/spills and fills*draws
+    */
+   for (unsigned k = 0; k < ARRAY_SIZE(cs->stats.tr_fs) && cs->stats.tr_fs[k].key;
+        ++k)
+      fprintf(tr_passlog, "%s%u/%u/%u/%u/%u/%u*%u", k ? "," : " fs=",
+              cs->stats.tr_fs[k].instrs, cs->stats.tr_fs[k].size,
+              cs->stats.tr_fs[k].threads, cs->stats.tr_fs[k].gprs,
+              cs->stats.tr_fs[k].alu, cs->stats.tr_fs[k].spills,
+              cs->stats.tr_fs[k].draws);
+   if (cs->stats.tr_fs_other)
+      fprintf(tr_passlog, ",other*%u", cs->stats.tr_fs_other);
+   /* [tr] the compute shaders: instructions/bytes/threads/registers/ALU
+    * cycles/spills and fills/scratch bytes/workgroup threads*
+    * dispatches:invocations of the direct ones[:indirect ones]
+    */
+   for (unsigned k = 0; k < ARRAY_SIZE(cs->stats.tr_cs) && cs->stats.tr_cs[k].key;
+        ++k) {
+      fprintf(tr_passlog, "%s%u/%u/%u/%u/%u/%u/%u/%u*%u:%" PRIu64,
+              k ? "," : " cs=", cs->stats.tr_cs[k].instrs,
+              cs->stats.tr_cs[k].size, cs->stats.tr_cs[k].threads,
+              cs->stats.tr_cs[k].gprs, cs->stats.tr_cs[k].alu,
+              cs->stats.tr_cs[k].spills, cs->stats.tr_cs[k].scratch,
+              cs->stats.tr_cs[k].wg, cs->stats.tr_cs[k].n,
+              cs->stats.tr_cs[k].inv);
+      if (cs->stats.tr_cs[k].indirect)
+         fprintf(tr_passlog, ":%u", cs->stats.tr_cs[k].indirect);
+   }
+   if (cs->stats.tr_cs_other)
+      fprintf(tr_passlog, ",other*%u", cs->stats.tr_cs_other);
+   /* [tr] the libagx kernels: index*launches:threads of the direct ones;
+    * post: a post_gfx stream
+    */
+   for (unsigned k = 0; k < cs->stats.tr_k_used; ++k)
+      fprintf(tr_passlog, "%s%u*%u:%" PRIu64, k ? "," : " k=",
+              cs->stats.tr_k[k].idx, cs->stats.tr_k[k].n,
+              cs->stats.tr_k[k].threads);
+   if (cs->stats.tr_k_other)
+      fprintf(tr_passlog, ",other*%u", cs->stats.tr_k_other);
+   if (cs->post_gfx)
+      fprintf(tr_passlog, " post");
+   /* [tr] the streams merged into this compute stream (none under
+    * ASAHI_MESA_DEBUG=nomerge)
+    */
+   if (cs->type == HK_CS_CDM && cs->stats.merged)
+      fprintf(tr_passlog, " merged=%u", cs->stats.merged);
+   /* [tr] the barriers in a compute stream: one after every launch under
+    * HK_PERFTEST=cdmserial
+    */
+   if (cs->type == HK_CS_CDM)
+      fprintf(tr_passlog, " fl=%u", cs->stats.flushes);
+   /* [tr] the streams a render chain joined (none for a render alone, or
+    * under HK_PERFTEST=nochain)
+    */
+   if (cs->type == HK_CS_VDM && cs->stats.merged)
+      fprintf(tr_passlog, " chain=%u", cs->stats.merged + 1);
+   if (r.ts)
+      fprintf(tr_passlog, " ts=%u", r.slot);
+   fputc('\n', tr_passlog);
+   return r;
 }
 
 /* One control stream's command (and a render's attachments before it) */
 static void
 hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
              struct util_dynarray *payload, struct hk_cs *cs, unsigned *nr_vdm,
-             unsigned *nr_cdm)
+             unsigned *nr_cdm, struct hk_tr_sub *tr)
 {
+   /* [tr] HK_TR_PASSLOG */
+   struct hk_tr_slot tr_slot = hk_tr_cs(tr, cs);
+
    /* Barrier on previous command */
    struct drm_asahi_cmd_header header =
       agx_cmd_header(cs->type == HK_CS_CDM, *nr_vdm, *nr_cdm);
@@ -1319,6 +1619,19 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
       struct drm_asahi_cmd_compute cmd;
       asahi_fill_cdm_command(dev, cs, &cmd);
 
+      /* [tr] HK_TR_PASSTS: a compute stream's start and end in its slot's 3D
+       * fields
+       */
+      if (tr_slot.ts) {
+         uint32_t off = (tr_slot.slot % TR_TS_SLOTS) * 4 * sizeof(uint64_t);
+         cmd.ts.start.handle = tr_ts_handle;
+         cmd.ts.start.offset = off + 16;
+         if (!tr_slot.open) {
+            cmd.ts.end.handle = tr_ts_handle;
+            cmd.ts.end.offset = off + 24;
+         }
+      }
+
       /* A wait for the render before it, across kinds, lasts until the
        * firmware's post-process, which the frames of a game with dozens
        * of switches spend most of their time in. A retired render's
@@ -1356,6 +1669,21 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
 
       struct drm_asahi_cmd_render cmd;
       asahi_fill_vdm_command(dev, queue, cs, &cmd);
+
+      /* [tr] HK_TR_PASSTS: a render's TA and 3D times in its slot */
+      if (tr_slot.ts) {
+         uint32_t off = (tr_slot.slot % TR_TS_SLOTS) * 4 * sizeof(uint64_t);
+         cmd.ts_vtx.start.handle = tr_ts_handle;
+         cmd.ts_vtx.start.offset = off;
+         cmd.ts_vtx.end.handle = tr_ts_handle;
+         cmd.ts_vtx.end.offset = off + 8;
+         cmd.ts_frag.start.handle = tr_ts_handle;
+         cmd.ts_frag.start.offset = off + 16;
+         if (!tr_slot.open) {
+            cmd.ts_frag.end.handle = tr_ts_handle;
+            cmd.ts_frag.end.offset = off + 24;
+         }
+      }
 
       if (g15_barrier_retire(dev))
          cmd.flags |= DRM_ASAHI_RENDER_BARRIER_RETIRE;
@@ -1465,6 +1793,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       .timeline_value = ++queue->drm.timeline_value,
    };
 
+   /* [tr] HK_TR_PASSLOG */
+   struct hk_tr_sub tr;
+   hk_tr_submit_begin(dev, queue, &tr);
+
    /* Now setup the command structs */
    struct util_dynarray payload = UTIL_DYNARRAY_INIT;
 
@@ -1475,6 +1807,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    struct hk_cs **all = malloc(sizeof(*all) * command_count);
    struct hk_chain_span *spans = malloc(sizeof(*spans) * command_count);
    if (!all || !spans) {
+      hk_tr_submit_end();
       free(all);
       free(spans);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -1492,6 +1825,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
    unsigned nr_spans = hk_plan_chains(dev, all, n, spans);
    if (!hk_patch_chains(dev, queue, all, n, spans, nr_spans)) {
+      hk_tr_submit_end();
       free(all);
       free(spans);
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -1501,7 +1835,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       struct hk_chain_span *span = &spans[s];
 
       if (span->first == span->last) {
-         hk_submit_cs(dev, queue, &payload, all[span->first], &nr_vdm, &nr_cdm);
+         hk_submit_cs(dev, queue, &payload, all[span->first], &nr_vdm, &nr_cdm,
+                      &tr);
          continue;
       }
 
@@ -1510,16 +1845,19 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       hk_merge_chain(all, span, &merged);
       perf_debug_dev(&dev->dev, "Render chain: %u streams as one render",
                      merged.stats.merged + 1);
-      hk_submit_cs(dev, queue, &payload, &merged, &nr_vdm, &nr_cdm);
+      hk_submit_cs(dev, queue, &payload, &merged, &nr_vdm, &nr_cdm, &tr);
 
       for (unsigned j = span->first + 1; j < span->last; ++j) {
          if (all[j]->type == HK_CS_CDM)
-            hk_submit_cs(dev, queue, &payload, all[j], &nr_vdm, &nr_cdm);
+            hk_submit_cs(dev, queue, &payload, all[j], &nr_vdm, &nr_cdm, &tr);
       }
    }
 
    free(all);
    free(spans);
+
+   /* [tr] HK_TR_PASSLOG: the submission's lines whole */
+   hk_tr_submit_end();
 
    /* Fewer commands than streams when render chains merged */
    command_count = nr_vdm + nr_cdm;
