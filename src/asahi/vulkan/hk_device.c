@@ -60,6 +60,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"synccompile", HK_PERF_SYNCCOMPILE, "Compile a pipeline's stages before its creation returns"},
    {"swmesh",    HK_PERF_SWMESH,   "G15: run every mesh draw as compute, none in the mesh hardware"},
    {"cdmserial", HK_PERF_CDMSERIAL, "G15: a barrier after every compute launch, as Metal's serial encoder"},
+   {"tri1",      HK_PERF_TRI1,     "G15: a ray's leaves tested one after another on one lane, not a lane each"},
    {"noahunit",  HK_PERF_NOAHUNIT, "G15: a non-opaque triangle's any-hit runs in the issuing kernel after a hand-back, not in the ray unit's program"},
    {"instcull",  HK_PERF_INSTCULL, "G15: a ray tested against an instance's box before it enters the instance"},
    {"keepvary",  HK_PERF_KEEPVARY, "A pipeline with no fragment shader keeps its last vertex stage's varyings, which nothing reads"},
