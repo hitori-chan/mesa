@@ -3106,6 +3106,7 @@ static const struct vk_shader_ops hk_shader_ops;
 static void
 hk_destroy_linked_shader(struct hk_device *dev, struct hk_linked_shader *linked)
 {
+   agx_esl_cache_fini(&linked->b.esl);
    agx_bo_unreference(&dev->dev, linked->b.bo);
    ralloc_free(linked);
 }
