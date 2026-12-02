@@ -191,6 +191,7 @@ enum hk_perftest {
    HK_PERF_HWMESH = BITFIELD_BIT(21),
    HK_PERF_CDMSERIAL = BITFIELD_BIT(22),
    HK_PERF_NOUPDATE = BITFIELD_BIT(23),
+   HK_PERF_NOCHAIN = BITFIELD_BIT(24),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

@@ -860,6 +860,536 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
    return VK_SUCCESS;
 }
 
+/*
+ * Render chains. A render pass instance suspended at the end of a command
+ * buffer (VK_RENDERING_SUSPENDING_BIT) and resumed in the next one
+ * (VK_RENDERING_RESUMING_BIT) is one instance, and Vulkan lets nothing run
+ * between its parts. Each command buffer records its part as a VDM stream of
+ * its own, which would run as a render each: the tiles stored at the
+ * suspension and loaded again at the resumption. vkd3d-proton suspends a
+ * Direct3D 12 command list's last render pass and resumes it in the next
+ * list's first (its tiler_suspend_resume, on for Honeykrisp), so a pass that
+ * a game records in parallel lists (Cyberpunk 2077's G-buffer: 8-9 lists)
+ * would run as that many renders. Metal 4's G15 driver joins suspended and
+ * resumed render encoders the same way at commit (AGXMetalG15X 27.2,
+ * mergeRenderEncoders:count:options:commitFeedback:queue:error: and
+ * appendSubEncoderToChain: a stream link from one encoder's end to the next
+ * one's start, their scissor and depth bias counts summed), and D3DMetal joins
+ * a submission's lists' render encoders on the same targets
+ * (MPLCommandReplayer::MergeColorAttachments, IsIdenticalRenderTarget).
+ *
+ * Here the suspending stream's terminate becomes a link to the resuming
+ * stream, and the chain runs as one render command: the first stream's
+ * background program and depth and stencil loads, the last one's end-of-tile
+ * program and stores. Each stream indexed its own scissor and depth bias
+ * arrays: the chain's are their concatenation, the later streams' indices
+ * rebased. Between two streams of a chain, only streams that may run after it:
+ * post_gfx streams, which report what the render before them did, and buffer
+ * markers' writes (vkd3d-proton writes a list's first marker outside its
+ * pass). They run after the chain's render.
+ */
+
+/* Streams all[first..last]: one, or a render chain's (its VDM streams) with
+ * the movable streams between them */
+struct hk_chain_span {
+   unsigned first, last;
+
+   /* A chain's arrays, the concatenation of its streams' */
+   uint64_t scissor, zbias;
+};
+
+struct hk_chain_bo {
+   struct agx_bo *bo;
+
+   /* The queue's timeline point after which the BO is free */
+   uint64_t point;
+};
+
+/* The chains' arrays of the submissions the GPU has finished */
+static void
+hk_queue_reclaim_chain_bos(struct hk_device *dev, struct hk_queue *queue)
+{
+   if (!queue->chain_bos.size)
+      return;
+
+   uint64_t point = 0;
+   if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &point, 1))
+      return;
+
+   struct hk_chain_bo *kept = queue->chain_bos.data;
+   util_dynarray_foreach(&queue->chain_bos, struct hk_chain_bo, it) {
+      if (it->point <= point)
+         agx_bo_unreference(&dev->dev, it->bo);
+      else
+         *(kept++) = *it;
+   }
+
+   queue->chain_bos.size =
+      (uint8_t *)kept - (uint8_t *)queue->chain_bos.data;
+}
+
+void
+hk_queue_free_chain_bos(struct hk_device *dev, struct hk_queue *queue)
+{
+   util_dynarray_foreach(&queue->chain_bos, struct hk_chain_bo, it)
+      agx_bo_unreference(&dev->dev, it->bo);
+
+   util_dynarray_fini(&queue->chain_bos);
+}
+
+static bool
+hk_chain_starts(struct hk_device *dev, struct hk_cs *cs)
+{
+   return dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, NOCHAIN) &&
+          cs->type == HK_CS_VDM && cs->suspends && !cs->cmd->simultaneous &&
+          !cs->timestamp.end.handle && !agx_tilebuffer_spills(&cs->tib);
+}
+
+/* A stream whose launches may all run after a later render */
+static bool
+hk_chain_movable(const struct hk_cs *cs)
+{
+   return cs->type == HK_CS_CDM && cs->stats.cmds &&
+          cs->movable_cmds == cs->stats.cmds && !cs->timestamp.end.handle &&
+          !cs->uses_ray_unit;
+}
+
+/* Whether cs resumes the render pass instance whose chain starts at first, of
+ * which dbias is the depth bias kind so far. Vulkan has the resuming instance
+ * take the suspended one's attachments; they are checked all the same.
+ */
+static bool
+hk_chain_resumes(const struct hk_cs *first, struct hk_cs *cs,
+                 enum u_tristate dbias)
+{
+   const struct hk_render_registers *a = &first->cr, *b = &cs->cr;
+
+   return cs->type == HK_CS_VDM && cs->resumes && !cs->cmd->simultaneous &&
+          !agx_tilebuffer_spills(&cs->tib) &&
+          !memcmp(first->att_views, cs->att_views, sizeof(cs->att_views)) &&
+          !memcmp(&first->tib, &cs->tib, sizeof(cs->tib)) &&
+          a->width == b->width && a->height == b->height &&
+          a->layers == b->layers && a->zls_width == b->zls_width &&
+          a->zls_height == b->zls_height &&
+          a->depth.buffer == b->depth.buffer &&
+          a->stencil.buffer == b->stencil.buffer &&
+          first->ppp_multisamplectl == cs->ppp_multisamplectl &&
+          (dbias == U_TRISTATE_UNSET || b->dbias_is_int == U_TRISTATE_UNSET ||
+           dbias == b->dbias_is_int);
+}
+
+/* The submission's streams in spans: each stream alone, or a render chain */
+static unsigned
+hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
+               struct hk_chain_span *spans)
+{
+   unsigned nr = 0;
+
+   for (unsigned i = 0; i < n;) {
+      unsigned last = i;
+
+      if (hk_chain_starts(dev, all[i])) {
+         struct hk_cs *first = all[i];
+         size_t scissors = first->scissor.size / AGX_SCISSOR_LENGTH;
+         size_t zbias = first->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
+         enum u_tristate dbias = first->cr.dbias_is_int;
+
+         while (all[last]->suspends && !all[last]->timestamp.end.handle) {
+            unsigned k = last + 1;
+            while (k < n && hk_chain_movable(all[k]))
+               ++k;
+
+            if (k == n || !hk_chain_resumes(first, all[k], dbias))
+               break;
+
+            /* The indices are 16 bits */
+            size_t s = scissors + all[k]->scissor.size / AGX_SCISSOR_LENGTH;
+            size_t z = zbias + all[k]->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
+            if (s > (1 << 16) || z > (1 << 16))
+               break;
+
+            scissors = s;
+            zbias = z;
+            if (dbias == U_TRISTATE_UNSET)
+               dbias = all[k]->cr.dbias_is_int;
+            last = k;
+         }
+      }
+
+      spans[nr++] = (struct hk_chain_span){.first = i, .last = last};
+      i = last + 1;
+   }
+
+   return nr;
+}
+
+/* A stream's terminate and indices as recorded */
+static void
+hk_chain_unlink(struct hk_cs *cs, bool terminate, bool indices)
+{
+   if (terminate && cs->term_linked) {
+      agx_vdm_terminate(cs->terminate);
+      cs->term_linked = false;
+   }
+
+   if (indices && cs->vp_rebased) {
+      util_dynarray_foreach(&cs->vp_words, struct hk_vp_word, w)
+         *(w->map) = w->value;
+
+      cs->vp_rebased = false;
+   }
+}
+
+/* A chain's scissor and depth bias arrays in its BO, each at least one entry
+ * (zeroed), so that the render's bases point into the BO whatever an empty
+ * array's index reads, as a stream's own upload of nothing does */
+static void
+hk_chain_sizes(struct hk_cs **all, const struct hk_chain_span *span,
+               size_t *scissor_B, size_t *zbias_B)
+{
+   size_t scissor = 0, zbias = 0;
+
+   for (unsigned j = span->first; j <= span->last; ++j) {
+      if (all[j]->type == HK_CS_VDM) {
+         scissor += all[j]->scissor.size;
+         zbias += all[j]->depth_bias.size;
+      }
+   }
+
+   *scissor_B = align(MAX2(scissor, AGX_SCISSOR_LENGTH), 64);
+   *zbias_B = align(MAX2(zbias, AGX_DEPTH_BIAS_LENGTH), 64);
+}
+
+/* Each chain's arrays, links and indices; the streams alone as recorded */
+static bool
+hk_patch_chains(struct hk_device *dev, struct hk_queue *queue,
+                struct hk_cs **all, unsigned n, struct hk_chain_span *spans,
+                unsigned nr_spans)
+{
+   size_t size = 0;
+
+   for (unsigned s = 0; s < nr_spans; ++s) {
+      struct hk_chain_span *span = &spans[s];
+
+      if (span->first == span->last) {
+         struct hk_cs *cs = all[span->first];
+         if (cs->type == HK_CS_VDM)
+            hk_chain_unlink(cs, true, true);
+         continue;
+      }
+
+      size_t scissor_B, zbias_B;
+      hk_chain_sizes(all, span, &scissor_B, &zbias_B);
+      size += scissor_B + zbias_B;
+   }
+
+   uint8_t *map = NULL;
+   uint64_t va = 0;
+   size_t offset = 0;
+
+   if (size) {
+      struct agx_bo *bo =
+         agx_bo_create(&dev->dev, size, 0, 0, "Render chains");
+      if (!bo)
+         return false;
+
+      struct hk_chain_bo record = {.bo = bo,
+                                   .point = queue->drm.timeline_value};
+      util_dynarray_append(&queue->chain_bos, record);
+
+      map = agx_bo_map(bo);
+      va = bo->va->addr;
+   }
+
+   for (unsigned s = 0; s < nr_spans; ++s) {
+      struct hk_chain_span *span = &spans[s];
+      if (span->first == span->last)
+         continue;
+
+      size_t scissor_B, zbias_B;
+      hk_chain_sizes(all, span, &scissor_B, &zbias_B);
+
+      span->scissor = va + offset;
+      span->zbias = va + offset + scissor_B;
+
+      uint8_t *scissor_map = map + offset;
+      uint8_t *zbias_map = scissor_map + scissor_B;
+      memset(scissor_map, 0, scissor_B + zbias_B);
+      unsigned scissor_base = 0, zbias_base = 0;
+      struct hk_cs *prev = NULL;
+
+      for (unsigned j = span->first; j <= span->last; ++j) {
+         struct hk_cs *cs = all[j];
+         if (cs->type != HK_CS_VDM)
+            continue;
+
+         if (cs->scissor.size) {
+            memcpy(scissor_map + scissor_base * AGX_SCISSOR_LENGTH,
+                   cs->scissor.data, cs->scissor.size);
+         }
+
+         if (cs->depth_bias.size) {
+            memcpy(zbias_map + zbias_base * AGX_DEPTH_BIAS_LENGTH,
+                   cs->depth_bias.data, cs->depth_bias.size);
+         }
+
+         /* A stream with no depth bias of its own points at entry 0 (the
+          * value unread: its draws set none), kept in the chain's array */
+         unsigned zb = cs->depth_bias.size ? zbias_base : 0;
+
+         if (scissor_base || zb) {
+            util_dynarray_foreach(&cs->vp_words, struct hk_vp_word, w) {
+               agx_unpack(NULL, &w->value, DEPTH_BIAS_SCISSOR, v);
+
+               agx_pack(w->map, DEPTH_BIAS_SCISSOR, cfg) {
+                  cfg.scissor = v.scissor + scissor_base;
+                  cfg.depth_bias = v.depth_bias + zb;
+               }
+            }
+
+            cs->vp_rebased = true;
+         } else {
+            hk_chain_unlink(cs, false, true);
+         }
+
+         /* G15's VDM reads its stream links 64 GiB below the VA, as the
+          * stream's own chunk links (hk_ensure_cs_has_space) */
+         if (prev) {
+            agx_vdm_jump(prev->terminate, agx_vdm_va(&dev->dev, cs->addr));
+            prev->term_linked = true;
+         }
+
+         scissor_base += cs->scissor.size / AGX_SCISSOR_LENGTH;
+         zbias_base += cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
+         prev = cs;
+      }
+
+      /* The last stream ends the render */
+      hk_chain_unlink(prev, true, false);
+
+      offset += scissor_B + zbias_B;
+   }
+
+   assert(offset == size);
+   return true;
+}
+
+/* The depth and stencil loads of a chain's first stream, the rest of its
+ * last's (genxml's ZLS Control) */
+static void
+hk_chain_zls(struct agx_zls_control_packed *out,
+             const struct agx_zls_control_packed *first,
+             const struct agx_zls_control_packed *last)
+{
+   agx_unpack(NULL, first, ZLS_CONTROL, f);
+   agx_unpack(NULL, last, ZLS_CONTROL, l);
+
+   l.z_load = f.z_load;
+   l.z_load_tiling = f.z_load_tiling;
+   l.z_load_compress = f.z_load_compress;
+   l.s_load = f.s_load;
+   l.s_load_tiling = f.s_load_tiling;
+   l.s_load_compress = f.s_load_compress;
+
+   AGX_ZLS_CONTROL_pack((uint32_t *)out, &l);
+}
+
+/* A chain's render command, as one stream's: the first's, which links to the
+ * others */
+static void
+hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
+               struct hk_cs *merged)
+{
+   const struct hk_cs *first = all[span->first], *last = all[span->last];
+
+   *merged = *first;
+   merged->cr.eot.main = last->cr.eot.main;
+   hk_chain_zls(&merged->cr.zls_control, &first->cr.zls_control,
+                &last->cr.zls_control);
+   merged->timestamp = last->timestamp;
+   merged->uploaded_scissor = span->scissor;
+   merged->uploaded_zbias = span->zbias;
+
+   for (unsigned j = span->first + 1; j <= span->last; ++j) {
+      const struct hk_cs *cs = all[j];
+      if (cs->type != HK_CS_VDM)
+         continue;
+
+      merged->writes_layer |= cs->writes_layer;
+      merged->mesh_hw_barrier |= cs->mesh_hw_barrier;
+      merged->uses_sampler_heap |= cs->uses_sampler_heap;
+      merged->ray_unit_vs |= cs->ray_unit_vs;
+      merged->ray_unit_fs |= cs->ray_unit_fs;
+      merged->ray_unit_vs_stack =
+         MAX2(merged->ray_unit_vs_stack, cs->ray_unit_vs_stack);
+      merged->ray_unit_fs_stack =
+         MAX2(merged->ray_unit_fs_stack, cs->ray_unit_fs_stack);
+      merged->scratch.vs.main |= cs->scratch.vs.main;
+      merged->scratch.vs.preamble |= cs->scratch.vs.preamble;
+      merged->scratch.fs.main |= cs->scratch.fs.main;
+      merged->scratch.fs.preamble |= cs->scratch.fs.preamble;
+
+      merged->cr.process_empty_tiles |= cs->cr.process_empty_tiles;
+      merged->cr.wait_stores |= cs->cr.wait_stores;
+      merged->cr.vertex_stores |= cs->cr.vertex_stores;
+      merged->cr.vertex_images |= cs->cr.vertex_images;
+      if (merged->cr.dbias_is_int == U_TRISTATE_UNSET)
+         merged->cr.dbias_is_int = cs->cr.dbias_is_int;
+
+      merged->stats.calls += cs->stats.calls;
+      merged->stats.cmds += cs->stats.cmds;
+      merged->stats.merged++;
+   }
+}
+
+/* One control stream's command (and a render's attachments before it) */
+static void
+hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
+             struct util_dynarray *payload, struct hk_cs *cs, unsigned *nr_vdm,
+             unsigned *nr_cdm)
+{
+   /* Barrier on previous command */
+   struct drm_asahi_cmd_header header =
+      agx_cmd_header(cs->type == HK_CS_CDM, *nr_vdm, *nr_cdm);
+
+   bool g15_render =
+      dev->dev.params.gpu_generation >= 15 && cs->type == HK_CS_VDM;
+   if (g15_render)
+      header.size += sizeof(struct drm_asahi_cmd_render_g15);
+
+   /* G15: the pass's attachments, for the next render command */
+   if (g15_render && cs->cr.slc_count) {
+      struct drm_asahi_cmd_header att = {
+         .cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
+         .size = sizeof(struct drm_asahi_attachment) * cs->cr.slc_count,
+         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      util_dynarray_append(payload, att);
+
+      for (unsigned j = 0; j < cs->cr.slc_count; ++j) {
+         struct drm_asahi_attachment a = {
+            .pointer = cs->cr.slc[j].va,
+            .size = cs->cr.slc[j].size_B,
+         };
+         util_dynarray_append(payload, a);
+      }
+   }
+
+   /* A report behind the last render would hold this one back until that
+    * render's post-process, and this one cannot read it.
+    */
+   if (g15_render && g15_barrier_retire(dev) && !queue->compute_pending)
+      header.cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+
+   /* The ray unit's state follows the compute command, in its size */
+   bool ray_unit = cs->type == HK_CS_CDM && cs->uses_ray_unit;
+   assert(!ray_unit || dev->ray_unit.table);
+   if (ray_unit)
+      header.size += sizeof(struct drm_asahi_cmd_compute_ray_query);
+
+   /* and a render's G15 part, once for each stage that uses the unit,
+    * the vertex stage's first (the shaders' lowering asked for the
+    * kernel's DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
+    */
+   uint32_t ray_stages = 0;
+   if (g15_render && cs->ray_unit_vs)
+      ray_stages |= DRM_ASAHI_RENDER_RAY_QUERY_VERTEX;
+   if (g15_render && cs->ray_unit_fs)
+      ray_stages |= DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT;
+   assert(!ray_stages ||
+          (dev->ray_unit.table &&
+           (dev->dev.params.features &
+            DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)));
+   header.size += util_bitcount(ray_stages) *
+                  sizeof(struct drm_asahi_cmd_compute_ray_query);
+
+   util_dynarray_append(payload, header);
+
+   if (cs->type == HK_CS_CDM) {
+      perf_debug(
+         cs->cmd,
+         "%u: Submitting CDM with %u API calls, %u dispatches, %u flushes, %u merged",
+         *nr_cdm, cs->stats.calls, cs->stats.cmds, cs->stats.flushes,
+         cs->stats.merged);
+
+      assert(cs->stats.cmds > 0 || cs->stats.flushes > 0 ||
+             cs->timestamp.end.handle);
+
+      struct drm_asahi_cmd_compute cmd;
+      asahi_fill_cdm_command(dev, cs, &cmd);
+
+      /* A wait for the render before it, across kinds, lasts until the
+       * firmware's post-process, which the frames of a game with dozens
+       * of switches spend most of their time in. A retired render's
+       * attachments are as good as a later pass sees them; its end
+       * timestamps and its vertex stage's stores are not there yet.
+       */
+      if (g15_barrier_retire(dev) && !cs->cr.wait_stores &&
+          !queue->vertex_stores)
+         cmd.flags |= DRM_ASAHI_COMPUTE_BARRIER_RETIRE;
+
+      /* The queue's next compute command starts at the last one's
+       * retire, before the firmware has written its end timestamps.
+       */
+      if (cs->cr.wait_cdm_ts && dev->dev.params.gpu_generation >= 15)
+         cmd.flags |= DRM_ASAHI_COMPUTE_WAIT_STORES;
+
+      if (ray_unit)
+         cmd.flags |= DRM_ASAHI_COMPUTE_RAY_QUERY;
+
+      queue->vertex_stores = false;
+      queue->compute_pending |= !cs->post_gfx || cs->marker;
+      util_dynarray_append(payload, cmd);
+      if (ray_unit) {
+         struct drm_asahi_cmd_compute_ray_query rq =
+            hk_ray_unit_state_for(dev, cs->ray_unit_stack);
+         util_dynarray_append(payload, rq);
+      }
+      (*nr_cdm)++;
+   } else {
+      assert(cs->type == HK_CS_VDM);
+      perf_debug(cs->cmd, "%u: Submitting VDM with %u API draws, %u draws",
+                 *nr_vdm, cs->stats.calls, cs->stats.cmds);
+      assert(cs->stats.cmds > 0 || cs->cr.process_empty_tiles ||
+             cs->timestamp.end.handle);
+
+      struct drm_asahi_cmd_render cmd;
+      asahi_fill_vdm_command(dev, queue, cs, &cmd);
+
+      if (g15_barrier_retire(dev))
+         cmd.flags |= DRM_ASAHI_RENDER_BARRIER_RETIRE;
+
+      cmd.flags |= ray_stages;
+
+      queue->vertex_stores |= cs->cr.vertex_stores;
+      queue->compute_pending = false;
+      util_dynarray_append(payload, cmd);
+
+      if (g15_render) {
+         struct drm_asahi_cmd_render_g15 g;
+         asahi_fill_vdm_command_g15(cs, &g);
+         util_dynarray_append(payload, g);
+
+         /* every stage takes the device's one state: the same table,
+          * programs and SCS layout as compute
+          */
+         if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_VERTEX) {
+            struct drm_asahi_cmd_compute_ray_query rq =
+               hk_ray_unit_state_for(dev, cs->ray_unit_vs_stack);
+            util_dynarray_append(payload, rq);
+         }
+         if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT) {
+            struct drm_asahi_cmd_compute_ray_query rq =
+               hk_ray_unit_state_for(dev, cs->ray_unit_fs_stack);
+            util_dynarray_append(payload, rq);
+         }
+      }
+
+      (*nr_vdm)++;
+   }
+}
+
 static VkResult
 queue_submit(struct hk_device *dev, struct hk_queue *queue,
              struct vk_queue_submit *submit)
@@ -940,153 +1470,59 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
    unsigned nr_vdm = 0, nr_cdm = 0;
 
+   hk_queue_reclaim_chain_bos(dev, queue);
+
+   struct hk_cs **all = malloc(sizeof(*all) * command_count);
+   struct hk_chain_span *spans = malloc(sizeof(*spans) * command_count);
+   if (!all || !spans) {
+      free(all);
+      free(spans);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
+   unsigned n = 0;
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmdbuf =
          (struct hk_cmd_buffer *)submit->command_buffers[i];
 
-      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
-         /* Barrier on previous command */
-         struct drm_asahi_cmd_header header =
-            agx_cmd_header(cs->type == HK_CS_CDM, nr_vdm, nr_cdm);
+      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node)
+         all[n++] = cs;
+   }
+   assert(n == command_count);
 
-         bool g15_render =
-            dev->dev.params.gpu_generation >= 15 && cs->type == HK_CS_VDM;
-         if (g15_render)
-            header.size += sizeof(struct drm_asahi_cmd_render_g15);
+   unsigned nr_spans = hk_plan_chains(dev, all, n, spans);
+   if (!hk_patch_chains(dev, queue, all, n, spans, nr_spans)) {
+      free(all);
+      free(spans);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
-         /* G15: the pass's attachments, for the next render command */
-         if (g15_render && cs->cr.slc_count) {
-            struct drm_asahi_cmd_header att = {
-               .cmd_type = DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS,
-               .size = sizeof(struct drm_asahi_attachment) * cs->cr.slc_count,
-               .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
-               .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
-            };
-            util_dynarray_append(&payload, att);
+   for (unsigned s = 0; s < nr_spans; ++s) {
+      struct hk_chain_span *span = &spans[s];
 
-            for (unsigned j = 0; j < cs->cr.slc_count; ++j) {
-               struct drm_asahi_attachment a = {
-                  .pointer = cs->cr.slc[j].va,
-                  .size = cs->cr.slc[j].size_B,
-               };
-               util_dynarray_append(&payload, a);
-            }
-         }
+      if (span->first == span->last) {
+         hk_submit_cs(dev, queue, &payload, all[span->first], &nr_vdm, &nr_cdm);
+         continue;
+      }
 
-         /* A report behind the last render would hold this one back until that
-          * render's post-process, and this one cannot read it.
-          */
-         if (g15_render && g15_barrier_retire(dev) && !queue->compute_pending)
-            header.cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+      /* The chain's render, then what ran between its streams */
+      struct hk_cs merged;
+      hk_merge_chain(all, span, &merged);
+      perf_debug_dev(&dev->dev, "Render chain: %u streams as one render",
+                     merged.stats.merged + 1);
+      hk_submit_cs(dev, queue, &payload, &merged, &nr_vdm, &nr_cdm);
 
-         /* The ray unit's state follows the compute command, in its size */
-         bool ray_unit = cs->type == HK_CS_CDM && cs->uses_ray_unit;
-         assert(!ray_unit || dev->ray_unit.table);
-         if (ray_unit)
-            header.size += sizeof(struct drm_asahi_cmd_compute_ray_query);
-
-         /* and a render's G15 part, once for each stage that uses the unit,
-          * the vertex stage's first (the shaders' lowering asked for the
-          * kernel's DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)
-          */
-         uint32_t ray_stages = 0;
-         if (g15_render && cs->ray_unit_vs)
-            ray_stages |= DRM_ASAHI_RENDER_RAY_QUERY_VERTEX;
-         if (g15_render && cs->ray_unit_fs)
-            ray_stages |= DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT;
-         assert(!ray_stages ||
-                (dev->ray_unit.table &&
-                 (dev->dev.params.features &
-                  DRM_ASAHI_FEATURE_RENDER_RAY_QUERY)));
-         header.size += util_bitcount(ray_stages) *
-                        sizeof(struct drm_asahi_cmd_compute_ray_query);
-
-         util_dynarray_append(&payload, header);
-
-         if (cs->type == HK_CS_CDM) {
-            perf_debug(
-               cmdbuf,
-               "%u: Submitting CDM with %u API calls, %u dispatches, %u flushes, %u merged",
-               i, cs->stats.calls, cs->stats.cmds, cs->stats.flushes,
-               cs->stats.merged);
-
-            assert(cs->stats.cmds > 0 || cs->stats.flushes > 0 ||
-                   cs->timestamp.end.handle);
-
-            struct drm_asahi_cmd_compute cmd;
-            asahi_fill_cdm_command(dev, cs, &cmd);
-
-            /* A wait for the render before it, across kinds, lasts until the
-             * firmware's post-process, which the frames of a game with dozens
-             * of switches spend most of their time in. A retired render's
-             * attachments are as good as a later pass sees them; its end
-             * timestamps and its vertex stage's stores are not there yet.
-             */
-            if (g15_barrier_retire(dev) && !cs->cr.wait_stores &&
-                !queue->vertex_stores)
-               cmd.flags |= DRM_ASAHI_COMPUTE_BARRIER_RETIRE;
-
-            /* The queue's next compute command starts at the last one's
-             * retire, before the firmware has written its end timestamps.
-             */
-            if (cs->cr.wait_cdm_ts && dev->dev.params.gpu_generation >= 15)
-               cmd.flags |= DRM_ASAHI_COMPUTE_WAIT_STORES;
-
-            if (ray_unit)
-               cmd.flags |= DRM_ASAHI_COMPUTE_RAY_QUERY;
-
-            queue->vertex_stores = false;
-            queue->compute_pending |= !cs->post_gfx || cs->marker;
-            util_dynarray_append(&payload, cmd);
-            if (ray_unit) {
-               struct drm_asahi_cmd_compute_ray_query rq =
-                  hk_ray_unit_state_for(dev, cs->ray_unit_stack);
-               util_dynarray_append(&payload, rq);
-            }
-            nr_cdm++;
-         } else {
-            assert(cs->type == HK_CS_VDM);
-            perf_debug(cmdbuf, "%u: Submitting VDM with %u API draws, %u draws",
-                       i, cs->stats.calls, cs->stats.cmds);
-            assert(cs->stats.cmds > 0 || cs->cr.process_empty_tiles ||
-                   cs->timestamp.end.handle);
-
-            struct drm_asahi_cmd_render cmd;
-            asahi_fill_vdm_command(dev, queue, cs, &cmd);
-
-            if (g15_barrier_retire(dev))
-               cmd.flags |= DRM_ASAHI_RENDER_BARRIER_RETIRE;
-
-            cmd.flags |= ray_stages;
-
-            queue->vertex_stores |= cs->cr.vertex_stores;
-            queue->compute_pending = false;
-            util_dynarray_append(&payload, cmd);
-
-            if (g15_render) {
-               struct drm_asahi_cmd_render_g15 g;
-               asahi_fill_vdm_command_g15(cs, &g);
-               util_dynarray_append(&payload, g);
-
-               /* every stage takes the device's one state: the same table,
-                * programs and SCS layout as compute
-                */
-               if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_VERTEX) {
-                  struct drm_asahi_cmd_compute_ray_query rq =
-                     hk_ray_unit_state_for(dev, cs->ray_unit_vs_stack);
-                  util_dynarray_append(&payload, rq);
-               }
-               if (ray_stages & DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT) {
-                  struct drm_asahi_cmd_compute_ray_query rq =
-                     hk_ray_unit_state_for(dev, cs->ray_unit_fs_stack);
-                  util_dynarray_append(&payload, rq);
-               }
-            }
-
-            nr_vdm++;
-         }
+      for (unsigned j = span->first + 1; j < span->last; ++j) {
+         if (all[j]->type == HK_CS_CDM)
+            hk_submit_cs(dev, queue, &payload, all[j], &nr_vdm, &nr_cdm);
       }
    }
+
+   free(all);
+   free(spans);
+
+   /* Fewer commands than streams when render chains merged */
+   command_count = nr_vdm + nr_cdm;
 
    if (dev->dev.debug & AGX_DBG_TRACE) {
       agxdecode_drm_cmdbuf(dev->dev.agxdecode, &dev->dev.params, &payload,
@@ -1265,6 +1701,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    if (!queue->video) {
       drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
       agx_destroy_command_queue(&dev->dev, queue->drm.id);
+      hk_queue_free_chain_bos(dev, queue);
    }
    vk_queue_finish(&queue->vk);
    vk_free(&dev->vk.alloc, queue);
