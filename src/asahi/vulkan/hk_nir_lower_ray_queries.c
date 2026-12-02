@@ -184,6 +184,8 @@ struct ray_query_vars {
    unsigned buf_size;
    /* a pipeline's trace that meets no box (HK_RT_TRACE_QUERY_TRI_NAME) */
    bool no_boxes;
+   /* one that hands nothing back (HK_RT_TRACE_QUERY_USER_NAME) */
+   bool user;
    rq_variable *buf_count;
    rq_variable *buf_next;
    rq_variable *buf;
@@ -419,6 +421,8 @@ lower_ray_query(nir_shader *shader, nir_variable *ray_query,
                        buf_size);
    vars->no_boxes = ray_query->name &&
                     !strcmp(ray_query->name, HK_RT_TRACE_QUERY_TRI_NAME);
+   vars->user = ray_query->name &&
+                !strcmp(ray_query->name, HK_RT_TRACE_QUERY_USER_NAME);
 
    _mesa_hash_table_insert(ht, ray_query, vars);
 }
@@ -1751,6 +1755,23 @@ static nir_def *
 lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
                            struct ray_query_vars *vars)
 {
+   /* a pipeline trace with a user slot: no candidate, the walk ends within
+    * the first call; its epoch marks another query's waiting walk lost
+    */
+   if (vars->user) {
+      nir_push_if(b, rq_load_var(b, index, vars->incomplete));
+      {
+         struct rq_unit_at u = rq_unit_at(b);
+         rq_unit_start(b, index, vars, &u);
+         nir_store_var(b, vars->epoch,
+                       nir_iadd_imm(b, nir_load_var(b, vars->epoch), 1), 1);
+         rq_unit_read_committed(b, index, vars, &u);
+         rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
+      }
+      nir_pop_if(b, NULL);
+      return nir_imm_false(b);
+   }
+
    nir_variable *found =
       nir_local_variable_create(b->impl, glsl_bool_type(), "rq_found");
    nir_store_var(b, found, nir_imm_false(b), 1);

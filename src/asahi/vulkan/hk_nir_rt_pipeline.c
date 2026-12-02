@@ -592,8 +592,9 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
 
    if (!c->rq) {
       c->rq = nir_local_variable_create(b->impl, glsl_uint64_t_type(),
-                                        no_boxes ? HK_RT_TRACE_QUERY_TRI_NAME
-                                                 : HK_RT_TRACE_QUERY_NAME);
+                                        info->ray_user ? HK_RT_TRACE_QUERY_USER_NAME
+                                        : no_boxes     ? HK_RT_TRACE_QUERY_TRI_NAME
+                                                       : HK_RT_TRACE_QUERY_NAME);
       c->rq->data.ray_query = true;
       c->aabb_kind =
          nir_local_variable_create(b->impl, glsl_uint_type(), "trace.aabb_kind");
@@ -665,8 +666,13 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
                         nir_load_var(b, v->origin), nir_load_var(b, v->tmin),
                         nir_load_var(b, v->dir), nir_load_var(b, v->tmax));
 
-      nir_push_loop(b);
-      {
+      /* with a user-slot program the unit runs the any-hits: one proceed walks
+       * to the end and no candidate comes back, so the loop is not built
+       */
+      if (info->ray_user)
+         nir_rq_proceed(b, 1, q);
+      nir_loop *loop = info->ray_user ? NULL : nir_push_loop(b);
+      if (loop) {
          q = &nir_build_deref_var(b, c->rq)->def;
          nir_break_if(b, nir_inot(b, nir_rq_proceed(b, 1, q)));
 
@@ -725,21 +731,7 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
                   offsetof(VkTraceRaysIndirectCommand2KHR,
                            hitShaderBindingTableAddress),
                   index, 1);
-               /* A candidate the quad program handed back under a slot (an
-                * instance forced non-opaque, whose opaque leaves the unit
-                * starts at D's entry): its any-hit runs here, on the
-                * payload the slot's program may have changed, and leaves
-                * the words it reads for the walk's next any-hits
-                */
-               if (ray_id) {
-                  payload_copy(b, ray_id, nir_load_var(b, v->call_data),
-                               info->ray_payload_out, false);
-               }
                build_stage_ladder(c, b, id, MESA_SHADER_ANY_HIT);
-               if (ray_id) {
-                  payload_copy(b, ray_id, nir_load_var(b, v->call_data),
-                               info->ray_payload_in, true);
-               }
             }
 
             nir_push_if(b, nir_load_var(b, v->accept));
@@ -820,8 +812,8 @@ build_walk_query(struct rt_clone *c, nir_builder *b)
          }
          nir_pop_if(b, NULL);
 
+         nir_pop_loop(b, loop);
       }
-      nir_pop_loop(b, NULL);
 
       if (ray_id) {
          payload_copy(b, ray_id, nir_load_var(b, v->call_data),

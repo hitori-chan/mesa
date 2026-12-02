@@ -4249,10 +4249,16 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
          return vk_error(dev, result);
       }
 
+      /* The kernel has no any-hit of its own: with every slot taken it is
+       * linked again, without the program
+       */
       if (code_size) {
          memcpy(u->code, code, code_size);
          u->code_size = code_size;
-         hk_ray_user_install(dev, u);
+         if (!hk_ray_user_install(dev, u)) {
+            hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+            return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+         }
       }
    }
 
