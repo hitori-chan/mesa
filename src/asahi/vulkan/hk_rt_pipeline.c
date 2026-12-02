@@ -434,6 +434,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
     * payload words they touch go through the ray's SCS payload (in, out).
     */
    struct hk_ray_user user = {0};
+   bool user_full = false;
    uint8_t payload_in = 0, payload_out = 0;
    if (hwrt && hk_ray_user_enabled(dev)) {
       const char *why = hk_nir_rt_user_refusal(&kernel_info);
@@ -464,6 +465,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
                kernel_info.ray_payload_out = payload_out;
             } else {
                hk_ray_user_release(dev, &user);
+               user_full = true;
             }
          } else {
             free(bin.binary);
@@ -545,6 +547,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
    }
 
    obj->ray_user = user;
+   obj->ray_user_full = user_full;
    *shader_out = &obj->vk;
 
 out:

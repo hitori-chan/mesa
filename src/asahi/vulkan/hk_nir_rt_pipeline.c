@@ -1757,7 +1757,12 @@ hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,
    NIR_PASS(_, s, nir_lower_continue_constructs);
    NIR_PASS(_, s, nir_lower_returns);
 
+   /* A trace copies the payload words that any of the pipeline's any-hits
+    * touches, which can pass a smaller payload's end (payload_copy)
+    */
    s->scratch_size = rb.scratch_end;
+   if (info->ray_user && (info->ray_payload_in | info->ray_payload_out))
+      s->scratch_size += 4 * HK_RAY_PAYLOAD_WORDS;
    unrestrict_shared_bindings(s);
    NIR_PASS(_, s, nir_lower_global_vars_to_local);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
@@ -1872,6 +1877,23 @@ anyhit_user_refusal(const nir_shader *nir)
             case nir_intrinsic_load_subgroup_le_mask:
             case nir_intrinsic_load_subgroup_gt_mask:
             case nir_intrinsic_load_subgroup_ge_mask:
+            case nir_intrinsic_load_subgroup_size:
+            case nir_intrinsic_load_subgroup_id:
+            case nir_intrinsic_load_num_subgroups:
+            case nir_intrinsic_inverse_ballot:
+            case nir_intrinsic_ballot_bitfield_extract:
+            case nir_intrinsic_ballot_bit_count_reduce:
+            case nir_intrinsic_ballot_bit_count_inclusive:
+            case nir_intrinsic_ballot_bit_count_exclusive:
+            case nir_intrinsic_ballot_find_lsb:
+            case nir_intrinsic_ballot_find_msb:
+            case nir_intrinsic_rotate:
+            case nir_intrinsic_quad_broadcast:
+            case nir_intrinsic_quad_swap_horizontal:
+            case nir_intrinsic_quad_swap_vertical:
+            case nir_intrinsic_quad_swap_diagonal:
+            case nir_intrinsic_quad_vote_any:
+            case nir_intrinsic_quad_vote_all:
                why = "subgroup operations";
                break;
             default:
@@ -2076,6 +2098,7 @@ hk_nir_build_rt_user_program(const nir_shader_compiler_options *options,
 
    /* the barycentrics' scratch back to a variable: the program has none */
    s->scratch_size = rb.scratch_end;
+   unrestrict_shared_bindings(s);
    NIR_PASS(_, s, nir_lower_global_vars_to_local);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
    NIR_PASS(_, s, nir_lower_scratch_to_var);

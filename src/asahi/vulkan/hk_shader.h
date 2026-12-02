@@ -369,6 +369,11 @@ struct hk_api_shader {
     */
    struct hk_ray_user ray_user;
 
+   /* Every slot was taken when it was linked, so it runs the any-hits itself:
+    * not for the caches, whose key says nothing of the slots
+    */
+   bool ray_user_full;
+
    char *debug_nir_dump;
    char *debug_agx_dump;
 
