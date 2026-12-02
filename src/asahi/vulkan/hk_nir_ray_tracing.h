@@ -196,7 +196,10 @@ bool hk_hwrt_elect(void);
  * start's. hk_ray_unit_finish prints them.
  */
 struct hk_tr_utable {
-   bool on, c, idata, hdr, tex;
+   /* cr: HK_TR_UTABLE_CR=1, the markers' stubs back their coordinate
+    * registers (specTPR's 41:31), as a compute entry program does
+    */
+   bool on, c, idata, hdr, tex, cr;
    unsigned d;
    /* HK_TR_UTABLE_ID4: 1 the user table's C, else the value itself (a
     * slot count: 0x80 the window's page 1)

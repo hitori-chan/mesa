@@ -1252,14 +1252,19 @@ hk_ray_unit_state(uint64_t table, uint64_t default_entry[2])
 
 /* A program's stub, as Metal's compute entry's tail (the replays' hwasm.stub):
  * speclm, ldshdr of the body (64 B aligned, its size class from its size),
- * spectpr with no coordinate registers or stack, stop: 32 bytes
+ * spectpr backing crs coordinate registers (0 the driver programs'; [tr]
+ * rt-utable's markers their own under HK_TR_UTABLE_CR) and no stack, stop:
+ * 32 bytes
  */
 static void
-hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
+hk_ray_stub(uint8_t *out, uint64_t body, size_t size, unsigned crs)
 {
    static const uint8_t speclm[8] = {0x77, 0x00, 0x2a, 0x41, 0, 0, 0, 0};
-   static const uint8_t spectpr[10] = {0xf7, 0x00, 0x2a, 0, 0, 0, 0, 0, 0, 0};
    static const uint8_t stop[4] = {0x0e, 0, 0, 0};
+   struct util_dynarray spectpr;
+   util_dynarray_init(&spectpr, NULL);
+   agx3_emit_spectpr(&spectpr, crs, 0);
+   assert(spectpr.size == 10);
    static const uint8_t size_class[4] = {2, 0, 1, 3};
    uint64_t lo = 0x2A0177 | ((body >> 6) << 23);
    uint16_t hi = (size_class[MIN2(size >> 7, 3)] << 1) | ((body >> 47) & 1);
@@ -1268,8 +1273,9 @@ hk_ray_stub(uint8_t *out, uint64_t body, size_t size)
    memcpy(out, speclm, 8);
    memcpy(out + 8, &lo, 8);
    memcpy(out + 16, &hi, 2);
-   memcpy(out + 18, spectpr, 10);
+   memcpy(out + 18, spectpr.data, 10);
    memcpy(out + 28, stop, 4);
+   util_dynarray_fini(&spectpr);
 }
 
 /* [tr] rt-utable (hk_nir_ray_tracing.h): the log, its count and records
@@ -1432,7 +1438,7 @@ hk_ray_unit_init(struct hk_device *dev)
    uint64_t at[ARRAY_SIZE(ours1)];
    memset(code, 0, ALIGN_POT(size, 0x4000));
    memcpy(code + 64, hk_ray_miss, sizeof(hk_ray_miss));
-   hk_ray_stub(code, code_va + 64, sizeof(hk_ray_miss));
+   hk_ray_stub(code, code_va + 64, sizeof(hk_ray_miss), 0);
 
    size_t off = 64 + ALIGN_POT(sizeof(hk_ray_miss), 64);
    for (unsigned i = 0; i < n_ours; ++i) {
@@ -1440,7 +1446,7 @@ hk_ray_unit_init(struct hk_device *dev)
          continue;
       unsigned len = bins[i].info.binary_size;
       memcpy(code + off + 64, bins[i].binary, len);
-      hk_ray_stub(code + off, code_va + off + 64, len);
+      hk_ray_stub(code + off, code_va + off + 64, len, 0);
       at[i] = code_va + off;
       off += 64 + ALIGN_POT(len, 64);
       free(bins[i].binary);
@@ -1448,7 +1454,7 @@ hk_ray_unit_init(struct hk_device *dev)
    uint64_t miss_va = on[0] ? at[0] : code_va;
 
    uint64_t *mark_va = NULL;
-   unsigned mark_max = 0;
+   unsigned mark_max = 0, mark_cr = 0;
    if (tr->on) {
       mark_va = calloc(2 * HK_TR_MARKERS + 2, sizeof(uint64_t));
       for (unsigned m = 0; m < 2 * HK_TR_MARKERS + 2; ++m) {
@@ -1456,7 +1462,9 @@ hk_ray_unit_init(struct hk_device *dev)
             continue;
          unsigned len = marks[m].info.binary_size;
          memcpy(code + off + 64, marks[m].binary, len);
-         hk_ray_stub(code + off, code_va + off + 64, len);
+         unsigned crs = tr->cr ? marks[m].info.cr_count : 0;
+         hk_ray_stub(code + off, code_va + off + 64, len, crs);
+         mark_cr = MAX2(mark_cr, crs);
          mark_va[m] = code_va + off;
          off += 64 + ALIGN_POT(len, 64);
          mark_max = MAX2(mark_max, len);
@@ -1543,13 +1551,14 @@ hk_ray_unit_init(struct hk_device *dev)
       hk_tr_utable_set((uint32_t)(win + 0x4000), tr->log);
       fprintf(stderr,
               "hk-utable: window %#" PRIx64 " (low word %#x) last page %u; user "
-              "table %#" PRIx64 " C %#x; D %u u53 %s%#x ID4 %u HDR %u TEX %u; "
-              "markers %u (largest %u B, %.0f ms), programs %zu B; driver "
+              "table %#" PRIx64 " C %#x; D %u u53 %s%#x ID4 %u HDR %u TEX %u "
+              "CR %u; markers %u (largest %u B, %.0f ms), programs %zu B; "
+              "markers' stubs back %u crs; driver "
               "P %u %u O %u %u Q %u %u; log %#" PRIx64 "\n",
               win, (uint32_t)win, pages - 1, win + 0x4000, tr->c_val, tr->d,
               tr->u53 < 0 ? "driver's " : "", tr->u53 < 0 ? 0x21 : tr->u53,
-              tr->idata, tr->hdr, tr->tex, n_marks, mark_max,
-              (os_time_get_nano() - t0) / 1e6, size, HK_RAY_PUSH,
+              tr->idata, tr->hdr, tr->tex, tr->cr, n_marks, mark_max,
+              (os_time_get_nano() - t0) / 1e6, size, mark_cr, HK_RAY_PUSH,
               HK_RAY_PUSH - 8, HK_RAY_POP, HK_RAY_POP - 8, HK_RAY_QUAD,
               HK_RAY_QUAD - 8, tr->log);
    }

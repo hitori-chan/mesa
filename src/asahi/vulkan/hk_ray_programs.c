@@ -212,6 +212,7 @@ hk_tr_utable(void)
       tr_utable.idata = tr_utable.id4 != 0;
       tr_utable.hdr = tr_env("HK_TR_UTABLE_HDR", 0) != 0;
       tr_utable.tex = tr_env("HK_TR_UTABLE_TEX", 0) != 0;
+      tr_utable.cr = tr_env("HK_TR_UTABLE_CR", 0) != 0;
       tr_utable_read = 1;
    }
    return &tr_utable;
