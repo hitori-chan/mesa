@@ -330,6 +330,29 @@ hk_merge_robustness(struct vk_pipeline_robustness_state *rs,
    rs->null_storage_buffer_descriptor |= stage->null_storage_buffer_descriptor;
 }
 
+/* [tr] rt-ahunit: a pipeline's user slot or why it has none: the first 16
+ * of each, then the 100th, 1000th...
+ */
+static void
+hk_tr_ray_user(const char *why, unsigned slot, unsigned size, unsigned pin,
+               unsigned pout)
+{
+   static unsigned n_slot, n_none;
+   unsigned n = why ? ++n_none : ++n_slot;
+   unsigned k = n;
+   while (k % 10 == 0)
+      k /= 10;
+   if (n > 16 && k != 1)
+      return;
+   if (why)
+      fprintf(stderr, "hk-tr: ahunit: pipeline %u without a slot: %s\n", n, why);
+   else
+      fprintf(stderr,
+              "hk-tr: ahunit: pipeline %u in slot %u, program %u B, payload "
+              "words in %#x out %#x\n",
+              n, slot, size, pin, pout);
+}
+
 VkResult
 hk_link_rt_pipeline(struct vk_device *vk_dev,
                     const struct vk_rt_link_info *info,
@@ -434,6 +457,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
    if (hwrt && hk_ray_user_enabled(dev)) {
       const char *why = hk_nir_rt_user_refusal(&kernel_info);
       nir_shader *p = NULL;
+      unsigned size = 0;
       if (!why) {
          p = hk_nir_build_rt_user_program(options, &kernel_info, &payload_in,
                                           &payload_out, &why);
@@ -448,11 +472,13 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
 
          struct agx_shader_part bin = {0};
          why = hk_ray_user_compile(dev, p, &bin);
+         size = bin.info.binary_size;
          if (!why && !hk_ray_user_install(dev, &bin, &user))
             why = "no free slot";
          free(bin.binary);
          ralloc_free(p);
       }
+      hk_tr_ray_user(why, user.slot, size, payload_in, payload_out);
       kernel_info.ray_slot = user.slot;
       if (user.slot) {
          kernel_info.ray_payload_in = payload_in;
