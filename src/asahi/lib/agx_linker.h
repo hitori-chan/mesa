@@ -59,6 +59,9 @@ struct agx_linked_shader {
    /* Coefficient register bindings */
    struct agx_varyings_fs cf;
 
+   /* G15: the entry programs built for this program (agx_esl_cache_fini) */
+   struct agx_esl_cache esl;
+
    /* Data structures packed for the linked program */
    struct agx_usc_shader_packed shader;
    struct agx_usc_registers_packed regs;
@@ -92,12 +95,15 @@ agx_esl_code_for_shader(uint64_t va, const uint8_t *cpu,
       .stack_size = info->stack_size,
       .cr_count = l ? MAX2(linked->cr_count, info->cr_count) : info->cr_count,
       .pix_wait_mask = linked ? linked->pix_wait_mask : 0,
+      .cache = linked ? (struct agx_esl_cache *)&linked->esl : NULL,
    };
 }
 
-/* The code of a libagx kernel at va, bin as asahi_clc stores it */
+/* The code of a libagx kernel at va, bin as asahi_clc stores it, its entry
+ * programs in cache (the kernel's) */
 static inline struct agx_esl_code
-agx_esl_code_for_precomp(uint64_t va, const uint32_t *bin)
+agx_esl_code_for_precomp(uint64_t va, const uint32_t *bin,
+                         struct agx_esl_cache *cache)
 {
    const struct agx_precompiled_kernel_info *info = (const void *)bin;
 
@@ -110,6 +116,7 @@ agx_esl_code_for_precomp(uint64_t va, const uint32_t *bin)
       .main_size = info->main_size,
       .stack_size = info->stack_size,
       .cr_count = info->cr_count,
+      .cache = cache,
    };
 }
 

@@ -230,6 +230,9 @@ struct agx_compiled_shader {
    unsigned push_range_count;
    struct agx_push_range push[AGX_MAX_PUSH_RANGES];
 
+   /* G15: the entry programs built for it, when it has no linked program */
+   struct agx_esl_cache esl;
+
    /* UVS layout for the last vertex stage */
    struct agx_unlinked_uvs_layout uvs;
 
