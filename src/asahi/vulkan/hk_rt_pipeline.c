@@ -426,13 +426,19 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
    };
 
    /* The any-hits in a user slot's program, run where the unit meets the
-    * hit, as Metal's intersection functions: no hand-back to the kernel
+    * hit, as Metal's intersection functions: no hand-back to the kernel. The
+    * payload words they touch go through the ray's SCS payload (in, out).
     */
    struct hk_ray_user user = {0};
+   uint8_t payload_in = 0, payload_out = 0;
    if (hwrt && hk_ray_user_enabled(dev)) {
       const char *why = hk_nir_rt_user_refusal(&kernel_info);
+      nir_shader *p = NULL;
       if (!why) {
-         nir_shader *p = hk_nir_build_rt_user_program(options, &kernel_info);
+         p = hk_nir_build_rt_user_program(options, &kernel_info, &payload_in,
+                                          &payload_out, &why);
+      }
+      if (p) {
          hk_preprocess_nir_internal(vk_dev->physical, p);
          struct vk_pipeline_layout *layout = info->layout;
          hk_lower_rt_user_program(dev, p, &rs,
@@ -448,6 +454,10 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
          ralloc_free(p);
       }
       kernel_info.ray_slot = user.slot;
+      if (user.slot) {
+         kernel_info.ray_payload_in = payload_in;
+         kernel_info.ray_payload_out = payload_out;
+      }
    }
 
    bool dispatcher = (dev->dev.debug & AGX_DBG_RTDISPATCH) ||

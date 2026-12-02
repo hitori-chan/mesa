@@ -208,7 +208,7 @@ struct hk_g15_tri hk_g15_tri_test(nir_builder *b, nir_def *leaf, nir_def *tri,
  * rq_unit_start puts in the record (InstanceData +4, HK_RAY_USER_DATA)
  */
 #define HK_RQ_USER_FLAG  (1u << 24)
-#define HK_RQ_USER_FIRST 128
+#define HK_RQ_USER_FIRST 2
 
 struct hk_ray_user_hit {
    nir_def *t, *u, *v, *prim, *geom, *front;
@@ -221,6 +221,11 @@ typedef void (*hk_ray_user_hit_fn)(nir_builder *b, void *data,
                                    nir_def **accept, nir_def **terminate);
 
 void hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data);
+
+/* The SCS address of word w of a ray's payload (HK_RAY_PAYLOAD), ray its
+ * 12-bit ID: a program's sr105 & 0xfff, the issuing kernel's sr106
+ */
+nir_def *hk_ray_payload_addr(nir_builder *b, nir_def *ray, unsigned w);
 bool hk_ray_user_lower_uniforms(nir_shader *nir);
 struct hk_device;
 struct agx_shader_part;
@@ -295,6 +300,12 @@ struct hk_rt_kernel_info {
     * traces' any-hits run in the slot's program
     */
    uint16_t ray_slot;
+
+   /* With a slot, the payload words its program reads or writes, which the
+    * trace copies to the ray's SCS payload before the walk (in), and those
+    * it writes, copied back after it (out): a bit a 32-bit word
+    */
+   uint8_t ray_payload_in, ray_payload_out;
 };
 
 /* Whether a pipeline needs the dispatcher (tier 2) rather than one inlined
@@ -306,9 +317,15 @@ bool hk_nir_rt_needs_dispatcher(const struct hk_rt_kernel_info *info);
 /* Why a pipeline's any-hits cannot run in a user slot's program, or NULL */
 const char *hk_nir_rt_user_refusal(const struct hk_rt_kernel_info *info);
 
-/* The user slot's program: the quad leaf's test with the any-hits inlined */
+/* The user slot's program: the quad leaf's test with the any-hits inlined,
+ * their payload the ray's in SCS. NULL and why when it cannot be built; else
+ * the payload words it reads or writes and those it writes (in, out).
+ */
 nir_shader *hk_nir_build_rt_user_program(const nir_shader_compiler_options *options,
-                                         const struct hk_rt_kernel_info *info);
+                                         const struct hk_rt_kernel_info *info,
+                                         uint8_t *payload_in,
+                                         uint8_t *payload_out,
+                                         const char **why);
 
 /* Tier 1: every stage inlined where it is called */
 nir_shader *hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,

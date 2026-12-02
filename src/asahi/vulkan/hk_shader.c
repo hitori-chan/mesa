@@ -4250,6 +4250,14 @@ static bool
 hk_api_shader_serialize_compiled(struct vk_device *vk_dev,
                                  struct hk_api_shader *obj, struct blob *blob)
 {
+   /* A kernel with a user slot issues its walk to the slot this device gave
+    * its program at the link (hk_link_rt_pipeline): a copy read back from a
+    * cache would name a slot that holds another pipeline's program or none,
+    * so it is linked again instead
+    */
+   if (obj->ray_user.bo)
+      return false;
+
    blob_write_uint8(blob, obj->vk.stage);
 
    hk_foreach_variant(obj, shader) {
