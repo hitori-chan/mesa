@@ -988,8 +988,16 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->state.gfx.descriptors.root.draw.view_index = 0;
    cmd->state.gfx.descriptors.root_dirty = true;
 
-   if (render->flags & VK_RENDERING_RESUMING_BIT)
+   /* A resumed pass's stream comes after the compute recorded before it, as
+    * a new pass's does: a later launch must not join that stream ahead of the
+    * pass, and a render chain may move a stream of markers behind it
+    * (hk_queue.c).
+    */
+   if (render->flags & VK_RENDERING_RESUMING_BIT) {
+      hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+      hk_cmd_buffer_end_compute(cmd);
       return;
+   }
 
    /* The first control stream of the render pass is special since it gets
     * the clears. Create it and swap in the clear.
@@ -1220,6 +1228,10 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    if (cs) {
       cs->cr.eot.main = render->cr.eot.main;
       hk_trim_zls(cmd, cs);
+
+      /* The pass goes on in the stream of the one that resumes it, which a
+       * submission may run with this one as one render (hk_queue.c) */
+      cs->suspends = render->flags & VK_RENDERING_SUSPENDING_BIT;
    }
 
    /* Only that control stream's end-of-tile program resolves, on every tile,
@@ -2773,6 +2785,8 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    struct agx_ppp_update ppp = agx_new_ppp_update(
       agx_vdm_ptr(&hk_cmd_buffer_device(cmd)->dev, T), size, &present);
 
+   uint32_t *vp_word = (uint32_t *)ppp.head;
+
    agx_ppp_push(&ppp, DEPTH_BIAS_SCISSOR, cfg) {
       cfg.scissor = index;
 
@@ -2780,6 +2794,10 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       unsigned count = cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
       cfg.depth_bias = count ? count - 1 : 0;
    };
+
+   /* Its indices are this stream's: a render chain rebases them */
+   struct hk_vp_word w = {.map = vp_word, .value = *vp_word};
+   util_dynarray_append(&cs->vp_words, w);
 
    for (unsigned i = 0; i < count; ++i) {
       agx_ppp_push(&ppp, REGION_CLIP, cfg) {
