@@ -425,6 +425,13 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_slack, "AGX_G15_TEX_SLACK",
                           AGX_G15_MAX_HALFREGS)
 
+/* In the drivers' cache keys (agx_g15_latency_key) */
+int
+agx_g15_tex_slack(void)
+{
+   return debug_get_option_agx_g15_tex_slack();
+}
+
 static signed
 early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
 {
@@ -469,7 +476,7 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
       }
    }
 
-   signed slack = debug_get_option_agx_g15_tex_slack();
+   signed slack = agx_g15_tex_slack();
    return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 }
 
