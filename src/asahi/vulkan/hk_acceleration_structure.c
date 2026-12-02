@@ -1306,7 +1306,7 @@ hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u)
 
    simple_mtx_lock(&dev->ray_unit.lock);
    int s = -1;
-   for (unsigned i = 0; i < HK_RAY_USER_SLOTS && s < 0; ++i) {
+   for (unsigned i = 1; i < HK_RAY_USER_SLOTS && s < 0; ++i) {
       if (!(dev->ray_unit.user[i / 32] & BITFIELD_BIT(i % 32)))
          s = i;
    }
@@ -1329,14 +1329,13 @@ hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u)
    return true;
 }
 
-/* A pipeline's slot as its traces' ray flags hold it (HK_RQ_USER_FLAG) */
+/* A pipeline's slot as its traces' ray flags hold it (31:25), the first
+ * slot's, whose entry is the driver's quad program, when it has none
+ */
 uint32_t
 hk_ray_user_flags(const struct hk_ray_user *u)
 {
-   if (!u->slot)
-      return 0;
-
-   return HK_RQ_USER_FLAG | ((uint32_t)(u->slot - HK_RQ_USER_FIRST) << 25);
+   return u->slot ? (uint32_t)(u->slot - HK_RQ_USER_FIRST) << 25 : 0;
 }
 
 /* The program freed, its slot back to the driver's quad entry, then free: no

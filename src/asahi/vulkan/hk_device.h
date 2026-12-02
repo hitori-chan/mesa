@@ -73,7 +73,9 @@ struct hk_result_cache {
 /* The user slots: the driver table's rows 2-111, a slot's entry 8 s + 2 (a
  * quad leaf's), which no driver program takes (spec ray-tracing.md, User
  * intersection functions: slot 2 started its entry; 0x80, in the window's
- * page 1, started nothing). Rows 0 and 1 are D 0's and D 1's.
+ * page 1, started nothing). Rows 0 and 1 are D 0's and D 1's. The first is
+ * never given: its entry stays the driver's quad program, which hands a
+ * non-opaque hit back, for a pipeline that found no free slot.
  */
 #define HK_RAY_USER_SLOTS 110
 #define HK_RAY_USER_FIRST 2
@@ -248,8 +250,8 @@ void hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
  * InstanceData +4) plus the leaf's bits 15:8 (spec ray-tracing.md, User
  * intersection functions). The slots are rows of the driver table; bo holds
  * the program and its stub. The kernel reads its slot from the root table
- * (rt_user), so it and the program are cached together, and a pipeline that
- * found no free slot (slot 0) hands its hits back to its kernel.
+ * (rt_user), so it and the program are cached together; slot 0 is no slot
+ * (HK_RAY_USER_FIRST's row), the hits handed back to the kernel.
  */
 struct hk_ray_user {
    struct agx_bo *bo;
