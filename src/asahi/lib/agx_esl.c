@@ -4,9 +4,12 @@
  */
 
 #include "agx_esl.h"
+#include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "compiler/agx_compile.h"
 #include "util/bitset.h"
+#include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_math.h"
 #include "agx_pack.h"
@@ -55,7 +58,55 @@ esl_tile(const struct agx_tilebuffer_layout *tib)
 struct esl_range {
    unsigned start_halfs, size_halfs;
    uint64_t buffer;
+
+   /* The USC word's offset in the list (esl_rec) */
+   unsigned usc_off;
 };
+
+/* What a template needs to know of a build (agx_esl_tmpl): each pair of mov_imm
+ * that puts a range's buffer address in registers, to be patched with the
+ * address of a later draw. A range makes at most two, one for the words out of
+ * the push registers' reach (esl_uniforms) and one within it. */
+struct esl_patch {
+   /* The address the pair was built with (the range's buffer + addend) */
+   uint64_t orig;
+
+   /* The range's USC word, and the pair's two instructions, as byte offsets
+    * in the USC words and in the program */
+   uint16_t usc_off, lo, hi;
+
+   /* The pair's address less the range's buffer */
+   uint16_t addend;
+};
+
+struct esl_rec {
+   unsigned nr, usc_size;
+   struct esl_patch p[2 * ESL_MAX_RANGES];
+};
+
+/* A range's buffer address, plus addend, into the register pair at base */
+static void
+esl_addr(struct util_dynarray *out, struct esl_rec *rec,
+         const struct esl_range *r, unsigned base, unsigned addend)
+{
+   uint64_t buffer = r->buffer + addend;
+
+   if (rec) {
+      assert(rec->nr < ARRAY_SIZE(rec->p));
+      struct esl_patch *p = &rec->p[rec->nr++];
+
+      p->orig = buffer;
+      p->usc_off = r->usc_off;
+      p->addend = addend;
+      p->lo = out->size;
+      agx3_emit_mov_imm(out, base, buffer);
+      p->hi = out->size;
+   } else {
+      agx3_emit_mov_imm(out, base, buffer);
+   }
+
+   agx3_emit_mov_imm(out, base + 1, buffer >> 32);
+}
 
 /* Load a range's 16-bit uniforms from its buffer into the uniforms from
  * start_halfs on, the words out of reach of the push registers: through r2
@@ -63,7 +114,8 @@ struct esl_range {
  * one wait. The uniform file is filled in 32-bit words; an odd count rounds
  * up (the extra half belongs to the buffer's padding). */
 static void
-esl_uniforms(struct util_dynarray *out, const struct esl_range *r)
+esl_uniforms(struct util_dynarray *out, struct esl_rec *rec,
+             const struct esl_range *r)
 {
    assert((r->start_halfs & 1) == 0 && "uniform ranges start 32-bit aligned");
    unsigned first = r->start_halfs / 2;
@@ -73,9 +125,7 @@ esl_uniforms(struct util_dynarray *out, const struct esl_range *r)
    if (from >= end)
       return;
 
-   uint64_t buffer = r->buffer + 4 * (from - first);
-   agx3_emit_mov_imm(out, ESL_BASE, buffer);
-   agx3_emit_mov_imm(out, ESL_BASE + 1, buffer >> 32);
+   esl_addr(out, rec, r, ESL_BASE, 4 * (from - first));
 
    for (unsigned batch = from; batch < end; batch += ESL_PUSH_REGS) {
       unsigned to = MIN2(end, batch + ESL_PUSH_REGS);
@@ -107,8 +157,9 @@ esl_provided(const uint64_t *provided, unsigned u)
  * provides (provided, NULL for none) is in its registers already: it is only
  * stored. */
 static void
-esl_uniforms_reach(struct util_dynarray *out, const struct esl_range *ranges,
-                   unsigned nr_ranges, const uint64_t *provided)
+esl_uniforms_reach(struct util_dynarray *out, struct esl_rec *rec,
+                   const struct esl_range *ranges, unsigned nr_ranges,
+                   const uint64_t *provided)
 {
    BITSET_DECLARE(used, ESL_LAST_REG + 1) = {0};
    unsigned from[ESL_MAX_RANGES], to[ESL_MAX_RANGES];
@@ -145,8 +196,7 @@ esl_uniforms_reach(struct util_dynarray *out, const struct esl_range *ranges,
          agx3_emit_wait(out, ESL_SLOT);
       }
 
-      agx3_emit_mov_imm(out, base, ranges[i].buffer);
-      agx3_emit_mov_imm(out, base + 1, ranges[i].buffer >> 32);
+      esl_addr(out, rec, &ranges[i], base, 0);
 
       for (unsigned u = from[i]; u < to[i]; u += 4) {
          agx3_emit_load(out, ESL_SLOT, u + AGX_G15_PUSH_REG, base,
@@ -319,11 +369,13 @@ esl_shared_ok(const struct esl_range *ranges, unsigned nr_ranges,
    return covered[0] == provided[0] && covered[1] == provided[1];
 }
 
+/* rec, if not NULL, gets what a template of the program needs (esl_rec) */
 static bool
 esl_build(struct util_dynarray *out, const uint8_t *usc, uint64_t shader_base,
           const struct agx_esl_code *code, enum agx_esl_stage stage,
-          const struct agx_esl_shared *shared)
+          const struct agx_esl_shared *shared, struct esl_rec *rec)
 {
+   const uint8_t *usc_start = usc;
    uint64_t main_va = 0, preamble_va = 0;
    struct esl_range ranges[ESL_MAX_RANGES];
    unsigned nr_ranges = 0;
@@ -344,6 +396,7 @@ esl_build(struct util_dynarray *out, const uint8_t *usc, uint64_t shader_base,
             .start_halfs = u.start_halfs + high,
             .size_halfs = u.size_halfs,
             .buffer = u.buffer,
+            .usc_off = usc - usc_start,
          };
          usc += AGX_USC_UNIFORM_LENGTH;
          break;
@@ -382,11 +435,13 @@ esl_build(struct util_dynarray *out, const uint8_t *usc, uint64_t shader_base,
       case AGX_USC_CONTROL_PRESHADER: {
          agx_unpack(NULL, usc, USC_PRESHADER, p);
          preamble_va = shader_base + p.code;
+         usc += AGX_USC_PRESHADER_LENGTH;
          done = true;
          break;
       }
 
       case AGX_USC_CONTROL_NO_PRESHADER:
+         usc += AGX_USC_NO_PRESHADER_LENGTH;
          done = true;
          break;
 
@@ -399,6 +454,9 @@ esl_build(struct util_dynarray *out, const uint8_t *usc, uint64_t shader_base,
    if (!main_va)
       return false;
 
+   if (rec)
+      rec->usc_size = usc - usc_start;
+
    const uint64_t *provided = shared ? shared->provided : NULL;
    if (shared &&
        (stage != AGX_ESL_VERTEX || !esl_shared_ok(ranges, nr_ranges, provided)))
@@ -407,9 +465,9 @@ esl_build(struct util_dynarray *out, const uint8_t *usc, uint64_t shader_base,
    /* The words out of reach go through r2-r5 first, before the push
     * registers hold anything */
    for (unsigned i = 0; i < nr_ranges; i++)
-      esl_uniforms(out, &ranges[i]);
+      esl_uniforms(out, rec, &ranges[i]);
 
-   esl_uniforms_reach(out, ranges, nr_ranges, provided);
+   esl_uniforms_reach(out, rec, ranges, nr_ranges, provided);
 
    switch (stage) {
    case AGX_ESL_COMPUTE:
@@ -481,12 +539,417 @@ no_preamble:
    return false;
 }
 
+/*
+ * Templates. The drivers build an entry program for each draw whose uniform
+ * buffers change, and of two draws with one shader only those addresses differ:
+ * the words, the tail and the preamble are the same (Metal copies the variant's
+ * entry program and patches its addresses, AGXMetalG15X_M1_272
+ * emitUscStateLoad, metal-compute.md). A shader's cache holds the programs
+ * built for it, each with the USC words it was built from, their buffers aside
+ * (the shape), and the byte offsets of its address loads. A draw whose words
+ * have a program's shape and whose code is the same gets a copy with the
+ * addresses of its own: the loads and stores, the tail and the preamble are
+ * not built again.
+ *
+ * A program is immutable once it is in the list, so readers take no lock; it is
+ * freed with its shader (agx_esl_cache_fini).
+ */
+
+/* What else the program is built from, as agx_esl_from_usc's arguments (bytes
+ * zero where unused: it is compared whole) */
+struct esl_key {
+   uint64_t shader_base, va;
+   const uint8_t *cpu;
+   uint32_t size, preamble_offset, preamble_size, main_size, stack_size;
+   uint32_t cr_count;
+   uint16_t pix_wait_mask;
+   uint8_t stage;
+   struct esl_tile tile;
+};
+
+struct agx_esl_tmpl {
+   struct agx_esl_tmpl *next;
+   struct esl_key key;
+   uint16_t usc_size, code_size, nr_patches;
+
+   /* Then the patches (esl_patch), the shape (usc_size B) and the code */
+};
+
+/* The variants a shader's cache keeps: a shader draws with a few tile layouts
+ * and per-draw words, a dispatcher kernel's stack changes with every launch */
+#define ESL_CACHE_MAX 16
+
+enum esl_mode {
+   /* AGX_G15_ESL=off: build every entry program */
+   ESL_MODE_OFF = BITFIELD_BIT(0),
+
+   /* check: build every program that a template gave too and compare the two,
+    * abort on a difference */
+   ESL_MODE_CHECK = BITFIELD_BIT(1),
+
+   /* stats: count at exit (a client's last line is then the count) */
+   ESL_MODE_STATS = BITFIELD_BIT(2),
+};
+
+static const struct debug_named_value esl_modes[] = {
+   {"off", ESL_MODE_OFF, "build every entry program, as before templates"},
+   {"check", ESL_MODE_CHECK, "compare each template's program with a build"},
+   {"stats", ESL_MODE_STATS, "count the templates' use at exit"},
+   DEBUG_NAMED_VALUE_END,
+};
+
+DEBUG_GET_ONCE_FLAGS_OPTION(esl_mode, "AGX_G15_ESL", esl_modes, 0)
+
+static struct {
+   int hits, built, bypassed, checked;
+} esl_stats;
+
+static void
+esl_stats_print(void)
+{
+   fprintf(stderr,
+           "G15 entry programs: %d from templates, %d built for one, %d built "
+           "without, %d compared\n",
+           esl_stats.hits, esl_stats.built, esl_stats.bypassed,
+           esl_stats.checked);
+}
+
+/* The first count says which arm this is (the proof that a run took it); with
+ * stats a line every 2^20 counts, and one at exit */
+static void
+esl_count(int *counter)
+{
+   static int registered;
+   uint64_t mode = debug_get_option_esl_mode();
+
+   if (p_atomic_cmpxchg(&registered, 0, 1) == 0) {
+      fprintf(stderr, "G15 entry programs: %s\n",
+              (mode & ESL_MODE_OFF)     ? "built every time (AGX_G15_ESL=off)"
+              : (mode & ESL_MODE_CHECK) ? "from templates, each compared"
+                                        : "from templates");
+
+      if (mode & ESL_MODE_STATS)
+         atexit(esl_stats_print);
+   }
+
+   if (!(p_atomic_inc_return(counter) & BITFIELD_MASK(20)) &&
+       (mode & ESL_MODE_STATS))
+      esl_stats_print();
+}
+
+static struct esl_patch *
+esl_tmpl_patches(const struct agx_esl_tmpl *t)
+{
+   return (struct esl_patch *)(t + 1);
+}
+
+static uint8_t *
+esl_tmpl_shape(const struct agx_esl_tmpl *t)
+{
+   return (uint8_t *)(esl_tmpl_patches(t) + t->nr_patches);
+}
+
+static uint8_t *
+esl_tmpl_code(const struct agx_esl_tmpl *t)
+{
+   return esl_tmpl_shape(t) + t->usc_size;
+}
+
+/* A uniform word's own bits: its tag, range and size, not its buffer (G13's
+ * USC words, cmdbuf.xml) */
+#define ESL_USC_UNIFORM_SHAPE BITFIELD64_MASK(26)
+
+static uint64_t
+esl_usc_load(const uint8_t *p)
+{
+   uint64_t w;
+   memcpy(&w, p, sizeof(w));
+   return w;
+}
+
+static uint64_t
+esl_usc_buffer(const uint8_t *p)
+{
+   return (esl_usc_load(p) >> 26) << 2;
+}
+
+/* The length of the USC word at p, 0 for one esl_build does not take */
+static unsigned
+esl_usc_length(const uint8_t *p)
+{
+   switch (p[0]) {
+   case AGX_USC_CONTROL_UNIFORM:
+   case AGX_USC_CONTROL_UNIFORM_HIGH:
+      return AGX_USC_UNIFORM_LENGTH;
+   case AGX_USC_CONTROL_SHARED:
+      return AGX_USC_SHARED_LENGTH;
+   case AGX_USC_CONTROL_SHADER:
+      return AGX_USC_SHADER_LENGTH;
+   case AGX_USC_CONTROL_REGISTERS:
+      return AGX_USC_REGISTERS_LENGTH;
+   case AGX_USC_CONTROL_FRAGMENT_PROPERTIES:
+      return AGX_USC_FRAGMENT_PROPERTIES_LENGTH;
+   case AGX_USC_CONTROL_PRESHADER:
+      return AGX_USC_PRESHADER_LENGTH;
+   case AGX_USC_CONTROL_NO_PRESHADER:
+      return AGX_USC_NO_PRESHADER_LENGTH;
+   default:
+      return 0;
+   }
+}
+
+static bool
+esl_usc_is_uniform(uint8_t tag)
+{
+   return tag == AGX_USC_CONTROL_UNIFORM || tag == AGX_USC_CONTROL_UNIFORM_HIGH;
+}
+
+/* Whether the words at usc have the template's shape: every word the same,
+ * the uniform ones in their tag, range and size. The template's last word is
+ * the one that ends a list, so the words end there too. */
+static bool
+esl_shape_matches(const struct agx_esl_tmpl *t, const uint8_t *usc)
+{
+   const uint8_t *shape = esl_tmpl_shape(t);
+
+   for (unsigned off = 0; off < t->usc_size;) {
+      unsigned length = esl_usc_length(usc + off);
+
+      if (!length || off + length > t->usc_size)
+         return false;
+
+      if (esl_usc_is_uniform(usc[off])) {
+         if ((esl_usc_load(usc + off) ^ esl_usc_load(shape + off)) &
+             ESL_USC_UNIFORM_SHAPE)
+            return false;
+      } else if (memcmp(usc + off, shape + off, length)) {
+         return false;
+      }
+
+      off += length;
+   }
+
+   return true;
+}
+
+static void
+esl_key_init(struct esl_key *key, uint64_t shader_base,
+             const struct agx_esl_code *code, enum agx_esl_stage stage)
+{
+   memset(key, 0, sizeof(*key));
+
+   key->shader_base = shader_base;
+   key->va = code->va;
+   key->cpu = code->cpu;
+   key->size = code->size;
+   key->preamble_offset = code->preamble_offset;
+   key->preamble_size = code->preamble_size;
+   key->main_size = code->main_size;
+   key->stack_size = code->stack_size;
+   key->cr_count = code->cr_count;
+   key->pix_wait_mask = code->pix_wait_mask;
+   key->stage = stage;
+   key->tile = esl_tile(code->tib);
+}
+
+/* A template's program for the words at usc, appended to out */
+static void
+esl_from_template(struct util_dynarray *out, const struct agx_esl_tmpl *t,
+                  const uint8_t *usc)
+{
+   uint8_t *program = util_dynarray_grow_bytes(out, 1, t->code_size);
+   memcpy(program, esl_tmpl_code(t), t->code_size);
+
+   const struct esl_patch *patches = esl_tmpl_patches(t);
+
+   for (unsigned i = 0; i < t->nr_patches; i++) {
+      uint64_t buffer =
+         esl_usc_buffer(usc + patches[i].usc_off) + patches[i].addend;
+      uint64_t changed = buffer ^ patches[i].orig;
+
+      /* A constant range, and the high word of most */
+      if ((uint32_t)changed)
+         agx3_mov_imm_patch(program + patches[i].lo, buffer);
+
+      if (changed >> 32)
+         agx3_mov_imm_patch(program + patches[i].hi, buffer >> 32);
+   }
+}
+
+/* Keep the program just built (rec) as a template, if it fits: the list's
+ * head takes it, as one thread's pushes are another's reads */
+static void
+esl_publish(struct agx_esl_cache *cache, const struct esl_key *key,
+            const struct esl_rec *rec, const uint8_t *usc,
+            const struct util_dynarray *program)
+{
+   if (program->size > UINT16_MAX || rec->usc_size > UINT16_MAX)
+      return;
+
+   size_t size = sizeof(struct agx_esl_tmpl) +
+                 rec->nr * sizeof(struct esl_patch) + rec->usc_size +
+                 program->size;
+   struct agx_esl_tmpl *t = malloc(size);
+   if (!t)
+      return;
+
+   memcpy(&t->key, key, sizeof(*key));
+   t->usc_size = rec->usc_size;
+   t->code_size = program->size;
+   t->nr_patches = rec->nr;
+
+   memcpy(esl_tmpl_patches(t), rec->p, rec->nr * sizeof(struct esl_patch));
+   memcpy(esl_tmpl_code(t), program->data, program->size);
+
+   /* The shape: the words with the uniforms' buffers cleared */
+   uint8_t *shape = esl_tmpl_shape(t);
+   memcpy(shape, usc, rec->usc_size);
+
+   for (unsigned off = 0; off < rec->usc_size;) {
+      unsigned length = esl_usc_length(usc + off);
+      assert(length && "esl_build took the word");
+
+      if (esl_usc_is_uniform(usc[off])) {
+         uint64_t w = esl_usc_load(usc + off) & ESL_USC_UNIFORM_SHAPE;
+         memcpy(shape + off, &w, sizeof(w));
+      }
+
+      off += length;
+   }
+
+   do {
+      t->next = p_atomic_read(&cache->head);
+   } while (p_atomic_cmpxchg_ptr(&cache->head, t->next, t) != t->next);
+
+   p_atomic_inc(&cache->count);
+}
+
+/* AGX_G15_ESL=check: the program a template gave, at out + at, against a build
+ * of the words */
+static void
+esl_check(const struct util_dynarray *out, size_t at, const uint8_t *usc,
+          uint64_t shader_base, const struct agx_esl_code *code,
+          enum agx_esl_stage stage)
+{
+   uint8_t stack[1024];
+   struct util_dynarray built;
+   util_dynarray_init_from_stack(&built, stack, sizeof(stack));
+
+   bool ok = esl_build(&built, usc, shader_base, code, stage, NULL, NULL);
+   const uint8_t *got = (const uint8_t *)out->data + at;
+   size_t got_size = out->size - at;
+
+   if (ok && built.size == got_size && !memcmp(built.data, got, got_size)) {
+      esl_count(&esl_stats.checked);
+      util_dynarray_fini(&built);
+      return;
+   }
+
+   size_t i = 0;
+   while (ok && i < MIN2(built.size, got_size) &&
+          ((uint8_t *)built.data)[i] == got[i])
+      i++;
+
+   fprintf(stderr,
+           "G15 entry program: a template's program differs from the build "
+           "(%zu B against %zu B, first difference at byte %zu, stage %d, "
+           "shader 0x%" PRIx64 ")\n",
+           got_size, (size_t)(ok ? built.size : 0), i, (int)stage, code->va);
+
+   for (unsigned off = 0; off < 512;) {
+      unsigned length = esl_usc_length(usc + off);
+      if (!length)
+         break;
+
+      fprintf(stderr, "  USC word at %u:", off);
+      for (unsigned b = 0; b < length; b++)
+         fprintf(stderr, " %02x", usc[off + b]);
+      fprintf(stderr, "\n");
+
+      if (usc[off] == AGX_USC_CONTROL_PRESHADER ||
+          usc[off] == AGX_USC_CONTROL_NO_PRESHADER)
+         break;
+
+      off += length;
+   }
+
+   abort();
+}
+
 bool
 agx_esl_from_usc(struct util_dynarray *out, const uint8_t *usc,
                  uint64_t shader_base, const struct agx_esl_code *code,
                  enum agx_esl_stage stage)
 {
-   return esl_build(out, usc, shader_base, code, stage, NULL);
+   struct agx_esl_cache *cache = code ? code->cache : NULL;
+   uint64_t mode = debug_get_option_esl_mode();
+
+   if (!cache || (mode & ESL_MODE_OFF)) {
+      if (unlikely(mode & (ESL_MODE_STATS | ESL_MODE_CHECK)))
+         esl_count(&esl_stats.bypassed);
+
+      return esl_build(out, usc, shader_base, code, stage, NULL, NULL);
+   }
+
+   struct esl_key key;
+   esl_key_init(&key, shader_base, code, stage);
+
+   for (const struct agx_esl_tmpl *t = p_atomic_read(&cache->head); t;
+        t = t->next) {
+      if (memcmp(&t->key, &key, sizeof(key)) || !esl_shape_matches(t, usc))
+         continue;
+
+      size_t at = out->size;
+      esl_from_template(out, t, usc);
+
+      if (unlikely(mode & (ESL_MODE_STATS | ESL_MODE_CHECK)))
+         esl_count(&esl_stats.hits);
+
+      if (unlikely(mode & ESL_MODE_CHECK))
+         esl_check(out, at, usc, shader_base, code, stage);
+
+      return true;
+   }
+
+   /* A full cache keeps its templates and takes no more */
+   if (p_atomic_read(&cache->count) >= ESL_CACHE_MAX) {
+      if (unlikely(mode & (ESL_MODE_STATS | ESL_MODE_CHECK)))
+         esl_count(&esl_stats.bypassed);
+
+      return esl_build(out, usc, shader_base, code, stage, NULL, NULL);
+   }
+
+   /* A new shape: build it for a template, then take the program from it */
+   uint8_t stack[1024];
+   struct util_dynarray program;
+   util_dynarray_init_from_stack(&program, stack, sizeof(stack));
+
+   struct esl_rec rec = {0};
+   bool ok = esl_build(&program, usc, shader_base, code, stage, NULL, &rec);
+
+   if (ok) {
+      memcpy(util_dynarray_grow_bytes(out, 1, program.size), program.data,
+             program.size);
+      esl_publish(cache, &key, &rec, usc, &program);
+
+      if (unlikely(mode & (ESL_MODE_STATS | ESL_MODE_CHECK)))
+         esl_count(&esl_stats.built);
+   }
+
+   util_dynarray_fini(&program);
+   return ok;
+}
+
+void
+agx_esl_cache_fini(struct agx_esl_cache *cache)
+{
+   for (struct agx_esl_tmpl *t = cache->head, *next; t; t = next) {
+      next = t->next;
+      free(t);
+   }
+
+   cache->head = NULL;
+   cache->count = 0;
 }
 
 bool
@@ -495,7 +958,7 @@ agx_esl_shared_from_usc(struct util_dynarray *out, const uint8_t *usc,
                         enum agx_esl_stage stage,
                         const struct agx_esl_shared *shared)
 {
-   return esl_build(out, usc, shader_base, code, stage, shared);
+   return esl_build(out, usc, shader_base, code, stage, shared, NULL);
 }
 
 void
