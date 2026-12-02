@@ -23,6 +23,7 @@
 #include "hk_device.h"
 #include "hk_nir_ray_tracing.h"
 #include "util/os_misc.h"
+#include "util/simple_mtx.h"
 
 /* The candidate path, the default; HK_HWRT_CAND=0 the opaque path
  * (hk_nir_ray_tracing.h)
@@ -962,6 +963,135 @@ hk_g15_tri_test(nir_builder *b, nir_def *leaf, nir_def *tri,
    return h;
 }
 
+/* [tr] HK_TR_QUADHIST=1: what each quad launch holds, counted in a buffer (the
+ * atomics slow it: not timed). Words:
+ *   0 launches; 1-4 rays with that many lanes, 5 more; 8-11 launches by their
+ *   rays' largest lane count, 12 more; 13-45 launches by active lanes (0-32);
+ *   46 launches with an opaque and a non-opaque leaf, 47 with one kind only;
+ *   48 lanes, 49 of them non-opaque leaves
+ */
+#define HK_TR_HIST_WORDS 50
+
+static uint64_t rp_hist_va;
+
+static void
+rp_hist_add(nir_builder *b, nir_def *word, nir_def *n)
+{
+   nir_def *at =
+      nir_iadd_imm(b, nir_u2u64(b, nir_imul_imm(b, word, 4)), rp_hist_va);
+   nir_global_atomic(b, 32, at, n, .atomic_op = nir_atomic_op_iadd);
+}
+
+static nir_def *
+rp_hist_votes(nir_builder *b, nir_def *cond)
+{
+   return nir_bit_count(b, nir_ballot(b, 1, 32, cond));
+}
+
+static void
+rp_hist(nir_builder *b, struct hk_rp *p)
+{
+   if (!rp_hist_va)
+      return;
+
+   nir_def *first = nir_ieq_imm(b, p->index, 0);
+   nir_def *lanes = rp_hist_votes(b, nir_imm_true(b));
+   nir_def *rays[6], *most = nir_imm_int(b, 8);
+   for (unsigned c = 1; c <= 5; ++c) {
+      nir_def *of = c < 5 ? nir_ieq_imm(b, p->count, c)
+                          : nir_uge_imm(b, p->count, c);
+      rays[c] = rp_hist_votes(b, nir_iand(b, first, of));
+      most = nir_bcsel(b, nir_ine_imm(b, rays[c], 0), nir_imm_int(b, 7 + c), most);
+   }
+   nir_def *type = nir_load_global(b, 1, 32, rp_leaf(b, p, p->lane), .align_mul = 64);
+   nir_def *non = nir_ine_imm(b, nir_iand_imm(b, type, 31), 8);
+   nir_def *non_lanes = rp_hist_votes(b, non);
+   nir_def *mixed = nir_iand(b, nir_ine_imm(b, non_lanes, 0),
+                             nir_ine(b, non_lanes, lanes));
+
+   nir_push_if(b, nir_elect(b, 1));
+   {
+      nir_def *one = nir_imm_int(b, 1);
+      rp_hist_add(b, nir_imm_int(b, 0), one);
+      for (unsigned c = 1; c <= 5; ++c)
+         rp_hist_add(b, nir_imm_int(b, c), rays[c]);
+      rp_hist_add(b, most, one);
+      rp_hist_add(b, nir_iadd_imm(b, lanes, 13), one);
+      rp_hist_add(b, nir_bcsel(b, mixed, nir_imm_int(b, 46), nir_imm_int(b, 47)),
+                  one);
+      rp_hist_add(b, nir_imm_int(b, 48), lanes);
+      rp_hist_add(b, nir_imm_int(b, 49), non_lanes);
+   }
+   nir_pop_if(b, NULL);
+}
+
+void
+hk_tr_quad_hist_print(struct hk_device *dev)
+{
+   static simple_mtx_t mtx = SIMPLE_MTX_INITIALIZER;
+   static uint32_t last[HK_TR_HIST_WORDS];
+   static uint64_t total[HK_TR_HIST_WORDS];
+   static unsigned n;
+
+   if (!dev->ray_unit.hist)
+      return;
+   /* every 400 submissions; the counters wrap, the differences do not */
+   simple_mtx_lock(&mtx);
+   if (n++ % 400 == 399) {
+      const volatile uint32_t *w = agx_bo_map(dev->ray_unit.hist);
+      for (unsigned i = 0; i < HK_TR_HIST_WORDS; ++i) {
+         uint32_t v = w[i];
+         total[i] += (uint32_t)(v - last[i]);
+         last[i] = v;
+      }
+      fprintf(stderr, "hk-tr: quadhist: launches %" PRIu64 ", rays by lanes", total[0]);
+      for (unsigned c = 1; c <= 5; ++c)
+         fprintf(stderr, " %" PRIu64, total[c]);
+      fprintf(stderr, ", launches by the most lanes a ray");
+      for (unsigned c = 8; c <= 12; ++c)
+         fprintf(stderr, " %" PRIu64, total[c]);
+      fprintf(stderr, ", lanes %" PRIu64 " (non-opaque %" PRIu64 ")", total[48], total[49]);
+      fprintf(stderr, ", mixed %" PRIu64 " one kind %" PRIu64, total[46], total[47]);
+      uint64_t full = 0;
+      for (unsigned c = 13 + 24; c <= 45; ++c)
+         full += total[c];
+      fprintf(stderr, ", launches of 24 lanes or more %" PRIu64 "\n", full);
+   }
+   simple_mtx_unlock(&mtx);
+}
+
+/* [tr] HK_TR_QUADPAD=N: N more ALU instructions a leaf in the one-lane loop:
+ * what a leaf costs the traces, read from the slope. Each works on one value,
+ * so it needs one register; the last use keeps it, and never acts.
+ */
+static unsigned
+rp_pad_count(void)
+{
+   static int n = -1;
+   if (n < 0) {
+      const char *v = os_get_option("HK_TR_QUADPAD");
+      n = v ? atoi(v) : 0;
+   }
+   return n;
+}
+
+static void
+rp_pad(nir_builder *b, struct hk_rp *p, nir_def *rec8, nir_def *seed)
+{
+   unsigned n = rp_pad_count();
+   if (!n)
+      return;
+   nir_def *x = seed;
+   /* not exact: an exact fused multiply-add is expanded into about 49
+    * instructions (the shim)
+    */
+   for (unsigned i = 0; i < n; ++i)
+      x = nir_ffma(b, x, nir_imm_float(b, 0.5), nir_imm_float(b, 0.25));
+   nir_push_if(b, nir_fgt_imm(b, x, 1e30));
+   rp_store(b, x, rp_rec4(b, p), HK_RAY_PRIM_HI);
+   nir_pop_if(b, NULL);
+}
+
 /* The quad leaf's program on the candidate path (HK_HWRT_CAND): as rp_quad,
  * but a leaf's opacity is its type's (0x48 opaque, 0x50 not: bits 4:0 8 or
  * 16, Apple's test, d5.ll) unless the Header's 15:14 force it (1 opaque, 2
@@ -977,6 +1107,7 @@ static void
 rp_quad_cand(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   rp_hist(b, &p);
 
    nir_push_if(b, nir_ieq_imm(b, p.index, 0));
    {
@@ -1014,6 +1145,7 @@ rp_quad_cand(nir_builder *b)
          nir_def *n = nir_load_var(b, i);
          nir_break_if(b, nir_uge(b, n, count));
          nir_store_var(b, i, nir_iadd_imm(b, n, 1), 1);
+         rp_pad(b, &p, rec8, nir_channel(b, r0, 1));
 
          nir_def *leaf = rp_leaf(b, &p, nir_iadd(b, p.lane, n));
          nir_def *type = nir_load_global(b, 1, 32, leaf, .align_mul = 64);
@@ -1313,6 +1445,7 @@ static void
 rp_quad_cand4(nir_builder *b)
 {
    struct hk_rp p = rp_begin(b);
+   rp_hist(b, &p);
    nir_def *rec8 = rp_rec8(b, &p);
    nir_def *ray = nir_iadd_imm(b, rp_ray(b, &p), HK_RAY_OBJECT);
    nir_def *hdr = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_HEADER);
@@ -1649,6 +1782,11 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
    b.shader->info.workgroup_size[2] = 1;
 
    rp_user = hk_ray_user_enabled(dev);
+   rp_hist_va = dev->ray_unit.hist ? dev->ray_unit.hist->va->addr : 0;
+   if (p == HK_RAY_PROGRAM_QUAD)
+      fprintf(stderr, "hk-tr: quad program: %s, pad %u, histogram %u\n",
+              HK_PERF(dev, TRI4) ? "four lanes" : "one lane", rp_pad_count(),
+              rp_hist_va != 0);
    if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand() && HK_PERF(dev, TRI4))
       rp_quad_cand4(&b);
    else if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
