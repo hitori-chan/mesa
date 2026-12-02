@@ -112,6 +112,7 @@ if with_tests
          'test/test-compact-constants.cpp',
          'test/test-minifloat.cpp',
          'test/test-optimizer.cpp',
+         'test/test-lower-address.cpp',
          'test/test-lower-pseudo.cpp',
          'test/test-lower-parallel-copy.cpp',
          'test/test-lower-spill.cpp',

@@ -5,6 +5,8 @@
 
 #include <stdint.h>
 #include "compiler/nir/nir_builder.h"
+#include "util/hash_table.h"
+#include "agx_debug.h"
 #include "agx_nir.h"
 #include "nir.h"
 #include "nir_intrinsics.h"
@@ -13,7 +15,14 @@
 struct match {
    nir_scalar base, offset;
    bool sign_extend;
-   uint8_t shift;
+   int8_t shift;
+};
+
+/* G15's loads (agx_g15_loads) and the constants taken out of their addresses,
+ * the byte offset by load */
+struct state {
+   uint32_t g15_loads;
+   struct hash_table *imms;
 };
 
 static enum pipe_format
@@ -34,8 +43,51 @@ format_for_bitsize(unsigned bitsize)
 }
 
 static bool
+is_load(const nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_load_global ||
+          intr->intrinsic == nir_intrinsic_load_global_constant;
+}
+
+/* G15: a constant of a load's 64-bit address into the load's byte offset. The
+ * hardware adds it to the address, 64 bits wide, so the sum is the same
+ * whatever the rest is. The address's 32-bit parts are not looked into: their
+ * sums wrap where the hardware's would not. Before the lea's are fused, which
+ * would put it into the base.
+ */
+static bool
+take_imm(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct state *state = data;
+   if (!is_load(intr))
+      return false;
+
+   nir_src *src = nir_get_io_offset_src(intr);
+   nir_scalar addr = nir_scalar_resolved(src->ssa, 0);
+   if (!nir_scalar_is_alu(addr) || nir_scalar_alu_op(addr) != nir_op_iadd)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar k = nir_scalar_chase_alu_src(addr, i);
+      if (!nir_scalar_is_const(k) ||
+          nir_scalar_as_uint(k) > AGX_G15_MAX_LOAD_OFFSET)
+         continue;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(src,
+                      nir_mov_scalar(b, nir_scalar_chase_alu_src(addr, 1 - i)));
+      _mesa_hash_table_insert(state->imms, intr,
+                              (void *)(uintptr_t)nir_scalar_as_uint(k));
+      return true;
+   }
+
+   return false;
+}
+
+static bool
 pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   struct state *state = data;
    if (intr->intrinsic != nir_intrinsic_load_global &&
        intr->intrinsic != nir_intrinsic_load_global_constant &&
        intr->intrinsic != nir_intrinsic_global_atomic &&
@@ -59,15 +111,24 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
       (intr->intrinsic == nir_intrinsic_global_atomic_swap);
    unsigned max_shift = format_shift + (shift_must_match ? 0 : 2);
 
+   /* G15's index is in bytes, shifted by 0 to 4 */
+   bool byte_index = is_load(intr) && (state->g15_loads & AGX_G15_LOADS_BYTE);
+   unsigned min_lea_shift = byte_index ? 0 : format_shift;
+   unsigned max_lea_shift = byte_index ? 4 : max_shift;
+
+   struct hash_entry *he =
+      state->imms ? _mesa_hash_table_search(state->imms, intr) : NULL;
+   unsigned imm = he ? (uintptr_t)he->data : 0;
+
    if (nir_scalar_is_alu(base)) {
       nir_op op = nir_scalar_alu_op(base);
       if (op == nir_op_ulea_agx || op == nir_op_ilea_agx) {
          unsigned shift = nir_scalar_as_uint(nir_scalar_chase_alu_src(base, 2));
-         if (shift >= format_shift && shift <= max_shift) {
+         if (shift >= min_lea_shift && shift <= max_lea_shift) {
             match = (struct match){
                .base = nir_scalar_chase_alu_src(base, 0),
                .offset = nir_scalar_chase_alu_src(base, 1),
-               .shift = shift - format_shift,
+               .shift = (int)shift - (int)format_shift,
                .sign_extend = (op == nir_op_ilea_agx),
             };
          }
@@ -120,13 +181,15 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
       repl =
          nir_load_agx(b, num_components, bit_size, new_base, offset,
                       .access = nir_intrinsic_access(intr), .base = match.shift,
-                      .format = format, .sign_extend = match.sign_extend);
+                      .format = format, .sign_extend = match.sign_extend,
+                      .byte_offset_agx = imm);
 
    } else if (intr->intrinsic == nir_intrinsic_load_global_constant) {
       repl = nir_load_constant_agx(b, num_components, bit_size, new_base,
                                    offset, .access = nir_intrinsic_access(intr),
                                    .base = match.shift, .format = format,
-                                   .sign_extend = match.sign_extend);
+                                   .sign_extend = match.sign_extend,
+                                   .byte_offset_agx = imm);
    } else if (intr->intrinsic == nir_intrinsic_global_atomic) {
       repl =
          nir_global_atomic_agx(b, bit_size, new_base, offset, intr->src[1].ssa,
@@ -153,9 +216,10 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 bool
-agx_nir_lower_address(nir_shader *nir)
+agx_nir_lower_address(nir_shader *nir, uint32_t g15_loads)
 {
    bool progress = false;
+   struct state state = {.g15_loads = g15_loads};
 
    /* First, clean up as much as possible. This will make fusing more effective.
     */
@@ -168,12 +232,19 @@ agx_nir_lower_address(nir_shader *nir)
    } while (progress);
    _mesa_set_destroy(skip, NULL);
 
+   if (g15_loads & AGX_G15_LOADS_IMM) {
+      state.imms = _mesa_pointer_hash_table_create(NULL);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, take_imm,
+               nir_metadata_control_flow, &state);
+   }
+
    /* Then, fuse as many lea as possible */
    NIR_PASS(progress, nir, agx_nir_fuse_lea);
 
    /* Next, lower load/store using the lea's */
    NIR_PASS(progress, nir, nir_shader_intrinsics_pass, pass,
-            nir_metadata_control_flow, NULL);
+            nir_metadata_control_flow, &state);
+   _mesa_hash_table_destroy(state.imms, NULL);
 
    /* Finally, lower any leftover lea instructions back to ALU to let
     * nir_opt_algebraic simplify them from here.

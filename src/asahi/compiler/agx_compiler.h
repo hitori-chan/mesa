@@ -482,6 +482,10 @@ typedef struct {
 
    /* G15: such a fill waits for the spills still in flight (agx3_wait_spills) */
    bool g15_st_wait : 1;
+
+   /* G15: a device_load's shift is its index's in bytes, not its format's
+    * shift added (a byte index, or one shifted less than the format) */
+   bool g15_byte_shift : 1;
 } agx_instr;
 
 static inline void

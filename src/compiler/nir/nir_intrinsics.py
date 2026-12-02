@@ -245,6 +245,10 @@ index("unsigned", "offset_shift")
 # Similar to offset_shift except it is applied only to the non uniform offset src, not the base.
 index("unsigned", "offset_shift_nv")
 
+# A constant byte offset added to the address after the (scaled) offset source.
+# Unlike base it is not scaled and not part of the offset's 32-bit sum.
+index("unsigned", "byte_offset_agx")
+
 # The NIR descriptor type for a vulkan_resource_[re]index intrinsic.
 index("nir_descriptor_type", "desc_type")
 
@@ -2683,16 +2687,21 @@ image("store_block_agx", [1, -1], extra_indices=[EXPLICIT_COORD])
 #
 #     address + extend(index) << (format shift + shift)
 #
-# The nir_intrinsic_base() index encodes the shift. The sign_extend index
-# determines whether sign- or zero-extension is used for the index.
+# The nir_intrinsic_base() index encodes the shift, in units of the format's
+# size; on G15, whose index is in bytes, a load's may be negative, down to minus
+# the format's (the index in bytes). The sign_extend index determines whether
+# sign- or zero-extension is used for the index. A load's byte_offset_agx, G15
+# only, is added to the 64-bit address (0 to 32767).
 #
 # All loads and stores on AGX uses these hardware instructions, so while these are
 # logically load_global_agx/load_global_constant_agx/store_global_agx, the
 # _global is omitted as it adds nothing.
 #
 # src[] = { address, index }.
-load("agx", [1, 1], [ACCESS, BASE, FORMAT, SIGN_EXTEND], [CAN_ELIMINATE])
-load("constant_agx", [1, 1], [ACCESS, BASE, FORMAT, SIGN_EXTEND],
+load("agx", [1, 1], [ACCESS, BASE, FORMAT, SIGN_EXTEND, BYTE_OFFSET_AGX],
+     [CAN_ELIMINATE])
+load("constant_agx", [1, 1],
+     [ACCESS, BASE, FORMAT, SIGN_EXTEND, BYTE_OFFSET_AGX],
      [CAN_ELIMINATE, CAN_REORDER])
 # src[] = { value, address, index }.
 store("agx", [1, 1], [ACCESS, BASE, FORMAT, SIGN_EXTEND])

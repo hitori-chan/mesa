@@ -68,6 +68,66 @@ u32(unsigned n)
    return agx_uniform(2 * n, AGX_SIZE_32);
 }
 
+/* device_load's type and mask, index shift and byte offset (bits 64:69, 97:99
+ * and 77:92 of its 14 bytes), of a hex string. The group, the waits and the
+ * cache and last-use flags differ from Apple's on purpose. */
+static std::string
+load_fields(const std::string &h)
+{
+   EXPECT_EQ(h.size(), 28u);
+   uint64_t w = 0; /* bits 64:111 */
+   for (unsigned i = 0; i < 6; ++i)
+      w |= (uint64_t)strtoul(h.substr(16 + 2 * i, 2).c_str(), NULL, 16) << (8 * i);
+
+   char buf[64];
+   snprintf(buf, sizeof(buf), "fmt %x shift %x offset %d",
+            (unsigned)(w & 0x3f), (unsigned)((w >> 33) & 7),
+            (int)(int16_t)((w >> 13) & 0xffff));
+   return buf;
+}
+
+TEST_F(Pack3, LoadByteIndexAndOffset)
+{
+   agx_index base = agx_register(8 * 2, AGX_SIZE_64);
+   agx_index dst = r32(16);
+
+   /* A load's shift in bytes and its offset, against a load of Apple's
+    * (Cyberpunk 2077 under D3DMetal, macOS 27.2.1) */
+   struct {
+      unsigned mask, shift, imm;
+      const char *apple;
+   } cases[] = {
+      /* i32, xy, ^r6, no shift, 8 */
+      {0x3, 0, 8, "6740542010862000190401406200"},
+      /* i32, x, ^r15, no shift, 0 */
+      {0x1, 0, 0, "6700541e078f2000510000406200"},
+      /* i32, x, ^r38, lsl 2, 12 */
+      {0x1, 2, 12, "6700440000a62000518501406600"},
+      /* i32, xy, r9, lsl 3, 0 */
+      {0x3, 3, 0, "6710540e03092000590100404800"},
+      /* i32, xyz, 0, no shift, 7264 */
+      {0x7, 0, 7264, "6700540a000000005d048c432200"},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      agx_instr *I = agx_device_load_to(b, dst, base, agx_abs(r32(6)),
+                                        AGX_FORMAT_I32, cases[i].mask,
+                                        cases[i].shift, false);
+      I->imm = cases[i].imm;
+      I->g15_byte_shift = true;
+      EXPECT_EQ(load_fields(pack(I)), load_fields(cases[i].apple)) << i;
+   }
+
+   /* The shift without the flag is past the format's, as before: i32 lsl 4 */
+   agx_instr *I = agx_device_load_to(b, dst, base, agx_abs(r32(6)),
+                                     AGX_FORMAT_I32, 0xf, 2, false);
+   EXPECT_EQ(load_fields(pack(I)), "fmt 1f shift 0 offset 0");
+
+   /* The largest offset */
+   I->imm = 0x7fff;
+   EXPECT_EQ(load_fields(pack(I)), "fmt 1f shift 0 offset 32767");
+}
+
 TEST_F(Pack3, LoadScs)
 {
    /* ldscs 2, i32, x, r17, r0, r11, lsl 3, 0 (Metal's group 5) */
