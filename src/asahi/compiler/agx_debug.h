@@ -76,6 +76,8 @@ enum agx_g15_lat {
    AGX_G15_LAT_GCM    = BITFIELD_BIT(7),
    AGX_G15_LAT_FENCE  = BITFIELD_BIT(8),
    AGX_G15_LAT_XFENCE = BITFIELD_BIT(9),
+   AGX_G15_LAT_SPILLED = BITFIELD_BIT(10),
+   AGX_G15_LAT_LASTUSE = BITFIELD_BIT(11),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
@@ -133,6 +135,7 @@ enum agx_g15_spill {
 
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
+int32_t agx_g15_spill_budget(void);
 uint32_t agx_g15_texops(void);
 uint32_t agx_g15_spill(void);
 unsigned agx_g15_max_reg(void);

@@ -133,6 +133,8 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"gcm",    AGX_G15_LAT_GCM,    "G15: code that several branches repeat moves ahead of them (nir_opt_gcm, value numbering), not on by default"},
    {"fence",  AGX_G15_LAT_FENCE,  "G15: in control flow, the texture fence is waited for once on a path, not before each texture (agx_wait_pixel_mask)"},
    {"xfence", AGX_G15_LAT_XFENCE, "G15: with xblock, a pixel fence waits for reads of other blocks only (agx_insert_waits)"},
+   {"spilled", AGX_G15_LAT_SPILLED, "G15: early issue in a shader whose pressure is over the registers too (agx_pressure_schedule)"},
+   {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, where no inactive lane needs the register (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -141,6 +143,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
 DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
                             AGX_G15_LAT_DEFAULT)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_spill_budget, "AGX_G15_SPILL_BUDGET", 0)
 
 /* clang-format off */
 static const struct debug_named_value agx_g15_spill_options[] = {
@@ -187,6 +190,12 @@ agx_g15_tex_budget(void)
    return debug_get_option_agx_g15_tex_budget();
 }
 
+int32_t
+agx_g15_spill_budget(void)
+{
+   return debug_get_option_agx_g15_spill_budget();
+}
+
 uint32_t
 agx_g15_spill(void)
 {
@@ -225,6 +234,10 @@ agx_g15_latency_key(void)
 
    if (agx_g15_max_reg())
       key ^= 0x9e3779b97f4a7c15ull * (1 + (uint64_t)agx_g15_max_reg());
+
+   if (agx_g15_spill_budget())
+      key ^= 0xc4ceb9fe1a85ec53ull *
+             (1 + (uint64_t)(uint32_t)agx_g15_spill_budget());
 
    if (!agx_g15_wg_cap())
       key ^= 0xc2b2ae3d27d4eb4full;
