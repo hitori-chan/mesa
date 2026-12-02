@@ -229,6 +229,11 @@ struct hk_shader {
    struct {
       simple_mtx_t lock;
       struct hash_table *ht;
+
+      /* The variant the last lookup found, read without the lock: a variant
+       * lives as long as its shader
+       */
+      struct hk_linked_shader *last;
    } linked;
 
    /* If there's only a single possibly linked variant, direct pointer. TODO:
@@ -457,6 +462,9 @@ hk_pre_gs_variant(struct hk_api_shader *obj)
 
 struct hk_linked_shader {
    struct agx_linked_shader b;
+
+   /* Its key in hk_shader::linked, NULL for only_linked */
+   const void *key;
 
    /* True if the VS prolog uses software indexing, either for geom/tess or
     * adjacency primitives.
