@@ -76,12 +76,14 @@ struct hk_rp {
    nir_def *vrid;
    nir_def *rec;
    nir_def *rl;
+   /* where rp_reply writes, when a program has it ready */
+   nir_def *reply;
 };
 
 static struct hk_rp
 rp_begin(nir_builder *b)
 {
-   struct hk_rp p;
+   struct hk_rp p = {0};
    p.token = nir_imul_imm(b, nir_u2u32(b, nir_load_ray_token_agx(b)), 512);
    p.lane = nir_load_subgroup_invocation(b);
 
@@ -142,11 +144,17 @@ rp_leaf(nir_builder *b, struct hk_rp *p, nir_def *lane)
 /* The ray's answer, at token + 4 (lane - index): code << 13 | the copy
  * (bit 12) | the slot
  */
+static nir_def *
+rp_reply_at(nir_builder *b, struct hk_rp *p)
+{
+   return nir_iadd(b, p->token,
+                   nir_imul_imm(b, nir_isub(b, p->lane, p->index), 4));
+}
+
 static void
 rp_reply(nir_builder *b, struct hk_rp *p, nir_def *word)
 {
-   nir_def *at = nir_iadd(
-      b, p->token, nir_imul_imm(b, nir_isub(b, p->lane, p->index), 4));
+   nir_def *at = p->reply ? p->reply : rp_reply_at(b, p);
    nir_store_scs_agx(b, word, at, .base = 0, .write_mask = 1);
 }
 
@@ -283,6 +291,153 @@ rp_miss(nir_builder *b)
    nir_pop_if(b, NULL);
 }
 
+/* The ray in the instance's object space, for the push: its options (word 7
+ * bits 19:16), origin, direction and tmax
+ */
+struct rp_object {
+   nir_def *options, *tmax, *o[3], *d[3];
+};
+
+static struct rp_object
+rp_push_transform(nir_builder *b, nir_def *leaf, nir_def *world, nir_def *flags)
+{
+   struct rp_object x;
+
+   /* the ray's options (word 7 bits 19:16), less the culls if the
+    * instance disables them
+    */
+   nir_def *r0 = nir_load_scs_agx(b, 4, 32, world, .base = 0);
+   nir_def *r1 = nir_load_scs_agx(b, 4, 32, world, .base = 0x10);
+   nir_def *options = nir_iand_imm(b, nir_channel(b, r1, 3), 0xf0000);
+   x.options = nir_bcsel(b, nir_test_mask(b, flags, 1),
+                         nir_iand_imm(b, options, ~0xc0000), options);
+   x.tmax = nir_channel(b, r1, 2);
+   nir_def *o[3] = {nir_channel(b, r0, 0), nir_channel(b, r0, 2),
+                    nir_channel(b, r1, 0)};
+   nir_def *d[3] = {nir_channel(b, r0, 1), nir_channel(b, r0, 3),
+                    nir_channel(b, r1, 1)};
+
+   /* The transform, 12 floats by columns (column c, row r at 3 c + r),
+    * in three vec4s, each taken in before the next is loaded
+    */
+   for (unsigned q = 0; q < 3; ++q) {
+      nir_def *m = nir_load_global(b, 4, 32, nir_iadd_imm(b, leaf, 0x10 + 16 * q),
+                                   .align_mul = 16);
+      for (unsigned j = 0; j < 4; ++j) {
+         unsigned i = 4 * q + j, c = i / 3, r = i % 3;
+         nir_def *mi = nir_channel(b, m, j);
+         if (c == 3) {
+            x.o[r] = nir_fadd(b, x.o[r], mi);
+         } else if (c == 0) {
+            x.o[r] = nir_fmul(b, mi, o[0]);
+            x.d[r] = nir_fmul(b, mi, d[0]);
+         } else {
+            x.o[r] = nir_ffma(b, mi, o[c], x.o[r]);
+            x.d[r] = nir_ffma(b, mi, d[c], x.d[r]);
+         }
+      }
+   }
+
+   return x;
+}
+
+/* Whether the object-space ray, over tmin to tmax, misses the instance's box
+ * for certain, as Apple's push tests it (agx.cliqueS_transform_and_commit,
+ * label 1870): the slab test on the box grown by the error the triangle test
+ * can make. Apple grows it by 5 x 2^-24 of the reach (word 7's key before it
+ * is rounded) and rounds each step outward (a bcsel and an fmul a step);
+ * here it grows by four times that, and the rest covers the roundings of
+ * this test's steps (with the reciprocal's, under 6 x 2^-24 of the reach)
+ * and of the triangle's t. Exact, so that the sum is not reordered, but the
+ * reciprocal, whose exact form is four instructions more.
+ *
+ * It lets the ray in when it cannot tell: a NaN (0 x infinity for a ray along
+ * a face, a coordinate that is not finite) drops its own bound, for fmax_agx
+ * and fmin_agx return the other operand.
+ */
+static nir_def *
+rp_instance_miss(nir_builder *b, const struct hk_ray_axes *a, nir_def *const d[3],
+                 nir_def *tmin, nir_def *tmax)
+{
+   const uint32_t math = b->fp_math_ctrl;
+   const uint32_t exact = nir_fp_exact | nir_fp_preserve_nan | nir_fp_preserve_inf;
+   nir_def *t0 = tmin, *t1 = tmax;
+
+   b->fp_math_ctrl = exact;
+   nir_def *grow = nir_fmul_imm(b, a->reach, uif(0x35A00000));
+   for (unsigned i = 0; i < 3; ++i) {
+      /* the corners as a and 1/d have them, the signs turned: -1/d. Its
+       * sign, not d's, picks the near one: -0 is below no zero
+       */
+      nir_def *lo = nir_fadd(b, a->lo[i], grow);
+      nir_def *hi = nir_fsub(b, a->hi[i], grow);
+      b->fp_math_ctrl = nir_fp_preserve_nan | nir_fp_preserve_inf;
+      nir_def *inv = nir_frcp(b, nir_fneg(b, d[i]));
+      b->fp_math_ctrl = exact;
+      nir_def *back = nir_flt(b, nir_imm_float(b, 0.0), inv);
+      t0 = nir_fmax_agx(b, t0, nir_fmul(b, nir_bcsel(b, back, hi, lo), inv));
+      t1 = nir_fmin_agx(b, t1, nir_fmul(b, nir_bcsel(b, back, lo, hi), inv));
+   }
+   nir_def *miss = nir_flt(b, t1, t0);
+
+   b->fp_math_ctrl = math;
+   return miss;
+}
+
+/* What the push of an entered instance answers and records: the reply, the
+ * token's +0x80 word, update_bvh, the Header and the candidate instance leaf
+ */
+static void
+rp_push_enter(nir_builder *b, struct hk_rp *p, nir_def *leaf, nir_def *rec8,
+              nir_def *head, nir_def *inst, nir_def *h)
+{
+   nir_def *flags = nir_channel(b, head, 2);
+   /* The bottom level's walk keeps the query's flags. On the candidate
+    * path their bit 0 (force opaque) makes the unit start the quad's
+    * program at every leaf, and the instance's forced opacity goes only
+    * in the Header's 15:14 (below), which that program reads. Apple's
+    * push (o_push1.ll, %303-%318) also puts it in flags 1:0 (1 opaque, 2
+    * not), but Apple's query issues D 5-7; under our D 1 the unit starts
+    * no program at a leaf forced non-opaque (flags 1:0 = 2) and the
+    * instance's triangles were lost (#757, 2026-11-26: 27 of 35 rays
+    * right with an instance of each kind)
+    */
+   nir_def *f6 = nir_iand_imm(b, nir_ushr_imm(b, h, 1), 0x3f);
+   nir_def *ray_flags = nir_ishl_imm(b, f6, 16);
+   rp_reply(b, p, nir_ior(b, ray_flags, nir_ior_imm(b, p->vrid, 0x1000)));
+   rp_store(b, nir_iadd(b, nir_ushr_imm(b, flags, 4), nir_channel(b, inst, 1)),
+            nir_iadd(b, p->token, nir_imul_imm(b, p->lane, 4)), 0x80);
+   nir_def *heap = nir_pack_64_2x32(
+      b, nir_load_scs_agx(b, 2, 32, nir_imm_int(b, 0), .base = HK_RAY_PARAMS + 0x30));
+   nir_update_bvh_agx(b, heap, nir_channel(b, head, 1));
+
+   nir_def *h2 = nir_ior(
+      b, nir_ior_imm(b, nir_iand_imm(b, h, ~0xf82000u), 0x80000),
+      nir_ishl_imm(b, nir_iand_imm(b, flags, 2), 12));
+   /* The candidate path: the instance's forced opacity (its flags 2 and
+    * 3, Vulkan's FORCE_OPAQUE and FORCE_NO_OPAQUE; non-opaque first when
+    * both are set) in the Header's 15:14 unless the ray forced one, as
+    * Apple's push (o_push1.ll, %308-%317); the pop restores the ray's
+    * from 12:10
+    */
+   if (hk_hwrt_cand()) {
+      nir_def *inst_force = nir_bcsel(
+         b, nir_test_mask(b, flags, 8), nir_imm_int(b, 0x8000),
+         nir_bcsel(b, nir_test_mask(b, flags, 4), nir_imm_int(b, 0x4000),
+                   nir_imm_int(b, 0)));
+      h2 = nir_ior(b, h2,
+                   nir_bcsel(b, nir_test_mask(b, h, 0xc000),
+                             nir_imm_int(b, 0), inst_force));
+   }
+   rp_store(b, h2, rec8, HK_RAY_HEADER);
+   nir_def *rec6 = rp_rec6(b, p);
+   nir_def *lo = nir_unpack_64_2x32_split_x(b, leaf);
+   nir_def *hi = nir_unpack_64_2x32_split_y(b, leaf);
+   rp_store(b, nir_u2u16(b, lo), rec6, HK_RAY_LEAF + 0xc0);
+   rp_store(b, nir_u2u16(b, nir_ushr_imm(b, lo, 16)), rec6, HK_RAY_LEAF + 0xc2);
+   rp_store(b, nir_u2u16(b, hi), rec6, HK_RAY_LEAF + 0xc4);
+}
+
 /* The instance leaf's push (Apple's agx.cliqueS_transform_and_commit, variant
  * 1): a ray whose mask the instance's misses is skipped (code 1); else the
  * walk goes on in the bottom level's tree (update_bvh, the heap's entry the
@@ -292,13 +447,19 @@ rp_miss(nir_builder *b)
  * the copy the ray in the instance's object space. The token's +0x80 word a
  * lane is the leaf's function-table offset with the record's addend.
  *
+ * With cull (HK_PERFTEST=instcull) a ray that misses the instance's box is
+ * skipped too, as Apple's push skips it: the top level's nodes only hold a
+ * world-space box around the turned box. The box is the bottom level's
+ * bounds as the top level's build read them, which its world-space boxes
+ * were made from.
+ *
  * The instance leaf (encode_g15.comp, write_instance_leaf): +0x04 the heap
  * entry, +0x08 the binding-table offset << 4 | Vulkan's instance flags,
  * +0x0C the mask, +0x10 the world-to-object transform by columns, +0x40 the
  * bottom level's bounds.
  */
 static void
-rp_push(nir_builder *b)
+rp_push_build(nir_builder *b, bool cull)
 {
    struct hk_rp p = rp_begin(b);
    nir_def *leaf = rp_leaf(b, &p, p.lane);
@@ -307,112 +468,66 @@ rp_push(nir_builder *b)
    nir_def *inst = nir_load_scs_agx(b, 2, 32, rec8, .base = HK_RAY_INSTANCE);
    nir_def *mask = nir_iand(b, nir_channel(b, inst, 0), nir_channel(b, head, 3));
 
+   /* three replies share it */
+   if (cull)
+      p.reply = rp_reply_at(b, &p);
+
    nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, mask, 0xff), 0));
    {
-      /* Apple's order (o_push1.ll; Run 1's inst2-push-apple descended):
-       * the reply, the token's +0x80 word and update_bvh, then the record
-       * and the ray, which leaves the transform the most registers
-       */
       nir_def *flags = nir_channel(b, head, 2);
-      nir_def *h = nir_load_scs_agx(b, 1, 32, rec8, .base = HK_RAY_HEADER);
-      /* The bottom level's walk keeps the query's flags. On the candidate
-       * path their bit 0 (force opaque) makes the unit start the quad's
-       * program at every leaf, and the instance's forced opacity goes only
-       * in the Header's 15:14 (below), which that program reads. Apple's
-       * push (o_push1.ll, %303-%318) also puts it in flags 1:0 (1 opaque, 2
-       * not), but Apple's query issues D 5-7; under our D 1 the unit starts
-       * no program at a leaf forced non-opaque (flags 1:0 = 2) and the
-       * instance's triangles were lost (#757, 2026-11-26: 27 of 35 rays
-       * right with an instance of each kind)
-       */
-      nir_def *f6 = nir_iand_imm(b, nir_ushr_imm(b, h, 1), 0x3f);
-      nir_def *ray_flags = nir_ishl_imm(b, f6, 16);
-      rp_reply(b, &p, nir_ior(b, ray_flags, nir_ior_imm(b, p.vrid, 0x1000)));
-      rp_store(b, nir_iadd(b, nir_ushr_imm(b, flags, 4), nir_channel(b, inst, 1)),
-               nir_iadd(b, p.token, nir_imul_imm(b, p.lane, 4)), 0x80);
-      nir_def *heap = nir_pack_64_2x32(
-         b, nir_load_scs_agx(b, 2, 32, nir_imm_int(b, 0), .base = HK_RAY_PARAMS + 0x30));
-      nir_update_bvh_agx(b, heap, nir_channel(b, head, 1));
+      nir_def *hdr =
+         nir_load_scs_agx(b, cull ? 2 : 1, 32, rec8, .base = HK_RAY_HEADER);
+      nir_def *h = nir_channel(b, hdr, 0);
 
-      nir_def *h2 = nir_ior(
-         b, nir_ior_imm(b, nir_iand_imm(b, h, ~0xf82000u), 0x80000),
-         nir_ishl_imm(b, nir_iand_imm(b, flags, 2), 12));
-      /* The candidate path: the instance's forced opacity (its flags 2 and
-       * 3, Vulkan's FORCE_OPAQUE and FORCE_NO_OPAQUE; non-opaque first when
-       * both are set) in the Header's 15:14 unless the ray forced one, as
-       * Apple's push (o_push1.ll, %308-%317); the pop restores the ray's
-       * from 12:10
+      /* Without the test, Apple's order (o_push1.ll; Run 1's inst2-push-apple
+       * descended): the reply, the token's +0x80 word and update_bvh, then
+       * the record and the ray, which leaves the transform the most registers
        */
-      if (hk_hwrt_cand()) {
-         nir_def *inst_force = nir_bcsel(
-            b, nir_test_mask(b, flags, 8), nir_imm_int(b, 0x8000),
-            nir_bcsel(b, nir_test_mask(b, flags, 4), nir_imm_int(b, 0x4000),
-                      nir_imm_int(b, 0)));
-         h2 = nir_ior(b, h2,
-                      nir_bcsel(b, nir_test_mask(b, h, 0xc000),
-                                nir_imm_int(b, 0), inst_force));
-      }
-      rp_store(b, h2, rec8, HK_RAY_HEADER);
-      nir_def *rec6 = rp_rec6(b, &p);
-      nir_def *lo = nir_unpack_64_2x32_split_x(b, leaf);
-      nir_def *hi = nir_unpack_64_2x32_split_y(b, leaf);
-      rp_store(b, nir_u2u16(b, lo), rec6, HK_RAY_LEAF + 0xc0);
-      rp_store(b, nir_u2u16(b, nir_ushr_imm(b, lo, 16)), rec6, HK_RAY_LEAF + 0xc2);
-      rp_store(b, nir_u2u16(b, hi), rec6, HK_RAY_LEAF + 0xc4);
+      if (!cull)
+         rp_push_enter(b, &p, leaf, rec8, head, inst, h);
 
-      /* the ray's options (word 7 bits 19:16), less the culls if the
-       * instance disables them
-       */
       nir_def *world = rp_ray(b, &p);
-      nir_def *r0 = nir_load_scs_agx(b, 4, 32, world, .base = 0);
-      nir_def *r1 = nir_load_scs_agx(b, 4, 32, world, .base = 0x10);
-      nir_def *options = nir_iand_imm(b, nir_channel(b, r1, 3), 0xf0000);
-      options = nir_bcsel(b, nir_test_mask(b, flags, 1),
-                          nir_iand_imm(b, options, ~0xc0000), options);
-      nir_def *o[3] = {nir_channel(b, r0, 0), nir_channel(b, r0, 2),
-                       nir_channel(b, r1, 0)};
-      nir_def *d[3] = {nir_channel(b, r0, 1), nir_channel(b, r0, 3),
-                       nir_channel(b, r1, 1)};
-
-      /* The transform, 12 floats by columns (column c, row r at 3 c + r),
-       * in three vec4s, each taken in before the next is loaded
-       */
-      nir_def *oo[3], *od[3];
-      for (unsigned q = 0; q < 3; ++q) {
-         nir_def *m = nir_load_global(b, 4, 32, nir_iadd_imm(b, leaf, 0x10 + 16 * q),
-                                      .align_mul = 16);
-         for (unsigned j = 0; j < 4; ++j) {
-            unsigned i = 4 * q + j, c = i / 3, r = i % 3;
-            nir_def *mi = nir_channel(b, m, j);
-            if (c == 3) {
-               oo[r] = nir_fadd(b, oo[r], mi);
-            } else if (c == 0) {
-               oo[r] = nir_fmul(b, mi, o[0]);
-               od[r] = nir_fmul(b, mi, d[0]);
-            } else {
-               oo[r] = nir_ffma(b, mi, o[c], oo[r]);
-               od[r] = nir_ffma(b, mi, d[c], od[r]);
-            }
-         }
-      }
-
+      struct rp_object x = rp_push_transform(b, leaf, world, flags);
       nir_def *bmin =
          nir_load_global(b, 3, 32, nir_iadd_imm(b, leaf, 0x40), .align_mul = 64);
       nir_def *bmax =
          nir_load_global(b, 3, 32, nir_iadd_imm(b, leaf, 0x4c), .align_mul = 4);
-      nir_def *w7 = hk_nir_ray_word7(b, nir_vec(b, oo, 3), nir_vec(b, od, 3),
-                                     bmin, bmax, options);
+      nir_def *od = nir_vec(b, x.d, 3);
+      struct hk_ray_axes axes =
+         hk_nir_ray_axes(b, nir_vec(b, x.o, 3), od, bmin, bmax);
 
+      nir_if *enter = NULL;
+      if (cull) {
+         enter = nir_push_if(b, nir_inot(b, rp_instance_miss(b, &axes, x.d,
+                                                             nir_channel(b, hdr, 1),
+                                                             x.tmax)));
+         rp_push_enter(b, &p, leaf, rec8, head, inst, h);
+      }
+
+      nir_def *w7 = hk_nir_ray_axes_word7(b, &axes, od, x.options);
       nir_def *obj = nir_iadd_imm(b, world, HK_RAY_OBJECT);
-      rp_store(b, nir_vec4(b, oo[0], od[0], oo[1], od[1]), obj, 0);
-      rp_store(b, nir_vec4(b, oo[2], od[2], nir_channel(b, r1, 2), w7), obj,
-               0x10);
+      rp_store(b, nir_vec4(b, x.o[0], x.d[0], x.o[1], x.d[1]), obj, 0);
+      rp_store(b, nir_vec4(b, x.o[2], x.d[2], x.tmax, w7), obj, 0x10);
+
+      if (cull) {
+         nir_push_else(b, enter);
+         {
+            rp_reply(b, &p, nir_ior_imm(b, p.vrid, 1 << 13));
+         }
+         nir_pop_if(b, enter);
+      }
    }
    nir_push_else(b, NULL);
    {
       rp_reply(b, &p, nir_ior_imm(b, p.vrid, 1 << 13));
    }
    nir_pop_if(b, NULL);
+}
+
+static void
+rp_push(nir_builder *b)
+{
+   rp_push_build(b, false);
 }
 
 /* The pop (Apple's agx.cliqueS_pop_commit_end, o_pop1.ll): the object
@@ -1115,6 +1230,8 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
 
    if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
       rp_quad_cand(&b);
+   else if (p == HK_RAY_PROGRAM_PUSH && HK_PERF(dev, INSTCULL))
+      rp_push_build(&b, true);
    else
       rp_build[p](&b);
    nir_barrier_ray_agx(&b, .base = 2312);
