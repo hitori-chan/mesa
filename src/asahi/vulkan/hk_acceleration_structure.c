@@ -1271,8 +1271,6 @@ hk_ray_stub(uint8_t *out, uint64_t body, size_t size, unsigned crs)
 /* Pipelines run their any-hits in a user slot's program (hk_rt_pipeline.c)
  * on the candidate path, unless HK_PERFTEST=noahunit
  */
-static_assert(HK_RQ_USER_FIRST == HK_RAY_USER_FIRST, "one first slot");
-
 bool
 hk_ray_user_enabled(const struct hk_device *dev)
 {
@@ -1327,15 +1325,6 @@ hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u)
    u->bo = bo;
    u->slot = HK_RAY_USER_FIRST + s;
    return true;
-}
-
-/* A pipeline's slot as its traces' ray flags hold it (31:25), the first
- * slot's, whose entry is the driver's quad program, when it has none
- */
-uint32_t
-hk_ray_user_flags(const struct hk_ray_user *u)
-{
-   return u->slot ? (uint32_t)(u->slot - HK_RQ_USER_FIRST) << 25 : 0;
 }
 
 /* The program freed, its slot back to the driver's quad entry, then free: no
