@@ -11,7 +11,9 @@
 
 #include "agx_compile.h"
 #include "agx_debug.h"
+extern "C" {
 #include "agx_nir.h"
+}
 #include "nir.h"
 #include "nir_builder.h"
 
@@ -38,22 +40,25 @@ class LowerAddress : public testing::Test {
    /* base + (index << shift) */
    nir_def *address(unsigned shift)
    {
+      b->cursor = nir_after_impl(b->impl);
       return nir_iadd(b, base,
                       nir_u2u64(b, shift ? nir_amul_imm(b, index, 1 << shift)
                                          : index));
    }
 
+   /* The last one */
    nir_intrinsic_instr *find(nir_intrinsic_op op)
    {
-      nir_foreach_block(block, nir_shader_get_entrypoint(b->shader)) {
+      nir_intrinsic_instr *last = NULL;
+      nir_foreach_block(block, b->impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_intrinsic &&
                 nir_instr_as_intrinsic(instr)->intrinsic == op)
-               return nir_instr_as_intrinsic(instr);
+               last = nir_instr_as_intrinsic(instr);
          }
       }
 
-      return NULL;
+      return last;
    }
 
    /* A load of comps bits-wide values at addr, lowered */
@@ -102,8 +107,7 @@ TEST_F(LowerAddress, ShiftRange)
       ASSERT_TRUE(l != NULL);
       EXPECT_TRUE(is_base(l) && is_index(l)) << shift;
       EXPECT_EQ(nir_intrinsic_base(l), (int)shift - 2) << shift;
-      EXPECT_EQ(nir_intrinsic_byte_offset_agx(l), 0u);
-      nir_instr_remove(&l->instr);
+      EXPECT_EQ(nir_intrinsic_byte_offset_agx(l), 0u) << shift;
    }
 }
 
@@ -114,7 +118,6 @@ TEST_F(LowerAddress, ShiftRange16)
       ASSERT_TRUE(l != NULL);
       EXPECT_TRUE(is_base(l) && is_index(l)) << shift;
       EXPECT_EQ(nir_intrinsic_base(l), (int)shift - 1) << shift;
-      nir_instr_remove(&l->instr);
    }
 }
 
