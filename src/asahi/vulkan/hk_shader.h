@@ -539,7 +539,8 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
                          bool g15, bool d3d_nearest_mip,
-                         bool border_without_format, bool buffer_w_zero);
+                         bool border_without_format, bool buffer_w_zero,
+                         bool no_variable_count_clamp);
 
 bool hk_nir_lower_image_loads_g15(nir_shader *nir);
 bool hk_nir_lower_sparse_texel_buffers_g15(nir_shader *nir);

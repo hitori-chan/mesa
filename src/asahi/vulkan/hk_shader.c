@@ -139,9 +139,9 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
 
    /* under hwrt the kernel's ray-query feature picks the queries' lowering,
     * HK_HWRT_CAND their path, HK_HWRT_PIPE the pipelines' traces and
-    * HK_PERFTEST=noahunit their any-hits. Every
+    * HK_PERFTEST=noahunit their any-hits; novarclamp, descriptor indices. Every
     * bit of the key is taken (the compiler's flags 0-25 and 60-61), so each of
-    * the four is a 64-bit tag XORed in, no tag in the key when it is off. */
+    * the five is a 64-bit tag XORed in, no tag in the key when it is off. */
    const uint64_t rq_unit =
       !!(pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY);
    const bool hwrt = pdev->dev.params.gpu_generation >= 15 &&
@@ -150,7 +150,9 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                              (hk_hwrt_cand() ? 0xc2b2ae3d27d4eb4full : 0) ^
                              (hk_hwrt_pipe(hwrt) ? 0x165667b19e3779f9ull : 0) ^
                              (pdev->perftest & HK_PERF_NOAHUNIT
-                                 ? 0x27d4eb2f165667c5ull : 0);
+                                 ? 0x27d4eb2f165667c5ull : 0) ^
+                             (pdev->perftest & HK_PERF_NOVARCLAMP
+                                 ? 0x85ebca77c2b2ae63ull : 0);
 
    return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
            (perf_key << 56) | (((cdbg >> 24) & 1) << 60) |
@@ -1845,7 +1847,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count, set_layouts,
             dev->dev.params.gpu_generation >= 15,
             instance->drirc.misc.d3d_nearest_mip,
-            features & HK_FEAT_BORDER_WITHOUT_FORMAT, rob & HK_G15_ROB_VEC);
+            features & HK_FEAT_BORDER_WITHOUT_FORMAT, rob & HK_G15_ROB_VEC,
+            HK_PERF(dev, NOVARCLAMP));
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
 
