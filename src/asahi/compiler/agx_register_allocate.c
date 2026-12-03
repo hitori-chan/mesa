@@ -722,6 +722,9 @@ agx_emit_move_before_phi(agx_context *ctx, agx_block *block,
 
    /* Look for the phi writing the destination */
    agx_foreach_phi_in_block(block, phi) {
+      if (!phi->dest[0].has_reg)
+         continue;
+
       if (agx_is_equiv(agx_as_register(phi->dest[0]), copy->src) &&
           !phi->dest[0].memory) {
 
@@ -981,6 +984,40 @@ try_coalesce_with(struct ra_ctx *rctx, agx_index ssa, unsigned count,
    assert(base + count <= rctx->bound[cls] && "invariant");
    *out = base;
    return true;
+}
+
+/* The register most of a phi's sources are in at the ends of their blocks, if it
+ * is free: the copies on those edges go away. ssa_to_reg is the block's own and
+ * holds no phi source, so this reads what the predecessors left in the phi. */
+static bool
+pick_phi_reg(struct ra_ctx *rctx, agx_instr *phi, unsigned *out)
+{
+   agx_index dest = phi->dest[0];
+   enum ra_class cls = ra_class_for_index(dest);
+   unsigned count = rctx->ncomps[dest.value];
+   unsigned bound = ra_bound(rctx, cls, dest.value);
+   unsigned best = 0;
+
+   agx_foreach_ssa_src(phi, s) {
+      unsigned reg = phi->src[s].reg, votes = 0;
+
+      if (!phi->src[s].has_reg || phi->src[s].memory != dest.memory ||
+          reg % count || reg + count > bound ||
+          BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count))
+         continue;
+
+      agx_foreach_ssa_src(phi, t) {
+         votes += phi->src[t].has_reg && phi->src[t].reg == reg &&
+                  phi->src[t].memory == dest.memory;
+      }
+
+      if (votes > best) {
+         best = votes;
+         *out = reg;
+      }
+   }
+
+   return best > 0;
 }
 
 static unsigned
@@ -1254,6 +1291,20 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    /* G15: reserve the texture and sampler table base pairs, past those */
    if (rctx->shader->g15_tex_base) {
       BITSET_SET_COUNT(used_regs_gpr, AGX_G15_TEX_BASE_REG, 8);
+   }
+
+   /* The phis that take a source's register first, so that another phi does not
+    * take it as any free one */
+   if (agx_g15_spill() & AGX_G15_SPILL_PHI) {
+      agx_foreach_phi_in_block(block, phi) {
+         unsigned reg;
+
+         if (phi->dest[0].type == AGX_INDEX_NORMAL && !phi->dest[0].has_reg &&
+             pick_phi_reg(rctx, phi, &reg)) {
+            assign_regs(rctx, phi->dest[0], reg);
+            agx_set_dests(rctx, phi);
+         }
+      }
    }
 
    agx_foreach_instr_in_block(block, I) {
