@@ -1553,6 +1553,15 @@ hk_video_set_status(struct hk_video_exec *x, bool ok)
                   : VK_QUERY_RESULT_STATUS_ERROR_KHR;
 }
 
+/* The bytes of a picture's memory the decoder has: the motion vectors are at
+ * their end (avd_plane_end), so every picture of a session has as many,
+ * whatever its memory's size (GStreamer allocates an alignment more) */
+static uint64_t
+hk_video_picture_size(const struct hk_video_layout *layout)
+{
+   return align64(layout->size_B, 16384);
+}
+
 static bool
 hk_video_check_picture(const struct hk_image *image, bool layer_ok,
                        const char *what)
@@ -1562,13 +1571,12 @@ hk_video_check_picture(const struct hk_image *image, bool layer_ok,
       return false;
    }
 
-   /* The node takes the dma-buf from its start, and the decoder writes the
-    * motion vectors at its end (avd_plane_end): the picture owns its memory */
+   /* The node takes the dma-buf from its start */
    if (image->video_offset != 0 ||
-       image->video_mem->vk.size > align64(image->video_layout.size_B, 16384)) {
-      mesa_loge("hk: video: the %s shares its memory (offset %" PRIu64
+       image->video_mem->vk.size < hk_video_picture_size(&image->video_layout)) {
+      mesa_loge("hk: video: the %s is not at its memory's start (offset %" PRIu64
                 ", %" PRIu64 " B for a %" PRIu64 " B picture)",
-                what, image->video_offset, image->video_mem->vk.size,
+                what, image->video_offset, (uint64_t)image->video_mem->vk.size,
                 image->video_layout.size_B);
       return false;
    }
@@ -1670,7 +1678,7 @@ hk_video_queue_capture(struct hk_device *dev, struct hk_video_session *s,
    struct hk_video_capture *cap = &s->capture[idx];
    struct v4l2_plane plane = {
       .m.fd = cap->fd,
-      .length = cap->bo->size,
+      .length = hk_video_picture_size(&s->layout),
    };
    struct v4l2_buffer buf = {
       .index = idx,

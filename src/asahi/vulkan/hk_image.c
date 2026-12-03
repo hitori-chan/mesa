@@ -1353,8 +1353,8 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
       size_B = align64(size_B, align_B);
    }
 
-   /* A decode picture is a dma-buf the AVD writes from its start to its end
-    * (the motion vectors at avd_plane_end): memory of its own, of the type
+   /* A decode picture is a dma-buf the AVD writes from its start, the motion
+    * vectors last (hk_video_picture_size): at the start of memory of the type
     * that can be exported */
    if (image->video) {
       memory_types = BITFIELD_BIT(pdev->video.mem_type);
