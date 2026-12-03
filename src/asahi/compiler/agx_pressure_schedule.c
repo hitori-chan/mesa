@@ -105,7 +105,7 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
    bool ldfree = ctx->key->dev.gpu_generation >= 15 &&
                  (agx_g15_latency() & AGX_G15_LAT_LDFREE);
    struct util_dynarray loads;
-   util_dynarray_init(&loads, NULL);
+   util_dynarray_init(&loads, memctx);
 
    agx_foreach_instr_in_block(block, I) {
       /* Don't touch control flow */
@@ -362,12 +362,16 @@ live_size(const BITSET_WORD *live, unsigned alloc, const uint8_t *size)
 }
 
 /* AGX_G15_LAT=plevel: the preamble's order, top down, as if each read took
- * PREAMBLE_LATENCY instructions. The whole draw waits for the preamble and
- * nothing else of it runs meanwhile, so its reads go out as soon as their
- * addresses are there, what they need before the rest, and the rest runs while
- * they are under way; Apple's constant programs read so (Cyberpunk 2077's: 7
- * waits a fragment program for 41 loads). The registers are the only limit. */
+ * PREAMBLE_LATENCY instructions. The main program cannot start before the
+ * preamble ends, and whether other programs fill its waits is not known, so its
+ * reads go out as soon as their addresses are there, what they need before the
+ * rest, and the rest runs while they are under way; Apple's constant programs
+ * read so (Cyberpunk 2077's: 7 waits a fragment program for 41 loads). The
+ * registers are the only limit. */
 #define PREAMBLE_LATENCY 300
+
+/* The allocator does not spill here, and its vectors leave holes */
+#define PREAMBLE_HALFREGS 152
 
 static signed
 preamble_delta(const struct sched_node *n, const uint32_t *readers,
@@ -844,10 +848,8 @@ agx_pressure_schedule(agx_context *ctx)
       sctx.nodes = plevel ? &nodes : NULL;
 
       if (plevel) {
-         /* The allocator does not spill here, and its vectors leave holes */
          if (schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
-                               debug_get_num_option("AGX_G15_PRE_MAX", 152),
-                               UINT32_MAX))
+                               PREAMBLE_HALFREGS, UINT32_MAX))
             continue;
 
          sctx.target = budget;
