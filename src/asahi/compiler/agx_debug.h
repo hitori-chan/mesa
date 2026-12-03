@@ -132,6 +132,7 @@ uint32_t agx_g15_texops(void);
 uint32_t agx_g15_spill(void);
 unsigned agx_g15_max_reg(void);
 int agx_g15_tex_slack(void);
+unsigned agx_g15_if_limit(void);
 uint64_t agx_g15_latency_key(void);
 
 #ifdef __cplusplus
