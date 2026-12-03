@@ -2387,6 +2387,18 @@ agx_g15_tex_base_written(const agx_instr *I, agx_index *cur)
              D.value + agx_index_size_16(D) > cur[i].value)
             cur[i] = agx_null();
       }
+
+      /* A swap writes its sources */
+      if (I->op == AGX_OPCODE_SWAP) {
+         agx_foreach_src(I, s) {
+            agx_index S = I->src[s];
+            if (cur[i].type == AGX_INDEX_REGISTER &&
+                S.type == AGX_INDEX_REGISTER &&
+                S.value < cur[i].value + agx_index_size_16(cur[i]) &&
+                S.value + agx_index_size_16(S) > cur[i].value)
+               cur[i] = agx_null();
+         }
+      }
    }
 }
 
@@ -2437,6 +2449,24 @@ agx_forward_g15_tex_base(agx_block *block, agx_instr *I, unsigned s,
          return false;
    }
 
+   agx_instr *def = NULL;
+
+   for (agx_instr *W = agx_prev_op(I); W && &W->link != &block->instructions;
+        W = agx_prev_op(W)) {
+      if (agx_instr_touches(W, base, false, true)) {
+         def = W;
+         break;
+      }
+
+      if (agx_instr_touches(W, base, true, false) ||
+          agx_instr_touches(W, pair, true, true))
+         return false;
+   }
+
+   if (!def || def->op != AGX_OPCODE_IADD || def->nr_dests != 1 ||
+       !agx_is_equiv(def->dest[0], base) || def->dest[0].size != AGX_SIZE_64)
+      return false;
+
    /* Dead after I, but for what I itself writes */
    BITSET_DECLARE(live, AGX_NUM_REGS);
    memcpy(live, block->reg_live_out, sizeof(live));
@@ -2460,24 +2490,8 @@ agx_forward_g15_tex_base(agx_block *block, agx_instr *I, unsigned s,
          return false;
    }
 
-   for (agx_instr *W = agx_prev_op(I); W && &W->link != &block->instructions;
-        W = agx_prev_op(W)) {
-      if (agx_instr_touches(W, base, false, true)) {
-         if (W->op != AGX_OPCODE_IADD || W->nr_dests != 1 ||
-             !agx_is_equiv(W->dest[0], base) ||
-             W->dest[0].size != AGX_SIZE_64)
-            return false;
-
-         W->dest[0] = pair;
-         return true;
-      }
-
-      if (agx_instr_touches(W, base, true, false) ||
-          agx_instr_touches(W, pair, true, true))
-         return false;
-   }
-
-   return false;
+   def->dest[0] = pair;
+   return true;
 }
 
 /* G15: a texture or sampler table base in registers, or in a uniform pair the
@@ -2555,6 +2569,7 @@ agx_lower_g15_tex_base(agx_context *ctx)
                         !(agx_compiler_debug & AGX_DBG_OLDTEXBASE);
 
             if (!have && (agx_g15_texops() & AGX_G15_TEXOPS_FWDBASE) &&
+                !(agx_compiler_debug & AGX_DBG_OLDTEXBASE) &&
                 agx_forward_g15_tex_base(block, I, srcs[i], pair)) {
                cur[i] = agx_null();
                I->src[srcs[i]] = pair;
@@ -5503,7 +5518,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       if (sizes[2] == 0)
          sizes[2]++;
 
-      if (g15 && (agx_g15_latency() & AGX_G15_LAT_GCM))
+      if (g15 && soft_fault && (agx_g15_latency() & AGX_G15_LAT_GCM))
          NIR_PASS(_, nir, nir_opt_gcm, true);
 
       if (g15 && (agx_g15_latency() & AGX_G15_LAT_UNILOAD))

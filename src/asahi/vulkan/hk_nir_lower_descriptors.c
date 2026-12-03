@@ -836,13 +836,13 @@ load_min_lod_srgb_g15(nir_builder *b, const struct lower_descriptors_ctx *ctx,
 
 /* G15: a separate sampler's LOD bias and its Direct3D level step (fp16), one
  * load as load_min_lod_srgb_g15's: no view comes with the sampler, so the
- * step takes the minimum LOD's place */
+ * step takes the integer minimum LOD's place */
 static nir_def *
 load_bias_step_g15(nir_builder *b, const struct lower_descriptors_ctx *ctx,
                    nir_def *sampler, uint64_t plane_offset_B)
 {
    static_assert(offsetof(struct hk_sampled_image_descriptor_g15,
-                          min_lod_fp16) ==
+                          min_lod_uint16) ==
                     offsetof(struct hk_sampled_image_descriptor_g15,
                              lod_bias_fp16) + 2,
                  "neighbours");
