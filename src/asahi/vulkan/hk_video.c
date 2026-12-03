@@ -239,27 +239,45 @@ hk_video_set_ctrl(const struct hk_v4l2_ops *ops, int fd, uint32_t id, void *ptr,
    return ops->ioctl(fd, VIDIOC_S_EXT_CTRLS, &ctrls);
 }
 
-/* The SPS picks the CAPTURE format (avd_s_ctrl). S_FMT forgets the format but
- * not the SPS, and a control set to the value it has is not passed on, so a
- * 10-bit one follows an 8-bit one. */
+/* A codec's header picks the CAPTURE format (avd_s_ctrl). S_FMT forgets the
+ * format but not the header, and a control set to the value it has is not
+ * passed on: a header of another depth goes before it, or an 8-bit stream's
+ * next one, with pictures queued, would be a format change (EBUSY). */
+static int
+hk_video_set_h264_sps(const struct hk_v4l2_ops *ops, int fd,
+                      const struct v4l2_ctrl_h264_sps *sps)
+{
+   struct v4l2_ctrl_h264_sps tmp = *sps;
+
+   tmp.profile_idc = 110;
+   tmp.bit_depth_luma_minus8 = sps->bit_depth_luma_minus8 ? 0 : 2;
+   tmp.bit_depth_chroma_minus8 = tmp.bit_depth_luma_minus8;
+
+   int ret = hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_H264_SPS, &tmp,
+                               sizeof(tmp));
+   if (ret)
+      return ret;
+
+   tmp = *sps;
+   return hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_H264_SPS, &tmp,
+                            sizeof(tmp));
+}
+
 static int
 hk_video_set_hevc_sps(const struct hk_v4l2_ops *ops, int fd,
                       const struct v4l2_ctrl_hevc_sps *sps)
 {
    struct v4l2_ctrl_hevc_sps tmp = *sps;
 
-   if (sps->bit_depth_luma_minus8) {
-      tmp.bit_depth_luma_minus8 = 0;
-      tmp.bit_depth_chroma_minus8 = 0;
+   tmp.bit_depth_luma_minus8 = sps->bit_depth_luma_minus8 ? 0 : 2;
+   tmp.bit_depth_chroma_minus8 = tmp.bit_depth_luma_minus8;
 
-      int ret = hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_HEVC_SPS, &tmp,
-                                  sizeof(tmp));
-      if (ret)
-         return ret;
+   int ret = hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_HEVC_SPS, &tmp,
+                               sizeof(tmp));
+   if (ret)
+      return ret;
 
-      tmp = *sps;
-   }
-
+   tmp = *sps;
    return hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_HEVC_SPS, &tmp,
                             sizeof(tmp));
 }
@@ -270,17 +288,14 @@ hk_video_set_av1_sequence(const struct hk_v4l2_ops *ops, int fd,
 {
    struct v4l2_ctrl_av1_sequence tmp = *seq;
 
-   if (seq->bit_depth != 8) {
-      tmp.bit_depth = 8;
+   tmp.bit_depth = seq->bit_depth == 8 ? 10 : 8;
 
-      int ret = hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_AV1_SEQUENCE,
-                                  &tmp, sizeof(tmp));
-      if (ret)
-         return ret;
+   int ret = hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_AV1_SEQUENCE, &tmp,
+                               sizeof(tmp));
+   if (ret)
+      return ret;
 
-      tmp = *seq;
-   }
-
+   tmp = *seq;
    return hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_AV1_SEQUENCE, &tmp,
                             sizeof(tmp));
 }
@@ -293,18 +308,15 @@ hk_video_set_vp9_frame(const struct hk_v4l2_ops *ops, int fd,
 {
    struct v4l2_ctrl_vp9_frame tmp = *frame;
 
-   if (frame->bit_depth != 8) {
-      tmp.profile = 0;
-      tmp.bit_depth = 8;
+   tmp.profile = frame->bit_depth == 8 ? 2 : 0;
+   tmp.bit_depth = frame->bit_depth == 8 ? 10 : 8;
 
-      int ret = hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_VP9_FRAME, &tmp,
-                                  sizeof(tmp));
-      if (ret)
-         return ret;
+   int ret = hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_VP9_FRAME, &tmp,
+                               sizeof(tmp));
+   if (ret)
+      return ret;
 
-      tmp = *frame;
-   }
-
+   tmp = *frame;
    return hk_video_set_ctrl(ops, fd, V4L2_CID_STATELESS_VP9_FRAME, &tmp,
                             sizeof(tmp));
 }
@@ -784,15 +796,17 @@ hk_GetPhysicalDeviceVideoCapabilitiesKHR(VkPhysicalDevice physicalDevice,
       }
       case VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR: {
          VkVideoDecodeH264CapabilitiesKHR *h264 = ext;
-         /* The node's V4L2_CID_MPEG_VIDEO_H264_LEVEL maximum */
-         h264->maxLevelIdc = STD_VIDEO_H264_LEVEL_IDC_5_1;
+         /* 4K60, the node's largest size, not measured. Its level control
+          * says 5.1 and is not read; FFmpeg takes a stream of a higher level
+          * than this one to the CPU. */
+         h264->maxLevelIdc = STD_VIDEO_H264_LEVEL_IDC_5_2;
          h264->fieldOffsetGranularity = (VkOffset2D){0, 0};
          break;
       }
       case VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR: {
          VkVideoDecodeH265CapabilitiesKHR *h265 = ext;
-         /* The node's V4L2_CID_MPEG_VIDEO_HEVC_LEVEL maximum */
-         h265->maxLevelIdc = STD_VIDEO_H265_LEVEL_IDC_5_1;
+         /* 8K60, not measured; the level control as H.264's */
+         h265->maxLevelIdc = STD_VIDEO_H265_LEVEL_IDC_6_1;
          break;
       }
       case VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR: {
@@ -931,6 +945,7 @@ hk_video_unconfigure(struct hk_device *dev, struct hk_video_session *s)
    ops->ioctl(s->fd, VIDIOC_REQBUFS, &req);
 
    memset(&s->layout, 0, sizeof(s->layout));
+   memset(s->slots, 0, sizeof(s->slots));
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -1087,6 +1102,7 @@ struct hk_video_decode {
 
    struct hk_image *dst;
    bool dst_layer_ok;
+   int32_t setup_slot; /* the DPB slot dst is for, or -1 */
 
    uint32_t slice_count;
    uint32_t *slice_offsets;
@@ -1464,6 +1480,9 @@ hk_CmdDecodeVideoKHR(VkCommandBuffer commandBuffer,
    d->src_offset = pDecodeInfo->srcBufferOffset;
    d->src_range = pDecodeInfo->srcBufferRange;
    d->dst = hk_video_picture(&pDecodeInfo->dstPictureResource, &d->dst_layer_ok);
+   d->setup_slot = pDecodeInfo->pSetupReferenceSlot
+                      ? pDecodeInfo->pSetupReferenceSlot->slotIndex
+                      : -1;
    d->slice_count = count;
    d->slice_offsets = offsets;
    if (count)
@@ -1568,6 +1587,26 @@ hk_video_ioctl(struct hk_device *dev, int fd, unsigned long request,
    return ret;
 }
 
+/* The bytes of a picture's memory: the decoder has the session's picture_B of
+ * them, the motion vectors at their end (avd_plane_end), whatever the memory's
+ * size (GStreamer allocates an alignment more) */
+static uint64_t
+hk_video_picture_size(const struct hk_video_layout *layout)
+{
+   return align64(layout->size_B, 16384);
+}
+
+/* Whether pictures of the two layouts are laid out alike, whatever else their
+ * images must serve and their size for it */
+static bool
+hk_video_same_pictures(const struct hk_video_layout *a,
+                       const struct hk_video_layout *b)
+{
+   return a->width == b->width && a->height == b->height &&
+          a->format == b->format && a->fmt_height == b->fmt_height &&
+          a->pitch_B == b->pitch_B && a->chroma_offset_B == b->chroma_offset_B;
+}
+
 static bool
 hk_video_configure(struct hk_device *dev, struct hk_video_session *s,
                    const struct hk_video_decode *d)
@@ -1575,7 +1614,8 @@ hk_video_configure(struct hk_device *dev, struct hk_video_session *s,
    const struct hk_v4l2_ops *ops = hk_device_physical(dev)->video.ops;
    const struct hk_video_layout *layout = &d->dst->video_layout;
 
-   if (s->streaming && !memcmp(&s->layout, layout, sizeof(*layout)))
+   if (s->streaming && hk_video_same_pictures(&s->layout, layout) &&
+       hk_video_picture_size(layout) >= s->picture_B)
       return true;
 
    /* A new picture size: the references go with the buffers, as at an IDR
@@ -1611,9 +1651,7 @@ hk_video_configure(struct hk_device *dev, struct hk_video_session *s,
                 ? hk_video_set_av1_sequence(ops, s->fd, &d->av1->sequence)
              : s->codec == HK_VIDEO_CODEC_VP9
                 ? hk_video_set_vp9_frame(ops, s->fd, &d->vp9->frame)
-                : hk_video_set_ctrl(ops, s->fd, V4L2_CID_STATELESS_H264_SPS,
-                                    &d->h264->v4l2_sps,
-                                    sizeof(d->h264->v4l2_sps));
+                : hk_video_set_h264_sps(ops, s->fd, &d->h264->v4l2_sps);
    if (ret) {
       mesa_loge("hk: video: SPS: %s", strerror(errno));
       return false;
@@ -1637,6 +1675,8 @@ hk_video_configure(struct hk_device *dev, struct hk_video_session *s,
       return false;
    }
 
+   s->picture_B = align64(cap.fmt.pix_mp.plane_fmt[0].sizeimage, 16384);
+
    struct v4l2_requestbuffers req = {
       .count = HK_VIDEO_MAX_CAPTURE,
       .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
@@ -1646,8 +1686,9 @@ hk_video_configure(struct hk_device *dev, struct hk_video_session *s,
       return false;
    s->capture_count = MIN2(req.count, HK_VIDEO_MAX_CAPTURE);
 
+   /* The other codecs' pictures are one job */
    req = (struct v4l2_requestbuffers){
-      .count = HK_VIDEO_OUTPUT_BUFFERS,
+      .count = s->codec == HK_VIDEO_CODEC_H264 ? HK_VIDEO_OUTPUT_BUFFERS : 1,
       .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
       .memory = V4L2_MEMORY_MMAP,
    };
@@ -1699,6 +1740,30 @@ hk_video_find_capture(struct hk_video_session *s, const struct agx_bo *bo)
    }
 
    return -1;
+}
+
+/* A reference's CAPTURE index. For a picture this session did not decode (lost,
+ * or refused), the last one it did, so that the video goes on, damaged, as it
+ * does through VA-API: refused, each picture from it on would be refused in
+ * turn, up to the next key frame. -1 before the first picture. */
+static int
+hk_video_find_reference(struct hk_video_session *s, const struct hk_image *ref,
+                        const struct hk_image *dst)
+{
+   int idx = hk_video_find_capture(s, hk_video_picture_bo(ref));
+   if (idx >= 0 && s->capture[idx].ts)
+      return idx;
+
+   idx = -1;
+   for (unsigned i = 0; i < s->capture_count; i++) {
+      const struct hk_video_capture *c = &s->capture[i];
+
+      if (c->bo && c->ts && c->bo != hk_video_picture_bo(dst) &&
+          (idx < 0 || c->ts > s->capture[idx].ts))
+         idx = i;
+   }
+
+   return idx;
 }
 
 static bool
@@ -1826,15 +1891,6 @@ hk_video_set_status(struct hk_video_exec *x, bool ok)
                   : VK_QUERY_RESULT_STATUS_ERROR_KHR;
 }
 
-/* The bytes of a picture's memory the decoder has: the motion vectors are at
- * their end (avd_plane_end), so every picture of a session has as many,
- * whatever its memory's size (GStreamer allocates an alignment more) */
-static uint64_t
-hk_video_picture_size(const struct hk_video_layout *layout)
-{
-   return align64(layout->size_B, 16384);
-}
-
 static bool
 hk_video_check_picture(const struct hk_image *image, bool layer_ok,
                        const char *what)
@@ -1862,7 +1918,7 @@ static int
 hk_video_bind_dst(struct hk_device *dev, struct hk_video_exec *x,
                   const struct hk_video_decode *d)
 {
-   struct agx_bo *keep[2 * HK_VIDEO_MAX_REFS + 2];
+   struct agx_bo *keep[2 * HK_VIDEO_MAX_REFS + 2 + HK_VIDEO_MAX_SLOTS];
    unsigned keep_count = 0;
 
    if (x->begin) {
@@ -1871,6 +1927,14 @@ hk_video_bind_dst(struct hk_device *dev, struct hk_video_exec *x,
    }
    for (unsigned i = 0; i < d->ref_count; i++)
       keep[keep_count++] = hk_video_picture_bo(d->refs[i].image);
+
+   /* A DPB slot holds its picture until another takes the slot */
+   if (d->setup_slot >= 0 && d->setup_slot < HK_VIDEO_MAX_SLOTS)
+      x->session->slots[d->setup_slot] = hk_video_picture_bo(d->dst);
+   for (unsigned i = 0; i < HK_VIDEO_MAX_SLOTS; i++) {
+      if (x->session->slots[i])
+         keep[keep_count++] = x->session->slots[i];
+   }
 
    return hk_video_bind_capture(dev, x->session, hk_video_picture_bo(d->dst),
                                 keep, keep_count);
@@ -1951,7 +2015,7 @@ hk_video_queue_capture(struct hk_device *dev, struct hk_video_session *s,
    struct hk_video_capture *cap = &s->capture[idx];
    struct v4l2_plane plane = {
       .m.fd = cap->fd,
-      .length = hk_video_picture_size(&s->layout),
+      .length = s->picture_B,
    };
    struct v4l2_buffer buf = {
       .index = idx,
@@ -1964,17 +2028,26 @@ hk_video_queue_capture(struct hk_device *dev, struct hk_video_session *s,
    return !hk_video_ioctl(dev, s->fd, VIDIOC_QBUF, &buf, "QBUF CAPTURE");
 }
 
-static bool
+/* 0, or the error: the decode of a picture with nothing queued yet then ends,
+ * the node as it was. EBUSY alone is the node's: a format it was not set up
+ * for, which the next decode does. */
+static int
 hk_video_set_ctrls(struct hk_device *dev, struct hk_video_session *s,
                    struct v4l2_ext_control *c, unsigned count)
 {
+   const struct hk_v4l2_ops *ops = hk_device_physical(dev)->video.ops;
    struct v4l2_ext_controls ctrls = {
       .which = V4L2_CTRL_WHICH_CUR_VAL,
       .count = count,
       .controls = c,
    };
 
-   return !hk_video_ioctl(dev, s->fd, VIDIOC_S_EXT_CTRLS, &ctrls, "controls");
+   if (!ops->ioctl(s->fd, VIDIOC_S_EXT_CTRLS, &ctrls))
+      return 0;
+
+   int err = errno ? errno : EINVAL;
+   mesa_loge("hk: video: controls: %s", strerror(err));
+   return err;
 }
 
 /* A dequeue of a type; *decoded is cleared if the job failed */
@@ -2049,8 +2122,8 @@ hk_video_decode_h264(struct hk_device *dev, struct hk_video_exec *x,
       if (!hk_video_check_picture(r->image, r->layer_ok, "reference"))
          return false;
 
-      int idx = hk_video_find_capture(s, hk_video_picture_bo(r->image));
-      if (idx < 0 || !s->capture[idx].ts) {
+      int idx = hk_video_find_reference(s, r->image, d->dst);
+      if (idx < 0) {
          mesa_loge("hk: video: a reference this session did not decode");
          return false;
       }
@@ -2095,6 +2168,10 @@ hk_video_decode_h264(struct hk_device *dev, struct hk_video_exec *x,
          break;
 
       slices[i].data = hk_h264_skip_start_code(bits + start, &size);
+      /* A next start code's zero byte, left on a CAVLC slice, fails the AVD
+       * until its watchdog's 2 s */
+      while (size > 1 && !slices[i].data[size - 1])
+         size--;
       slices[i].size = size;
       ok = hk_h264_parse_slice(slices[i].data, size, &h->sps, &h->pps,
                                &slices[i].h);
@@ -2178,8 +2255,13 @@ hk_video_decode_h264(struct hk_device *dev, struct hk_video_exec *x,
           .size = sizeof(sl->h.weights),
           .ptr = (void *)&sl->h.weights},
       };
-      if (!hk_video_set_ctrls(dev, s, c, ARRAY_SIZE(c)) ||
-          !hk_video_queue_output(dev, s, out, sl->size, tv, last)) {
+      int err = hk_video_set_ctrls(dev, s, c, ARRAY_SIZE(c));
+      if (err && err != EBUSY && !capture_queued) {
+         free(slices);
+         return false;
+      }
+
+      if (err || !hk_video_queue_output(dev, s, out, sl->size, tv, last)) {
          ok = false;
          break;
       }
@@ -2262,8 +2344,8 @@ hk_video_decode_h265(struct hk_device *dev, struct hk_video_exec *x,
       if (!hk_video_check_picture(r->image, r->layer_ok, "reference"))
          return false;
 
-      int idx = hk_video_find_capture(s, hk_video_picture_bo(r->image));
-      if (idx < 0 || !s->capture[idx].ts)
+      int idx = hk_video_find_reference(s, r->image, d->dst);
+      if (idx < 0)
          continue;
 
       struct v4l2_hevc_dpb_entry *e = &dp.dpb[dp.num_active_dpb_entries];
@@ -2399,9 +2481,9 @@ hk_video_decode_h265(struct hk_device *dev, struct hk_video_exec *x,
        .ptr = entry},
    };
 
+   int err = hk_video_set_ctrls(dev, s, c, ARRAY_SIZE(c));
    bool decoded = true;
-   ok = hk_video_set_ctrls(dev, s, c, ARRAY_SIZE(c)) &&
-        hk_video_queue_output(dev, s, out, total, tv, true) &&
+   ok = !err && hk_video_queue_output(dev, s, out, total, tv, true) &&
         hk_video_queue_capture(dev, s, dst_idx) &&
         hk_video_finish_buffer(dev, s, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, -1,
                                &decoded) &&
@@ -2410,6 +2492,9 @@ hk_video_decode_h265(struct hk_device *dev, struct hk_video_exec *x,
 
    free(slices);
    free(params);
+   if (err && err != EBUSY)
+      return false;
+
    return hk_video_finish_picture(dev, s, d, dst_idx, tv, ok, decoded);
 }
 
@@ -2425,7 +2510,7 @@ hk_video_add_grain(struct hk_video_session *s, const struct hk_video_decode *d)
       return false;
 
    if (a->grain_dst == d->dst ||
-       memcmp(&a->grain_dst->video_layout, l, sizeof(*l))) {
+       !hk_video_same_pictures(&a->grain_dst->video_layout, l)) {
       mesa_loge("hk: video: the output with grain is not a picture of its own "
                 "as the reference's");
       return false;
@@ -2496,8 +2581,8 @@ hk_video_decode_av1(struct hk_device *dev, struct hk_video_exec *x,
       if (!hk_video_check_picture(r->image, r->layer_ok, "reference"))
          return false;
 
-      int idx = hk_video_find_capture(s, hk_video_picture_bo(r->image));
-      if (idx < 0 || !s->capture[idx].ts) {
+      int idx = hk_video_find_reference(s, r->image, d->dst);
+      if (idx < 0) {
          mesa_loge("hk: video: a reference this session did not decode");
          return false;
       }
@@ -2569,9 +2654,9 @@ hk_video_decode_av1(struct hk_device *dev, struct hk_video_exec *x,
        .ptr = entries},
    };
 
+   int err = hk_video_set_ctrls(dev, s, c, ARRAY_SIZE(c));
    bool decoded = true;
-   ok = hk_video_set_ctrls(dev, s, c, ARRAY_SIZE(c)) &&
-        hk_video_queue_output(dev, s, out, total, tv, true) &&
+   ok = !err && hk_video_queue_output(dev, s, out, total, tv, true) &&
         hk_video_queue_capture(dev, s, dst_idx) &&
         hk_video_finish_buffer(dev, s, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, -1,
                                &decoded) &&
@@ -2579,6 +2664,8 @@ hk_video_decode_av1(struct hk_device *dev, struct hk_video_exec *x,
                                dst_idx, &decoded);
 
    free(entries);
+   if (err && err != EBUSY)
+      return false;
    if (ok)
       s->capture[dst_idx].order_hint = frame.order_hint;
 
@@ -2616,8 +2703,8 @@ hk_video_decode_vp9(struct hk_device *dev, struct hk_video_exec *x,
       if (!hk_video_check_picture(r->image, r->layer_ok, "reference"))
          return false;
 
-      int idx = hk_video_find_capture(s, hk_video_picture_bo(r->image));
-      if (idx < 0 || !s->capture[idx].ts) {
+      int idx = hk_video_find_reference(s, r->image, d->dst);
+      if (idx < 0) {
          mesa_loge("hk: video: a reference this session did not decode");
          return false;
       }
@@ -2685,9 +2772,12 @@ hk_video_decode_vp9(struct hk_device *dev, struct hk_video_exec *x,
        .ptr = &hdr},
    };
 
+   int err = hk_video_set_ctrls(dev, s, c, ARRAY_SIZE(c));
+   if (err && err != EBUSY)
+      return false;
+
    bool decoded = true;
-   bool ok = hk_video_set_ctrls(dev, s, c, ARRAY_SIZE(c)) &&
-             hk_video_queue_output(dev, s, out, size, tv, true) &&
+   bool ok = !err && hk_video_queue_output(dev, s, out, size, tv, true) &&
              hk_video_queue_capture(dev, s, dst_idx) &&
              hk_video_finish_buffer(dev, s, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
                                     -1, &decoded) &&
