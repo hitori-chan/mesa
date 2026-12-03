@@ -801,6 +801,25 @@ is_separate_sampler(nir_builder *b, const struct lower_descriptors_ctx *ctx,
           VK_DESCRIPTOR_TYPE_SAMPLER;
 }
 
+/* G15: a texture's minimum LOD (fp16) and its srgb word, one load: each use
+ * asks for both and CSE keeps one, as the vectorizer does not see the offsets
+ * of a bindless descriptor's fields through their 32-bit address part */
+static nir_def *
+load_min_lod_srgb_g15(nir_builder *b, const struct lower_descriptors_ctx *ctx,
+                      nir_def *texture, uint64_t plane_offset_B)
+{
+   static_assert(offsetof(struct hk_sampled_image_descriptor_g15, srgb) ==
+                    offsetof(struct hk_sampled_image_descriptor_g15,
+                             min_lod_fp16) + 2,
+                 "neighbours");
+
+   return load_resource_deref_desc(
+      b, 2, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
+      plane_offset_B +
+         offsetof(struct hk_sampled_image_descriptor_g15, min_lod_fp16),
+      ctx);
+}
+
 static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex,
           const struct lower_descriptors_ctx *ctx)
@@ -851,16 +870,24 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
                          ? SAMPLED_OFFS(ctx, min_lod_fp16)
                          : SAMPLED_OFFS(ctx, min_lod_uint16);
 
-      nir_def *min = load_resource_deref_desc(
-         b, 1, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
-         plane_offset_B + offs, ctx);
+      nir_def *min;
+      if (ctx->g15 && tex->dest_type == nir_type_float16) {
+         min = nir_channel(
+            b, load_min_lod_srgb_g15(b, ctx, texture, plane_offset_B), 0);
+      } else {
+         min = load_resource_deref_desc(
+            b, 1, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
+            plane_offset_B + offs, ctx);
+      }
 
       nir_def_replace(&tex->def, min);
       return true;
    }
 
    if (tex->op == nir_texop_has_custom_border_color_agx) {
-      unsigned offs = SAMPLED_OFFS(ctx, clamp_0_sampler_index_or_negative);
+      assert(!ctx->g15 && "G15's hardware takes the border");
+      unsigned offs = offsetof(struct hk_sampled_image_descriptor,
+                               clamp_0_sampler_index_or_negative);
 
       nir_def *res = load_resource_deref_desc(
          b, 1, 16, nir_src_as_deref(nir_src_for_ssa(sampler)),
@@ -919,7 +946,7 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
     * sampler; the LOD query reads its LOD range and mip filter), a custom
     * border colour in its entry (hk_descriptor_set.h). A separate sampler
     * holds its border for sRGB views in its first entry, which a sample of an
-    * sRGB view (the texture's bit 108) takes. */
+    * sRGB view (its descriptor's srgb) takes. */
    if (ctx->g15) {
       if (!nir_tex_instr_is_query(tex) || tex->op == nir_texop_lod) {
          unsigned offset_B = plane_offset_B + SAMPLED_OFFS(ctx, sampler);
@@ -928,10 +955,10 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
          if (ctx->border_without_format && sampler &&
              tex->op != nir_texop_lod &&
              is_separate_sampler(b, ctx, sampler)) {
-            nir_def *word3 = load_resource_deref_desc(
-               b, 1, 32, nir_src_as_deref(nir_src_for_ssa(texture)),
-               plane_offset_B + SAMPLED_OFFS(ctx, tex) + 12, ctx);
-            srgb = nir_ubitfield_extract_imm(b, word3, 108 - 96, 1);
+            srgb = nir_u2u32(
+               b, nir_channel(
+                     b, load_min_lod_srgb_g15(b, ctx, texture, plane_offset_B),
+                     1));
          }
 
          nir_def *s = load_image_handle(

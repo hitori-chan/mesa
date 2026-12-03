@@ -220,7 +220,6 @@ write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
 
    for (unsigned i = 0; i < 3; ++i) {
       agx_set_null_texture(&desc[i].tex, true);
-      desc[i].clamp_0_sampler_index_or_negative = -1;
    }
 
    uint8_t plane_count = 1;
@@ -242,6 +241,7 @@ write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
          desc_view_plane(view, plane, ia, &desc[plane].tex,
                          &desc[plane].min_lod_fp16,
                          &desc[plane].min_lod_uint16);
+         desc[plane].srgb = (desc[plane].tex.opaque[3] >> (108 - 96)) & 1;
       }
    }
 
