@@ -28,6 +28,10 @@ struct lower_descriptors_ctx {
    const struct hk_descriptor_set_layout *set_layouts[HK_MAX_SETS];
 
    bool clamp_desc_array_bounds;
+
+   /* HK_PERFTEST=novarclamp: not for a variable-count binding, whose layout
+    * holds an upper bound and not the set's count */
+   bool no_variable_count_clamp;
    nir_address_format ubo_addr_format;
    nir_address_format ssbo_addr_format;
 
@@ -66,6 +70,20 @@ get_binding_layout(uint32_t set, uint32_t binding,
 
    assert(binding < set_layout->binding_count);
    return &set_layout->binding[binding];
+}
+
+/* The descriptor array index, clamped to the binding's count if asked to */
+static nir_def *
+clamp_desc_index(nir_builder *b, const struct lower_descriptors_ctx *ctx,
+                 const struct hk_descriptor_set_binding_layout *layout,
+                 nir_def *index)
+{
+   if (!ctx->clamp_desc_array_bounds ||
+       (ctx->no_variable_count_clamp &&
+        (layout->flags & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)))
+      return index;
+
+   return nir_umin(b, index, nir_imm_int(b, layout->array_size - 1));
 }
 
 static nir_def *
@@ -142,9 +160,7 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
    const struct hk_descriptor_set_binding_layout *binding_layout =
       get_binding_layout(set, binding, ctx);
 
-   if (ctx->clamp_desc_array_bounds)
-      index =
-         nir_umin(b, index, nir_imm_int(b, binding_layout->array_size - 1));
+   index = clamp_desc_index(b, ctx, binding_layout, index);
 
    switch (binding_layout->type) {
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -361,9 +377,7 @@ load_image_handle(nir_builder *b, const struct lower_descriptors_ctx *ctx,
    const struct hk_descriptor_set_binding_layout *binding_layout =
       get_binding_layout(set, binding, ctx);
 
-   if (ctx->clamp_desc_array_bounds)
-      index =
-         nir_umin(b, index, nir_imm_int(b, binding_layout->array_size - 1));
+   index = clamp_desc_index(b, ctx, binding_layout, index);
 
    if (!ctx->g15) {
       assert(binding_layout->stride > 0 && !sampler);
@@ -1029,9 +1043,7 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
          const struct hk_descriptor_set_binding_layout *binding_layout =
             get_binding_layout(set, binding, ctx);
 
-         if (ctx->clamp_desc_array_bounds)
-            idx =
-               nir_umin(b, idx, nir_imm_int(b, binding_layout->array_size - 1));
+         idx = clamp_desc_index(b, ctx, binding_layout, idx);
 
          assert(binding_layout->stride > 0);
          nir_def *desc_offs_B = nir_iadd_imm(
@@ -1227,13 +1239,15 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
                          bool g15, bool d3d_nearest_mip,
-                         bool border_without_format, bool buffer_w_zero)
+                         bool border_without_format, bool buffer_w_zero,
+                         bool no_variable_count_clamp)
 {
    struct lower_descriptors_ctx ctx = {
       .g15 = g15,
       .d3d_nearest_mip = d3d_nearest_mip,
       .border_without_format = g15 && border_without_format,
       .buffer_w_zero = buffer_w_zero,
+      .no_variable_count_clamp = no_variable_count_clamp,
       .clamp_desc_array_bounds =
          rs->storage_buffers !=
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
