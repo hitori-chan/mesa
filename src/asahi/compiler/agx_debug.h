@@ -105,6 +105,8 @@ enum agx_g15_texops {
    AGX_G15_TEXOPS_LOWPAIRS  = BITFIELD_BIT(3),
    AGX_G15_TEXOPS_TXFSS     = BITFIELD_BIT(4),
    AGX_G15_TEXOPS_FWDBASE   = BITFIELD_BIT(5),
+   AGX_G15_TEXOPS_LAYER0    = BITFIELD_BIT(6),
+   AGX_G15_TEXOPS_MASKED    = BITFIELD_BIT(7),
 };
 
 #define AGX_G15_TEXOPS_DEFAULT                                                 \

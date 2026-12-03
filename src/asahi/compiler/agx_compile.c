@@ -176,6 +176,8 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"lowpairs",  AGX_G15_TEXOPS_LOWPAIRS,  "G15: a uniform texture or sampler index's descriptor address in a preamble pair below u32, named with index 0 (agx_nir_opt_preamble)"},
    {"txfss",     AGX_G15_TEXOPS_TXFSS,     "G15, with lowpairs: a fetch's sampler, the entry after its texture, from the texture's pair with index 1"},
    {"fwdbase",   AGX_G15_TEXOPS_FWDBASE,   "G15: a register table base read by one texture alone is computed into its reserved pair (agx_lower_g15_tex_base)"},
+   {"layer0",    AGX_G15_TEXOPS_LAYER0,    "G15: a 2D array's layer 0 by construction is the sample's immediate, an explicit level F42's (a constant or a uniform), as Apple's"},
+   {"masked",    AGX_G15_TEXOPS_MASKED,    "G15: a read of some channels takes registers for those alone, as Apple's (G13's reads write four whatever the mask)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -3100,6 +3102,27 @@ agx_emit_store_scratch(agx_builder *b, nir_intrinsic_instr *instr)
    b->shader->any_scratch = true;
 }
 
+/*
+ * The channels of a texture's or an image load's destination. G13 writes four
+ * registers whatever the mask. G15 writes the mask's alone: Apple's programs
+ * hold one read's result in the registers after another's while both are in
+ * flight (Cyberpunk 2077: one-channel samples at once into r8 to r12, in order
+ * and out of it; two and three channels and 16-bit results too).
+ */
+static unsigned
+agx_tex_channels(agx_builder *b, nir_def *def, bool masked, bool sparse)
+{
+   if (sparse)
+      return 8;
+
+   if (!masked || b->shader->key->dev.gpu_generation < 15 ||
+       !(agx_g15_texops() & AGX_G15_TEXOPS_MASKED))
+      return 4;
+
+   unsigned n = util_bitcount(nir_def_components_read(def));
+   return n ? n : 4;
+}
+
 static unsigned
 agx_expand_tex_to(agx_builder *b, nir_def *def, agx_index src, bool masked)
 {
@@ -3113,12 +3136,15 @@ agx_expand_tex_to(agx_builder *b, nir_def *def, agx_index src, bool masked)
    agx_index unpacked_channels[8] = {agx_null()};
 
    /* Hardware writes the masked components contiguously, expand out for NIR */
-   agx_emit_split(b, packed_channels, src,
-                  ALIGN_POT(nr_channels, 4) /* XXX: why not nr_channels */);
+   unsigned nr_packed = agx_channels(src);
+   if (nr_packed == 1)
+      packed_channels[0] = src;
+   else
+      agx_emit_split(b, packed_channels, src, nr_packed);
 
    /* A result sampled at 32 bits for a 16-bit def (agx_emit_tex) */
    if (src.size == AGX_SIZE_32 && def->bit_size == 16) {
-      for (unsigned i = 0; i < ALIGN_POT(nr_channels, 4); ++i) {
+      for (unsigned i = 0; i < nr_packed; ++i) {
          agx_index h = agx_temp(b->shader, AGX_SIZE_16);
          agx_fmov_to(b, h, packed_channels[i]);
          packed_channels[i] = h;
@@ -3225,7 +3251,9 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    }
 
    agx_index coords = agx_emit_collect(b, coord_comps, coord);
-   agx_index tmp = agx_vec_temp(b->shader, dst.size, sparse ? 8 : 4);
+   agx_index tmp =
+      agx_vec_temp(b->shader, dst.size,
+                   agx_tex_channels(b, &intr->def, !sparse, sparse));
    agx_index sampler = agx_immediate(0), sampler_base = agx_null();
 
    /* G15 reads an image as a fetch with the txf sampler, whose handle its
@@ -4641,8 +4669,11 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
     * sample at 32 bits and narrow (agx_expand_tex_to) */
    bool narrow = g15 && dst.size == AGX_SIZE_16 &&
                  (instr->op == nir_texop_tg4 || !agx_is_null(compare));
-   agx_index tmp = agx_vec_temp(b->shader, narrow ? AGX_SIZE_32 : dst.size,
-                                instr->is_sparse ? 8 : 4);
+   bool masked = (instr->op != nir_texop_tg4) && !instr->is_sparse;
+   agx_index tmp = agx_vec_temp(
+      b->shader, narrow ? AGX_SIZE_32 : dst.size,
+      agx_tex_channels(b, &instr->def, masked && instr->op != nir_texop_lod,
+                       instr->is_sparse));
    agx_instr *I = agx_texture_sample_to(
       b, tmp, coords, lod, bindless, texture, sampler, compare_offset,
       sampler_base, agx_tex_dim(instr->sampler_dim, instr->is_array), lod_mode,
@@ -4651,13 +4682,18 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
 
    /* G15: a q5.6 bias names its uniform, which F28 takes */
    if (instr->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56) {
-      int bi = nir_tex_instr_src_index(instr, nir_tex_src_bias);
+      bool level = instr->op == nir_texop_txl;
+      int bi = nir_tex_instr_src_index(
+         instr, level ? nir_tex_src_lod : nir_tex_src_bias);
       nir_intrinsic_instr *load = nir_src_as_intrinsic(instr->src[bi].src);
-      assert(g15 && lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS && load &&
-             load->intrinsic == nir_intrinsic_load_preamble);
+      assert(g15 && load && load->intrinsic == nir_intrinsic_load_preamble &&
+             lod_mode == (level ? AGX_LOD_MODE_LOD_MIN
+                                : AGX_LOD_MODE_AUTO_LOD_BIAS));
       I->src[1] = agx_uniform(nir_intrinsic_base(load), AGX_SIZE_16);
       I->g15_bias_q56 = true;
    }
+
+   I->g15_layer0 = instr->backend_flags & AGX_TEXTURE_FLAG_LAYER_IMM;
 
    /* G15: a bias and a minimum with a layer 0 by construction, the layer as
     * F28's immediate (AGX_G15_MINLOD's imm, g15_minlod_hw) */
@@ -4679,7 +4715,6 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
     *
     * TODO: Check if it works with sparse.
     */
-   bool masked = (instr->op != nir_texop_tg4) && !instr->is_sparse;
    I->mask = agx_expand_tex_to(b, &instr->def, tmp, masked);
 }
 
