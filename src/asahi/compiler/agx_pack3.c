@@ -4091,7 +4091,11 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
          I->vary_cr = 8 * (1 + t % A3_IMGW_TUPLES);
          crs = BITFIELD64_RANGE(I->vary_cr, 8);
       } else if (tex) {
-         /* A 1D or 2D read takes the lowest pair still free but the one
+         /* With AGX_G15_LAT=cr3d a 3D read takes a free quad too: 482 of the
+          * 887 in Apple's Cyberpunk 2077 programs are not at cr0 (cr4, cr8,
+          * cr12, cr16, cr28). Cubes: not seen there.
+          *
+          * A 1D or 2D read takes the lowest pair still free but the one
           * the texture before took, as Apple's (Grim Dawn's G-buffer shader
           * 10b36f20: cr2 and cr4 in turn down its chain of dependent
           * samples, cr0-cr7 in all, where the next pair in turn reached
@@ -4101,7 +4105,9 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
           * uniform bias as F28 instead). The others keep cr0 (Apple's 3D
           * samples all read from cr0; other firsts not verified) */
          unsigned span = a3_tex_crs(I);
-         bool flat = a3_tex_flat(I);
+         bool flat = a3_tex_flat(I) ||
+                     (I->dim == AGX_DIM_3D &&
+                      (agx_g15_latency() & AGX_G15_LAT_CR3D));
          unsigned step = span == 2 ? 2 : 4;
          I->g15_cr = 0;
          if (I->g15_cr_from) {
