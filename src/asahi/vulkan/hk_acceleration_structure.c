@@ -19,6 +19,7 @@
 #include "bvh/hk_bvh_defines.h"
 #include "bvh/hk_bvh_g15.h"
 #include "hk_ray_programs.h"
+#include "util/simple_mtx.h"
 #include "util/os_misc.h"
 #include "util/u_math.h"
 #include "hk_cmd_buffer.h"
@@ -1551,6 +1552,49 @@ hk_GetAccelerationStructureBuildSizesKHR(
                          pSizeInfo, hk_get_build_args(dev));
 }
 
+/* [tr] HK_TR_QUADHIST: the builds recorded, by level, kind and flags, at each
+ * power of two and every 4096th: the last block has the totals
+ */
+static void
+hk_tr_build_flags(uint32_t count,
+                  const VkAccelerationStructureBuildGeometryInfoKHR *infos,
+                  const VkAccelerationStructureBuildRangeInfoKHR *const *ranges)
+{
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   static uint64_t builds[2][2][64], prims[2][2][64], total;
+
+   simple_mtx_lock(&lock);
+   for (uint32_t i = 0; i < count; ++i) {
+      bool top = infos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+      bool update =
+         infos[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+      unsigned f = MIN2(infos[i].flags, 63);
+
+      builds[top][update][f]++;
+      for (uint32_t g = 0; g < infos[i].geometryCount; ++g)
+         prims[top][update][f] += ranges[i][g].primitiveCount;
+
+      total++;
+      if (total % 4096 && !util_is_power_of_two_nonzero64(total))
+         continue;
+
+      for (unsigned j = 0; j < 2 * 2 * 64; ++j) {
+         unsigned t = j / 128, u = (j / 64) & 1, x = j & 63;
+         if (!builds[t][u][x])
+            continue;
+
+         fprintf(stderr,
+                 "hk-tr: builds of %" PRIu64 ": %s %s flags 0x%x%s%s%s%s%s: "
+                 "%" PRIu64 " builds, %" PRIu64 " primitives\n",
+                 total, t ? "top" : "bottom", u ? "update" : "build", x,
+                 x == 63 ? " or more" : "", x & 1 ? " update" : "",
+                 x & 2 ? " compact" : "", x & 4 ? " fasttrace" : "",
+                 x & 8 ? " fastbuild" : "", builds[t][u][x], prims[t][u][x]);
+      }
+   }
+   simple_mtx_unlock(&lock);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBuildAccelerationStructuresKHR(
    VkCommandBuffer commandBuffer, uint32_t infoCount,
@@ -1560,6 +1604,9 @@ hk_CmdBuildAccelerationStructuresKHR(
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_meta_save save;
+
+   if (debug_get_bool_option("HK_TR_QUADHIST", false))
+      hk_tr_build_flags(infoCount, pInfos, ppBuildRangeInfos);
 
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta,
