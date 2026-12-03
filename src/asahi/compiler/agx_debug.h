@@ -85,6 +85,8 @@ enum agx_g15_lat {
    AGX_G15_LAT_CRSHARE = BITFIELD_BIT(16),
    AGX_G15_LAT_PCOMP = BITFIELD_BIT(17),
    AGX_G15_LAT_PADDR = BITFIELD_BIT(18),
+   AGX_G15_LAT_LDFREE = BITFIELD_BIT(19),
+   AGX_G15_LAT_PLEVEL = BITFIELD_BIT(20),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
