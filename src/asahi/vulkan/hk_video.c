@@ -570,10 +570,7 @@ hk_video_check_av1_profile(const VkVideoProfileInfoKHR *profile)
    const VkVideoDecodeAV1ProfileInfoKHR *av1 =
       vk_find_struct_const(profile->pNext, VIDEO_DECODE_AV1_PROFILE_INFO_KHR);
 
-   /* The AVD has no film grain synthesis (AppleAVD hands the parameters up to
-    * VideoToolbox): the client's to apply */
-   if (!av1 || av1->stdProfile != STD_VIDEO_AV1_PROFILE_MAIN ||
-       av1->filmGrainSupport)
+   if (!av1 || av1->stdProfile != STD_VIDEO_AV1_PROFILE_MAIN)
       return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
 
    if (profile->lumaBitDepth != VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR &&
@@ -916,6 +913,7 @@ hk_DestroyVideoSessionKHR(VkDevice _device, VkVideoSessionKHR videoSession,
 
    hk_video_unconfigure(dev, s);
    hk_device_physical(dev)->video.ops->close(s->fd);
+   hk_av1_grain_state_free(s->grain);
 
    vk_video_session_finish(&s->vk);
    vk_free2(&dev->vk.alloc, pAllocator, s);
@@ -993,6 +991,12 @@ struct hk_video_av1 {
    struct v4l2_ctrl_av1_frame frame;
    int32_t slots[VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME_KHR];
    uint32_t *sizes; /* the tiles', slice_count of them */
+
+   /* The output with film grain: the decoded picture is then the setup slot's
+    * (hk_video_decode.dst) */
+   struct hk_image *grain_dst;
+   bool grain_layer_ok;
+   struct hk_av1_grain_params grain;
 };
 
 struct hk_video_decode {
@@ -1273,6 +1277,23 @@ hk_video_record_av1(struct hk_cmd_buffer *cmd, const VkVideoDecodeInfoKHR *info,
    hk_av1_fill_sequence(seq, &a->sequence);
    d->have_params = hk_av1_fill_frame(seq, pic->pStdPictureInfo, extent.width,
                                       extent.height, &a->frame);
+
+   /* A grained picture's reference is a picture of its own */
+   if (cmd->video.session->vk.av1.film_grain_support &&
+       pic->pStdPictureInfo->flags.apply_grain) {
+      const VkVideoReferenceSlotInfoKHR *setup = info->pSetupReferenceSlot;
+
+      if (!hk_av1_fill_grain(seq, pic->pStdPictureInfo, &a->grain) || !setup ||
+          !setup->pPictureResource) {
+         d->have_params = false;
+         return true;
+      }
+
+      a->grain_dst = d->dst;
+      a->grain_layer_ok = d->dst_layer_ok;
+      d->dst = hk_video_picture(setup->pPictureResource, &d->dst_layer_ok);
+   }
+
    return true;
 }
 
@@ -2277,6 +2298,55 @@ hk_video_decode_h265(struct hk_device *dev, struct hk_video_exec *x,
    return hk_video_finish_picture(dev, s, d, dst_idx, tv, ok, decoded);
 }
 
+/* The decoded picture with film grain into the output. Both are left out of
+ * the CPU's caches: a dirty line would later go over what the AVD wrote. */
+static bool
+hk_video_add_grain(struct hk_video_session *s, const struct hk_video_decode *d)
+{
+   const struct hk_video_av1 *a = d->av1;
+   const struct hk_video_layout *l = &d->dst->video_layout;
+
+   if (!hk_video_check_picture(a->grain_dst, a->grain_layer_ok, "output"))
+      return false;
+
+   if (a->grain_dst == d->dst ||
+       memcmp(&a->grain_dst->video_layout, l, sizeof(*l))) {
+      mesa_loge("hk: video: the output with grain is not a picture of its own "
+                "as the reference's");
+      return false;
+   }
+
+   if (!s->grain)
+      s->grain = hk_av1_grain_state_new();
+   if (!s->grain)
+      return false;
+
+   uint8_t *src = agx_bo_map(d->dst->video_mem->bo);
+   uint8_t *dst = agx_bo_map(a->grain_dst->video_mem->bo);
+   const struct hk_av1_grain_image from = {
+      .luma = src,
+      .chroma = src + l->chroma_offset_B,
+      .luma_pitch = l->pitch_B,
+      .chroma_pitch = l->pitch_B,
+   };
+   const struct hk_av1_grain_image to = {
+      .luma = dst,
+      .chroma = dst + l->chroma_offset_B,
+      .luma_pitch = l->pitch_B,
+      .chroma_pitch = l->pitch_B,
+   };
+
+   hk_video_invalidate(d->dst);
+   int ret = hk_av1_grain_apply(s->grain, &a->grain, &from, &to,
+                                a->frame.upscaled_width,
+                                a->frame.frame_height_minus_1 + 1);
+   hk_video_invalidate(a->grain_dst);
+
+   if (ret)
+      mesa_loge("hk: video: no film grain was added");
+   return !ret;
+}
+
 /* A frame in one job, its tiles one after the other */
 static bool
 hk_video_decode_av1(struct hk_device *dev, struct hk_video_exec *x,
@@ -2397,7 +2467,8 @@ hk_video_decode_av1(struct hk_device *dev, struct hk_video_exec *x,
    if (ok)
       s->capture[dst_idx].order_hint = frame.order_hint;
 
-   return hk_video_finish_picture(dev, s, d, dst_idx, tv, ok, decoded);
+   decoded = hk_video_finish_picture(dev, s, d, dst_idx, tv, ok, decoded);
+   return decoded && (!a->grain_dst || hk_video_add_grain(s, d));
 }
 
 static bool
