@@ -76,18 +76,21 @@ enum agx_g15_lat {
     AGX_G15_LAT_GROUPS | AGX_G15_LAT_FIT)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
- * agx_nir_opt_preamble.c; default direct,nocollect,holdbase,lowpairs,txfss) */
+ * agx_nir_opt_preamble.c; default direct,nocollect,holdbase,lowpairs,txfss,
+ * fwdbase) */
 enum agx_g15_texops {
    AGX_G15_TEXOPS_DIRECT    = BITFIELD_BIT(0),
    AGX_G15_TEXOPS_NOCOLLECT = BITFIELD_BIT(1),
    AGX_G15_TEXOPS_HOLDBASE  = BITFIELD_BIT(2),
    AGX_G15_TEXOPS_LOWPAIRS  = BITFIELD_BIT(3),
    AGX_G15_TEXOPS_TXFSS     = BITFIELD_BIT(4),
+   AGX_G15_TEXOPS_FWDBASE   = BITFIELD_BIT(5),
 };
 
 #define AGX_G15_TEXOPS_DEFAULT                                                 \
    (AGX_G15_TEXOPS_DIRECT | AGX_G15_TEXOPS_NOCOLLECT |                         \
-    AGX_G15_TEXOPS_HOLDBASE | AGX_G15_TEXOPS_LOWPAIRS | AGX_G15_TEXOPS_TXFSS)
+    AGX_G15_TEXOPS_HOLDBASE | AGX_G15_TEXOPS_LOWPAIRS |                        \
+    AGX_G15_TEXOPS_TXFSS | AGX_G15_TEXOPS_FWDBASE)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
  * (lower_tex_min_lod_g15; default word,imm, which hw names too): word, a
