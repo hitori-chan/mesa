@@ -5009,6 +5009,24 @@ a3_hints(const agx_instr *I)
    case AGX_OPCODE_SIN_PT_2:
    case AGX_OPCODE_ITER:
       return BITFIELD_BIT(A3_CACHE) | BITFIELD_BIT(A3_LU);
+   /* A branch's compare, the shuffles and the ballots */
+   case AGX_OPCODE_IF_ICMP:
+   case AGX_OPCODE_IF_FCMP:
+   case AGX_OPCODE_BREAK_IF_ICMP:
+   case AGX_OPCODE_BREAK_IF_FCMP:
+   case AGX_OPCODE_SHUFFLE:
+   case AGX_OPCODE_SHUFFLE_XOR:
+   case AGX_OPCODE_SHUFFLE_UP:
+   case AGX_OPCODE_SHUFFLE_DOWN:
+   case AGX_OPCODE_QUAD_SHUFFLE:
+   case AGX_OPCODE_QUAD_SHUFFLE_XOR:
+   case AGX_OPCODE_QUAD_SHUFFLE_UP:
+   case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
+   case AGX_OPCODE_ICMP_BALLOT:
+   case AGX_OPCODE_FCMP_BALLOT:
+      return (agx_g15_latency() & AGX_G15_LAT_LASTUSE)
+                ? BITFIELD_BIT(A3_CACHE) | BITFIELD_BIT(A3_LU)
+                : 0;
    /* A load's index (its base: a3_mem) */
    case AGX_OPCODE_DEVICE_LOAD:
       return (agx_g15_latency() & AGX_G15_LAT_LASTUSE) ? BITFIELD_BIT(A3_LU)
@@ -5045,9 +5063,14 @@ a3_pack_hinted(struct util_dynarray *emission, struct util_dynarray *fixups,
 
    a3_pack_instr(emission, fixups, I, scratch_B, hints, &emitted, trial);
 
-   /* (a spill's words are registers of their own) */
-   if (emitted > 1 && (hints & BITFIELD_BIT(A3_LU)) &&
-       I->op != AGX_OPCODE_STACK_STORE) {
+   /* (a spill's words are registers of their own, and a branch's compare alone
+    * reads registers) */
+   bool once = I->op == AGX_OPCODE_STACK_STORE ||
+               I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP ||
+               I->op == AGX_OPCODE_BREAK_IF_ICMP ||
+               I->op == AGX_OPCODE_BREAK_IF_FCMP;
+
+   if (emitted > 1 && (hints & BITFIELD_BIT(A3_LU)) && !once) {
       emission->size = start;
       emitted = 0;
       a3_pack_instr(emission, fixups, I, scratch_B,
