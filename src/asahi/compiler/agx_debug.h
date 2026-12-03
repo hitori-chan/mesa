@@ -100,10 +100,13 @@ enum agx_g15_texops {
  * array's bias; imm, an array's bias and minimum where its layer is 0 by
  * construction (a plain view read as an array of one:
  * hk_sampled_views_as_arrays), as F28's immediate layer and a 2D's LOD word
- * (Apple's Cyberpunk form). */
+ * (Apple's Cyberpunk form). txf, not in the default: a fetch of level 0 under
+ * a view's minimum goes past the edge, not to a replaced result
+ * (agx_nir_lower_texture). */
 enum agx_g15_minlod {
    AGX_G15_MINLOD_WORD    = BITFIELD_BIT(0),
    AGX_G15_MINLOD_ARR_IMM = BITFIELD_BIT(1),
+   AGX_G15_MINLOD_TXF     = BITFIELD_BIT(2),
 };
 
 #define AGX_G15_MINLOD_DEFAULT (AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM)
