@@ -108,6 +108,7 @@ static const struct debug_named_value agx_g15_minlod_options[] = {
    {"word", AGX_G15_MINLOD_WORD,    "G15: a bias's or gradients' minimum LOD in the LOD word (agx_pack3.c), not computed (lower_tex_min_lod_g15)"},
    {"imm",  AGX_G15_MINLOD_ARR_IMM, "G15: an array's bias and minimum LOD with a layer 0 by construction: F28's immediate layer and the LOD word"},
    {"hw",   AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM, "G15: both"},
+   {"txf",  AGX_G15_MINLOD_TXF, "G15: a fetch of level 0 under a view's minimum goes past the edge, not to a replaced result"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
