@@ -59,6 +59,8 @@ hk_files = files(
   'hk_shader.h',
   'hk_video.c',
   'hk_video.h',
+  'hk_video_av1.c',
+  'hk_video_av1.h',
   'hk_video_h264.c',
   'hk_video_hevc.c',
   'hk_video_h264.h',
