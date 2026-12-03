@@ -1026,6 +1026,12 @@ pick_phi_reg(struct ra_ctx *rctx, agx_instr *phi, unsigned *out)
    unsigned bound = ra_bound(rctx, cls, dest.value);
    unsigned best = 0;
 
+   /* Where the phi that takes this one has its other sources, or is: a lesser
+    * vote, for a value merged again and again */
+   const agx_instr *outer = rctx->src_to_collect_phi[dest.value];
+   if (outer && outer->op != AGX_OPCODE_PHI)
+      outer = NULL;
+
    agx_foreach_ssa_src(phi, s) {
       unsigned reg = phi->src[s].reg, votes = 0;
 
@@ -1035,8 +1041,20 @@ pick_phi_reg(struct ra_ctx *rctx, agx_instr *phi, unsigned *out)
          continue;
 
       agx_foreach_ssa_src(phi, t) {
-         votes += phi->src[t].has_reg && phi->src[t].reg == reg &&
-                  phi->src[t].memory == dest.memory;
+         votes += 4 * (phi->src[t].has_reg && phi->src[t].reg == reg &&
+                       phi->src[t].memory == dest.memory);
+      }
+
+      if (outer) {
+         agx_foreach_ssa_src(outer, t) {
+            unsigned v = outer->src[t].value;
+            votes += v != dest.value && BITSET_TEST(rctx->visited, v) &&
+                     outer->src[t].memory == dest.memory &&
+                     rctx->last_reg[v] == reg;
+         }
+
+         votes += outer->dest[0].type == AGX_INDEX_NORMAL &&
+                  outer->dest[0].has_reg && outer->dest[0].reg == reg;
       }
 
       if (votes > best) {
