@@ -55,6 +55,7 @@ struct hk_v4l2_ops {
 enum hk_video_codec {
    HK_VIDEO_CODEC_H264,
    HK_VIDEO_CODEC_HEVC,
+   HK_VIDEO_CODEC_AV1,
    HK_VIDEO_CODEC_COUNT,
 };
 
@@ -134,6 +135,8 @@ struct hk_video_capture {
    /* The timestamp of its last decode, 0 before one */
    uint64_t ts;
    uint64_t last_use;
+   /* AV1's OrderHint of that decode */
+   uint8_t order_hint;
 };
 
 #define HK_VIDEO_OUTPUT_BUFFERS 4
