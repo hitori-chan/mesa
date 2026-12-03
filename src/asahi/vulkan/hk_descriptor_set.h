@@ -63,7 +63,8 @@ struct hk_sampled_image_descriptor_g15 {
    struct agx_border_packed border;
    uint16_t lod_bias_fp16;
 
-   /* Together: a sample through a separate sampler loads both at once */
+   /* Together: a sample through a separate sampler loads both at once. A
+    * separate sampler's own descriptor has Direct3D's level step here. */
    uint16_t min_lod_fp16;
    uint16_t srgb;
 

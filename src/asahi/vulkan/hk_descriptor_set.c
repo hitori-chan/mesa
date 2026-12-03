@@ -271,8 +271,14 @@ write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
             g15_opaque_black_as_custom(&desc[plane], view, plane);
          }
 
-         if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER)
+         if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER) {
             g15_srgb_sampler_entry(&desc[plane], sampler, plane);
+
+            /* Direct3D's level step of a nearest mip filter (bits 27-28 of
+             * the state, 1), in the minimum LOD's place (load_bias_step_g15) */
+            if (((desc[plane].sampler.opaque[0] >> 27) & 3) == 1)
+               desc[plane].min_lod_fp16 = _mesa_float_to_half(1.0f / 64.0f);
+         }
       }
    }
    write_desc(set, binding, elem, desc, sizeof(desc[0]) * plane_count);
