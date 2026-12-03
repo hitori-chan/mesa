@@ -12,8 +12,8 @@
  * CPU, its waits and signals there.
  *
  * A picture is one buffer as the node's CAPTURE format lays it out: linear
- * NV12, the decoder's reference copy and the motion vectors after it
- * (avd_fill_decoded_pixfmt). An image with a decode usage takes that layout,
+ * NV12 or P010, the decoder's reference copy and the motion vectors after it
+ * (avd_fill_decoded_pixfmt; the vectors' size is the codec's). An image with a decode usage takes that layout,
  * from VIDIOC_G_FMT, and memory of its own type that can become a dma-buf,
  * which the session queues as a fixed CAPTURE buffer.
  */
@@ -52,13 +52,27 @@ struct hk_v4l2_ops {
 
 #define HK_VIDEO_LAYOUT_CACHE 8
 
+enum hk_video_codec {
+   HK_VIDEO_CODEC_H264,
+   HK_VIDEO_CODEC_HEVC,
+   HK_VIDEO_CODEC_COUNT,
+};
+
 struct hk_video_layout {
    uint32_t width, height; /* the image's extent */
+   VkFormat format;
+   uint32_t codecs; /* the codecs it must serve, bits of hk_video_codec */
 
    uint32_t fmt_width, fmt_height; /* the CAPTURE format's */
    uint32_t pitch_B;
    uint64_t chroma_offset_B;
    uint64_t size_B;
+};
+
+struct hk_video_limits {
+   bool present;
+   uint32_t min_width, min_height;
+   uint32_t max_width, max_height;
 };
 
 /* The decoder, found at physical device creation */
@@ -67,9 +81,7 @@ struct hk_video_node {
    char path[32];
    const struct hk_v4l2_ops *ops;
 
-   uint32_t min_width, min_height;
-   uint32_t max_width, max_height;
-   uint32_t step_width, step_height;
+   struct hk_video_limits codecs[HK_VIDEO_CODEC_COUNT];
 
    /* The queue family and the memory type for decode pictures */
    uint8_t queue_family;
@@ -83,13 +95,30 @@ struct hk_video_node {
 void hk_video_probe(struct hk_physical_device *pdev);
 void hk_video_finish_pdev(struct hk_physical_device *pdev);
 
-/* The layout of a decode picture of this extent; false if the node fails */
-bool hk_video_get_layout(struct hk_physical_device *pdev, uint32_t width,
-                         uint32_t height, struct hk_video_layout *layout);
+/* The VkVideoCodecOperationFlagsKHR the node decodes */
+VkVideoCodecOperationFlagsKHR
+hk_video_codec_operations(const struct hk_physical_device *pdev);
+
+/* Whether a codec decodes to the format */
+bool hk_video_format_supported(const struct hk_physical_device *pdev,
+                               VkFormat format);
+
+/* The layout of a decode picture of this format and extent, for the codecs of
+ * the VkVideoProfileListInfoKHR in pnext; false if the node fails */
+bool hk_video_get_layout(struct hk_physical_device *pdev, VkFormat format,
+                         const void *pnext, uint32_t width, uint32_t height,
+                         struct hk_video_layout *layout);
 
 /* VK_SUCCESS if every profile of a VkVideoProfileListInfoKHR in pnext is one
  * the decoder takes */
-VkResult hk_video_check_profile_list(const void *pnext);
+VkResult hk_video_check_profile_list(const struct hk_physical_device *pdev,
+                                     const void *pnext);
+
+/* Whether the profiles of the VkVideoProfileListInfoKHR in pnext decode to
+ * the format, and the largest extent all of them take */
+bool hk_video_profiles_take(const struct hk_physical_device *pdev,
+                            const void *pnext, VkFormat format,
+                            VkExtent2D *max_extent);
 
 static inline bool
 hk_video_usage(VkImageUsageFlags usage)
@@ -112,6 +141,7 @@ struct hk_video_capture {
 
 struct hk_video_session {
    struct vk_video_session vk;
+   enum hk_video_codec codec;
 
    int fd;
    bool streaming;
