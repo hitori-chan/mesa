@@ -480,6 +480,10 @@ typedef struct agx_instr_s {
     * construction, the layer F28's immediate (AGX_G15_MINLOD's imm) */
    bool g15_layer_imm : 1;
 
+   /* G15: an array read whose layer is the immediate 0, not a coordinate
+    * (AGX_TEXTURE_FLAG_LAYER_IMM) */
+   bool g15_layer0 : 1;
+
    /* G15: a spill or fill (stack_store, stack_load) through the stack
     * registers, not the thread-private stack (agx_lower_spill under
     * AGX_G15_SPILL=st, a3_stack_reg) */

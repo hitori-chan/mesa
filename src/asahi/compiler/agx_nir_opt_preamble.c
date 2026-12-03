@@ -499,6 +499,14 @@ find_store_preamble(nir_function_impl *preamble, unsigned base)
    return NULL;
 }
 
+/* A level beside an immediate layer is F42's (AGX_TEXTURE_FLAG_LAYER_IMM) */
+static bool
+g15_level_in_f42(nir_tex_instr *tex)
+{
+   return tex->op == nir_texop_txl &&
+          (tex->backend_flags & AGX_TEXTURE_FLAG_LAYER_IMM);
+}
+
 /* G15: whether the packer takes tex's bias in F28 (agx_pack3.c's
  * a3_tex_code, its LOD form A3_LOD_BIAS_F28): a 2D, 2D array, 3D, cube or
  * cube array sample with no minimum LOD and no offset in the LOD word */
@@ -558,8 +566,10 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
             continue;
 
          nir_tex_instr *tex = nir_instr_as_tex(instr);
-         int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
-         if (bi < 0 || !g15_bias_in_f28(tex))
+         bool level = g15_level_in_f42(tex);
+         int bi = nir_tex_instr_src_index(
+            tex, level ? nir_tex_src_lod : nir_tex_src_bias);
+         if (bi < 0 || (!level && !g15_bias_in_f28(tex)))
             continue;
 
          nir_intrinsic_instr *load = nir_src_as_intrinsic(tex->src[bi].src);
@@ -926,7 +936,8 @@ g15_layout(nir_function_impl *impl, struct g15_urange *R, unsigned nr,
             continue;
 
          nir_tex_instr *tex = nir_instr_as_tex(instr);
-         int bi = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+         int bi = nir_tex_instr_src_index(
+            tex, g15_level_in_f42(tex) ? nir_tex_src_lod : nir_tex_src_bias);
          nir_intrinsic_instr *l =
             bi >= 0 ? nir_src_as_intrinsic(tex->src[bi].src) : NULL;
          if (!(tex->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56) || !l ||

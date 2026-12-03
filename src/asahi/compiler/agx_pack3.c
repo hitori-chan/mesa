@@ -2470,6 +2470,27 @@ static const uint16_t a3_tex_code_minlod[AGX_DIM_3D + 1][2][3][2] = {
  * the 2D's word; macOS 27.2.1's cache). */
 static const uint16_t a3_tex_code_minlod_imm[3][2] = {
    {397, 429}, {987, 1019}, {461, 493}};
+
+/* A 2D array's layer 0 as F28's immediate, not in the coordinates
+ * (AGX_G15_TEXOPS=layer0), by the LOD form and the compare, from the same tree:
+ * the level or the bias that F28 holds without a layer is F42's, an immediate
+ * or (bit 74) a uniform, in q5.6. 653 and 143 are Apple's explicit levels in
+ * Cyberpunk's compute shaders, 399 its gradients with a minimum. The last row
+ * is the gradients and a minimum in the LOD word. No offset (F42 and the word
+ * are taken). */
+static const uint16_t a3_tex_code_layer0[7][2] = {
+   [A3_LOD_AUTO] = {13, 45},
+   [A3_LOD_BIAS_F28] = {773, 805},
+   [A3_LOD_LEVEL_F28] = {653, 685},
+   [A3_LOD_BIAS_WORD] = {269, 301},
+   [A3_LOD_LEVEL_WORD] = {143, 175},
+   [A3_LOD_GRAD] = {271, 303},
+   {399, 431},
+};
+
+/* A fetch's: its level in F42 (771, most of Apple's fetches) or in the LOD word */
+#define A3_TEX_CODE_LOAD_LAYER0      771
+#define A3_TEX_CODE_LOAD_LAYER0_WORD 183
 #undef N
 
 /* Whether I has a minimum LOD (AGX_G15_MINLOD=hw: lower_tex_min_lod_g15
@@ -2496,7 +2517,7 @@ a3_tex_minlod_word2(const agx_instr *I)
 {
    return I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN &&
           (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_CUBE_ARRAY) &&
-          !I->g15_layer_imm;
+          !I->g15_layer_imm && !I->g15_layer0;
 }
 
 /* Whether I takes its LOD or bias through the LOD word: a bias, or a level
@@ -2516,7 +2537,7 @@ a3_tex_lod_word(const agx_instr *I)
    if (I->lod_mode != AGX_LOD_MODE_LOD_MIN)
       return false;
    if (lod.type != AGX_INDEX_IMMEDIATE)
-      return true;
+      return !I->g15_bias_q56;
    return load ? lod.value >= 32 : lod.value != 0;
 }
 
@@ -2550,6 +2571,9 @@ a3_tex_coords(const agx_instr *I)
 static bool
 a3_tex_has_layer_word(const agx_instr *I)
 {
+   if (I->g15_layer0)
+      return false;
+
    switch (I->dim) {
    case AGX_DIM_1D_ARRAY:
    case AGX_DIM_2D_ARRAY:
@@ -2754,9 +2778,16 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    /* A q5.6 bias in a uniform goes in F28 (agx_nir_g15_bias_q56): its 9-bit
     * index in 16-bit units at bits 59:63 and 89:92 (the QuartzCore corpus's
     * f31 over all its uniform F28s) */
-   bool f28u = bias && I->g15_bias_q56;
+   bool f28u = bias && I->g15_bias_q56 && !I->g15_layer0;
+   /* And a bias or a level beside an immediate layer, in F42 */
+   bool f42u = I->g15_bias_q56 && I->g15_layer0;
 
-   if (!auto_lod && !imm_level && !level0 && !lodw && !grad && !f28u)
+   if (f42u && (lod.type != AGX_INDEX_UNIFORM || lod.size != AGX_SIZE_16 ||
+                lod.value >= 256))
+      a3_fail(a, "q5.6 level not in a 16-bit uniform");
+   if (I->g15_layer0 && (I->dim != AGX_DIM_2D_ARRAY || gather || I->offset))
+      a3_fail(a, "an immediate layer beside an offset, or not a 2D read's");
+   if (!auto_lod && !imm_level && !level0 && !lodw && !grad && !f28u && !f42u)
       a3_fail(a, "texture LOD other than automatic, a level, a bias or "
                  "gradients");
    if (f28u && (lod.type != AGX_INDEX_UNIFORM || lod.size != AGX_SIZE_16 ||
@@ -2778,7 +2809,7 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    /* The forms with a mode code: compares, a LOD word, gradients and an
     * offset in the LOD word (the code table); the others by name */
    bool coded =
-      I->shadow || lodw || grad || off_word || f28u ||
+      I->shadow || lodw || grad || off_word || f28u || I->g15_layer0 ||
       (gather && (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY));
    enum agx3_instr instr = A3_NONE;
    const char *tmpl = load ? T_TEX_LOAD : auto_lod ? T_TEX_AUTO : T_TEX_L0;
@@ -2786,20 +2817,27 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 
    if (coded) {
       enum a3_tex_lod form = grad   ? A3_LOD_GRAD
-                             : f28u ? A3_LOD_BIAS_F28
+                             : (f28u || (f42u && bias)) ? A3_LOD_BIAS_F28
                              : lodw
                                 ? (bias ? A3_LOD_BIAS_WORD : A3_LOD_LEVEL_WORD)
                              : (auto_lod || gather) ? A3_LOD_AUTO
                                                     : A3_LOD_LEVEL_F28;
 
       /* F28's immediate stays 0 in these forms */
-      if (form == A3_LOD_LEVEL_F28 && !level0)
+      if (form == A3_LOD_LEVEL_F28 && !level0 && !f42u &&
+          !(I->g15_layer0 && imm_level))
          a3_fail(a, "texture fetch at a level with a compare or an offset in "
                     "a register");
 
       unsigned off_kind = off_word ? 2 : I->offset ? 1 : 0;
 
-      switch (I->dim) {
+      if (I->g15_layer0 && load) {
+         code = lodw ? A3_TEX_CODE_LOAD_LAYER0_WORD : A3_TEX_CODE_LOAD_LAYER0;
+      } else if (I->g15_layer0) {
+         code = minlod ? (grad ? a3_tex_code_layer0[6][I->shadow]
+                               : a3_tex_code_minlod_imm[0][I->shadow])
+                       : a3_tex_code_layer0[form][I->shadow];
+      } else switch (I->dim) {
       case AGX_DIM_2D:
       case AGX_DIM_2D_ARRAY:
       case AGX_DIM_3D:
@@ -2976,6 +3014,14 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       a3_set(a, TEX_LOD, imm_level ? lod.value << 6 : 0);
    if (I->offset && !off_word)
       a3_set(a, TEX_OFFSET, offset.value);
+   /* a fetch's level beside an immediate layer: F42's immediate, q5.6 */
+   if (I->g15_layer0 && imm_level)
+      a3_set(a, TEX_OFFSET, lod.value << 6);
+   /* F42 as a uniform: bit 74, the index in 16-bit units */
+   if (f42u) {
+      a3_set(a, TEX_OFFSET, lod.value);
+      a3_set(a, a3_op_at_bit(a, 74), 1);
+   }
    /* F28 as a uniform: bit 58 of the code (the immediate form's code plus
     * 0x400 for every form the encoder tree has, f37 = 3), the index's low 5
     * bits at 59:63 */
@@ -3875,6 +3921,18 @@ a3_tex_sharable(const agx_instr *I)
           I->src[0].size == AGX_SIZE_32;
 }
 
+/* Whether each texture of the block that may share its crs reads a pair */
+static bool
+a3_share_pairs(agx_block *block)
+{
+   agx_foreach_instr_in_block(block, I) {
+      if (a3_tex_sharable(I) && a3_tex_crs(I) != 2)
+         return false;
+   }
+
+   return true;
+}
+
 /* Drop the copy that wrote register r, where I alone read it */
 static void
 a3_drop_copy(agx_block *block, agx_instr *I, unsigned r)
@@ -3913,6 +3971,7 @@ agx3_share_crs(agx_block *block)
       struct a3_word w[4];
    } open[32];
    unsigned nopen = 0, n = 0;
+   unsigned max = a3_share_pairs(block) ? 2 * A3_SHARE_MAX : A3_SHARE_MAX;
 
    agx_foreach_instr_in_block(block, I)
       n++;
@@ -3951,7 +4010,7 @@ agx3_share_crs(agx_block *block)
       if (hit >= 0) {
          bool room = true;
          for (unsigned i = open[hit].at; i <= at; ++i)
-            room &= busy[i] < A3_SHARE_MAX;
+            room &= busy[i] < max;
 
          if (room) {
             /* the first's own position counts once */
@@ -3993,8 +4052,11 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
     * share_lo up, clear of what another texture may take at cr0 */
    uint64_t reserved = 0;
    unsigned share_lo = 8;
+   unsigned share_step = 4;
 
    if (agx_g15_latency() & AGX_G15_LAT_CRSHARE) {
+      share_step = a3_share_pairs(block) ? 2 : 4;
+
       agx_foreach_instr_in_block(block, I) {
          if (a3_is_tex(I) && (a3_tex_crs(I) > 4 || !a3_tex_flat(I)))
             share_lo = 12;
@@ -4048,15 +4110,15 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
             /* the lowest free pair, or one no later texture needs, after a
              * wait */
             unsigned cr = ~0u;
-            for (unsigned k = share_lo; k < A3_TEX_CRS; k += 4) {
-               if (!(reserved & BITFIELD64_RANGE(k, 4)) &&
-                   (cr == ~0u || !(all & BITFIELD64_RANGE(k, 4)))) {
+            for (unsigned k = share_lo; k < A3_TEX_CRS; k += share_step) {
+               uint64_t m = BITFIELD64_RANGE(k, share_step);
+               if (!(reserved & m) && (cr == ~0u || !(all & m))) {
                   cr = k;
-                  if (!(all & BITFIELD64_RANGE(k, 4)))
+                  if (!(all & m))
                      break;
                }
             }
-            assert(cr != ~0u && "at most A3_SHARE_MAX quads");
+            assert(cr != ~0u && "at most A3_SHARE_MAX quads, or twice the pairs");
             I->g15_cr = cr;
             c->last_tex = cr;
          } else if (span == 2 || (flat && span <= 4 &&

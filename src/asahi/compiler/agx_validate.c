@@ -179,7 +179,13 @@ agx_write_registers(const agx_instr *I, unsigned d)
       /* Even when masked out, these clobber 4 registers.
        *
        * TODO: Figure out the sparse interaction.
+       *
+       * G15's write the mask's alone (agx_tex_channels).
        */
+      if (!I->sparse && !I->query_lod && I->gather == AGX_GATHER_NONE &&
+          agx_channels(I->dest[d]) != 4)
+         return MAX2(util_bitcount(I->mask), 1) * size;
+
       return (I->sparse ? 8 : 4) * size;
 
    case AGX_OPCODE_DEVICE_LOAD:
@@ -247,7 +253,7 @@ static unsigned
 agx_coordinate_registers(const agx_instr *I, enum agx_size size)
 {
    struct dim_info dim = agx_dim_info(I->dim);
-   bool has_array = !I->query_lod;
+   bool has_array = !I->query_lod && !I->g15_layer0;
 
    return agx_size_align_16(size) * (dim.comps + (has_array && dim.array));
 }
