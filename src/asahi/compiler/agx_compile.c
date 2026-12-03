@@ -155,6 +155,7 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"holdbase",  AGX_G15_TEXOPS_HOLDBASE,  "G15: a reserved pair that holds a register table base is not moved again while the register keeps it (agx_lower_g15_tex_base)"},
    {"lowpairs",  AGX_G15_TEXOPS_LOWPAIRS,  "G15: a uniform texture or sampler index's descriptor address in a preamble pair below u32, named with index 0 (agx_nir_opt_preamble)"},
    {"txfss",     AGX_G15_TEXOPS_TXFSS,     "G15, with lowpairs: a fetch's sampler, the entry after its texture, from the texture's pair with index 1"},
+   {"fwdbase",   AGX_G15_TEXOPS_FWDBASE,   "G15: a register table base read by one texture alone is computed into its reserved pair (agx_lower_g15_tex_base)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -2386,6 +2387,96 @@ agx_g15_tex_base_written(const agx_instr *I, agx_index *cur)
    }
 }
 
+static bool
+agx_reg_overlaps(agx_index x, agx_index y)
+{
+   return x.type == AGX_INDEX_REGISTER && y.type == AGX_INDEX_REGISTER &&
+          x.value < y.value + agx_index_size_16(y) &&
+          y.value < x.value + agx_index_size_16(x);
+}
+
+static bool
+agx_instr_touches(const agx_instr *I, agx_index x, bool reads, bool writes)
+{
+   if (reads) {
+      agx_foreach_src(I, s) {
+         if (agx_reg_overlaps(I->src[s], x))
+            return true;
+      }
+   }
+
+   if (writes) {
+      agx_foreach_dest(I, d) {
+         if (agx_reg_overlaps(I->dest[d], x))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+/* AGX_G15_TEXOPS=fwdbase: I's table base (its source s, in registers) computed
+ * into the reserved pair itself, where I alone reads it: the 64-bit iadd that
+ * gives it is in I's block, and between the two nothing reads or writes the
+ * base or the pair. Liveness is from before the pass, which reads the bases in
+ * place and writes no other register. */
+static bool
+agx_forward_g15_tex_base(agx_block *block, agx_instr *I, unsigned s,
+                         agx_index pair)
+{
+   agx_index base = I->src[s];
+
+   if (base.type != AGX_INDEX_REGISTER || base.size != AGX_SIZE_64)
+      return false;
+
+   agx_foreach_src(I, t) {
+      if (t != s && agx_reg_overlaps(I->src[t], base))
+         return false;
+   }
+
+   /* Dead after I, but for what I itself writes */
+   BITSET_DECLARE(live, AGX_NUM_REGS);
+   memcpy(live, block->reg_live_out, sizeof(live));
+
+   agx_foreach_instr_in_block_rev(block, J) {
+      agx_foreach_reg_dest(J, d) {
+         BITSET_CLEAR_COUNT(live, J->dest[d].value,
+                            agx_index_size_16(J->dest[d]));
+      }
+
+      if (J == I)
+         break;
+
+      agx_foreach_reg_src(J, t) {
+         BITSET_SET_COUNT(live, J->src[t].value, agx_index_size_16(J->src[t]));
+      }
+   }
+
+   for (unsigned i = 0; i < agx_index_size_16(base); ++i) {
+      if (BITSET_TEST(live, base.value + i))
+         return false;
+   }
+
+   for (agx_instr *W = agx_prev_op(I); W && &W->link != &block->instructions;
+        W = agx_prev_op(W)) {
+      if (agx_instr_touches(W, base, false, true)) {
+         if (W->op != AGX_OPCODE_IADD || W->nr_dests != 1 ||
+             !agx_is_equiv(W->dest[0], base) ||
+             W->dest[0].size != AGX_SIZE_64)
+            return false;
+
+         W->dest[0] = pair;
+         return true;
+      }
+
+      if (agx_instr_touches(W, base, true, false) ||
+          agx_instr_touches(W, pair, true, true))
+         return false;
+   }
+
+   return false;
+}
+
 /* G15: a texture or sampler table base in registers, or in a uniform pair the
  * instruction cannot name (it names a pair below r32 or u32), moves to its
  * reserved pair: the texture's at AGX_G15_TEX_BASE_REG, the sampler's after
@@ -2456,9 +2547,18 @@ agx_lower_g15_tex_base(agx_context *ctx)
              * ten gathers) */
             bool held = base.type == AGX_INDEX_UNIFORM ||
                         (agx_g15_texops() & AGX_G15_TEXOPS_HOLDBASE);
-            if (!(held && agx_is_equiv(cur[i], base) &&
-                  cur[i].size == base.size) ||
-                (agx_compiler_debug & AGX_DBG_OLDTEXBASE))
+            bool have = held && agx_is_equiv(cur[i], base) &&
+                        cur[i].size == base.size &&
+                        !(agx_compiler_debug & AGX_DBG_OLDTEXBASE);
+
+            if (!have && (agx_g15_texops() & AGX_G15_TEXOPS_FWDBASE) &&
+                agx_forward_g15_tex_base(block, I, srcs[i], pair)) {
+               cur[i] = agx_null();
+               I->src[srcs[i]] = pair;
+               continue;
+            }
+
+            if (!have)
                agx_mov_to(&b, pair, base);
 
             cur[i] = held ? base : agx_null();
@@ -6002,8 +6102,10 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    }
 
    agx_validate(ctx, "agx_ra");
-   if (ctx->g15_tex_base)
+   if (ctx->g15_tex_base) {
+      agx_compute_postra_liveness(ctx);
       agx_lower_g15_tex_base(ctx);
+   }
    agx_lower_64bit_postra(ctx);
 
    /* G15's thread-private stack needs no adjust: the entry program's specTPR
