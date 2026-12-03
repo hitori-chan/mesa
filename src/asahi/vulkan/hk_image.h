@@ -84,8 +84,8 @@ struct hk_image {
    uint8_t plane_count;
    struct hk_image_plane planes[3];
 
-   /* A decode picture (hk_video.c): linear NV12 as the AVD's CAPTURE format
-    * lays it out, the memory it is bound to and where */
+   /* A decode picture (hk_video.c): linear NV12 or P010 as the AVD's CAPTURE
+    * format lays it out, the memory it is bound to and where */
    bool video;
    struct hk_video_layout video_layout;
    struct hk_device_memory *video_mem;
