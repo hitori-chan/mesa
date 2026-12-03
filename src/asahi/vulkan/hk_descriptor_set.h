@@ -53,8 +53,8 @@ static_assert(sizeof(struct hk_sampled_image_descriptor) == 64,
  * fixed binding. A custom border colour is the hardware's: border class 3 in
  * the state and the border packed for the view's format right after it, at
  * +8 in the sampler's entry, as Gallium places it (dEQP-GLES31's border_clamp
- * and dEQP-VK's custom border cases pass). The shader's words follow;
- * clamp_0_sampler_index_or_negative stays -1 (G13's emulation is not used).
+ * and dEQP-VK's custom border cases pass). The shader's words follow; srgb is
+ * the texture's bit 108, 0 or 1 (g15_srgb_sampler_entry).
  */
 struct hk_sampled_image_descriptor_g15 {
    struct agx_texture_packed tex;
@@ -62,9 +62,13 @@ struct hk_sampled_image_descriptor_g15 {
    struct agx_sampler_packed sampler;
    struct agx_border_packed border;
    uint16_t lod_bias_fp16;
+
+   /* Together: a sample through a separate sampler loads both at once. A
+    * separate sampler's own descriptor has Direct3D's level step here. */
    uint16_t min_lod_fp16;
+   uint16_t srgb;
+
    uint16_t min_lod_uint16;
-   int16_t clamp_0_sampler_index_or_negative;
 };
 static_assert(sizeof(struct hk_sampled_image_descriptor_g15) == 64,
               "the G15 layout takes the same space");
