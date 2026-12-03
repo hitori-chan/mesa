@@ -137,6 +137,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"bfly", AGX_G15_LAT_BFLY, "G15: a shuffle_xor by a constant is one instruction, not four shuffles (agx_nir_lower_subgroups)"},
    {"batch", AGX_G15_LAT_BATCH, "G15: a load and a texture read say whether another follows at once, as Apple's (agx3_batch_reads)"},
    {"addr", AGX_G15_LAT_ADDR, "G15: a load's and a store's index in bytes where its shift is not the format's, not a 64-bit add before it (agx_nir_lower_address)"},
+   {"shuf", AGX_G15_LAT_SHUF, "G15: a shuffle's lane from its own register, not copied to r0h first (agx_lower_divergent_shuffle)"},
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
@@ -3347,6 +3348,22 @@ translate_simd_op(nir_op op)
 #undef CASE
 }
 
+/* A shuffle by a lane in a register, in a shader with control flow: before G15
+ * an inactive thread's lane counts too (agx_lower_divergent_shuffle). Apple's
+ * G15 code has no such care: Cyberpunk 2077's full-size compute shader writes
+ * over the lane's register in the shuffle itself, in an if in an if in a loop
+ * (simd_shuffle $r1, $r2, ^r1l at 0x17b4).
+ */
+static void
+agx_note_divergent_shuffle(agx_context *ctx)
+{
+   if (ctx->key->dev.gpu_generation >= 15 &&
+       (agx_g15_latency() & AGX_G15_LAT_SHUF))
+      return;
+
+   ctx->any_quad_divergent_shuffle |= ctx->any_cf;
+}
+
 static agx_instr *
 agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 {
@@ -3738,7 +3755,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_read_invocation: {
       /* TODO: Check if we're actually inside divergent control flow */
-      b->shader->any_quad_divergent_shuffle |= b->shader->any_cf;
+      agx_note_divergent_shuffle(b->shader);
 
       /* Lane ID guaranteed to be uniform */
       return agx_shuffle_to(b, dst, agx_src_index(&instr->src[0]),
@@ -3747,7 +3764,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_quad_broadcast: {
       /* TODO: Check if we're actually inside divergent control flow */
-      b->shader->any_quad_divergent_shuffle |= b->shader->any_cf;
+      agx_note_divergent_shuffle(b->shader);
 
       /* Lane ID guaranteed to be uniform */
       return agx_quad_shuffle_to(b, dst, agx_src_index(&instr->src[0]),
