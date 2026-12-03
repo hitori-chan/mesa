@@ -539,6 +539,61 @@ g15_bias_in_f28(nir_tex_instr *tex)
                      nir_tex_instr_src_index(tex, nir_tex_src_comparator) < 0);
 }
 
+/* The level or the bias of tex that F28 or F42 takes from a uniform in q5.6, or
+ * NULL */
+static nir_src *
+g15_q56_src(nir_tex_instr *tex)
+{
+   bool level = g15_level_in_f42(tex);
+   int i = nir_tex_instr_src_index(tex,
+                                   level ? nir_tex_src_lod : nir_tex_src_bias);
+
+   return i >= 0 && (level || g15_bias_in_f28(tex)) ? &tex->src[i].src : NULL;
+}
+
+/* Whether the preamble's value at base is read as such a level or bias alone,
+ * and not yet converted */
+static bool
+g15_only_q56_uses(nir_shader *nir, unsigned base)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_preamble ||
+                nir_intrinsic_preamble_class(intr) !=
+                   nir_preamble_class_general)
+               continue;
+
+            unsigned b = nir_intrinsic_base(intr);
+            unsigned n = intr->def.num_components *
+                         DIV_ROUND_UP(MAX2(intr->def.bit_size, 16), 16);
+            if (base < b || base >= b + n)
+               continue;
+
+            if (n != 1)
+               return false;
+
+            nir_foreach_use_including_if(src, &intr->def) {
+               if (nir_src_is_if(src) ||
+                   nir_src_use_instr(src)->type != nir_instr_type_tex)
+                  return false;
+
+               nir_tex_instr *tex = nir_instr_as_tex(nir_src_use_instr(src));
+               if (g15_q56_src(tex) != src ||
+                   (tex->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56))
+                  return false;
+            }
+         }
+      }
+   }
+
+   return true;
+}
+
 /* G15: a bias the preamble computes reaches the sample as F28's uniform,
  * q5.6 in the uniform's low half, as Apple's compiler gives it: its preamble
  * converts the bias once (pack_smpir mode 0xa, the q5.6 moved to the low
@@ -566,13 +621,11 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
             continue;
 
          nir_tex_instr *tex = nir_instr_as_tex(instr);
-         bool level = g15_level_in_f42(tex);
-         int bi = nir_tex_instr_src_index(
-            tex, level ? nir_tex_src_lod : nir_tex_src_bias);
-         if (bi < 0 || (!level && !g15_bias_in_f28(tex)))
+         nir_src *src = g15_q56_src(tex);
+         if (!src || (tex->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56))
             continue;
 
-         nir_intrinsic_instr *load = nir_src_as_intrinsic(tex->src[bi].src);
+         nir_intrinsic_instr *load = nir_src_as_intrinsic(*src);
          if (!load || load->intrinsic != nir_intrinsic_load_preamble ||
              load->def.bit_size != 16 || load->def.num_components != 1 ||
              nir_intrinsic_preamble_class(load) != nir_preamble_class_general)
@@ -583,19 +636,26 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
             continue;
 
          if (q56[base] < 0) {
-            /* the F28 uniform is 9 bits in 16-bit units, but a texture takes
-             * uniforms below 256 (agx_instr_accepts_uniform) */
-            if (*size >= 256)
-               continue;
-
             /* The bias the preamble stores, or a pushed one (the GL driver's
              * sampler bias), which a G15 preamble reads from its register
              * (agx_emit_load_preamble) */
             nir_intrinsic_instr *store = find_store_preamble(preamble, base);
             nir_builder b;
             nir_def *v;
+
+            /* Converted where it is, when nothing else reads it (layer0) */
+            bool in_place = store && base < 256 &&
+                            (agx_g15_texops() & AGX_G15_TEXOPS_LAYER0) &&
+                            g15_only_q56_uses(nir, base);
+
+            /* the F28 uniform is 9 bits in 16-bit units, but a texture takes
+             * uniforms below 256 (agx_instr_accepts_uniform) */
+            if (!in_place && *size >= 256)
+               continue;
+
             if (store) {
-               b = nir_builder_at(nir_after_instr(&store->instr));
+               b = nir_builder_at(in_place ? nir_before_instr(&store->instr)
+                                           : nir_after_instr(&store->instr));
                v = store->src[0].ssa;
             } else if (base + 2 <= 2 * AGX_G15_PUSH_WORDS) {
                b = nir_builder_at(nir_before_impl(preamble));
@@ -610,16 +670,22 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
             nir_def *q = nir_f2i32(&b, nir_fround_even(&b, f));
             q = nir_imin(&b, nir_imax(&b, q, nir_imm_int(&b, -2048)),
                          nir_imm_int(&b, 2047));
-            nir_store_preamble(&b, nir_i2i16(&b, q), .base = *size,
-                               .preamble_class = nir_preamble_class_general);
-            q56[base] = (*size)++;
+
+            if (in_place) {
+               nir_src_rewrite(&store->src[0], nir_i2i16(&b, q));
+               q56[base] = base;
+            } else {
+               nir_store_preamble(&b, nir_i2i16(&b, q), .base = *size,
+                                  .preamble_class = nir_preamble_class_general);
+               q56[base] = (*size)++;
+            }
          }
 
          nir_builder b = nir_builder_at(nir_before_instr(&tex->instr));
          nir_def *q =
             nir_load_preamble(&b, 1, 16, .base = q56[base],
                               .preamble_class = nir_preamble_class_general);
-         nir_src_rewrite(&tex->src[bi].src, q);
+         nir_src_rewrite(src, q);
          tex->backend_flags |= AGX_TEXTURE_FLAG_BIAS_Q56;
          progress = true;
       }
