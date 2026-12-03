@@ -1637,6 +1637,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       pdev->video.codecs[HK_VIDEO_CODEC_H264].present;
    supported_extensions.KHR_video_decode_h265 =
       pdev->video.codecs[HK_VIDEO_CODEC_HEVC].present;
+   supported_extensions.KHR_video_decode_av1 =
+      pdev->video.codecs[HK_VIDEO_CODEC_AV1].present;
 
    struct vk_features supported_features;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,
