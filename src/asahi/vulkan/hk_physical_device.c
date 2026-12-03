@@ -1453,6 +1453,14 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    const uint32_t rob = hk_g15_robust();
    _mesa_blake3_update(&blake3_ctx, &rob, sizeof(rob));
 
+   /* The compiler's debug flags, whose last six compiler_flags lacks, and the
+    * view's minimum LOD, which adds code to every sample */
+   const uint64_t more[] = {
+      agx_get_compiler_debug(),
+      instance->drirc.misc.image_view_min_lod,
+   };
+   _mesa_blake3_update(&blake3_ctx, more, sizeof(more));
+
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
@@ -1476,6 +1484,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
                        sizeof(instance->driver_build_sha));
    _mesa_blake3_update(&id_ctx, &lat, sizeof(lat));
    _mesa_blake3_update(&id_ctx, &rob, sizeof(rob));
+   _mesa_blake3_update(&id_ctx, more, sizeof(more));
    _mesa_blake3_final(&id_ctx, id);
 
    char timestamp[BLAKE3_HEX_LEN];
