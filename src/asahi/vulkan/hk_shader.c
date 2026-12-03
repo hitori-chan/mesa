@@ -675,6 +675,8 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
  *    atomic  robust atomics the same
  *    ubow    a uniform buffer descriptor's offset word known zero in a mutable
  *            binding too
+ *    amul    robust loads of one array merged where the index does not wrap,
+ *            whatever its product with the stride does (with vec and load)
  */
 /* clang-format off */
 static const struct debug_named_value hk_g15_robust_options[] = {
@@ -683,6 +685,7 @@ static const struct debug_named_value hk_g15_robust_options[] = {
    {"store",  HK_G15_ROB_STORE,  "G15: a robust store out of bounds goes to a sink page, no branch"},
    {"atomic", HK_G15_ROB_ATOMIC, "G15: a robust atomic out of bounds goes to a sink page, no branch"},
    {"ubow",   HK_G15_ROB_UBOW,   "G15: a uniform buffer descriptor's offset word known zero in a mutable binding too"},
+   {"amul",   HK_G15_ROB_AMUL,   "G15: robust storage buffer loads of x * S and (x + n) * S merge where x + n does not wrap"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -1933,6 +1936,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                   .callback = hk_rob_vectorize_cb,
                   .cb_data = &g15,
                   .robust_modes = nir_var_mem_global,
+                  .robust_amul = rob & HK_G15_ROB_AMUL,
                });
    }
 

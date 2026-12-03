@@ -503,6 +503,7 @@ enum hk_g15_robust {
    HK_G15_ROB_STORE = BITFIELD_BIT(2),
    HK_G15_ROB_ATOMIC = BITFIELD_BIT(3),
    HK_G15_ROB_UBOW = BITFIELD_BIT(4),
+   HK_G15_ROB_AMUL = BITFIELD_BIT(5),
 };
 
 #define HK_G15_ROB_DEFAULT                                                     \
