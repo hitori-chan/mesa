@@ -134,6 +134,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"fence",  AGX_G15_LAT_FENCE,  "G15: in control flow, the texture fence is waited for once on a path, not before each texture (agx_wait_pixel_mask)"},
    {"xfence", AGX_G15_LAT_XFENCE, "G15: with xblock, a pixel fence waits for reads of other blocks only (agx_insert_waits)"},
    {"spilled", AGX_G15_LAT_SPILLED, "G15: early issue in a shader whose pressure is over the registers too (agx_pressure_schedule)"},
+   {"bfly", AGX_G15_LAT_BFLY, "G15: a shuffle_xor by a constant is one instruction, not four shuffles (agx_nir_lower_subgroups)"},
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
@@ -3764,6 +3765,18 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_quad_swap_diagonal: {
       return agx_quad_shuffle_xor_to(b, dst, agx_src_index(&instr->src[0]),
                                      agx_immediate(3));
+   }
+
+   case nir_intrinsic_shuffle_xor: {
+      unsigned m = nir_src_as_uint(instr->src[1]);
+
+      if (m < 4) {
+         return agx_quad_shuffle_xor_to(b, dst, agx_src_index(&instr->src[0]),
+                                        agx_immediate(m));
+      }
+
+      return agx_shuffle_xor_to(b, dst, agx_src_index(&instr->src[0]),
+                                agx_immediate(m));
    }
 
    case nir_intrinsic_simd_shuffle_up_agx:
