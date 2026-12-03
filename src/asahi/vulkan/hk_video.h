@@ -56,6 +56,7 @@ enum hk_video_codec {
    HK_VIDEO_CODEC_H264,
    HK_VIDEO_CODEC_HEVC,
    HK_VIDEO_CODEC_AV1,
+   HK_VIDEO_CODEC_VP9,
    HK_VIDEO_CODEC_COUNT,
 };
 
