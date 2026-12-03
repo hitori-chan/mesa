@@ -321,6 +321,14 @@ hk_av1_fill_frame(const StdVideoAV1SequenceHeader *seq,
 
       const int32_t *p = type ? gm->gm_params[i] : identity;
 
+      /* No frame header codes a larger one (5.9.25) */
+      for (unsigned j = 0; j < 6; j++) {
+         const int64_t max = j < 2 ? 1 << 22 : 1 << 13;
+
+         if (llabs((int64_t)p[j] - identity[j]) > max)
+            return false;
+      }
+
       out->global_motion.type[i] = (enum v4l2_av1_warp_model)type;
       for (unsigned j = 0; j < 6; j++)
          out->global_motion.params[i][j] = p[j];
