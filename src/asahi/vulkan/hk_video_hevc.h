@@ -29,14 +29,6 @@
  * allows (A.4.1) */
 #define HK_HEVC_MAX_SLICES 600
 
-/* A short-term reference picture set (7.4.8): what an inter predicted one is
- * derived from */
-struct hk_hevc_rps {
-   uint8_t num_negative, num_positive;
-   int32_t delta_s0[HK_HEVC_MAX_REFS], delta_s1[HK_HEVC_MAX_REFS];
-   uint16_t used_s0, used_s1;
-};
-
 struct hk_hevc_slice {
    uint8_t nal_unit_type;
    uint8_t temporal_id_plus1;
@@ -53,8 +45,6 @@ struct hk_hevc_slice {
    uint8_t colour_plane_id;
    uint32_t pic_order_cnt_lsb;
    uint32_t st_rps_bits, lt_rps_bits;
-   /* NumPicTotalCurr */
-   unsigned num_pic_total_curr;
    bool temporal_mvp;
    bool sao_luma, sao_chroma;
    uint8_t num_ref_idx_active[2];
@@ -88,10 +78,17 @@ size_t hk_hevc_nal_size(const uint8_t *data, size_t size);
 /* Parses the slice segment header of the NAL unit at data (its header's first
  * byte first). prev is the segment before it in the picture, NULL for the
  * first. Returns false on a malformed or unsupported header.
+ *
+ * num_pic_total_curr (NumPicTotalCurr) is the count of the picture's
+ * RefPicSetStCurrBefore, StCurrAfter and LtCurr, and st_rps_bits its
+ * NumBitsForSTRefPicSetInSlice: the sets themselves are not read. The SPS'
+ * cannot be derived from what clients give: FFmpeg puts the derived sets'
+ * flags where the Std structure has the inter predicted ones' syntax.
  */
 bool hk_hevc_parse_slice(const uint8_t *data, size_t size,
                          const StdVideoH265SequenceParameterSet *sps,
                          const StdVideoH265PictureParameterSet *pps,
+                         unsigned num_pic_total_curr, unsigned st_rps_bits,
                          const struct hk_hevc_slice *prev,
                          struct hk_hevc_slice *slice);
 
