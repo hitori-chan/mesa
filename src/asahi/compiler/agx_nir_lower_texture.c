@@ -8,6 +8,7 @@
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "agx_debug.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "glsl_types.h"
@@ -267,6 +268,20 @@ lower_regular_texture(nir_builder *b, nir_tex_instr *tex, void *data)
             nir_imm_bool(b, check_layer), layer, nir_channel(b, coord, 0));
 
          coord = nir_vector_insert_imm(b, coord, replaced, 0);
+      } else if (!tex->is_sparse && !check_layer && !has_nonzero_lod(tex) &&
+                 (agx_g15_minlod() & AGX_G15_MINLOD_TXF)) {
+         /* Level 0 of a view with a minimum: what a coordinate past the edge
+          * reads, which needs no check of its own. One select of a coordinate,
+          * not one of each channel and two values a channel kept for it. 0xFFF0
+          * is past the largest image and stays so with any offset. A
+          * multisampled view has one level, so no minimum above it.
+          */
+         if (tex->op != nir_texop_txf_ms) {
+            nir_def *x = nir_channel(b, coord, 0);
+            nir_def *safe = nir_bcsel(b, nir_ieq_imm(b, min_lod, 0), x,
+                                      nir_imm_intN_t(b, 0xFFF0, x->bit_size));
+            coord = nir_vector_insert_imm(b, coord, safe, 0);
+         }
       } else if (!tex->is_sparse) {
          nir_def *valid = libagx_txf_in_bounds_g15(
             b, texture_descriptor_ptr(b, tex),
