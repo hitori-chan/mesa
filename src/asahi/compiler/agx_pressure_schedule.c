@@ -874,10 +874,18 @@ agx_pressure_schedule(agx_context *ctx)
       if (mlevel) {
          signed peak;
          uint32_t time = block_time(block, &sctx, size, ready, &peak);
-         sctx.nodes = &nodes;
-         schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
-                           MAX2(budget, peak), time);
-         sctx.nodes = NULL;
+
+         /* Vectors leave holes. A fragment or a compute shader that takes the
+          * last eighth of the budget spills more than its waits save
+          * (Cyberpunk's); a vertex shader does not come near spilling. */
+         signed max = ctx->stage == MESA_SHADER_VERTEX ? budget
+                                                       : budget - budget / 8;
+         if (peak <= max) {
+            sctx.nodes = &nodes;
+            schedule_by_level(ctx, block, &sctx, size, memctx, last_write, max,
+                              time - time / 4);
+            sctx.nodes = NULL;
+         }
       }
    }
 
