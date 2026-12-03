@@ -7508,6 +7508,11 @@ typedef struct nir_opt_preamble_options {
    void (*def_size)(nir_def *def, unsigned *size, unsigned *align,
                     nir_preamble_class *class_);
 
+   /* Store only the components of a vector that are read. def_size must be
+    * proportional to the number of components.
+    */
+   bool components_read;
+
    /* Total available size per class for load/store_preamble storage, in units
     * determined by def_size.
     */

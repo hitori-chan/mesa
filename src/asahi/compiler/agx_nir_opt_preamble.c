@@ -373,6 +373,23 @@ lower_store_preamble(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        nir_intrinsic_preamble_class(intr) == nir_preamble_class_image)
       return false;
 
+   /* Two halves packed for the store alone are stored one by one */
+   nir_alu_instr *pack = nir_def_as_alu_or_null(intr->src[0].ssa);
+   if ((agx_g15_latency() & AGX_G15_LAT_PADDR) && pack &&
+       pack->op == nir_op_pack_32_2x16_split &&
+       pack->def.num_components == 1 && list_is_singular(&pack->def.uses) &&
+       nir_intrinsic_preamble_class(intr) == nir_preamble_class_general) {
+      b->cursor = nir_before_instr(&intr->instr);
+      unsigned base = nir_intrinsic_base(intr);
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_store_preamble(b, nir_mov_scalar(b, nir_scalar_resolved(pack->src[i].src.ssa, pack->src[i].swizzle[0])),
+                            .base = base + i,
+                            .preamble_class = nir_preamble_class_general);
+      }
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+
    nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
    if (!handle || handle->intrinsic != nir_intrinsic_bindless_image_agx)
       return false;
@@ -929,6 +946,116 @@ g15_layout(nir_function_impl *impl, struct g15_urange *R, unsigned nr,
    return MAX2(pos, first + 4 * npairs);
 }
 
+/* x << 5, in x's own multiply and add where they have constants */
+static nir_def *
+g15_entry_offset(nir_builder *b, nir_scalar x)
+{
+   uint32_t add = 0;
+   nir_scalar y = x;
+
+   if (nir_scalar_is_alu(y) && nir_scalar_alu_op(y) == nir_op_iadd) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = nir_scalar_chase_alu_src(y, i);
+         if (nir_scalar_is_const(c)) {
+            add = nir_scalar_as_uint(c);
+            y = nir_scalar_chase_alu_src(y, 1 - i);
+            break;
+         }
+      }
+   }
+
+   if (nir_scalar_is_alu(y) && (nir_scalar_alu_op(y) == nir_op_imul ||
+                                nir_scalar_alu_op(y) == nir_op_amul)) {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = nir_scalar_chase_alu_src(y, i);
+         if (nir_scalar_is_const(c)) {
+            nir_def *z = nir_mov_scalar(b, nir_scalar_chase_alu_src(y, 1 - i));
+            uint32_t mul = (uint32_t)nir_scalar_as_uint(c) << 5;
+            return nir_iadd_imm(b, nir_imul_imm(b, z, mul), add << 5);
+         }
+      }
+   }
+
+   return nir_ishl_imm(b, nir_mov_scalar(b, x), 5);
+}
+
+/* A descriptor's address: the table plus the index's low 16 bits in 32 B
+ * entries. A wide index's table is another plus the high bits in the same
+ * entries (lower_wide_handle_g15): then it is that table plus the index << 5,
+ * whose top bits both halves drop alike. */
+static nir_def *
+g15_pair_address(nir_builder *b, nir_def *table, nir_def *index)
+{
+   if (agx_g15_latency() & AGX_G15_LAT_PADDR) {
+      nir_scalar x = nir_scalar_resolved(index, 0);
+      nir_alu_instr *add = nir_def_as_alu_or_null(table);
+
+      for (unsigned i = 0; add && add->op == nir_op_iadd && i < 2; ++i) {
+         nir_scalar hi = nir_scalar_resolved(add->src[i].src.ssa,
+                                             add->src[i].swizzle[0]);
+         if (!nir_scalar_is_alu(hi))
+            continue;
+
+         if (nir_scalar_alu_op(hi) == nir_op_pack_64_2x32_split) {
+            nir_scalar top = nir_scalar_chase_alu_src(hi, 1);
+            if (!nir_scalar_is_const(top) || nir_scalar_as_uint(top) != 0)
+               continue;
+         } else if (nir_scalar_alu_op(hi) != nir_op_u2u64) {
+            continue;
+         }
+
+         nir_scalar shl = nir_scalar_chase_alu_src(hi, 0);
+         if (shl.def->bit_size != 32 || !nir_scalar_is_alu(shl) ||
+             nir_scalar_alu_op(shl) != nir_op_ishl)
+            continue;
+
+         nir_scalar by = nir_scalar_chase_alu_src(shl, 1);
+         nir_scalar masked = nir_scalar_chase_alu_src(shl, 0);
+         if (!nir_scalar_is_const(by) || nir_scalar_as_uint(by) != 5 ||
+             !nir_scalar_is_alu(masked) ||
+             nir_scalar_alu_op(masked) != nir_op_iand)
+            continue;
+
+         nir_scalar m = nir_scalar_chase_alu_src(masked, 1);
+         nir_scalar y = nir_scalar_chase_alu_src(masked, 0);
+         if (!nir_scalar_is_const(m) || nir_scalar_as_uint(m) != 0xffff0000 ||
+             y.def->bit_size != 32 || !nir_scalar_equal(y, x))
+            continue;
+
+         nir_def *t = nir_channel(b, add->src[1 - i].src.ssa,
+                                  add->src[1 - i].swizzle[0]);
+         return nir_iadd(b, t, nir_u2u64(b, g15_entry_offset(b, x)));
+      }
+
+      /* a narrow index that is 16 bits already */
+      nir_scalar n = x;
+      if (nir_scalar_is_alu(n) && nir_scalar_alu_op(n) == nir_op_iand) {
+         nir_scalar m = nir_scalar_chase_alu_src(n, 1);
+         if (nir_scalar_is_const(m) && nir_scalar_as_uint(m) == 0xffff)
+            n = nir_scalar_chase_alu_src(n, 0);
+      }
+
+      if (n.def->bit_size == 32 && nir_scalar_is_alu(n) &&
+          nir_scalar_alu_op(n) == nir_op_u2u32 &&
+          nir_scalar_chase_alu_src(n, 0).def->bit_size == 16)
+         n = nir_scalar_chase_alu_src(n, 0);
+
+      bool narrow = n.def->bit_size == 16;
+      if (n.def->bit_size == 32 && nir_scalar_is_alu(n)) {
+         nir_op op = nir_scalar_alu_op(n);
+         narrow |= op == nir_op_extract_u16 || op == nir_op_extract_u8;
+      }
+
+      if (narrow) {
+         nir_def *y = nir_u2u32(b, nir_mov_scalar(b, n));
+         return nir_iadd(b, table, nir_u2u64(b, nir_ishl_imm(b, y, 5)));
+      }
+   }
+
+   nir_def *x = nir_iand_imm(b, nir_u2u32(b, index), 0xffff);
+   return nir_iadd(b, table, nir_u2u64(b, nir_ishl_imm(b, x, 5)));
+}
+
 static bool
 agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
 {
@@ -1124,9 +1251,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
       for (unsigned i = 0; i < npairs; ++i) {
          unsigned k = order[i];
          nir_builder b = nir_builder_at(nir_after_impl(preamble));
-         nir_def *x = nir_iand_imm(&b, nir_u2u32(&b, index[k]), 0xffff);
-         nir_def *a =
-            nir_iadd(&b, table[k], nir_u2u64(&b, nir_ishl_imm(&b, x, 5)));
+         nir_def *a = g15_pair_address(&b, table[k], index[k]);
          nir_store_preamble(&b, a, .base = first + 4 * i,
                             .preamble_class = nir_preamble_class_general);
       }
@@ -1359,6 +1484,7 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
    if (g15) {
       options.avoid_instr_cb = avoid_instr_g15;
       options.can_move_instr_cb = can_move_instr_g15;
+      options.components_read = agx_g15_latency() & AGX_G15_LAT_PCOMP;
    }
 
    unsigned reserved = sizes[0];
