@@ -119,6 +119,13 @@ agx_opt_register_cache(agx_context *ctx)
       BITSET_DECLARE(alu_reads, AGX_NUM_REGS) = {0};
 
       agx_foreach_instr_in_block_rev(block, I) {
+         /* agx_opt_break_if moves a break into the block after its if, which is
+          * not a predecessor of the loop's end: what the end reads is live here.
+          */
+         if (I->op == AGX_OPCODE_BREAK_IF_ICMP ||
+             I->op == AGX_OPCODE_BREAK_IF_FCMP)
+            BITSET_OR(live, live, I->target->reg_live_in);
+
          agx_foreach_reg_dest(I, d) {
             uint64_t reg = I->dest[d].value;
             unsigned nr = agx_index_size_16(I->dest[d]);
