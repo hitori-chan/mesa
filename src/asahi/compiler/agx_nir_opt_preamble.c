@@ -237,7 +237,8 @@ instr_cost(nir_instr *instr, const void *data)
       case nir_intrinsic_load_global_constant:
       case nir_intrinsic_load_constant_agx:
       case nir_intrinsic_load_ubo:
-         return 10.0;
+         /* The shader waits for it: before ten ALU instructions in the uniforms */
+         return 40.0;
       case nir_intrinsic_ddx:
       case nir_intrinsic_ddx_fine:
       case nir_intrinsic_ddx_coarse:
