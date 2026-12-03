@@ -198,6 +198,16 @@ agx_g15_spill(void)
  * slack (AGX_G15_TEX_SLACK) change the code too, and no bit is left: each is
  * a 64-bit tag mixed in when it is not its default, so that the default's key,
  * and the caches made under it, stay as they were. */
+/* The ALU instructions of an if's two sides that are run on every lane, a
+ * select picking the result (nir_opt_peephole_select); a G15 arm */
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_if_limit, "AGX_G15_IF_LIMIT", 64)
+
+unsigned
+agx_g15_if_limit(void)
+{
+   return debug_get_option_agx_g15_if_limit();
+}
+
 uint64_t
 agx_g15_latency_key(void)
 {
@@ -216,6 +226,9 @@ agx_g15_latency_key(void)
       key ^= 0x165667b19e3779f9ull *
              (1 + (uint64_t)(uint32_t)agx_g15_tex_slack());
    }
+
+   if (agx_g15_if_limit() != 64)
+      key ^= 0x27d4eb2f165667c5ull * (1 + (uint64_t)agx_g15_if_limit());
 
    return key;
 }
@@ -5006,7 +5019,7 @@ agx_optimize_loop_nir(nir_shader *nir)
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_cse);
 
       nir_opt_peephole_select_options peephole_select_options = {
-         .limit = 64,
+         .limit = agx_g15_if_limit(),
          .expensive_alu_ok = true,
       };
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_peephole_select,
@@ -5406,7 +5419,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     * XXX: Set indirect_load_ok once we can investigate CTS flakes.
     */
    nir_opt_peephole_select_options peephole_select_options = {
-      .limit = 64,
+      .limit = agx_g15_if_limit(),
       .expensive_alu_ok = true,
       .tex_ok = g15 && soft_fault &&
                 !(agx_compiler_debug & AGX_DBG_NOSPECTEX),
