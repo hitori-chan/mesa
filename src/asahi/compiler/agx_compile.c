@@ -136,6 +136,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"spilled", AGX_G15_LAT_SPILLED, "G15: early issue in a shader whose pressure is over the registers too (agx_pressure_schedule)"},
    {"bfly", AGX_G15_LAT_BFLY, "G15: a shuffle_xor by a constant is one instruction, not four shuffles (agx_nir_lower_subgroups)"},
    {"batch", AGX_G15_LAT_BATCH, "G15: a load and a texture read say whether another follows at once, as Apple's (agx3_batch_reads)"},
+   {"addr", AGX_G15_LAT_ADDR, "G15: a load's and a store's index in bytes where its shift is not the format's, not a 64-bit add before it (agx_nir_lower_address)"},
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
@@ -1668,7 +1669,7 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
    enum agx_format fmt = agx_format_for_pipe(nir_intrinsic_format(instr));
    unsigned shift = nir_intrinsic_base(instr);
 
-   assert(shift <= 3);
+   assert(shift <= 3 || (shift & AGX_MEM_BYTE_SHIFT));
 
    unsigned nr = instr->def.num_components;
    bool sign_extend = nir_intrinsic_sign_extend(instr);
@@ -1751,7 +1752,7 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
    enum agx_format fmt = agx_format_for_pipe(nir_intrinsic_format(instr));
    unsigned shift = nir_intrinsic_base(instr);
 
-   assert(shift <= 3);
+   assert(shift <= 3 || (shift & AGX_MEM_BYTE_SHIFT));
 
    /* Zero-extend offset if we're not sign-extending */
    if (!nir_intrinsic_sign_extend(instr))
@@ -5512,7 +5513,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     * want to vectorize first since nir_opt_load_store_vectorize doesn't know
     * how to handle our loads. Likewise for uniform atomic optimization.
     */
-   NIR_PASS(_, nir, agx_nir_lower_address);
+   NIR_PASS(_, nir, agx_nir_lower_address,
+            g15 && (agx_g15_latency() & AGX_G15_LAT_ADDR));
 
    NIR_PASS(progress, nir, nir_opt_uniform_subgroup, &subgroups_options);
    if (progress) {

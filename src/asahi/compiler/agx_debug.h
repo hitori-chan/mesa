@@ -80,6 +80,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_LASTUSE = BITFIELD_BIT(11),
    AGX_G15_LAT_BFLY   = BITFIELD_BIT(12),
    AGX_G15_LAT_BATCH  = BITFIELD_BIT(13),
+   AGX_G15_LAT_ADDR   = BITFIELD_BIT(14),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
