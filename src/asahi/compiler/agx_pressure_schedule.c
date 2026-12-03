@@ -39,6 +39,9 @@ struct sched_ctx {
     * the deltas that change: first_reader[value] indexes readers, -1 none */
    int32_t *first_reader;
    struct util_dynarray readers;
+
+   /* schedule_preamble_block: the block's nodes in its order, or NULL */
+   struct util_dynarray *nodes;
 };
 
 struct sched_node {
@@ -52,6 +55,12 @@ struct sched_node {
     * are scheduled by then */
    int32_t delta;
    bool dirty;
+
+   /* schedule_preamble_block: the node's place in the block, the nodes it
+    * waits for and the longest path of reads from it to the block's end */
+   unsigned index, deps, path, loads;
+   uint32_t ready;
+   bool done;
 };
 
 struct sched_reader {
@@ -91,6 +100,13 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
    /* Last memory store, to serialize loads and stores against */
    struct sched_node *memory_store = NULL;
 
+   /* AGX_G15_LAT=ldfree: the loads since that store, which the next one follows
+    * while they keep no order among themselves */
+   bool ldfree = ctx->key->dev.gpu_generation >= 15 &&
+                 (agx_g15_latency() & AGX_G15_LAT_LDFREE);
+   struct util_dynarray loads;
+   util_dynarray_init(&loads, NULL);
+
    agx_foreach_instr_in_block(block, I) {
       /* Don't touch control flow */
       if (instr_after_logical_end(I))
@@ -100,6 +116,11 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
       node->instr = I;
       node->dirty = true;
       dag_init_node(dag, &node->dag);
+
+      if (s->nodes) {
+         node->index = util_dynarray_num_elements(s->nodes, struct sched_node *);
+         util_dynarray_append(s->nodes, node);
+      }
 
       /* Reads depend on writes, no other hazards in SSA */
       agx_foreach_ssa_src(I, src) {
@@ -137,16 +158,28 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
       else if (dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
          serialize(node, &memory_load);
 
-      if (dep == AGX_SCHEDULE_CLASS_LOAD || dep == AGX_SCHEDULE_CLASS_STORE ||
-          dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
+      if (ldfree && dep == AGX_SCHEDULE_CLASS_LOAD && !I->coherent &&
+          I->op != AGX_OPCODE_LOCAL_LOAD) {
+         add_dep(node, memory_store);
+         util_dynarray_append(&loads, node);
+      } else if (dep == AGX_SCHEDULE_CLASS_LOAD ||
+                 dep == AGX_SCHEDULE_CLASS_STORE ||
+                 dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier) {
+         util_dynarray_foreach(&loads, struct sched_node *, l)
+            add_dep(node, *l);
+         util_dynarray_clear(&loads);
          serialize(node, &memory_store);
+      }
 
       if (dep == AGX_SCHEDULE_CLASS_COVERAGE || barrier)
          serialize(node, &coverage);
 
       /* Make sure side effects happen before a discard */
-      if (discards)
+      if (discards) {
          add_dep(node, memory_store);
+         util_dynarray_foreach(&loads, struct sched_node *, l)
+            add_dep(node, *l);
+      }
 
       if (dep == AGX_SCHEDULE_CLASS_PRELOAD)
          serialize(node, &preload);
@@ -326,6 +359,184 @@ live_size(const BITSET_WORD *live, unsigned alloc, const uint8_t *size)
       n += size[v];
 
    return n;
+}
+
+/* AGX_G15_LAT=plevel: the preamble's order, top down, as if each read took
+ * PREAMBLE_LATENCY instructions. The whole draw waits for the preamble and
+ * nothing else of it runs meanwhile, so its reads go out as soon as their
+ * addresses are there, what they need before the rest, and the rest runs while
+ * they are under way; Apple's constant programs read so (Cyberpunk 2077's: 7
+ * waits a fragment program for 41 loads). The registers are the only limit. */
+#define PREAMBLE_LATENCY 300
+
+static signed
+preamble_delta(const struct sched_node *n, const uint32_t *readers,
+               const BITSET_WORD *live_out, const uint8_t *size)
+{
+   const agx_instr *I = n->instr;
+   signed delta = 0;
+
+   agx_foreach_ssa_dest(I, d) {
+      if (readers[I->dest[d].value] ||
+          BITSET_TEST(live_out, I->dest[d].value))
+         delta += size[I->dest[d].value];
+   }
+
+   agx_foreach_ssa_src(I, src) {
+      unsigned v = I->src[src].value, uses = 0;
+      bool dupe = false;
+
+      agx_foreach_ssa_src(I, o) {
+         if (I->src[o].value == v) {
+            dupe |= o < src;
+            ++uses;
+         }
+      }
+
+      if (!dupe && readers[v] == uses && !BITSET_TEST(live_out, v))
+         delta -= size[v];
+   }
+
+   return delta;
+}
+
+/* Returns the order's time, or UINT32_MAX where its peak pressure passes max
+ * halves; else the order is applied if apply is set. An instruction is taken no
+ * further than window from the first one left, so that a small window keeps the
+ * block's own order's pressure. */
+static uint32_t
+schedule_preamble_block(agx_context *ctx, agx_block *block,
+                        struct sched_ctx *s, const uint8_t *size, signed max,
+                        unsigned window, bool apply)
+{
+   unsigned n = util_dynarray_num_elements(s->nodes, struct sched_node *);
+   struct sched_node **nodes = s->nodes->data;
+   if (n < 2)
+      return 0;
+
+   uint32_t *readers = calloc(s->alloc, sizeof(uint32_t));
+   BITSET_WORD *live_out = calloc(BITSET_WORDS(s->alloc), sizeof(BITSET_WORD));
+   live_init(live_out, s->alloc, &block->live_out);
+
+   /* The pressure starts with what is live into the block */
+   memcpy(s->live, live_out, BITSET_WORDS(s->alloc) * sizeof(BITSET_WORD));
+   agx_foreach_instr_in_block_rev(block, I)
+      live_update(s->live, I);
+
+   signed pressure = live_size(s->live, s->alloc, size);
+
+   for (unsigned i = 0; i < n; ++i) {
+      agx_foreach_ssa_src(nodes[i]->instr, src)
+         readers[nodes[i]->instr->src[src].value]++;
+   }
+
+   /* Edges to what a node waits for; nodes is a topological order */
+   for (signed i = n - 1; i >= 0; --i) {
+      struct sched_node *node = nodes[i];
+      bool load = is_texture(s, node->instr);
+      unsigned path = node->path + (load ? PREAMBLE_LATENCY : 1);
+      unsigned loads = node->loads + load;
+      node->deps = util_dynarray_num_elements(&node->dag.edges, struct dag_edge);
+
+      util_dynarray_foreach(&node->dag.edges, struct dag_edge, e) {
+         struct sched_node *child = container_of(e->child, struct sched_node, dag);
+         child->path = MAX2(child->path, path);
+         child->loads = MAX2(child->loads, loads);
+      }
+   }
+
+   struct sched_node **order = calloc(n, sizeof(*order));
+   uint32_t t = 0;
+   unsigned first = 0;
+   signed peak = pressure;
+
+   for (unsigned k = 0; k < n; ++k) {
+      struct sched_node *best = NULL;
+      signed best_delta = 0;
+
+      while (nodes[first]->done)
+         ++first;
+
+      for (unsigned i = first; i < n && i - first < window; ++i) {
+         struct sched_node *c = nodes[i];
+         if (c->done || c->deps)
+            continue;
+
+         signed delta = preamble_delta(c, readers, live_out, size);
+         bool better;
+
+         if (!best) {
+            better = true;
+         } else if (pressure + MIN2(delta, best_delta) > s->target) {
+            /* Out of registers: what takes the least */
+            better = delta < best_delta;
+         } else if ((pressure + delta > s->target) !=
+                    (pressure + best_delta > s->target)) {
+            better = pressure + delta <= s->target;
+         } else if ((c->ready > t) != (best->ready > t)) {
+            better = c->ready <= t;
+         } else if (c->ready > t && c->ready != best->ready) {
+            better = c->ready < best->ready;
+         } else {
+            /* Reads and what they need, the longest chain first */
+            unsigned a = c->loads + is_texture(s, c->instr);
+            unsigned b = best->loads + is_texture(s, best->instr);
+            bool ca = a != 0, cb = b != 0;
+
+            if (ca != cb)
+               better = ca;
+            else if (ca && c->path != best->path)
+               better = c->path > best->path;
+            else if (ca)
+               better = false;
+            else
+               better = delta < best_delta;
+         }
+
+         if (better) {
+            best = c;
+            best_delta = delta;
+         }
+      }
+
+      assert(best && "a DAG has a head");
+      t = MAX2(t, best->ready) + 1;
+      best->done = true;
+      order[k] = best;
+      pressure += best_delta;
+      peak = MAX2(peak, pressure);
+
+      agx_foreach_ssa_src(best->instr, src)
+         readers[best->instr->src[src].value]--;
+
+      /* What waited for it alone */
+      uint32_t ready =
+         t + (is_texture(s, best->instr) ? PREAMBLE_LATENCY : 0);
+      for (unsigned i = 0; i < n; ++i) {
+         if (nodes[i]->done || !nodes[i]->deps)
+            continue;
+
+         util_dynarray_foreach(&nodes[i]->dag.edges, struct dag_edge, e) {
+            if (e->child == &best->dag) {
+               nodes[i]->deps--;
+               nodes[i]->ready = MAX2(nodes[i]->ready, ready);
+            }
+         }
+      }
+   }
+
+   /* Apply it, above what create_dag left at the block's end */
+   if (apply && peak <= max) {
+      for (signed i = n - 1; i >= 0; --i) {
+         agx_remove_instruction(order[i]->instr);
+         list_add(&order[i]->instr->link, &block->instructions);
+      }
+   }
+
+   free(order);
+   free(readers);
+   free(live_out);
+   return peak <= max ? t : UINT32_MAX;
 }
 
 /* Returns how far an early schedule went past the budget when it was not
@@ -540,8 +751,56 @@ agx_pressure_schedule(agx_context *ctx)
     * gathers) reached 110 halves against 88, and 170 against 168. */
    bool fit = early_tex && (agx_g15_latency() & AGX_G15_LAT_FIT);
 
+   /* The preamble has the registers of the whole file */
+   struct util_dynarray nodes;
+   util_dynarray_init(&nodes, memctx);
+   bool plevel = early_tex && ctx->is_preamble &&
+                 (agx_g15_latency() & AGX_G15_LAT_PLEVEL);
    agx_foreach_block(ctx, block) {
       sctx.target = budget;
+      sctx.nodes = plevel ? &nodes : NULL;
+
+      if (plevel) {
+         /* The allocator does not spill here, and its vectors leave holes */
+         const signed max = debug_get_num_option("AGX_G15_PRE_MAX", 152);
+         static const struct {
+            uint8_t less;
+            unsigned window;
+         } tries[] = {{0, ~0},   {16, ~0},  {32, ~0}, {0, 256},
+                      {16, 256}, {16, 128}, {16, 64}, {16, 32}};
+         /* The first where it fits; else the fastest of those that do */
+         uint32_t best_time = UINT32_MAX;
+         unsigned best = 0;
+
+         for (unsigned i = 0; i <= ARRAY_SIZE(tries); ++i) {
+            bool last = i == ARRAY_SIZE(tries);
+            unsigned k = last ? best : i;
+            if (last && best_time == UINT32_MAX)
+               break;
+
+            sctx.target = max - tries[k].less;
+            util_dynarray_clear(&nodes);
+            sctx.dag = create_dag(ctx, block, memctx, last_write, &sctx);
+            uint32_t time =
+               schedule_preamble_block(ctx, block, &sctx, size, max,
+                                       tries[k].window, i == 0 || last);
+            util_dynarray_clear(&sctx.readers);
+            memset(first_reader, 0xff, ctx->alloc * sizeof(int32_t));
+
+            if (time < best_time) {
+               best_time = time;
+               best = k;
+               if (i == 0)
+                  break;
+            }
+         }
+
+         if (best_time != UINT32_MAX)
+            continue;
+
+         sctx.target = budget;
+         sctx.nodes = NULL;
+      }
 
       for (unsigned attempt = 0;; ++attempt) {
          sctx.dag = create_dag(ctx, block, memctx, last_write, &sctx);
