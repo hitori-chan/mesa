@@ -142,6 +142,7 @@ struct hk_video_capture {
 
 #define HK_VIDEO_OUTPUT_BUFFERS 4
 #define HK_VIDEO_MAX_CAPTURE    32
+#define HK_VIDEO_MAX_SLOTS      17
 
 struct hk_av1_grain_state;
 
@@ -154,6 +155,8 @@ struct hk_video_session {
 
    /* The configured CAPTURE format, from the destination's layout */
    struct hk_video_layout layout;
+   /* The bytes of a picture's memory the decoder has */
+   uint64_t picture_B;
    uint32_t output_size_B;
 
    struct {
@@ -164,6 +167,10 @@ struct hk_video_session {
 
    struct hk_video_capture capture[HK_VIDEO_MAX_CAPTURE];
    unsigned capture_count;
+
+   /* The picture of each DPB slot, kept bound whether or not a command names
+    * the slot. Only compared, never followed. */
+   struct agx_bo *slots[HK_VIDEO_MAX_SLOTS];
 
    uint64_t next_ts;
    uint64_t use_clock;
