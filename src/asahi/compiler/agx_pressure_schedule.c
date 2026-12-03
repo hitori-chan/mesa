@@ -539,6 +539,41 @@ schedule_preamble_block(agx_context *ctx, agx_block *block,
    return peak <= max ? t : UINT32_MAX;
 }
 
+/* The block's time in its own order by the same model, and its peak pressure */
+static uint32_t
+block_time(agx_block *block, struct sched_ctx *s, const uint8_t *size,
+           uint32_t *ready, signed *peak)
+{
+   uint32_t t = 0;
+
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+
+      agx_foreach_ssa_src(I, src)
+         t = MAX2(t, ready[I->src[src].value]);
+      ++t;
+      agx_foreach_ssa_dest(I, d)
+         ready[I->dest[d].value] = t + (is_texture(s, I) ? PREAMBLE_LATENCY : 0);
+   }
+
+   agx_foreach_instr_in_block(block, I) {
+      agx_foreach_ssa_dest(I, d)
+         ready[I->dest[d].value] = 0;
+   }
+
+   live_init(s->live, s->alloc, &block->live_out);
+   signed pressure = live_size(s->live, s->alloc, size);
+   *peak = pressure;
+   agx_foreach_instr_in_block_rev(block, I) {
+      pressure += calculate_pressure_delta(I, s->live);
+      *peak = MAX2(*peak, pressure);
+      live_update(s->live, I);
+   }
+
+   return t;
+}
+
 /* Returns how far an early schedule went past the budget when it was not
  * kept for that, else 0 */
 static signed
@@ -704,6 +739,49 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
    return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 }
 
+/* The block by schedule_preamble_block where that takes less than time: the
+ * first try where it fits max halves, else the fastest of those that do */
+static bool
+schedule_by_level(agx_context *ctx, agx_block *block, struct sched_ctx *s,
+                  const uint8_t *size, void *memctx,
+                  struct sched_node **last_write, signed max, uint32_t time)
+{
+   static const struct {
+      uint8_t less;
+      unsigned window;
+   } tries[] = {{0, ~0}, {16, ~0}, {32, ~0}, {0, 256},
+                {16, 256}, {16, 128}, {16, 64}, {16, 32}};
+   uint32_t best_time = time;
+   unsigned best = ~0;
+
+   for (unsigned i = 0; i <= ARRAY_SIZE(tries); ++i) {
+      bool last = i == ARRAY_SIZE(tries);
+      unsigned k = last ? best : i;
+      if (k == ~0u)
+         break;
+
+      s->target = max - tries[k].less;
+      util_dynarray_clear(s->nodes);
+      s->dag = create_dag(ctx, block, memctx, last_write, s);
+      uint32_t t = schedule_preamble_block(ctx, block, s, size, max,
+                                           tries[k].window, last);
+      util_dynarray_foreach(&s->readers, struct sched_reader, r) {
+         agx_foreach_ssa_src(r->node->instr, src)
+            s->first_reader[r->node->instr->src[src].value] = -1;
+      }
+      util_dynarray_clear(&s->readers);
+
+      if (!last && t < best_time) {
+         best_time = t;
+         best = k;
+         if (i == 0)
+            i = ARRAY_SIZE(tries) - 1;
+      }
+   }
+
+   return best != ~0u;
+}
+
 void
 agx_pressure_schedule(agx_context *ctx)
 {
@@ -756,46 +834,20 @@ agx_pressure_schedule(agx_context *ctx)
    util_dynarray_init(&nodes, memctx);
    bool plevel = early_tex && ctx->is_preamble &&
                  (agx_g15_latency() & AGX_G15_LAT_PLEVEL);
+   bool mlevel = early_tex && !ctx->is_preamble &&
+                 (agx_g15_latency() & AGX_G15_LAT_MLEVEL);
+   uint32_t *ready =
+      mlevel ? rzalloc_array(memctx, uint32_t, ctx->alloc) : NULL;
+
    agx_foreach_block(ctx, block) {
       sctx.target = budget;
       sctx.nodes = plevel ? &nodes : NULL;
 
       if (plevel) {
          /* The allocator does not spill here, and its vectors leave holes */
-         const signed max = debug_get_num_option("AGX_G15_PRE_MAX", 152);
-         static const struct {
-            uint8_t less;
-            unsigned window;
-         } tries[] = {{0, ~0},   {16, ~0},  {32, ~0}, {0, 256},
-                      {16, 256}, {16, 128}, {16, 64}, {16, 32}};
-         /* The first where it fits; else the fastest of those that do */
-         uint32_t best_time = UINT32_MAX;
-         unsigned best = 0;
-
-         for (unsigned i = 0; i <= ARRAY_SIZE(tries); ++i) {
-            bool last = i == ARRAY_SIZE(tries);
-            unsigned k = last ? best : i;
-            if (last && best_time == UINT32_MAX)
-               break;
-
-            sctx.target = max - tries[k].less;
-            util_dynarray_clear(&nodes);
-            sctx.dag = create_dag(ctx, block, memctx, last_write, &sctx);
-            uint32_t time =
-               schedule_preamble_block(ctx, block, &sctx, size, max,
-                                       tries[k].window, i == 0 || last);
-            util_dynarray_clear(&sctx.readers);
-            memset(first_reader, 0xff, ctx->alloc * sizeof(int32_t));
-
-            if (time < best_time) {
-               best_time = time;
-               best = k;
-               if (i == 0)
-                  break;
-            }
-         }
-
-         if (best_time != UINT32_MAX)
+         if (schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
+                               debug_get_num_option("AGX_G15_PRE_MAX", 152),
+                               UINT32_MAX))
             continue;
 
          sctx.target = budget;
@@ -817,6 +869,15 @@ agx_pressure_schedule(agx_context *ctx)
             break;
 
          sctx.target -= over;
+      }
+
+      if (mlevel) {
+         signed peak;
+         uint32_t time = block_time(block, &sctx, size, ready, &peak);
+         sctx.nodes = &nodes;
+         schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
+                           MAX2(budget, peak), time);
+         sctx.nodes = NULL;
       }
    }
 
