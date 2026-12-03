@@ -27,6 +27,7 @@
 #include "agx3_pack.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_nir.h"
 #include "agx_debug.h"
 
 /* agx3_kind_names' order */
@@ -1843,7 +1844,10 @@ a3_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_set(a, MEM_REG, a3_memreg(a, MEM_REG, reg, type, a3_mem_mask[I->mask]));
    a3_set(a, MEM_BASE, a3_membase(a, MEM_BASE, base));
    a3_set(a, MEM_INDEX, a3_memidx(a, MEM_INDEX, index));
-   a3_set(a, MEM_SHIFT, a3_memshift(a, I->shift + a3_format_shift(I->format)));
+   a3_set(a, MEM_SHIFT,
+          a3_memshift(a, (I->shift & AGX_MEM_BYTE_SHIFT)
+                            ? I->shift & ~AGX_MEM_BYTE_SHIFT
+                            : I->shift + a3_format_shift(I->format)));
    a3_set(a, MEM_OFFSET, 0);
    if (!store) {
       /* q0 (bit 20): another load follows at once (agx3_batch_reads); q1
