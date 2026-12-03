@@ -378,6 +378,11 @@ hk_hevc_parse_slice(const uint8_t *data, size_t size,
       if (s->slice_type != 2) {
          const bool is_b = s->slice_type == 0;
 
+         /* As the application parsed it from the file: 255 + 1 is 0 in u8 */
+         if (pps->num_ref_idx_l0_default_active_minus1 > 14 ||
+             pps->num_ref_idx_l1_default_active_minus1 > 14)
+            return false;
+
          s->num_ref_idx_active[0] = pps->num_ref_idx_l0_default_active_minus1 + 1;
          if (is_b)
             s->num_ref_idx_active[1] =

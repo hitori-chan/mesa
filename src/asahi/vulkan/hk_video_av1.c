@@ -224,6 +224,8 @@ hk_av1_fill_frame(const StdVideoAV1SequenceHeader *seq,
          (pic->flags.segmentation_update_data
              ? V4L2_AV1_SEGMENTATION_FLAG_UPDATE_DATA : 0);
 
+      static const int16_t limits[V4L2_AV1_SEG_LVL_MAX] = {255, 63, 63, 63,
+                                                           63, 7};
       const StdVideoAV1Segmentation *s = pic->pSegmentation;
       for (unsigned i = 0; s && i < V4L2_AV1_MAX_SEGMENTS; i++) {
          for (unsigned j = 0; j < V4L2_AV1_SEG_LVL_MAX; j++) {
@@ -232,7 +234,11 @@ hk_av1_fill_frame(const StdVideoAV1SequenceHeader *seq,
 
             out->segmentation.feature_enabled[i] |=
                V4L2_AV1_SEGMENT_FEATURE_ENABLED(j);
-            out->segmentation.feature_data[i][j] = s->FeatureData[i][j];
+            /* Clip3 of 5.9.14: the kernel refuses a value past it */
+            out->segmentation.feature_data[i][j] =
+               CLAMP(s->FeatureData[i][j],
+                     j < V4L2_AV1_SEG_LVL_REF_FRAME ? -limits[j] : 0,
+                     limits[j]);
             out->segmentation.last_active_seg_id = i;
             if (j >= V4L2_AV1_SEG_LVL_REF_FRAME)
                out->segmentation.flags |=
