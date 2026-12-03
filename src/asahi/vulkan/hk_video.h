@@ -142,6 +142,8 @@ struct hk_video_capture {
 #define HK_VIDEO_OUTPUT_BUFFERS 4
 #define HK_VIDEO_MAX_CAPTURE    32
 
+struct hk_av1_grain_state;
+
 struct hk_video_session {
    struct vk_video_session vk;
    enum hk_video_codec codec;
@@ -164,6 +166,9 @@ struct hk_video_session {
 
    uint64_t next_ts;
    uint64_t use_clock;
+
+   /* AV1 film grain's buffers */
+   struct hk_av1_grain_state *grain;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_video_session, vk.base, VkVideoSessionKHR,

@@ -389,3 +389,61 @@ hk_av1_fill_frame(const StdVideoAV1SequenceHeader *seq,
 
    return true;
 }
+
+bool
+hk_av1_fill_grain(const StdVideoAV1SequenceHeader *seq,
+                  const StdVideoDecodeAV1PictureInfo *pic,
+                  struct hk_av1_grain_params *out)
+{
+   const StdVideoAV1FilmGrain *g = pic->pFilmGrain;
+   const StdVideoAV1ColorConfig *color = seq->pColorConfig;
+
+   if (!pic->flags.apply_grain || !g ||
+       g->num_y_points > ARRAY_SIZE(out->point_y_value) ||
+       g->num_cb_points > ARRAY_SIZE(out->point_cb_value) ||
+       g->num_cr_points > ARRAY_SIZE(out->point_cr_value))
+      return false;
+
+   *out = (struct hk_av1_grain_params){
+      .grain_seed = g->grain_seed,
+      .num_y_points = g->num_y_points,
+      .num_cb_points = g->num_cb_points,
+      .num_cr_points = g->num_cr_points,
+      .chroma_scaling_from_luma = g->flags.chroma_scaling_from_luma,
+      .grain_scaling_minus_8 = g->grain_scaling_minus_8,
+      .ar_coeff_lag = g->ar_coeff_lag,
+      .ar_coeff_shift_minus_6 = g->ar_coeff_shift_minus_6,
+      .grain_scale_shift = g->grain_scale_shift,
+      .cb_mult = g->cb_mult,
+      .cb_luma_mult = g->cb_luma_mult,
+      .cb_offset = g->cb_offset,
+      .cr_mult = g->cr_mult,
+      .cr_luma_mult = g->cr_luma_mult,
+      .cr_offset = g->cr_offset,
+      .overlap_flag = g->flags.overlap_flag,
+      .clip_to_restricted_range = g->flags.clip_to_restricted_range,
+      .bit_depth = color ? color->BitDepth : 8,
+      .subsampling_x = color ? color->subsampling_x : 1,
+      .subsampling_y = color ? color->subsampling_y : 1,
+      .mono_chrome = color && color->flags.mono_chrome,
+      .mc_identity = color && color->matrix_coefficients ==
+                                 STD_VIDEO_AV1_MATRIX_COEFFICIENTS_IDENTITY,
+   };
+
+   memcpy(out->point_y_value, g->point_y_value, g->num_y_points);
+   memcpy(out->point_y_scaling, g->point_y_scaling, g->num_y_points);
+   memcpy(out->point_cb_value, g->point_cb_value, g->num_cb_points);
+   memcpy(out->point_cb_scaling, g->point_cb_scaling, g->num_cb_points);
+   memcpy(out->point_cr_value, g->point_cr_value, g->num_cr_points);
+   memcpy(out->point_cr_scaling, g->point_cr_scaling, g->num_cr_points);
+
+   /* Coded bytes in a signed type */
+   for (unsigned i = 0; i < ARRAY_SIZE(out->ar_coeffs_y); i++)
+      out->ar_coeffs_y[i] = (uint8_t)g->ar_coeffs_y_plus_128[i] - 128;
+   for (unsigned i = 0; i < ARRAY_SIZE(out->ar_coeffs_cb); i++) {
+      out->ar_coeffs_cb[i] = (uint8_t)g->ar_coeffs_cb_plus_128[i] - 128;
+      out->ar_coeffs_cr[i] = (uint8_t)g->ar_coeffs_cr_plus_128[i] - 128;
+   }
+
+   return hk_av1_grain_supported(out);
+}
