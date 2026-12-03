@@ -102,8 +102,7 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
 
    /* AGX_G15_LAT=ldfree: the loads since that store, which the next one follows
     * while they keep no order among themselves */
-   bool ldfree = ctx->key->dev.gpu_generation >= 15 &&
-                 (agx_g15_latency() & AGX_G15_LAT_LDFREE);
+   bool ldfree = s->early_tex && (agx_g15_latency() & AGX_G15_LAT_LDFREE);
    struct util_dynarray loads;
    util_dynarray_init(&loads, memctx);
 
