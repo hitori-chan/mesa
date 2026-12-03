@@ -144,6 +144,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"ldfree",  AGX_G15_LAT_LDFREE, "G15: the scheduler may reorder loads that no store or barrier separates"},
    {"plevel",  AGX_G15_LAT_PLEVEL, "G15: the preamble issues its loads level by level: all that need no other first, then those that need those"},
    {"mlevel",  AGX_G15_LAT_MLEVEL, "G15: the main program's blocks in the same way, within the early loads' budget, where they wait less by the same model"},
+   {"vec8",    AGX_G15_LAT_VEC8, "G15: a vector of bytes in one load"},
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
@@ -1691,6 +1692,33 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
       unsigned mask = 0xff;
 
       assert(nr <= 4);
+
+      /* Or the bytes as the load packs them, two to a half */
+      if (nr > 1 && (agx_g15_latency() & AGX_G15_LAT_VEC8)) {
+         unsigned n = DIV_ROUND_UP(nr, 2);
+         agx_index packed = agx_vec_temp(b->shader, AGX_SIZE_16, n);
+         agx_index halves[2];
+
+         agx_device_load_to(b, packed, addr,
+                            sign_extend ? offset : agx_abs(offset), fmt,
+                            BITFIELD_MASK(nr), shift, nir_is_coherent(instr));
+         agx_emit_split(b, halves, packed, n);
+
+         for (unsigned c = 0; c < nr; ++c) {
+            agx_index half = halves[c / 2];
+            comps[c] = agx_temp(b->shader, dest.size);
+            if (c & 1) {
+               agx_bfeil_to(b, comps[c], agx_zero(), half, agx_immediate(8), 8);
+            } else {
+               agx_and_to(b, comps[c], half, agx_immediate(mask));
+            }
+         }
+
+         agx_emit_collect_to(b, dest, nr, comps);
+         agx_emit_cached_split(b, dest, nr);
+         return;
+      }
+
       for (unsigned c = 0; c < nr; ++c) {
          agx_index idx = offset;
          unsigned idx_shift = shift;

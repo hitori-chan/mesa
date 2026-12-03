@@ -187,6 +187,11 @@ agx_write_registers(const agx_instr *I, unsigned d)
    case AGX_OPCODE_STACK_LOAD:
    case AGX_OPCODE_LD_TILE:
    case AGX_OPCODE_SCS_LOAD:
+      /* Bytes two to a half (G15's vec8) */
+      if (I->op == AGX_OPCODE_DEVICE_LOAD && I->format == AGX_FORMAT_I8 &&
+          util_bitcount(I->mask) > 1 && agx_channels(I->dest[d]) < util_bitcount(I->mask))
+         return DIV_ROUND_UP(util_bitcount(I->mask), 2);
+
       /* Can write 16-bit or 32-bit. Anything logically 64-bit is already
        * expanded to 32-bit in the mask.
        */
