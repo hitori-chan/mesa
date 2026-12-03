@@ -3814,11 +3814,11 @@ struct a3_crs {
 /* AGX_G15_LAT=crshare. Apple's code writes a coordinate once and reads it in
  * every texture that takes it (Cyberpunk 2077's lighting shader: seven fetches
  * at cr12), q1 saying which is the last; Mesa wrote it for each. Within a
- * block, a 2D texture whose words are those of one before it, of the same
- * kind, reads its crs, and its copies go. The crs stay reserved from the first
- * such texture to the last (a3_crs_block), at most A3_SHARE_MAX pairs at a
+ * block, a 2D or 2D array texture whose words are those of one before it, of the
+ * same kind, reads its crs, and its copies go. The crs stay reserved from the first
+ * such texture to the last (a3_crs_block), at most A3_SHARE_MAX quads at a
  * time, and no other instruction with crs of its own comes between. */
-#define A3_SHARE_MAX 8
+#define A3_SHARE_MAX 4
 
 struct a3_word {
    const agx_instr *def; /* the last writer in the block, null for none */
@@ -3858,11 +3858,19 @@ a3_is_tex(const agx_instr *I)
           I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
 }
 
-/* Two coordinate words and nothing else in crs */
+static bool
+a3_tex_flat(const agx_instr *I)
+{
+   return I->dim == AGX_DIM_1D || I->dim == AGX_DIM_1D_ARRAY ||
+          I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY;
+}
+
+/* Coordinate words (and a layer's) and nothing else in crs */
 static bool
 a3_tex_sharable(const agx_instr *I)
 {
-   return a3_is_tex(I) && a3_tex_crs(I) == 2 &&
+   return a3_is_tex(I) && a3_tex_flat(I) && a3_tex_crs(I) <= 4 &&
+          !I->shadow && !a3_tex_lod_word(I) && !a3_tex_offset_in_word(I) &&
           I->src[0].type == AGX_INDEX_REGISTER &&
           I->src[0].size == AGX_SIZE_32;
 }
@@ -3981,14 +3989,14 @@ static void
 a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
              struct a3_crs *c, bool emit)
 {
-   /* crs a later texture of the block reads (agx3_share_crs): the pairs from
+   /* crs a later texture of the block reads (agx3_share_crs): the quads from
     * share_lo up, clear of what another texture may take at cr0 */
    uint64_t reserved = 0;
-   unsigned share_lo = 4;
+   unsigned share_lo = 8;
 
    if (agx_g15_latency() & AGX_G15_LAT_CRSHARE) {
       agx_foreach_instr_in_block(block, I) {
-         if (a3_is_tex(I) && a3_tex_crs(I) > 2)
+         if (a3_is_tex(I) && (a3_tex_crs(I) > 4 || !a3_tex_flat(I)))
             share_lo = 12;
       }
    }
@@ -4031,8 +4039,7 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
           * uniform bias as F28 instead). The others keep cr0 (Apple's 3D
           * samples all read from cr0; other firsts not verified) */
          unsigned span = a3_tex_crs(I);
-         bool flat = I->dim == AGX_DIM_1D || I->dim == AGX_DIM_1D_ARRAY ||
-                     I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY;
+         bool flat = a3_tex_flat(I);
          unsigned step = span == 2 ? 2 : 4;
          I->g15_cr = 0;
          if (I->g15_cr_from) {
@@ -4041,15 +4048,15 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
             /* the lowest free pair, or one no later texture needs, after a
              * wait */
             unsigned cr = ~0u;
-            for (unsigned k = share_lo; k < A3_TEX_CRS; k += 2) {
-               if (!(reserved & BITFIELD64_RANGE(k, 2)) &&
-                   (cr == ~0u || !(all & BITFIELD64_RANGE(k, 2)))) {
+            for (unsigned k = share_lo; k < A3_TEX_CRS; k += 4) {
+               if (!(reserved & BITFIELD64_RANGE(k, 4)) &&
+                   (cr == ~0u || !(all & BITFIELD64_RANGE(k, 4)))) {
                   cr = k;
-                  if (!(all & BITFIELD64_RANGE(k, 2)))
+                  if (!(all & BITFIELD64_RANGE(k, 4)))
                      break;
                }
             }
-            assert(cr != ~0u && "at most A3_SHARE_MAX pairs");
+            assert(cr != ~0u && "at most A3_SHARE_MAX quads");
             I->g15_cr = cr;
             c->last_tex = cr;
          } else if (span == 2 || (flat && span <= 4 &&
