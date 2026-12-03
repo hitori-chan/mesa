@@ -128,6 +128,8 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"crloop", AGX_G15_LAT_CRLOOP, "G15: a loop header's busy coordinate registers from its back edge, not all of them (agx3_assign_crs)"},
    {"fit",    AGX_G15_LAT_FIT,    "G15: an early schedule past the budget retried under a lower target, not dropped (agx_pressure_schedule)"},
    {"groups", AGX_G15_LAT_GROUPS, "G15: loads and textures in result groups 3, 4 and 5, and 1 in fragment and compute shaders, not 3 and 4 alone (agx_insert_waits)"},
+   {"uniload", AGX_G15_LAT_UNILOAD, "G15: a load from a uniform address that several branches repeat is done once (agx_nir_merge_uniform_loads)"},
+   {"gcm",    AGX_G15_LAT_GCM,    "G15: code that several branches repeat moves ahead of them (nir_opt_gcm, value numbering), not on by default"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -5500,6 +5502,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       /* Don't clobber txf sampler */
       if (sizes[2] == 0)
          sizes[2]++;
+
+      if (g15 && (agx_g15_latency() & AGX_G15_LAT_GCM))
+         NIR_PASS(_, nir, nir_opt_gcm, true);
+
+      if (g15 && (agx_g15_latency() & AGX_G15_LAT_UNILOAD))
+         NIR_PASS(_, nir, agx_nir_merge_uniform_loads);
 
       NIR_PASS(_, nir, agx_nir_opt_preamble, sizes, g15);
 
