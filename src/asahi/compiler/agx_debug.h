@@ -115,9 +115,11 @@ uint32_t agx_g15_minlod(void);
 enum agx_g15_spill {
    AGX_G15_SPILL_ST   = BITFIELD_BIT(0),
    AGX_G15_SPILL_SWAP = BITFIELD_BIT(1),
+   AGX_G15_SPILL_PHI  = BITFIELD_BIT(2),
 };
 
-#define AGX_G15_SPILL_DEFAULT (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP)
+#define AGX_G15_SPILL_DEFAULT                                                  \
+   (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP | AGX_G15_SPILL_PHI)
 
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
