@@ -256,6 +256,11 @@ hk_h264_parse_slice(const uint8_t *data, size_t size,
    s->slice_type = slice_type % 5;
    s->pic_parameter_set_id = hk_bits_ue(b);
 
+   /* The SPS and the PPS are as the application parsed them from the file */
+   if (sps->log2_max_frame_num_minus4 > 12 ||
+       sps->log2_max_pic_order_cnt_lsb_minus4 > 12)
+      return false;
+
    if (sps->flags.separate_colour_plane_flag)
       hk_bits_u(b, 2); /* colour_plane_id */
 
@@ -294,6 +299,10 @@ hk_h264_parse_slice(const uint8_t *data, size_t size,
 
    if (s->slice_type == HK_H264_B)
       s->direct_spatial_mv_pred = hk_bits_flag(b);
+
+   if (pps->num_ref_idx_l0_default_active_minus1 > 31 ||
+       pps->num_ref_idx_l1_default_active_minus1 > 31)
+      return false;
 
    s->num_ref_idx_active_minus1[0] = pps->num_ref_idx_l0_default_active_minus1;
    s->num_ref_idx_active_minus1[1] = pps->num_ref_idx_l1_default_active_minus1;
