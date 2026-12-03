@@ -206,8 +206,8 @@ hk_get_image_format_features(struct hk_physical_device *pdev,
    if (cosited_chroma)
       features |= VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT;
 
-   if (pdev->video.present && vk_format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
-       tiling == VK_IMAGE_TILING_OPTIMAL) {
+   if (tiling == VK_IMAGE_TILING_OPTIMAL &&
+       hk_video_format_supported(pdev, vk_format)) {
       features |= VK_FORMAT_FEATURE_2_VIDEO_DECODE_OUTPUT_BIT_KHR |
                   VK_FORMAT_FEATURE_2_VIDEO_DECODE_DPB_BIT_KHR;
    }
@@ -490,13 +490,13 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    if (features == 0)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   /* Decode pictures: 2D NV12, optimal (linear as the AVD writes it), one
-    * layer and level (a layer past the first cannot be a V4L2 CAPTURE
+   /* Decode pictures: 2D NV12 or P010, optimal (linear as the AVD writes it),
+    * one layer and level (a layer past the first cannot be a V4L2 CAPTURE
     * buffer, which starts at its dma-buf's start) */
    const bool video = hk_video_usage(all_usage);
+   VkExtent2D video_extent = {0, 0};
    if (video) {
-      if (!pdev->video.present ||
-          pImageFormatInfo->format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+      if (!hk_video_format_supported(pdev, pImageFormatInfo->format) ||
           pImageFormatInfo->tiling != VK_IMAGE_TILING_OPTIMAL ||
           pImageFormatInfo->type != VK_IMAGE_TYPE_2D ||
           (pImageFormatInfo->flags &
@@ -510,9 +510,14 @@ hk_GetPhysicalDeviceImageFormatProperties2(
                         VK_IMAGE_USAGE_VIDEO_DECODE_SRC_BIT_KHR)))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-      VkResult result = hk_video_check_profile_list(pImageFormatInfo->pNext);
+      VkResult result =
+         hk_video_check_profile_list(pdev, pImageFormatInfo->pNext);
       if (result != VK_SUCCESS)
          return result;
+
+      if (!hk_video_profiles_take(pdev, pImageFormatInfo->pNext,
+                                  pImageFormatInfo->format, &video_extent))
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
 
    if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
@@ -771,8 +776,8 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (video) {
-      maxExtent.width = MIN2(maxExtent.width, pdev->video.max_width);
-      maxExtent.height = MIN2(maxExtent.height, pdev->video.max_height);
+      maxExtent.width = MIN2(maxExtent.width, video_extent.width);
+      maxExtent.height = MIN2(maxExtent.height, video_extent.height);
       maxMipLevels = 1;
       maxArraySize = 1;
       sampleCounts = VK_SAMPLE_COUNT_1_BIT;
@@ -1092,13 +1097,13 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
    }
 
    /* A decode picture takes the layout of the AVD's CAPTURE format: linear
-    * NV12, its rows and chroma where the node puts them, the decoder's
+    * NV12 or P010, its rows and chroma where the node puts them, the decoder's
     * reference copy and motion vectors after (hk_video.c) */
    if (hk_video_usage(image->vk.usage)) {
       struct hk_physical_device *pdev = hk_device_physical(dev);
 
-      if (pCreateInfo->format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
-          !hk_video_get_layout(pdev, pCreateInfo->extent.width,
+      if (!hk_video_get_layout(pdev, pCreateInfo->format, pCreateInfo->pNext,
+                               pCreateInfo->extent.width,
                                pCreateInfo->extent.height,
                                &image->video_layout))
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);

@@ -25,6 +25,9 @@
 #define HK_HEVC_MAX_REFS  16
 /* V4L2_CID_STATELESS_HEVC_ENTRY_POINT_OFFSETS' dimension on the AVD */
 #define HK_HEVC_MAX_ENTRY 256
+/* V4L2_CID_STATELESS_HEVC_SLICE_PARAMS' dimension on the AVD, the most a level
+ * allows (A.4.1) */
+#define HK_HEVC_MAX_SLICES 600
 
 /* A short-term reference picture set (7.4.8): what an inter predicted one is
  * derived from */
@@ -77,6 +80,10 @@ struct hk_hevc_slice {
 };
 
 const uint8_t *hk_hevc_skip_start_code(const uint8_t *data, size_t *size);
+
+/* The bytes of the NAL unit at data, to the next start code or the end, without
+ * trailing zeros: the kernel takes a slice's size to be its NAL unit's */
+size_t hk_hevc_nal_size(const uint8_t *data, size_t size);
 
 /* Parses the slice segment header of the NAL unit at data (its header's first
  * byte first). prev is the segment before it in the picture, NULL for the
