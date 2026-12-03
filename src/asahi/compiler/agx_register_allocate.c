@@ -102,6 +102,9 @@ struct ra_ctx {
 
    /* For affinities */
    agx_instr **src_to_collect_phi;
+   /* The register each variable was last in, in any block: a hint */
+   uint16_t *last_reg;
+
    struct phi_web_node *phi_web;
 
    /* If bit i of used_regs is set, and register i is the first consecutive
@@ -564,6 +567,7 @@ set_ssa_to_reg(struct ra_ctx *rctx, unsigned ssa, unsigned reg)
    *(rctx->count[cls]) = MAX2(*(rctx->count[cls]), reg + rctx->ncomps[ssa]);
 
    rctx->ssa_to_reg[ssa] = reg;
+   rctx->last_reg[ssa] = reg;
 
    if (cls == RA_GPR) {
       rctx->reg_to_ssa[reg] = ssa;
@@ -1183,6 +1187,19 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       agx_foreach_ssa_src(phi, s) {
          if (try_coalesce_with(rctx, phi->src[s], count, bound, true, &out))
             return out;
+      }
+
+      /* A source of another block, where it last was */
+      if (agx_g15_spill() & AGX_G15_SPILL_PHI) {
+         agx_foreach_ssa_src(phi, s) {
+            unsigned v = phi->src[s].value, base = rctx->last_reg[v];
+
+            if (BITSET_TEST(rctx->visited, v) && v != idx.value &&
+                phi->src[s].memory == idx.memory && base % align == 0 &&
+                base + count <= bound &&
+                !BITSET_TEST_COUNT(rctx->used_regs[cls], base, count))
+               return base;
+         }
       }
 
       /* If we're in a loop, we may have already allocated the phi. Try that. */
@@ -1961,6 +1978,7 @@ agx_ra(agx_context *ctx)
     * by a phi. The resulting union-find structure will be the webs.
     */
    struct phi_web_node *phi_web = calloc(ctx->alloc, sizeof(*phi_web));
+   uint16_t *last_reg = calloc(ctx->alloc, sizeof(*last_reg));
    for (unsigned i = 0; i < ctx->alloc; ++i) {
       phi_web[i].parent = i;
    }
@@ -2081,6 +2099,7 @@ agx_ra(agx_context *ctx)
          .block = block,
          .src_to_collect_phi = src_to_collect_phi,
          .phi_web = phi_web,
+         .last_reg = last_reg,
          .ncomps = ncomps,
          .ncomps_unrounded = ncomps_unrounded,
          .sizes = sizes,
@@ -2241,6 +2260,7 @@ agx_ra(agx_context *ctx)
    }
 
    free(phi_web);
+   free(last_reg);
    free(src_to_collect_phi);
    free(ncomps);
    free(ncomps_unrounded);
