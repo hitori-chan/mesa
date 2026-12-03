@@ -726,15 +726,31 @@ agx_emit_move_before_phi(agx_context *ctx, agx_block *block,
 
    /* Look for the phi writing the destination */
    agx_foreach_phi_in_block(block, phi) {
-      if (!phi->dest[0].has_reg)
+      agx_index dest = phi->dest[0];
+
+      /* A live-in value moved before, by a phi of registers alone: move that */
+      if (dest.type == AGX_INDEX_REGISTER) {
+         if (!dest.memory && dest.value == copy->src.value) {
+            phi->dest[0].value = copy->dest;
+            return;
+         }
+
+         continue;
+      }
+
+      if (!dest.has_reg || dest.memory)
          continue;
 
-      if (agx_is_equiv(agx_as_register(phi->dest[0]), copy->src) &&
-          !phi->dest[0].memory) {
-
+      if (agx_is_equiv(agx_as_register(dest), copy->src)) {
          phi->dest[0].reg = copy->dest;
          return;
       }
+
+      /* A vector is copied by its components, the last first: the first moves
+       * the phi, and with it the others */
+      if (copy->src.value > dest.reg &&
+          copy->src.value < dest.reg + agx_index_size_16(dest))
+         return;
    }
 
    /* There wasn't such a phi, so it's live-in. Insert a phi instead. */
@@ -990,6 +1006,14 @@ try_coalesce_with(struct ra_ctx *rctx, agx_index ssa, unsigned count,
    return true;
 }
 
+/* AGX_G15_SPILL=phi */
+static bool
+ra_phi_arm(const agx_context *ctx)
+{
+   return ctx->key->dev.gpu_generation >= 15 &&
+          (agx_g15_spill() & AGX_G15_SPILL_PHI);
+}
+
 /* The register most of a phi's sources are in at the ends of their blocks, if it
  * is free: the copies on those edges go away. ssa_to_reg is the block's own and
  * holds no phi source, so this reads what the predecessors left in the phi. */
@@ -1208,7 +1232,7 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       }
 
       /* A source of another block, where it last was */
-      if (agx_g15_spill() & AGX_G15_SPILL_PHI) {
+      if (ra_phi_arm(rctx->shader)) {
          agx_foreach_ssa_src(phi, s) {
             unsigned v = phi->src[s].value, base = rctx->last_reg[v];
 
@@ -1330,7 +1354,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
 
    /* The phis that take a source's register first, so that another phi does not
     * take it as any free one */
-   if (agx_g15_spill() & AGX_G15_SPILL_PHI) {
+   if (ra_phi_arm(rctx->shader)) {
       agx_foreach_phi_in_block(block, phi) {
          unsigned reg;
 
