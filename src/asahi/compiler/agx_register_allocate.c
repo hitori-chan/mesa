@@ -102,6 +102,9 @@ struct ra_ctx {
 
    /* For affinities */
    agx_instr **src_to_collect_phi;
+   /* The register each variable was last in, in any block: a hint */
+   uint16_t *last_reg;
+
    struct phi_web_node *phi_web;
 
    /* If bit i of used_regs is set, and register i is the first consecutive
@@ -564,6 +567,7 @@ set_ssa_to_reg(struct ra_ctx *rctx, unsigned ssa, unsigned reg)
    *(rctx->count[cls]) = MAX2(*(rctx->count[cls]), reg + rctx->ncomps[ssa]);
 
    rctx->ssa_to_reg[ssa] = reg;
+   rctx->last_reg[ssa] = reg;
 
    if (cls == RA_GPR) {
       rctx->reg_to_ssa[reg] = ssa;
@@ -722,6 +726,9 @@ agx_emit_move_before_phi(agx_context *ctx, agx_block *block,
 
    /* Look for the phi writing the destination */
    agx_foreach_phi_in_block(block, phi) {
+      if (!phi->dest[0].has_reg)
+         continue;
+
       if (agx_is_equiv(agx_as_register(phi->dest[0]), copy->src) &&
           !phi->dest[0].memory) {
 
@@ -983,6 +990,58 @@ try_coalesce_with(struct ra_ctx *rctx, agx_index ssa, unsigned count,
    return true;
 }
 
+/* The register most of a phi's sources are in at the ends of their blocks, if it
+ * is free: the copies on those edges go away. ssa_to_reg is the block's own and
+ * holds no phi source, so this reads what the predecessors left in the phi. */
+static bool
+pick_phi_reg(struct ra_ctx *rctx, agx_instr *phi, unsigned *out)
+{
+   agx_index dest = phi->dest[0];
+   enum ra_class cls = ra_class_for_index(dest);
+   unsigned count = rctx->ncomps[dest.value];
+   unsigned bound = ra_bound(rctx, cls, dest.value);
+   unsigned best = 0;
+
+   /* Where the phi that takes this one has its other sources, or is: a lesser
+    * vote, for a value merged again and again */
+   const agx_instr *outer = rctx->src_to_collect_phi[dest.value];
+   if (outer && outer->op != AGX_OPCODE_PHI)
+      outer = NULL;
+
+   agx_foreach_ssa_src(phi, s) {
+      unsigned reg = phi->src[s].reg, votes = 0;
+
+      if (!phi->src[s].has_reg || phi->src[s].memory != dest.memory ||
+          reg % count || reg + count > bound ||
+          BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count))
+         continue;
+
+      agx_foreach_ssa_src(phi, t) {
+         votes += 4 * (phi->src[t].has_reg && phi->src[t].reg == reg &&
+                       phi->src[t].memory == dest.memory);
+      }
+
+      if (outer) {
+         agx_foreach_ssa_src(outer, t) {
+            unsigned v = outer->src[t].value;
+            votes += v != dest.value && BITSET_TEST(rctx->visited, v) &&
+                     outer->src[t].memory == dest.memory &&
+                     rctx->last_reg[v] == reg;
+         }
+
+         votes += outer->dest[0].type == AGX_INDEX_NORMAL &&
+                  outer->dest[0].has_reg && outer->dest[0].reg == reg;
+      }
+
+      if (votes > best) {
+         best = votes;
+         *out = reg;
+      }
+   }
+
+   return best > 0;
+}
+
 static unsigned
 pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
 {
@@ -1148,6 +1207,19 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
             return out;
       }
 
+      /* A source of another block, where it last was */
+      if (agx_g15_spill() & AGX_G15_SPILL_PHI) {
+         agx_foreach_ssa_src(phi, s) {
+            unsigned v = phi->src[s].value, base = rctx->last_reg[v];
+
+            if (BITSET_TEST(rctx->visited, v) && v != idx.value &&
+                phi->src[s].memory == idx.memory && base % align == 0 &&
+                base + count <= bound &&
+                !BITSET_TEST_COUNT(rctx->used_regs[cls], base, count))
+               return base;
+         }
+      }
+
       /* If we're in a loop, we may have already allocated the phi. Try that. */
       if (phi->dest[0].has_reg) {
          unsigned base = phi->dest[0].reg;
@@ -1254,6 +1326,20 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    /* G15: reserve the texture and sampler table base pairs, past those */
    if (rctx->shader->g15_tex_base) {
       BITSET_SET_COUNT(used_regs_gpr, AGX_G15_TEX_BASE_REG, 8);
+   }
+
+   /* The phis that take a source's register first, so that another phi does not
+    * take it as any free one */
+   if (agx_g15_spill() & AGX_G15_SPILL_PHI) {
+      agx_foreach_phi_in_block(block, phi) {
+         unsigned reg;
+
+         if (phi->dest[0].type == AGX_INDEX_NORMAL && !phi->dest[0].has_reg &&
+             pick_phi_reg(rctx, phi, &reg)) {
+            assign_regs(rctx, phi->dest[0], reg);
+            agx_set_dests(rctx, phi);
+         }
+      }
    }
 
    agx_foreach_instr_in_block(block, I) {
@@ -1910,6 +1996,7 @@ agx_ra(agx_context *ctx)
     * by a phi. The resulting union-find structure will be the webs.
     */
    struct phi_web_node *phi_web = calloc(ctx->alloc, sizeof(*phi_web));
+   uint16_t *last_reg = calloc(ctx->alloc, sizeof(*last_reg));
    for (unsigned i = 0; i < ctx->alloc; ++i) {
       phi_web[i].parent = i;
    }
@@ -2030,6 +2117,7 @@ agx_ra(agx_context *ctx)
          .block = block,
          .src_to_collect_phi = src_to_collect_phi,
          .phi_web = phi_web,
+         .last_reg = last_reg,
          .ncomps = ncomps,
          .ncomps_unrounded = ncomps_unrounded,
          .sizes = sizes,
@@ -2190,6 +2278,7 @@ agx_ra(agx_context *ctx)
    }
 
    free(phi_web);
+   free(last_reg);
    free(src_to_collect_phi);
    free(ncomps);
    free(ncomps_unrounded);
