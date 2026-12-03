@@ -4963,6 +4963,11 @@ a3_hints(const agx_instr *I)
    case AGX_OPCODE_SIN_PT_2:
    case AGX_OPCODE_ITER:
       return BITFIELD_BIT(A3_CACHE) | BITFIELD_BIT(A3_LU);
+   /* A spill to a stack register, as Apple's `mov stN, ^rM` */
+   case AGX_OPCODE_STACK_STORE:
+      return I->g15_st && (agx_g15_latency() & AGX_G15_LAT_LASTUSE)
+                ? BITFIELD_BIT(A3_LU)
+                : 0;
    /* Apple's encoder takes no last use on a derivative's source (its trees'
     * f29 == 0): the other lanes of the quad read it */
    case AGX_OPCODE_DFDX:
@@ -4990,7 +4995,9 @@ a3_pack_hinted(struct util_dynarray *emission, struct util_dynarray *fixups,
 
    a3_pack_instr(emission, fixups, I, scratch_B, hints, &emitted, trial);
 
-   if (emitted > 1 && (hints & BITFIELD_BIT(A3_LU))) {
+   /* (a spill's words are registers of their own) */
+   if (emitted > 1 && (hints & BITFIELD_BIT(A3_LU)) &&
+       I->op != AGX_OPCODE_STACK_STORE) {
       emission->size = start;
       emitted = 0;
       a3_pack_instr(emission, fixups, I, scratch_B,
