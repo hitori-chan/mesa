@@ -1452,9 +1452,9 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    _mesa_blake3_update(&blake3_ctx, &lat, sizeof(lat));
 
    /* [tr] the switches in force, a job's proof of its arm */
-   fprintf(stderr, "hk-tr: arms lat=%#x iflimit=%u minlod=%#x spill=%#x\n",
+   fprintf(stderr, "hk-tr: arms lat=%#x iflimit=%u minlod=%#x spill=%#x rob=%#x texops=%#x\n",
            agx_g15_latency(), agx_g15_if_limit(), agx_g15_minlod(),
-           agx_g15_spill());
+           agx_g15_spill(), hk_g15_robust(), agx_g15_texops());
 
    /* HK_G15_ROBUST's arms the same way */
    const uint32_t rob = hk_g15_robust();
