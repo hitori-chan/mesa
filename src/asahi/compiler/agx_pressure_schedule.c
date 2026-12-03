@@ -25,6 +25,9 @@ struct sched_ctx {
    BITSET_WORD *live;
    unsigned alloc;
 
+   /* AGX_G15_LAT=ldfree in this schedule */
+   bool ldfree;
+
    /* G15: issue the textures early (agx_pressure_schedule), while the live
     * registers (pressure, in 16-bit halves) stay within budget; the device
     * loads too with AGX_G15_LAT=load */
@@ -102,7 +105,7 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
 
    /* AGX_G15_LAT=ldfree: the loads since that store, which the next one follows
     * while they keep no order among themselves */
-   bool ldfree = s->early_tex && (agx_g15_latency() & AGX_G15_LAT_LDFREE);
+   bool ldfree = s->ldfree;
    struct util_dynarray loads;
    util_dynarray_init(&loads, memctx);
 
@@ -785,6 +788,29 @@ schedule_by_level(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    return best != ~0u;
 }
 
+static void
+schedule_by_pressure(agx_context *ctx, agx_block *block, struct sched_ctx *s,
+                     const uint8_t *size, void *memctx,
+                     struct sched_node **last_write, bool fit)
+{
+   for (unsigned attempt = 0;; ++attempt) {
+      s->dag = create_dag(ctx, block, memctx, last_write, s);
+      signed over = pressure_schedule_block(ctx, block, s, size);
+
+      /* Back to no readers for the next block */
+      util_dynarray_foreach(&s->readers, struct sched_reader, r) {
+         agx_foreach_ssa_src(r->node->instr, src)
+            s->first_reader[r->node->instr->src[src].value] = -1;
+      }
+      util_dynarray_clear(&s->readers);
+
+      if (!fit || over <= 0 || attempt == 4)
+         break;
+
+      s->target -= over;
+   }
+}
+
 void
 agx_pressure_schedule(agx_context *ctx)
 {
@@ -839,12 +865,16 @@ agx_pressure_schedule(agx_context *ctx)
                  (agx_g15_latency() & AGX_G15_LAT_PLEVEL);
    bool mlevel = early_tex && !ctx->is_preamble &&
                  (agx_g15_latency() & AGX_G15_LAT_MLEVEL);
-   uint32_t *ready =
-      mlevel ? rzalloc_array(memctx, uint32_t, ctx->alloc) : NULL;
+   uint32_t *ready = early_tex && !ctx->is_preamble
+                        ? rzalloc_array(memctx, uint32_t, ctx->alloc)
+                        : NULL;
+
+   bool ldfree = early_tex && (agx_g15_latency() & AGX_G15_LAT_LDFREE);
 
    agx_foreach_block(ctx, block) {
       sctx.target = budget;
       sctx.nodes = plevel ? &nodes : NULL;
+      sctx.ldfree = ldfree && ctx->is_preamble;
 
       if (plevel) {
          if (schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
@@ -855,21 +885,39 @@ agx_pressure_schedule(agx_context *ctx)
          sctx.nodes = NULL;
       }
 
-      for (unsigned attempt = 0;; ++attempt) {
-         sctx.dag = create_dag(ctx, block, memctx, last_write, &sctx);
-         signed over = pressure_schedule_block(ctx, block, &sctx, size);
+      schedule_by_pressure(ctx, block, &sctx, size, memctx, last_write, fit);
 
-         /* Back to no readers for the next block */
-         util_dynarray_foreach(&sctx.readers, struct sched_reader, r) {
-            agx_foreach_ssa_src(r->node->instr, src)
-               first_reader[r->node->instr->src[src].value] = -1;
+      /* Then again with the loads in any order, kept where the block waits less
+       * for it, or as long with no more registers: the choice of a load by the
+       * registers alone may also pull it next to its reader (the RT kernels'
+       * any-hits, a tier lower and no faster) */
+      if (ldfree && !ctx->is_preamble) {
+         struct util_dynarray first;
+         util_dynarray_init(&first, memctx);
+         agx_foreach_instr_in_block(block, I)
+            util_dynarray_append(&first, I);
+
+         signed peak, free_peak;
+         uint32_t time = block_time(block, &sctx, size, ready, &peak);
+
+         sctx.ldfree = true;
+         sctx.target = budget;
+         schedule_by_pressure(ctx, block, &sctx, size, memctx, last_write,
+                              fit);
+         uint32_t free_time = block_time(block, &sctx, size, ready, &free_peak);
+
+         /* Near the budget it may spill: the registers come first there */
+         bool better = peak > budget - budget / 8 && free_peak != peak
+                          ? free_peak < peak
+                          : free_time < time - time / 16 ||
+                               (free_time <= time && free_peak <= peak);
+
+         if (!better) {
+            agx_foreach_instr_in_block_safe(block, I)
+               list_del(&I->link);
+            util_dynarray_foreach(&first, agx_instr *, I)
+               list_addtail(&(*I)->link, &block->instructions);
          }
-         util_dynarray_clear(&sctx.readers);
-
-         if (!fit || over <= 0 || attempt == 4)
-            break;
-
-         sctx.target -= over;
       }
 
       if (mlevel) {
