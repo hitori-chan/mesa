@@ -143,6 +143,28 @@ hk_hevc_skip_start_code(const uint8_t *data, size_t *size)
    return data;
 }
 
+size_t
+hk_hevc_nal_size(const uint8_t *data, size_t size)
+{
+   for (size_t i = 0; i + 2 < size;) {
+      const uint8_t *one = memchr(data + i + 2, 1, size - i - 2);
+      if (!one)
+         break;
+
+      if (!one[-1] && !one[-2]) {
+         size = one - data - 2;
+         break;
+      }
+
+      i = one - data - 1;
+   }
+
+   while (size && !data[size - 1])
+      size--;
+
+   return size;
+}
+
 /* st_ref_pic_set()'s syntax, from the SPS or a slice header */
 struct hk_hevc_rps_syntax {
    bool inter;

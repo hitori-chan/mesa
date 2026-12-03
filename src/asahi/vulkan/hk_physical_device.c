@@ -1633,7 +1633,10 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    hk_video_probe(pdev);
    supported_extensions.KHR_video_queue = pdev->video.present;
    supported_extensions.KHR_video_decode_queue = pdev->video.present;
-   supported_extensions.KHR_video_decode_h264 = pdev->video.present;
+   supported_extensions.KHR_video_decode_h264 =
+      pdev->video.codecs[HK_VIDEO_CODEC_H264].present;
+   supported_extensions.KHR_video_decode_h265 =
+      pdev->video.codecs[HK_VIDEO_CODEC_HEVC].present;
 
    struct vk_features supported_features;
    hk_get_device_features(&pdev->dev, instance, &supported_extensions,
@@ -1901,7 +1904,7 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
             vk_find_struct(p->pNext, QUEUE_FAMILY_VIDEO_PROPERTIES_KHR);
          if (vid) {
             vid->videoCodecOperations =
-               video ? VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR : 0;
+               video ? hk_video_codec_operations(pdev) : 0;
          }
 
          VkQueueFamilyQueryResultStatusPropertiesKHR *status = vk_find_struct(
