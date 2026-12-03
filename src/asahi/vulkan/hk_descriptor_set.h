@@ -63,12 +63,15 @@ struct hk_sampled_image_descriptor_g15 {
    struct agx_border_packed border;
    uint16_t lod_bias_fp16;
 
-   /* Together: a sample through a separate sampler loads both at once. A
-    * separate sampler's own descriptor has Direct3D's level step here. */
+   /* A separate sampler's own descriptor has Direct3D's level step here, with
+    * the bias: both are loaded at once */
+   uint16_t min_lod_uint16;
+
+   /* Together: a sample through a separate sampler loads both at once. srgb is
+    * last: where a texel buffer's descriptor is sampled as a texture, it is
+    * the top of residency_bitmap, an address, and 0. */
    uint16_t min_lod_fp16;
    uint16_t srgb;
-
-   uint16_t min_lod_uint16;
 };
 static_assert(sizeof(struct hk_sampled_image_descriptor_g15) == 64,
               "the G15 layout takes the same space");

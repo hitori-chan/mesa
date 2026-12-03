@@ -1321,12 +1321,17 @@ agx_nir_merge_uniform_loads(nir_shader *nir)
 
    bool progress = false;
    if (take->entries) {
-      hash_table_foreach(remap, e) {
-         nir_def *from = (nir_def *)e->key, *to = e->data;
+      /* In program order: the uses' order is the preamble's to see */
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_def *from = nir_instr_def(instr);
+            struct hash_entry *e =
+               from ? _mesa_hash_table_search(remap, from) : NULL;
 
-         if (_mesa_set_search(take, to)) {
-            nir_def_rewrite_uses(from, to);
-            progress = true;
+            if (e && _mesa_set_search(take, e->data)) {
+               nir_def_rewrite_uses(from, e->data);
+               progress = true;
+            }
          }
       }
    }
