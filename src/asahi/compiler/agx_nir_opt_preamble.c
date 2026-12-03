@@ -5,7 +5,11 @@
  */
 
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_instr_set.h"
+#include "util/hash_table.h"
 #include "util/macros.h"
+#include "util/set.h"
+#include "util/u_dynarray.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
 #include "agx_nir_texture.h"
@@ -1157,6 +1161,186 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
    /* the handles, loads and preamble values the pairs replaced */
    if (progress)
       nir_opt_dce(nir);
+
+   return progress;
+}
+
+/* A load that gives one value for the whole invocation, whichever branch it is
+ * in: a constant load that may be speculated, at an address from constants and
+ * system values alone */
+static bool
+uniform_load(nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_constant_agx:
+      return nir_intrinsic_can_reorder(intr) &&
+             (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE);
+   default:
+      return false;
+   }
+}
+
+/* Fewer copies than this are left alone, and no more 16-bit halves than this
+ * are kept for the shader's whole length: what the preamble does not take
+ * lives in registers */
+#define MERGE_MIN_COPIES 3
+#define MERGE_MAX_HALVES 16
+
+struct merged_load {
+   nir_def *def;
+   unsigned copies;
+};
+
+static int
+cmp_merged_load(const void *a_, const void *b_)
+{
+   const struct merged_load *a = a_, *b = b_;
+
+   if (a->copies != b->copies)
+      return a->copies < b->copies ? 1 : -1;
+
+   return a->def->index < b->def->index ? -1 : 1;
+}
+
+/*
+ * CSE keeps a copy of a uniform load in each branch that has one, and the
+ * preamble weighs each copy alone: Cyberpunk 2077's ray-tracing kernels load a
+ * descriptor heap's offsets before each sample, 42 times. Do such a load once,
+ * at the start. Its address is cloned there, value-numbered; the clones nothing
+ * takes are dead.
+ */
+bool
+agx_nir_merge_uniform_loads(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_instr *first = nir_block_first_instr(nir_start_block(impl));
+   if (!first)
+      return nir_no_progress(impl);
+
+   nir_index_ssa_defs(impl);
+   const unsigned nr = impl->ssa_alloc;
+
+   /* Each original value's clone at the start, if it has one, and each clone's
+    * loads */
+   nir_def **canon = calloc(nr, sizeof(*canon));
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   struct hash_table *copies = _mesa_pointer_hash_table_create(NULL);
+   struct set set;
+   nir_instr_set_init(&set, NULL);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         bool load = false, ok = false;
+
+         /* The clones are before first, and not visited */
+         if (!def || def->index >= nr)
+            continue;
+
+         switch (instr->type) {
+         case nir_instr_type_load_const:
+         case nir_instr_type_alu:
+            ok = true;
+            break;
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            load = uniform_load(intr);
+            ok = load || intr->intrinsic == nir_intrinsic_load_preamble ||
+                 intr->intrinsic == nir_intrinsic_load_root_agx ||
+                 intr->intrinsic == nir_intrinsic_load_descriptor_set_agx;
+            break;
+         }
+         default:
+            break;
+         }
+
+         if (!ok)
+            continue;
+
+         if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s)
+               ok &= canon[alu->src[s].src.ssa->index] != NULL;
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            for (unsigned s = 0; s < nir_intrinsic_infos[intr->intrinsic].num_srcs;
+                 ++s)
+               ok &= canon[intr->src[s].ssa->index] != NULL;
+         }
+
+         if (!ok)
+            continue;
+
+         nir_instr *clone = nir_instr_clone_deep(nir, instr, remap);
+         nir_instr_insert_before(first, clone);
+
+         nir_instr *match =
+            nir_instr_set_add_or_rewrite(&set, clone, NULL, NULL, NULL);
+         if (match) {
+            nir_instr_remove(clone);
+            clone = match;
+         }
+
+         canon[def->index] = nir_instr_def(clone);
+         _mesa_hash_table_insert(remap, def, nir_instr_def(clone));
+
+         if (load) {
+            struct hash_entry *e =
+               _mesa_hash_table_search(copies, nir_instr_def(clone));
+            uintptr_t n = e ? (uintptr_t)e->data : 0;
+            _mesa_hash_table_insert(copies, nir_instr_def(clone),
+                                    (void *)(n + 1));
+         }
+      }
+   }
+
+   /* The loads most often repeated, as far as the registers go */
+   struct util_dynarray loads = UTIL_DYNARRAY_INIT;
+   hash_table_foreach(copies, e) {
+      if ((uintptr_t)e->data >= MERGE_MIN_COPIES) {
+         struct merged_load l = {(nir_def *)e->key, (uintptr_t)e->data};
+         util_dynarray_append(&loads, l);
+      }
+   }
+
+   nir_index_ssa_defs(impl);
+   qsort(loads.data, util_dynarray_num_elements(&loads, struct merged_load),
+         sizeof(struct merged_load), cmp_merged_load);
+
+   struct set *take = _mesa_pointer_set_create(NULL);
+   unsigned halves = 0;
+   util_dynarray_foreach(&loads, struct merged_load, l) {
+      unsigned size = l->def->num_components * l->def->bit_size / 16;
+
+      if (halves + size <= MERGE_MAX_HALVES) {
+         halves += size;
+         _mesa_set_add(take, l->def);
+      }
+   }
+
+   bool progress = false;
+   if (take->entries) {
+      hash_table_foreach(remap, e) {
+         nir_def *from = (nir_def *)e->key, *to = e->data;
+
+         if (_mesa_set_search(take, to)) {
+            nir_def_rewrite_uses(from, to);
+            progress = true;
+         }
+      }
+   }
+
+   free(canon);
+   util_dynarray_fini(&loads);
+   _mesa_set_destroy(take, NULL);
+   _mesa_hash_table_destroy(copies, NULL);
+   _mesa_hash_table_destroy(remap, NULL);
+   nir_instr_set_fini(&set);
+
+   /* The clones nothing took, the loads replaced */
+   nir_progress(true, impl, nir_metadata_control_flow);
+   nir_opt_dce(nir);
 
    return progress;
 }
