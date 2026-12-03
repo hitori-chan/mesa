@@ -348,7 +348,7 @@ enum agx_lod_mode {
 struct agx_block;
 
 /* Keep synced with hash_instr */
-typedef struct {
+typedef struct agx_instr_s {
    /* Must be first */
    struct list_head link;
 
@@ -450,6 +450,11 @@ typedef struct {
 
    /* G15: a texture's first coordinate register (agx3_assign_crs) */
    unsigned g15_cr : 5;
+
+   /* G15: the texture whose coordinates this one reads too (agx3_share_crs),
+    * and whether a later one reads this one's */
+   struct agx_instr_s *g15_cr_from;
+   bool g15_cr_keep : 1;
 
    /* G15: an fmul_cf (or with AGX_G15_TEXOPS=direct or nocollect another ALU
     * op) that writes a texture's coordinate register itself, that cr plus

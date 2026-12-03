@@ -138,6 +138,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"batch", AGX_G15_LAT_BATCH, "G15: a load and a texture read say whether another follows at once, as Apple's (agx3_batch_reads)"},
    {"addr", AGX_G15_LAT_ADDR, "G15: a load's and a store's index in bytes where its shift is not the format's, not a 64-bit add before it (agx_nir_lower_address)"},
    {"shuf", AGX_G15_LAT_SHUF, "G15: a shuffle's lane from its own register, not copied to r0h first (agx_lower_divergent_shuffle)"},
+   {"crshare", AGX_G15_LAT_CRSHARE, "G15: texture reads at the same coordinates in a block share their coordinate registers, written once (agx3_share_crs)"},
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
