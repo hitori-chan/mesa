@@ -1824,6 +1824,8 @@ a3_mov_imm(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_emit(a, emission);
 }
 
+static int a3_op_at_bit(const struct a3 *a, unsigned b);
+
 static void
 a3_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 {
@@ -1843,6 +1845,16 @@ a3_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_set(a, MEM_INDEX, a3_memidx(a, MEM_INDEX, index));
    a3_set(a, MEM_SHIFT, a3_memshift(a, I->shift + a3_format_shift(I->format)));
    a3_set(a, MEM_OFFSET, 0);
+   if (!store) {
+      /* q0 (bit 20): another load follows at once (agx3_batch_reads); q1
+       * (bit 74): the base's last use, the index's its own operand's */
+      if (agx_g15_latency() & AGX_G15_LAT_BATCH)
+         a3_set(a, a3_op_at_bit(a, 20), I->g15_more);
+      if (agx_g15_latency() & AGX_G15_LAT_LASTUSE) {
+         a3_set(a, a3_op_at_bit(a, 74),
+                base.type == AGX_INDEX_REGISTER && base.discard);
+      }
+   }
    a3_emit(a, emission);
 }
 
@@ -2943,7 +2955,10 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_set(a, TEX_Q1, 1);
    /* 0 for a fetch and Apple's sample at a level in cr3 (gradients: a
     * guess) */
-   a3_set(a, TEX_Q2, (load || grad || (lodw && !bias)) ? 0 : 1);
+   if (agx_g15_latency() & AGX_G15_LAT_BATCH)
+      a3_set(a, TEX_Q2, !I->g15_more);
+   else
+      a3_set(a, TEX_Q2, (load || grad || (lodw && !bias)) ? 0 : 1);
    a3_set(a, TEX_WAIT, 1);
    a3_set(a, TEX_SS, a3_tex_index(a, TEX_SS, A3_SS, sampler));
    a3_set(a, TEX_USMP, a3_tex_pair(a, I->src[6]));
@@ -3265,6 +3280,37 @@ a3_reads_lanes(const agx_instr *I)
              I->sr == AGX_SR_IS_ACTIVE_THREAD;
    default:
       return false;
+   }
+}
+
+/* AGX_G15_LAT=batch: which loads and texture reads have another close behind
+ * in their block. Apple's compiler sets a load's q0 to 1 when the next load is
+ * at most three instructions on and to 0 at the last of a run, and a texture's
+ * q2 to 0 in a run and 1 at its last (D3DMetal's Cyberpunk 2077 shaders: 285 of
+ * 285 and 19 of 20 loads; 50 of 53 and 39 of 45 textures). Read as "more to
+ * come": a run is issued as one. */
+void
+agx3_batch_reads(agx_context *ctx)
+{
+   if (!(agx_g15_latency() & AGX_G15_LAT_BATCH))
+      return;
+
+   agx_foreach_block(ctx, block) {
+      unsigned load = UINT16_MAX, tex = UINT16_MAX;
+
+      agx_foreach_instr_in_block_rev(block, I) {
+         bool is_load = I->op == AGX_OPCODE_DEVICE_LOAD;
+         bool is_tex = I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                       I->op == AGX_OPCODE_TEXTURE_LOAD;
+
+         if (is_load)
+            I->g15_more = load <= 3;
+         else if (is_tex)
+            I->g15_more = tex <= 5;
+
+         load = is_load ? 0 : load + 1;
+         tex = is_tex ? 0 : tex + 1;
+      }
    }
 }
 
@@ -4963,6 +5009,10 @@ a3_hints(const agx_instr *I)
    case AGX_OPCODE_SIN_PT_2:
    case AGX_OPCODE_ITER:
       return BITFIELD_BIT(A3_CACHE) | BITFIELD_BIT(A3_LU);
+   /* A load's index (its base: a3_mem) */
+   case AGX_OPCODE_DEVICE_LOAD:
+      return (agx_g15_latency() & AGX_G15_LAT_LASTUSE) ? BITFIELD_BIT(A3_LU)
+                                                       : 0;
    /* A spill to a stack register, as Apple's `mov stN, ^rM` */
    case AGX_OPCODE_STACK_STORE:
       return I->g15_st && (agx_g15_latency() & AGX_G15_LAT_LASTUSE)

@@ -482,6 +482,10 @@ typedef struct {
 
    /* G15: such a fill waits for the spills still in flight (agx3_wait_spills) */
    bool g15_st_wait : 1;
+
+   /* G15: a load or a texture read with another close behind
+    * (agx3_batch_reads) */
+   bool g15_more : 1;
 } agx_instr;
 
 static inline void
@@ -1154,6 +1158,7 @@ void agx3_wait_tile_loads(agx_context *ctx);
 void agx3_fold_waits(agx_context *ctx);
 void agx3_wait_spills(agx_context *ctx);
 void agx3_end_helpers(agx_context *ctx);
+void agx3_batch_reads(agx_context *ctx);
 
 #ifndef NDEBUG
 void agx_validate(agx_context *ctx, const char *after_str);
