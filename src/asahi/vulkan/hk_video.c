@@ -1146,36 +1146,13 @@ hk_video_record_h265(struct hk_cmd_buffer *cmd,
    h->sps.pProfileTierLevel = NULL;
    h->sps.pDecPicBufMgr = NULL;
    h->sps.pScalingLists = NULL;
+   h->sps.pShortTermRefPicSet = NULL;
+   h->sps.pLongTermRefPicsSps = NULL;
    h->sps.pSequenceParameterSetVui = NULL;
    h->sps.pPredictorPaletteEntries = NULL;
    h->pps = *pps;
    h->pps.pScalingLists = NULL;
    h->pps.pPredictorPaletteEntries = NULL;
-
-   /* The slice headers name the SPS' reference picture sets */
-   if (sps->pShortTermRefPicSet && sps->num_short_term_ref_pic_sets) {
-      StdVideoH265ShortTermRefPicSet *st =
-         ralloc_array(cmd->video.ctx, StdVideoH265ShortTermRefPicSet,
-                      sps->num_short_term_ref_pic_sets);
-      if (!st)
-         return false;
-
-      memcpy(st, sps->pShortTermRefPicSet,
-             sps->num_short_term_ref_pic_sets * sizeof(*st));
-      h->sps.pShortTermRefPicSet = st;
-   } else {
-      h->sps.pShortTermRefPicSet = NULL;
-   }
-
-   if (sps->pLongTermRefPicsSps) {
-      StdVideoH265LongTermRefPicsSps *lt =
-         ralloc(cmd->video.ctx, StdVideoH265LongTermRefPicsSps);
-      if (!lt)
-         return false;
-
-      *lt = *sps->pLongTermRefPicsSps;
-      h->sps.pLongTermRefPicsSps = lt;
-   }
 
    hk_hevc_fill_sps(sps, &h->v4l2_sps);
    hk_hevc_fill_pps(pps, &h->v4l2_pps);
@@ -2026,6 +2003,10 @@ hk_video_decode_h265(struct hk_device *dev, struct hk_video_exec *x,
                           ARRAY_SIZE(dpb_of_slot), set.lt, &set.num_lt))
       return false;
 
+   /* The set says which are long-term: FFmpeg leaves the flag of some unset */
+   for (unsigned i = 0; i < set.num_lt; i++)
+      dp.dpb[set.lt[i]].flags |= V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE;
+
    dp.num_poc_st_curr_before = set.num_before;
    dp.num_poc_st_curr_after = set.num_after;
    dp.num_poc_lt_curr = set.num_lt;
@@ -2065,6 +2046,8 @@ hk_video_decode_h265(struct hk_device *dev, struct hk_video_exec *x,
       sl->size = hk_hevc_nal_size(sl->data, size);
 
       if (!hk_hevc_parse_slice(sl->data, sl->size, &h->sps, &h->pps,
+                               set.num_before + set.num_after + set.num_lt,
+                               h->pic.NumBitsForSTRefPicSetInSlice,
                                i ? &slices[i - 1].h : NULL, &sl->h) ||
           !hk_hevc_ref_lists(&sl->h, &set, list0, list1)) {
          mesa_loge("hk: video: slice segment %u of picture %d: a header the "

@@ -165,186 +165,6 @@ hk_hevc_nal_size(const uint8_t *data, size_t size)
    return size;
 }
 
-/* st_ref_pic_set()'s syntax, from the SPS or a slice header */
-struct hk_hevc_rps_syntax {
-   bool inter;
-   bool delta_sign;
-   unsigned delta_idx_minus1, abs_delta_minus1;
-   uint32_t used_by_curr, use_delta;
-
-   unsigned num_negative, num_positive;
-   uint32_t delta_s0_minus1[HK_HEVC_MAX_REFS];
-   uint32_t delta_s1_minus1[HK_HEVC_MAX_REFS];
-   uint32_t used_s0, used_s1;
-};
-
-/* 7.4.8: one set of the list, from the ones before it */
-static bool
-hk_hevc_derive_rps(const struct hk_hevc_rps_syntax *s,
-                   const struct hk_hevc_rps *sets, unsigned idx,
-                   struct hk_hevc_rps *out)
-{
-   memset(out, 0, sizeof(*out));
-
-   if (!s->inter) {
-      if (s->num_negative > HK_HEVC_MAX_REFS ||
-          s->num_positive > HK_HEVC_MAX_REFS - s->num_negative)
-         return false;
-
-      int32_t d = 0;
-      out->num_negative = s->num_negative;
-      for (unsigned i = 0; i < s->num_negative; i++) {
-         d -= (int32_t)s->delta_s0_minus1[i] + 1;
-         out->delta_s0[i] = d;
-      }
-
-      d = 0;
-      out->num_positive = s->num_positive;
-      for (unsigned i = 0; i < s->num_positive; i++) {
-         d += (int32_t)s->delta_s1_minus1[i] + 1;
-         out->delta_s1[i] = d;
-      }
-
-      out->used_s0 = s->used_s0;
-      out->used_s1 = s->used_s1;
-      return true;
-   }
-
-   if (s->delta_idx_minus1 + 1 > idx)
-      return false;
-
-   const struct hk_hevc_rps *r = &sets[idx - (s->delta_idx_minus1 + 1)];
-   const unsigned n = r->num_negative + r->num_positive;
-   const int32_t delta =
-      (s->delta_sign ? -1 : 1) * ((int32_t)s->abs_delta_minus1 + 1);
-   unsigned i = 0;
-
-#define PUT(list, used, d, j)                                                  \
-   do {                                                                        \
-      if (i >= HK_HEVC_MAX_REFS)                                               \
-         return false;                                                         \
-      if ((s->used_by_curr >> (j)) & 1)                                        \
-         out->used |= 1u << i;                                                 \
-      out->list[i++] = (d);                                                    \
-   } while (0)
-
-   /* (7-61) */
-   for (int j = (int)r->num_positive - 1; j >= 0; j--) {
-      int32_t d = r->delta_s1[j] + delta;
-      if (d < 0 && ((s->use_delta >> (r->num_negative + j)) & 1))
-         PUT(delta_s0, used_s0, d, r->num_negative + j);
-   }
-   if (delta < 0 && ((s->use_delta >> n) & 1))
-      PUT(delta_s0, used_s0, delta, n);
-   for (unsigned j = 0; j < r->num_negative; j++) {
-      int32_t d = r->delta_s0[j] + delta;
-      if (d < 0 && ((s->use_delta >> j) & 1))
-         PUT(delta_s0, used_s0, d, j);
-   }
-   out->num_negative = i;
-
-   /* (7-62) */
-   i = 0;
-   for (int j = (int)r->num_negative - 1; j >= 0; j--) {
-      int32_t d = r->delta_s0[j] + delta;
-      if (d > 0 && ((s->use_delta >> j) & 1))
-         PUT(delta_s1, used_s1, d, j);
-   }
-   if (delta > 0 && ((s->use_delta >> n) & 1))
-      PUT(delta_s1, used_s1, delta, n);
-   for (unsigned j = 0; j < r->num_positive; j++) {
-      int32_t d = r->delta_s1[j] + delta;
-      if (d > 0 && ((s->use_delta >> (r->num_negative + j)) & 1))
-         PUT(delta_s1, used_s1, d, r->num_negative + j);
-   }
-   out->num_positive = i;
-#undef PUT
-
-   return out->num_negative + out->num_positive <= HK_HEVC_MAX_REFS;
-}
-
-static bool
-hk_hevc_sps_rps(const StdVideoH265SequenceParameterSet *sps,
-                struct hk_hevc_rps sets[STD_VIDEO_H265_MAX_SHORT_TERM_REF_PIC_SETS])
-{
-   if (sps->num_short_term_ref_pic_sets >
-          STD_VIDEO_H265_MAX_SHORT_TERM_REF_PIC_SETS ||
-       (sps->num_short_term_ref_pic_sets && !sps->pShortTermRefPicSet))
-      return false;
-
-   for (unsigned i = 0; i < sps->num_short_term_ref_pic_sets; i++) {
-      const StdVideoH265ShortTermRefPicSet *p = &sps->pShortTermRefPicSet[i];
-      struct hk_hevc_rps_syntax s = {
-         .inter = p->flags.inter_ref_pic_set_prediction_flag,
-         .delta_sign = p->flags.delta_rps_sign,
-         /* Not in the bitstream for an SPS' set: inferred 0 */
-         .delta_idx_minus1 = 0,
-         .abs_delta_minus1 = p->abs_delta_rps_minus1,
-         .used_by_curr = p->used_by_curr_pic_flag,
-         /* Inferred 1 where the picture is used */
-         .use_delta = p->use_delta_flag | p->used_by_curr_pic_flag,
-         .num_negative = p->num_negative_pics,
-         .num_positive = p->num_positive_pics,
-         .used_s0 = p->used_by_curr_pic_s0_flag,
-         .used_s1 = p->used_by_curr_pic_s1_flag,
-      };
-
-      for (unsigned j = 0; j < HK_HEVC_MAX_REFS; j++) {
-         s.delta_s0_minus1[j] = p->delta_poc_s0_minus1[j];
-         s.delta_s1_minus1[j] = p->delta_poc_s1_minus1[j];
-      }
-
-      if (!hk_hevc_derive_rps(&s, sets, i, &sets[i]))
-         return false;
-   }
-
-   return true;
-}
-
-/* st_ref_pic_set(num_short_term_ref_pic_sets), in a slice header */
-static bool
-hk_hevc_parse_rps(struct hk_hevc_bits *b, const struct hk_hevc_rps *sets,
-                  unsigned num_sets, struct hk_hevc_rps *out)
-{
-   struct hk_hevc_rps_syntax s = {0};
-
-   if (num_sets)
-      s.inter = hk_bits_flag(b);
-
-   if (s.inter) {
-      s.delta_idx_minus1 = hk_bits_ue_max(b, num_sets - 1);
-      s.delta_sign = hk_bits_flag(b);
-      s.abs_delta_minus1 = hk_bits_ue_max(b, (1 << 15) - 1);
-      if (b->error)
-         return false;
-
-      const struct hk_hevc_rps *r = &sets[num_sets - 1 - s.delta_idx_minus1];
-      for (unsigned j = 0; j <= r->num_negative + r->num_positive; j++) {
-         bool used = hk_bits_flag(b);
-         bool use_delta = used || hk_bits_flag(b);
-
-         s.used_by_curr |= (uint32_t)used << j;
-         s.use_delta |= (uint32_t)use_delta << j;
-      }
-   } else {
-      s.num_negative = hk_bits_ue_max(b, HK_HEVC_MAX_REFS);
-      s.num_positive = hk_bits_ue_max(b, HK_HEVC_MAX_REFS - s.num_negative);
-      if (b->error)
-         return false;
-
-      for (unsigned i = 0; i < s.num_negative; i++) {
-         s.delta_s0_minus1[i] = hk_bits_ue_max(b, (1 << 15) - 1);
-         s.used_s0 |= (uint32_t)hk_bits_flag(b) << i;
-      }
-      for (unsigned i = 0; i < s.num_positive; i++) {
-         s.delta_s1_minus1[i] = hk_bits_ue_max(b, (1 << 15) - 1);
-         s.used_s1 |= (uint32_t)hk_bits_flag(b) << i;
-      }
-   }
-
-   return !b->error && hk_hevc_derive_rps(&s, sets, num_sets, out);
-}
-
 /* pred_weight_table() (7.3.6.3), the chroma offsets as (7-56) derives them */
 static void
 hk_hevc_parse_weights(struct hk_hevc_bits *b, struct hk_hevc_slice *s,
@@ -419,6 +239,7 @@ bool
 hk_hevc_parse_slice(const uint8_t *data, size_t size,
                     const StdVideoH265SequenceParameterSet *sps,
                     const StdVideoH265PictureParameterSet *pps,
+                    unsigned num_pic_total_curr, unsigned st_rps_bits,
                     const struct hk_hevc_slice *prev, struct hk_hevc_slice *s)
 {
    struct hk_hevc_bits bits;
@@ -495,62 +316,47 @@ hk_hevc_parse_slice(const uint8_t *data, size_t size,
 
       if (!idr) {
          const unsigned poc_bits = sps->log2_max_pic_order_cnt_lsb_minus4 + 4;
-         struct hk_hevc_rps sets[STD_VIDEO_H265_MAX_SHORT_TERM_REF_PIC_SETS];
-         struct hk_hevc_rps slice_rps;
-         const struct hk_hevc_rps *rps = &slice_rps;
-         const unsigned num_sets = sps->num_short_term_ref_pic_sets;
-
-         if (!hk_hevc_sps_rps(sps, sets))
-            return false;
-
          s->pic_order_cnt_lsb = hk_bits_u(b, poc_bits);
 
          if (!hk_bits_flag(b)) { /* short_term_ref_pic_set_sps_flag */
-            size_t start = b->pos;
-
-            if (!hk_hevc_parse_rps(b, sets, num_sets, &slice_rps))
+            /* Two bits at least */
+            if (!st_rps_bits)
                return false;
-            s->st_rps_bits = b->pos - start;
+
+            s->st_rps_bits = st_rps_bits;
+            for (unsigned left = st_rps_bits; left && !b->error;) {
+               unsigned n = MIN2(left, 16);
+
+               hk_bits_u(b, n);
+               left -= n;
+            }
          } else {
-            unsigned idx = hk_bits_u(b, hk_log2_ceil(num_sets));
+            unsigned idx =
+               hk_bits_u(b, hk_log2_ceil(sps->num_short_term_ref_pic_sets));
 
-            if (idx >= num_sets)
+            if (idx >= sps->num_short_term_ref_pic_sets)
                return false;
-            rps = &sets[idx];
          }
 
-         s->num_pic_total_curr =
-            util_bitcount(rps->used_s0) + util_bitcount(rps->used_s1);
-
          if (sps->flags.long_term_ref_pics_present_flag) {
-            const StdVideoH265LongTermRefPicsSps *lt = sps->pLongTermRefPicsSps;
             size_t start = b->pos;
             unsigned n_sps = 0;
 
-            if (sps->num_long_term_ref_pics_sps) {
-               if (!lt)
-                  return false;
+            if (sps->num_long_term_ref_pics_sps)
                n_sps = hk_bits_ue_max(b, sps->num_long_term_ref_pics_sps);
-            }
             unsigned n_pics = hk_bits_ue_max(b, HK_HEVC_MAX_REFS);
             if (b->error || n_sps + n_pics > HK_HEVC_MAX_REFS)
                return false;
 
             for (unsigned i = 0; i < n_sps + n_pics; i++) {
-               bool used;
-
                if (i < n_sps) {
-                  unsigned idx =
-                     hk_bits_u(b, hk_log2_ceil(sps->num_long_term_ref_pics_sps));
-                  if (idx >= sps->num_long_term_ref_pics_sps)
-                     return false;
-                  used = (lt->used_by_curr_pic_lt_sps_flag >> idx) & 1;
+                  /* lt_idx_sps */
+                  hk_bits_u(b, hk_log2_ceil(sps->num_long_term_ref_pics_sps));
                } else {
                   hk_bits_u(b, poc_bits); /* poc_lsb_lt */
-                  used = hk_bits_flag(b);
+                  hk_bits_flag(b);        /* used_by_curr_pic_lt_flag */
                }
 
-               s->num_pic_total_curr += used;
                if (hk_bits_flag(b)) /* delta_poc_msb_present_flag */
                   hk_bits_ue(b);    /* delta_poc_msb_cycle_lt */
             }
@@ -585,12 +391,12 @@ hk_hevc_parse_slice(const uint8_t *data, size_t size,
 
          if (b->error || s->num_ref_idx_active[0] > HK_HEVC_MAX_REFS ||
              s->num_ref_idx_active[1] > HK_HEVC_MAX_REFS ||
-             s->num_pic_total_curr == 0)
+             num_pic_total_curr == 0)
             return false;
 
          if (pps->flags.lists_modification_present_flag &&
-             s->num_pic_total_curr > 1) {
-            const unsigned n = hk_log2_ceil(s->num_pic_total_curr);
+             num_pic_total_curr > 1) {
+            const unsigned n = hk_log2_ceil(num_pic_total_curr);
 
             for (unsigned l = 0; l < (is_b ? 2 : 1); l++) {
                s->list_mod[l] = hk_bits_flag(b);
@@ -707,9 +513,7 @@ hk_hevc_ref_list(const struct hk_hevc_slice *s, unsigned l,
    uint8_t temp[2 * HK_HEVC_MAX_REFS];
    unsigned n = 0;
 
-   /* The lists' entries count NumPicTotalCurr pictures: a set with fewer or
-    * more would name the wrong ones */
-   if (!total || total != s->num_pic_total_curr || total > HK_HEVC_MAX_REFS)
+   if (!total || total > HK_HEVC_MAX_REFS)
       return false;
 
    const unsigned want = MAX2(s->num_ref_idx_active[l], total);
