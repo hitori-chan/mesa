@@ -724,3 +724,215 @@ hk_hevc_ref_lists(const struct hk_hevc_slice *s,
    return hk_hevc_ref_list(s, 0, set, list0) &&
           (s->slice_type != 0 || hk_hevc_ref_list(s, 1, set, list1));
 }
+
+void
+hk_hevc_fill_sps(const StdVideoH265SequenceParameterSet *sps,
+                 struct v4l2_ctrl_hevc_sps *out)
+{
+   const StdVideoH265DecPicBufMgr *m = sps->pDecPicBufMgr;
+   const unsigned top =
+      MIN2(sps->sps_max_sub_layers_minus1, STD_VIDEO_H265_SUBLAYERS_LIST_SIZE - 1);
+
+   *out = (struct v4l2_ctrl_hevc_sps){
+      .video_parameter_set_id = sps->sps_video_parameter_set_id,
+      .seq_parameter_set_id = sps->sps_seq_parameter_set_id,
+      .pic_width_in_luma_samples = sps->pic_width_in_luma_samples,
+      .pic_height_in_luma_samples = sps->pic_height_in_luma_samples,
+      .bit_depth_luma_minus8 = sps->bit_depth_luma_minus8,
+      .bit_depth_chroma_minus8 = sps->bit_depth_chroma_minus8,
+      .log2_max_pic_order_cnt_lsb_minus4 =
+         sps->log2_max_pic_order_cnt_lsb_minus4,
+      .sps_max_dec_pic_buffering_minus1 =
+         m ? m->max_dec_pic_buffering_minus1[top] : 0,
+      .sps_max_num_reorder_pics = m ? m->max_num_reorder_pics[top] : 0,
+      .sps_max_latency_increase_plus1 =
+         m ? m->max_latency_increase_plus1[top] : 0,
+      .log2_min_luma_coding_block_size_minus3 =
+         sps->log2_min_luma_coding_block_size_minus3,
+      .log2_diff_max_min_luma_coding_block_size =
+         sps->log2_diff_max_min_luma_coding_block_size,
+      .log2_min_luma_transform_block_size_minus2 =
+         sps->log2_min_luma_transform_block_size_minus2,
+      .log2_diff_max_min_luma_transform_block_size =
+         sps->log2_diff_max_min_luma_transform_block_size,
+      .max_transform_hierarchy_depth_inter =
+         sps->max_transform_hierarchy_depth_inter,
+      .max_transform_hierarchy_depth_intra =
+         sps->max_transform_hierarchy_depth_intra,
+      .pcm_sample_bit_depth_luma_minus1 = sps->pcm_sample_bit_depth_luma_minus1,
+      .pcm_sample_bit_depth_chroma_minus1 =
+         sps->pcm_sample_bit_depth_chroma_minus1,
+      .log2_min_pcm_luma_coding_block_size_minus3 =
+         sps->log2_min_pcm_luma_coding_block_size_minus3,
+      .log2_diff_max_min_pcm_luma_coding_block_size =
+         sps->log2_diff_max_min_pcm_luma_coding_block_size,
+      .num_short_term_ref_pic_sets = sps->num_short_term_ref_pic_sets,
+      .num_long_term_ref_pics_sps = sps->num_long_term_ref_pics_sps,
+      .chroma_format_idc = sps->chroma_format_idc,
+      .sps_max_sub_layers_minus1 = sps->sps_max_sub_layers_minus1,
+   };
+
+#define FLAG(std, v4l2)                                                        \
+   if (sps->flags.std)                                                         \
+      out->flags |= V4L2_HEVC_SPS_FLAG_##v4l2
+   FLAG(separate_colour_plane_flag, SEPARATE_COLOUR_PLANE);
+   FLAG(scaling_list_enabled_flag, SCALING_LIST_ENABLED);
+   FLAG(amp_enabled_flag, AMP_ENABLED);
+   FLAG(sample_adaptive_offset_enabled_flag, SAMPLE_ADAPTIVE_OFFSET);
+   FLAG(pcm_enabled_flag, PCM_ENABLED);
+   FLAG(pcm_loop_filter_disabled_flag, PCM_LOOP_FILTER_DISABLED);
+   FLAG(long_term_ref_pics_present_flag, LONG_TERM_REF_PICS_PRESENT);
+   FLAG(sps_temporal_mvp_enabled_flag, SPS_TEMPORAL_MVP_ENABLED);
+   FLAG(strong_intra_smoothing_enabled_flag, STRONG_INTRA_SMOOTHING_ENABLED);
+#undef FLAG
+}
+
+void
+hk_hevc_fill_pps(const StdVideoH265PictureParameterSet *pps,
+                 struct v4l2_ctrl_hevc_pps *out)
+{
+   *out = (struct v4l2_ctrl_hevc_pps){
+      .pic_parameter_set_id = pps->pps_pic_parameter_set_id,
+      .num_extra_slice_header_bits = pps->num_extra_slice_header_bits,
+      .num_ref_idx_l0_default_active_minus1 =
+         pps->num_ref_idx_l0_default_active_minus1,
+      .num_ref_idx_l1_default_active_minus1 =
+         pps->num_ref_idx_l1_default_active_minus1,
+      .init_qp_minus26 = pps->init_qp_minus26,
+      .diff_cu_qp_delta_depth = pps->diff_cu_qp_delta_depth,
+      .pps_cb_qp_offset = pps->pps_cb_qp_offset,
+      .pps_cr_qp_offset = pps->pps_cr_qp_offset,
+      .pps_beta_offset_div2 = pps->pps_beta_offset_div2,
+      .pps_tc_offset_div2 = pps->pps_tc_offset_div2,
+      .log2_parallel_merge_level_minus2 = pps->log2_parallel_merge_level_minus2,
+   };
+
+   if (pps->flags.tiles_enabled_flag) {
+      out->num_tile_columns_minus1 = pps->num_tile_columns_minus1;
+      out->num_tile_rows_minus1 = pps->num_tile_rows_minus1;
+
+      for (unsigned i = 0; i < MIN2(ARRAY_SIZE(out->column_width_minus1),
+                                    ARRAY_SIZE(pps->column_width_minus1));
+           i++)
+         out->column_width_minus1[i] = pps->column_width_minus1[i];
+      for (unsigned i = 0; i < MIN2(ARRAY_SIZE(out->row_height_minus1),
+                                    ARRAY_SIZE(pps->row_height_minus1));
+           i++)
+         out->row_height_minus1[i] = pps->row_height_minus1[i];
+   }
+
+#define FLAG(std, v4l2)                                                        \
+   if (pps->flags.std)                                                         \
+      out->flags |= V4L2_HEVC_PPS_FLAG_##v4l2
+   FLAG(dependent_slice_segments_enabled_flag, DEPENDENT_SLICE_SEGMENT_ENABLED);
+   FLAG(output_flag_present_flag, OUTPUT_FLAG_PRESENT);
+   FLAG(sign_data_hiding_enabled_flag, SIGN_DATA_HIDING_ENABLED);
+   FLAG(cabac_init_present_flag, CABAC_INIT_PRESENT);
+   FLAG(constrained_intra_pred_flag, CONSTRAINED_INTRA_PRED);
+   FLAG(transform_skip_enabled_flag, TRANSFORM_SKIP_ENABLED);
+   FLAG(cu_qp_delta_enabled_flag, CU_QP_DELTA_ENABLED);
+   FLAG(pps_slice_chroma_qp_offsets_present_flag,
+        PPS_SLICE_CHROMA_QP_OFFSETS_PRESENT);
+   FLAG(weighted_pred_flag, WEIGHTED_PRED);
+   FLAG(weighted_bipred_flag, WEIGHTED_BIPRED);
+   FLAG(transquant_bypass_enabled_flag, TRANSQUANT_BYPASS_ENABLED);
+   FLAG(tiles_enabled_flag, TILES_ENABLED);
+   FLAG(entropy_coding_sync_enabled_flag, ENTROPY_CODING_SYNC_ENABLED);
+   FLAG(loop_filter_across_tiles_enabled_flag, LOOP_FILTER_ACROSS_TILES_ENABLED);
+   FLAG(pps_loop_filter_across_slices_enabled_flag,
+        PPS_LOOP_FILTER_ACROSS_SLICES_ENABLED);
+   FLAG(deblocking_filter_override_enabled_flag,
+        DEBLOCKING_FILTER_OVERRIDE_ENABLED);
+   FLAG(pps_deblocking_filter_disabled_flag, PPS_DISABLE_DEBLOCKING_FILTER);
+   FLAG(lists_modification_present_flag, LISTS_MODIFICATION_PRESENT);
+   FLAG(slice_segment_header_extension_present_flag,
+        SLICE_SEGMENT_HEADER_EXTENSION_PRESENT);
+   FLAG(deblocking_filter_control_present_flag,
+        DEBLOCKING_FILTER_CONTROL_PRESENT);
+   FLAG(uniform_spacing_flag, UNIFORM_SPACING);
+#undef FLAG
+}
+
+/* 6.5.3: an up-right diagonal list of a size x size block to raster order */
+static void
+hk_hevc_raster(const uint8_t *in, unsigned size, uint8_t *out)
+{
+   unsigned i = 0;
+
+   for (unsigned d = 0; d < 2 * size - 1; d++) {
+      for (unsigned x = d < size ? 0 : d - size + 1; x < size && x <= d; x++)
+         out[(d - x) * size + x] = in[i++];
+   }
+}
+
+void
+hk_hevc_fill_scaling(const StdVideoH265ScalingLists *l,
+                     struct v4l2_ctrl_hevc_scaling_matrix *out)
+{
+   memset(out, 0, sizeof(*out));
+
+   for (unsigned i = 0; i < 6; i++) {
+      hk_hevc_raster(l->ScalingList4x4[i], 4, out->scaling_list_4x4[i]);
+      hk_hevc_raster(l->ScalingList8x8[i], 8, out->scaling_list_8x8[i]);
+      hk_hevc_raster(l->ScalingList16x16[i], 8, out->scaling_list_16x16[i]);
+      out->scaling_list_dc_coef_16x16[i] = l->ScalingListDCCoef16x16[i];
+   }
+
+   for (unsigned i = 0; i < 2; i++) {
+      hk_hevc_raster(l->ScalingList32x32[i], 8, out->scaling_list_32x32[i]);
+      out->scaling_list_dc_coef_32x32[i] = l->ScalingListDCCoef32x32[i];
+   }
+}
+
+void
+hk_hevc_fill_slice_params(const struct hk_hevc_slice *s, size_t size,
+                          int32_t poc, bool tiles,
+                          const uint8_t list0[HK_HEVC_MAX_REFS],
+                          const uint8_t list1[HK_HEVC_MAX_REFS],
+                          struct v4l2_ctrl_hevc_slice_params *out)
+{
+   *out = (struct v4l2_ctrl_hevc_slice_params){
+      .bit_size = size * 8,
+      .data_byte_offset = s->data_byte_offset,
+      .num_entry_point_offsets = tiles ? s->num_entry_points : 0,
+      .nal_unit_type = s->nal_unit_type,
+      .nuh_temporal_id_plus1 = s->temporal_id_plus1,
+      .slice_type = s->slice_type,
+      .colour_plane_id = s->colour_plane_id,
+      .slice_pic_order_cnt = poc,
+      .collocated_ref_idx = s->collocated_ref_idx,
+      .five_minus_max_num_merge_cand = s->five_minus_max_num_merge_cand,
+      .slice_qp_delta = s->qp_delta,
+      .slice_cb_qp_offset = s->cb_qp_offset,
+      .slice_cr_qp_offset = s->cr_qp_offset,
+      .slice_beta_offset_div2 = s->beta_offset_div2,
+      .slice_tc_offset_div2 = s->tc_offset_div2,
+      .slice_segment_addr = s->segment_addr,
+      .short_term_ref_pic_set_size = s->st_rps_bits,
+      .long_term_ref_pic_set_size = s->lt_rps_bits,
+      .pred_weight_table = s->weights,
+   };
+
+   if (s->slice_type != 2) {
+      out->num_ref_idx_l0_active_minus1 = s->num_ref_idx_active[0] - 1;
+      memcpy(out->ref_idx_l0, list0, sizeof(out->ref_idx_l0));
+   }
+   if (s->slice_type == 0) {
+      out->num_ref_idx_l1_active_minus1 = s->num_ref_idx_active[1] - 1;
+      memcpy(out->ref_idx_l1, list1, sizeof(out->ref_idx_l1));
+   }
+
+#define FLAG(cond, v4l2)                                                       \
+   if (cond)                                                                   \
+      out->flags |= V4L2_HEVC_SLICE_PARAMS_FLAG_##v4l2
+   FLAG(s->sao_luma, SLICE_SAO_LUMA);
+   FLAG(s->sao_chroma, SLICE_SAO_CHROMA);
+   FLAG(s->temporal_mvp, SLICE_TEMPORAL_MVP_ENABLED);
+   FLAG(s->mvd_l1_zero, MVD_L1_ZERO);
+   FLAG(s->cabac_init, CABAC_INIT);
+   FLAG(s->collocated_from_l0, COLLOCATED_FROM_L0);
+   FLAG(s->deblocking_disabled, SLICE_DEBLOCKING_FILTER_DISABLED);
+   FLAG(s->loop_filter_across, SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED);
+   FLAG(s->dependent, DEPENDENT_SLICE_SEGMENT);
+#undef FLAG
+}

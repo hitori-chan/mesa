@@ -102,3 +102,23 @@ bool hk_hevc_ref_lists(const struct hk_hevc_slice *slice,
                        const struct hk_hevc_ref_set *set,
                        uint8_t list0[HK_HEVC_MAX_REFS],
                        uint8_t list1[HK_HEVC_MAX_REFS]);
+
+void hk_hevc_fill_sps(const StdVideoH265SequenceParameterSet *sps,
+                      struct v4l2_ctrl_hevc_sps *out);
+
+void hk_hevc_fill_pps(const StdVideoH265PictureParameterSet *pps,
+                      struct v4l2_ctrl_hevc_pps *out);
+
+/* Lists in the bitstream's up-right diagonal order (as
+ * vk_video_derive_h265_scaling_list gives them) to V4L2's raster order */
+void hk_hevc_fill_scaling(const StdVideoH265ScalingLists *lists,
+                          struct v4l2_ctrl_hevc_scaling_matrix *out);
+
+/* A slice segment of size bytes, its NAL unit header first, no start code.
+ * tiles: pps_tiles_enabled_flag; the decoder takes entry points with it alone.
+ */
+void hk_hevc_fill_slice_params(const struct hk_hevc_slice *slice, size_t size,
+                               int32_t poc, bool tiles,
+                               const uint8_t list0[HK_HEVC_MAX_REFS],
+                               const uint8_t list1[HK_HEVC_MAX_REFS],
+                               struct v4l2_ctrl_hevc_slice_params *out);
