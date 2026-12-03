@@ -1245,7 +1245,9 @@ hk_nir_lower_descriptors(nir_shader *nir,
    struct lower_descriptors_ctx ctx = {
       .g15 = g15,
       .d3d_nearest_mip = d3d_nearest_mip,
-      .border_without_format = g15 && border_without_format,
+      /* [tr] HK_TR_NOBWF=1: no load for the sRGB border entry */
+      .border_without_format = g15 && border_without_format &&
+                               !getenv("HK_TR_NOBWF"),
       .buffer_w_zero = buffer_w_zero,
       .no_variable_count_clamp = no_variable_count_clamp,
       .clamp_desc_array_bounds =
