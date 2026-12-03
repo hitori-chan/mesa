@@ -67,6 +67,8 @@ hk_files = files(
   'hk_video_hevc.c',
   'hk_video_h264.h',
   'hk_video_hevc.h',
+  'hk_video_vp9.c',
+  'hk_video_vp9.h',
   'hk_wsi.c',
   'hk_wsi.h'
 )
