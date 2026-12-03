@@ -5526,6 +5526,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
 
       NIR_PASS(_, nir, agx_nir_opt_preamble, sizes, g15);
 
+      if (g15 && (agx_g15_latency() & AGX_G15_LAT_UNILOAD))
+         NIR_PASS(_, nir, agx_nir_sink_uniform_loads);
+
       *preamble_size = sizes[0];
 
       if (ts_count)

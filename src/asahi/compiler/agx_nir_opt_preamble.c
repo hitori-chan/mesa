@@ -1350,6 +1350,78 @@ agx_nir_merge_uniform_loads(nir_shader *nir)
    return progress;
 }
 
+static bool
+in_loop(nir_block *block)
+{
+   for (nir_cf_node *n = &block->cf_node; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return true;
+   }
+
+   return false;
+}
+
+/*
+ * After agx_nir_opt_preamble: a load the preamble did not take goes from the
+ * start, where agx_nir_merge_uniform_loads did it, down to the last block
+ * ahead of all its uses, so a path with none of them does not pay for it. Not
+ * into a loop. nir_opt_sink takes its address after it.
+ */
+bool
+agx_nir_sink_uniform_loads(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_block *start = nir_start_block(impl);
+   bool progress = false;
+
+   nir_metadata_require(impl, nir_metadata_control_flow);
+
+   nir_foreach_instr_reverse_safe(instr, start) {
+      if (instr->type != nir_instr_type_intrinsic ||
+          !uniform_load(nir_instr_as_intrinsic(instr)))
+         continue;
+
+      nir_def *def = nir_instr_def(instr);
+      nir_block *lca = NULL;
+
+      nir_foreach_use_including_if(use, def) {
+         lca = nir_dominance_lca(lca, nir_src_get_block(use));
+      }
+
+      while (lca && in_loop(lca))
+         lca = lca->imm_dom;
+
+      if (!lca || lca == start)
+         continue;
+
+      /* Ahead of the first use there, else at the end */
+      nir_cursor at = nir_after_block_before_jump(lca);
+      nir_foreach_instr(user, lca) {
+         bool hit = false;
+
+         nir_foreach_use(use, def) {
+            hit |= nir_src_use_instr(use) == user &&
+                   user->type != nir_instr_type_phi;
+         }
+
+         if (hit) {
+            at = nir_before_instr(user);
+            break;
+         }
+      }
+
+      progress |= nir_instr_move(at, instr);
+   }
+
+   /* The preamble is left as it is */
+   nir_foreach_function_impl(other, nir) {
+      if (other != impl)
+         nir_no_progress(other);
+   }
+
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 bool
 agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
 {
