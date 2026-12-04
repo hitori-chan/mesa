@@ -112,6 +112,9 @@ struct ra_ctx {
    uint16_t *wanted;
    agx_instr **phi_def;
 
+   /* AGX_G15_SPILL=pack */
+   bool pack;
+
    struct phi_web_node *phi_web;
 
    /* If bit i of used_regs is set, and register i is the first consecutive
@@ -428,10 +431,55 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
    return max_demand;
 }
 
+/* AGX_G15_SPILL=pack: the free registers in the fullest group of 8 halves, none
+ * of them wanted */
+static bool
+find_regs_packed(struct ra_ctx *rctx, unsigned count, unsigned align,
+                 unsigned bound, unsigned *out)
+{
+   unsigned best = ~0;
+
+   if (count >= 8)
+      return false;
+
+   for (unsigned reg = 0; reg + count <= bound; reg += align) {
+      if (BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], reg, count))
+         continue;
+
+      bool wanted = false;
+      for (unsigned i = 0; rctx->wanted && i < count; ++i)
+         wanted |= rctx->wanted[reg + i] != 0;
+
+      if (wanted)
+         continue;
+
+      unsigned group = reg & ~7, free = 0;
+      for (unsigned i = group; i < MIN2(group + 8, bound); ++i)
+         free += !BITSET_TEST(rctx->used_regs[RA_GPR], i);
+
+      if (free < best) {
+         best = free;
+         *out = reg;
+      }
+   }
+
+   return best != ~0;
+}
+
 static bool
 find_regs_simple(struct ra_ctx *rctx, enum ra_class cls, unsigned count,
                  unsigned align, unsigned bound, unsigned *out)
 {
+   if (rctx->pack && cls == RA_GPR) {
+      unsigned used = MAX2(*(rctx->count[cls]), 1);
+      unsigned end =
+         MIN2(bound, agx_occupancy_for_register_count(used).max_registers);
+
+      if (find_regs_packed(rctx, count, align, MIN2(end, MAX2(used, count)),
+                           out))
+         return true;
+   }
+
    /* Not a register another value wants, if there is one */
    if (rctx->want && cls == RA_GPR) {
       /* ...nor one that takes threads: the demand is an upper bound */
@@ -2255,6 +2303,8 @@ agx_ra(agx_context *ctx)
          .want = want,
          .wanted = wanted,
          .phi_def = phi_def,
+         .pack = g15 && !ctx->is_preamble &&
+                 (agx_g15_spill() & AGX_G15_SPILL_PACK),
          .ncomps = ncomps,
          .ncomps_unrounded = ncomps_unrounded,
          .sizes = sizes,
