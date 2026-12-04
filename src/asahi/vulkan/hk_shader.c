@@ -774,10 +774,10 @@ hk_g15_robust_bind_sink(struct agx_device *dev, struct agx_bo **sink)
 /* What a robust access's check compares, so that the address the hardware
  * forms is the one checked:
  *
- * - an offset amul(x, S): x, against (B - end) / S + 1, the bound in elements.
- *   The check holds the unwrapped x * S, and agx_nir_lower_address forms the
- *   address from x (x << s with the shift, or x * S / 2^s << s), not from a
- *   wrapped product.
+ * - an offset amul(x, S), or amul(x, S) + c for a member (hk_rob_member): x,
+ *   against (B - c - end) / S + 1, the bound in elements. The check holds the
+ *   unwrapped x * S + c, and agx_nir_lower_address forms the address from x
+ *   (x << s with the shift, or x * S / 2^s << s), not from a wrapped product.
  * - any other offset: the 32-bit offset itself, against B - (end - 1). Its
  *   root amul is made an imul, or agx_nir_fuse_lea's relaxed rules (which
  *   assume no wrap) would form the address from x and the constant, not from
@@ -785,8 +785,44 @@ hk_g15_robust_bind_sink(struct agx_device *dev, struct agx_bo **sink)
  */
 struct hk_rob_offset {
    nir_def *offset, *x;
-   uint32_t stride;
+   uint32_t stride, c;
 };
+
+/* A member of an array element: amul(x, S) + c with S and c constant and
+ * c < S, so x is the element's index and c the member's offset in it (explicit
+ * IO's form for d[x].w; no algebraic rule moves a constant out of an amul).
+ * Checked by x, so an index whose x * S wraps 32 bits is out, as
+ * robustBufferAccess2 wants, not the wrapped offset's element.
+ */
+static bool
+hk_rob_member(nir_scalar s, nir_scalar *x, uint32_t *stride, uint32_t *c)
+{
+   if (!is_op(s, nir_op_iadd))
+      return false;
+
+   for (unsigned j = 0; j < 2; ++j) {
+      nir_scalar m = nir_scalar_chase_alu_src(s, j);
+      nir_scalar k = nir_scalar_chase_alu_src(s, 1 - j);
+      if (!nir_scalar_is_const(k) || !is_op(m, nir_op_amul))
+         continue;
+
+      nir_scalar ms[] = {nir_scalar_chase_alu_src(m, 0),
+                         nir_scalar_chase_alu_src(m, 1)};
+      unsigned i = nir_scalar_is_const(ms[0]) ? 1 : 0;
+      if (!nir_scalar_is_const(ms[1 - i]))
+         continue;
+
+      uint32_t S = nir_scalar_as_uint(ms[1 - i]), C = nir_scalar_as_uint(k);
+      if (S != 0 && C < S && C < 4096) {
+         *x = ms[i];
+         *stride = S;
+         *c = C;
+         return true;
+      }
+   }
+
+   return false;
+}
 
 static nir_def *
 hk_rob_unrelax(nir_builder *b, nir_scalar s)
@@ -819,6 +855,17 @@ hk_rob_offset(nir_builder *b, nir_def *offset)
 
       nir_def *o = hk_rob_unrelax(b, s);
       return (struct hk_rob_offset){.offset = o, .x = o};
+   }
+
+   nir_scalar mx;
+   uint32_t ms, mc;
+   if (hk_rob_member(s, &mx, &ms, &mc)) {
+      return (struct hk_rob_offset){
+         .offset = offset,
+         .x = nir_mov_scalar(b, mx),
+         .stride = ms,
+         .c = mc,
+      };
    }
 
    if (is_op(s, nir_op_iadd)) {
@@ -888,7 +935,8 @@ lower_load_global_bounded_g15(nir_builder *b, nir_intrinsic_instr *intr)
 
    nir_def *valid[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < n; ++c)
-      valid[c] = nir_ult(b, o.x, hk_rob_limit(b, bound, o.stride, (c + 1) * sz));
+      valid[c] = nir_ult(b, o.x, hk_rob_limit(b, bound, o.stride,
+                                                  o.c + (c + 1) * sz));
 
    nir_def *base = hk_rob_base(b, intr->src[0].ssa, valid[0], HK_G15_OOB_HI);
    nir_def *val = nir_load_global(
@@ -1076,14 +1124,15 @@ hk_rob_branchless_if(nir_builder *b, nir_if *nif, uint32_t flags)
    struct hk_rob_offset o = hk_rob_offset(b, offset);
    nir_def *valid = nir_ult(b, o.x,
                             hk_rob_limit(b, nir_mov_scalar(b, bound_s),
-                                         o.stride, size));
+                                         o.stride, o.c + size));
 
    /* Out of bounds the sink's first bytes: its base, x 0 (an amul's x, so the
     * address mode still shifts it in bounds) */
    nir_def *base =
       hk_rob_base(b, nir_mov_scalar(b, base_s), valid, HK_G15_SINK_HI);
    nir_def *x = nir_bcsel(b, valid, o.x, nir_imm_int(b, 0));
-   nir_def *off = o.stride ? nir_amul_imm(b, x, o.stride) : x;
+   nir_def *off =
+      o.stride ? nir_iadd_imm(b, nir_amul_imm(b, x, o.stride), o.c) : x;
    nir_src_rewrite(&intr->src[addr_src], nir_iadd(b, base, nir_u2u64(b, off)));
 
    if (phi) {
@@ -1394,22 +1443,29 @@ lower_load_global_constant_offset_instr(nir_builder *b,
           * arithmetic a load goes (Direct3D 9 rows i, i + 1, i + 2).
           */
          nir_scalar offs = nir_scalar_resolved(offset, 0);
-         nir_scalar srcs[2];
+         nir_scalar srcs[2], mx;
          unsigned i = 0;
+         uint32_t stride = 0, c = 0;
          if (is_op(offs, nir_op_amul)) {
             srcs[0] = nir_scalar_chase_alu_src(offs, 0);
             srcs[1] = nir_scalar_chase_alu_src(offs, 1);
             i = nir_scalar_is_const(srcs[0]) ? 1 : 0;
+            if (nir_scalar_is_const(srcs[1 - i])) {
+               stride = nir_scalar_as_uint(srcs[1 - i]);
+               mx = srcs[i];
+            }
+         } else if (!hk_rob_member(offs, &mx, &stride, &c)) {
+            stride = 0;
          }
 
-         if (is_op(offs, nir_op_amul) && nir_scalar_is_const(srcs[1 - i]) &&
-             nir_scalar_as_uint(srcs[1 - i]) != 0) {
-            uint32_t stride = nir_scalar_as_uint(srcs[1 - i]);
-            nir_def *x = nir_mov_scalar(b, srcs[i]);
+         /* A member's c is part of the bytes it needs (hk_rob_member) */
+         if (stride != 0) {
+            unsigned end = c + load_size;
+            nir_def *x = nir_mov_scalar(b, mx);
             nir_def *lim = nir_iadd_imm(
-               b, nir_udiv_imm(b, nir_iadd_imm(b, rounded, -load_size), stride),
+               b, nir_udiv_imm(b, nir_iadd_imm(b, rounded, -(int64_t)end), stride),
                1);
-            lim = nir_bcsel(b, nir_uge_imm(b, rounded, load_size), lim,
+            lim = nir_bcsel(b, nir_uge_imm(b, rounded, end), lim,
                             nir_imm_int(b, 0));
             val = nir_bcsel(b, nir_ult(b, x, lim), val,
                             nir_imm_zero(b, val->num_components, bit_size));
