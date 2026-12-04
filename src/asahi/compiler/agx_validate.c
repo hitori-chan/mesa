@@ -179,7 +179,13 @@ agx_write_registers(const agx_instr *I, unsigned d)
       /* Even when masked out, these clobber 4 registers.
        *
        * TODO: Figure out the sparse interaction.
+       *
+       * G15's write the mask's alone (agx_tex_channels).
        */
+      if (!I->sparse && !I->query_lod && I->gather == AGX_GATHER_NONE &&
+          agx_channels(I->dest[d]) != 4)
+         return MAX2(util_bitcount(I->mask), 1) * size;
+
       return (I->sparse ? 8 : 4) * size;
 
    case AGX_OPCODE_DEVICE_LOAD:
@@ -187,6 +193,11 @@ agx_write_registers(const agx_instr *I, unsigned d)
    case AGX_OPCODE_STACK_LOAD:
    case AGX_OPCODE_LD_TILE:
    case AGX_OPCODE_SCS_LOAD:
+      /* Bytes two to a half (G15's vec8) */
+      if (I->op == AGX_OPCODE_DEVICE_LOAD && I->format == AGX_FORMAT_I8 &&
+          util_bitcount(I->mask) > 1 && agx_channels(I->dest[d]) < util_bitcount(I->mask))
+         return DIV_ROUND_UP(util_bitcount(I->mask), 2);
+
       /* Can write 16-bit or 32-bit. Anything logically 64-bit is already
        * expanded to 32-bit in the mask.
        */
@@ -242,7 +253,7 @@ static unsigned
 agx_coordinate_registers(const agx_instr *I, enum agx_size size)
 {
    struct dim_info dim = agx_dim_info(I->dim);
-   bool has_array = !I->query_lod;
+   bool has_array = !I->query_lod && !I->g15_layer0;
 
    return agx_size_align_16(size) * (dim.comps + (has_array && dim.array));
 }

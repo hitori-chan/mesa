@@ -55,10 +55,13 @@ uint64_t agx_get_compiler_debug(void);
  * turn one off. They change the code, so agx_g15_latency_key goes into the
  * drivers' cache keys.
  *
- * AGX_G15_LAT, hiding load and sample latency (default
- * load,xblock,crloop,groups,fit), and AGX_G15_TEX_BUDGET, the occupancy tiers
- * the early issue may take (agx_pressure_schedule; default -2). check, debug
- * builds only, verifies every wait (agx_check_waits) and is off by default.
+ * AGX_G15_LAT, hiding load and sample latency (default every arm but check,
+ * uniload and gcm), and AGX_G15_TEX_BUDGET, the occupancy tiers the early
+ * issue may take (agx_pressure_schedule; default -2). check, debug builds
+ * only, verifies every wait (agx_check_waits) and is off by default. fence and
+ * xfence undo a cost of xblock: a shader that waits for the texture fence
+ * before each texture inside an if had its reads waited for one at a time, as
+ * xblock waits for every read at a fence.
  */
 enum agx_g15_lat {
    AGX_G15_LAT_LOAD   = BITFIELD_BIT(0),
@@ -69,15 +72,35 @@ enum agx_g15_lat {
    AGX_G15_LAT_GROUPS = BITFIELD_BIT(5),
    AGX_G15_LAT_UNILOAD = BITFIELD_BIT(6),
    AGX_G15_LAT_GCM    = BITFIELD_BIT(7),
+   AGX_G15_LAT_FENCE  = BITFIELD_BIT(8),
+   AGX_G15_LAT_XFENCE = BITFIELD_BIT(9),
+   AGX_G15_LAT_SPILLED = BITFIELD_BIT(10),
+   AGX_G15_LAT_LASTUSE = BITFIELD_BIT(11),
+   AGX_G15_LAT_BFLY   = BITFIELD_BIT(12),
+   AGX_G15_LAT_BATCH  = BITFIELD_BIT(13),
+   AGX_G15_LAT_ADDR   = BITFIELD_BIT(14),
+   AGX_G15_LAT_SHUF   = BITFIELD_BIT(15),
+   AGX_G15_LAT_CRSHARE = BITFIELD_BIT(16),
+   AGX_G15_LAT_PCOMP = BITFIELD_BIT(17),
+   AGX_G15_LAT_PADDR = BITFIELD_BIT(18),
+   AGX_G15_LAT_LDFREE = BITFIELD_BIT(19),
+   AGX_G15_LAT_PLEVEL = BITFIELD_BIT(20),
+   AGX_G15_LAT_MLEVEL = BITFIELD_BIT(21),
+   AGX_G15_LAT_VEC8 = BITFIELD_BIT(22),
+   AGX_G15_LAT_CR3D = BITFIELD_BIT(23),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
    (AGX_G15_LAT_LOAD | AGX_G15_LAT_XBLOCK | AGX_G15_LAT_CRLOOP |               \
-    AGX_G15_LAT_GROUPS | AGX_G15_LAT_FIT)
+    AGX_G15_LAT_GROUPS | AGX_G15_LAT_FIT | AGX_G15_LAT_SPILLED |               \
+    AGX_G15_LAT_LASTUSE | AGX_G15_LAT_BFLY | AGX_G15_LAT_BATCH |               \
+    AGX_G15_LAT_ADDR | AGX_G15_LAT_SHUF | AGX_G15_LAT_CRSHARE |                \
+    AGX_G15_LAT_PCOMP | AGX_G15_LAT_PADDR | AGX_G15_LAT_LDFREE |               \
+    AGX_G15_LAT_PLEVEL | AGX_G15_LAT_MLEVEL | AGX_G15_LAT_VEC8 |               \
+    AGX_G15_LAT_CR3D | AGX_G15_LAT_FENCE | AGX_G15_LAT_XFENCE)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
- * agx_nir_opt_preamble.c; default direct,nocollect,holdbase,lowpairs,txfss,
- * fwdbase) */
+ * agx_nir_opt_preamble.c; default every arm) */
 enum agx_g15_texops {
    AGX_G15_TEXOPS_DIRECT    = BITFIELD_BIT(0),
    AGX_G15_TEXOPS_NOCOLLECT = BITFIELD_BIT(1),
@@ -85,12 +108,15 @@ enum agx_g15_texops {
    AGX_G15_TEXOPS_LOWPAIRS  = BITFIELD_BIT(3),
    AGX_G15_TEXOPS_TXFSS     = BITFIELD_BIT(4),
    AGX_G15_TEXOPS_FWDBASE   = BITFIELD_BIT(5),
+   AGX_G15_TEXOPS_LAYER0    = BITFIELD_BIT(6),
+   AGX_G15_TEXOPS_MASKED    = BITFIELD_BIT(7),
 };
 
 #define AGX_G15_TEXOPS_DEFAULT                                                 \
    (AGX_G15_TEXOPS_DIRECT | AGX_G15_TEXOPS_NOCOLLECT |                         \
     AGX_G15_TEXOPS_HOLDBASE | AGX_G15_TEXOPS_LOWPAIRS |                        \
-    AGX_G15_TEXOPS_TXFSS | AGX_G15_TEXOPS_FWDBASE)
+    AGX_G15_TEXOPS_TXFSS | AGX_G15_TEXOPS_FWDBASE | AGX_G15_TEXOPS_LAYER0 |    \
+    AGX_G15_TEXOPS_MASKED)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
  * (lower_tex_min_lod_g15; default word,imm,txf; hw names word,imm): word, a
@@ -111,7 +137,7 @@ enum agx_g15_minlod {
 
 uint32_t agx_g15_minlod(void);
 
-/* AGX_G15_SPILL, register pressure's code (default st,swap): st, spills
+/* AGX_G15_SPILL, register pressure's code (default every arm): st, spills
  * and fills through the stack registers (mov stN, get_stack), not ldtps and
  * sttps (agx_lower_spill, a3_stack_reg); swap, a parallel copy's cycle
  * through a free register (agx_lower_parallel_copy) */
@@ -119,17 +145,22 @@ enum agx_g15_spill {
    AGX_G15_SPILL_ST   = BITFIELD_BIT(0),
    AGX_G15_SPILL_SWAP = BITFIELD_BIT(1),
    AGX_G15_SPILL_PHI  = BITFIELD_BIT(2),
+   AGX_G15_SPILL_WANT = BITFIELD_BIT(3),
+   AGX_G15_SPILL_PACK = BITFIELD_BIT(4),
 };
 
 #define AGX_G15_SPILL_DEFAULT                                                  \
-   (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP | AGX_G15_SPILL_PHI)
+   (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP | AGX_G15_SPILL_PHI |               \
+    AGX_G15_SPILL_WANT | AGX_G15_SPILL_PACK)
 
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
+int32_t agx_g15_spill_budget(void);
 uint32_t agx_g15_texops(void);
 uint32_t agx_g15_spill(void);
 unsigned agx_g15_max_reg(void);
 int agx_g15_tex_slack(void);
+unsigned agx_g15_if_limit(void);
 uint64_t agx_g15_latency_key(void);
 
 #ifdef __cplusplus

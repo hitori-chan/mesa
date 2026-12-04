@@ -15,7 +15,11 @@ struct nir_def;
 struct nir_intrinsic_instr;
 struct nir_tex_instr;
 
-bool agx_nir_lower_address(struct nir_shader *shader);
+/* A device load's or store's .base with this bit is its index's shift in bytes
+ * (G15's, 0 to 4), without it in elements */
+#define AGX_MEM_BYTE_SHIFT 8
+
+bool agx_nir_lower_address(struct nir_shader *shader, bool byte_index);
 bool agx_nir_lower_algebraic_late(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
 bool agx_nir_fuse_lea(struct nir_shader *shader);

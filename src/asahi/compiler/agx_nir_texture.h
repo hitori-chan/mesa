@@ -18,6 +18,10 @@
  * array of one): no layer to clamp or bounds-check */
 #define AGX_TEXTURE_FLAG_LAYER_ZERO (1 << 3)
 
+/* G15: that layer is the instruction's immediate, not in the coordinates
+ * (AGX_G15_TEXOPS=layer0) */
+#define AGX_TEXTURE_FLAG_LAYER_IMM (1 << 4)
+
 /* Texel buffers lowered to (at most) 16384x16384 2D textures */
 #define AGX_TEXTURE_BUFFER_WIDTH      16384
 #define AGX_TEXTURE_BUFFER_MAX_HEIGHT 16384
