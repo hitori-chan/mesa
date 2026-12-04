@@ -154,7 +154,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
 
 DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
                             AGX_G15_LAT_DEFAULT)
-DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", 0)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_spill_budget, "AGX_G15_SPILL_BUDGET", 0)
 
 /* clang-format off */

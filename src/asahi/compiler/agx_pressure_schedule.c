@@ -721,7 +721,7 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
    signed regs =
       agx_occupancy_for_register_count(ALIGN_POT(MAX2(max, 1), 8)).max_registers;
 
-   /* AGX_G15_TEX_BUDGET=N (default -2) trades occupancy for samples and
+   /* AGX_G15_TEX_BUDGET=N (default 0) trades occupancy for samples and
     * loads in flight: N > 0 lets the early issue take the shader's registers
     * up to N halves, N < 0 up to -N occupancy tiers past its own (agx_ra then
     * allocates in the lower tier), not past the last tier within G15's
