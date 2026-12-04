@@ -163,6 +163,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"swap", AGX_G15_SPILL_SWAP, "G15: a parallel copy's cycle through a free register, n + 1 moves, not n - 1 xor swaps (agx_lower_parallel_copy)"},
    {"phi",  AGX_G15_SPILL_PHI,  "a phi takes the register most of its sources are in, before the phis no source's register is free for (pick_phi_reg)"},
    {"want", AGX_G15_SPILL_WANT, "the register a join's other sources are in is kept for the sources defined later (want_reg)"},
+   {"pack", AGX_G15_SPILL_PACK, "a value takes the free register in the fullest group of 8 halves, which keeps whole groups free (find_regs_packed)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
