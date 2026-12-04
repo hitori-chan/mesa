@@ -2159,6 +2159,16 @@ agx_ra(agx_context *ctx)
       agx_compute_liveness(ctx);
       effective_demand = agx_calc_register_demand(ctx, false);
 
+      /* G15: the estimate above leaves 6 halves for a use's constants, and a
+       * 64-bit use's take up to 12 (KHR-GL46.gpu_shader_fp64's preambles
+       * under AGX_G15_IF_LIMIT=8). A preamble still over is dropped too.
+       */
+      if (g15 && !can_spill && ctx->is_preamble &&
+          effective_demand > max_possible_regs) {
+         ctx->ra_failed = true;
+         return;
+      }
+
       /* The resulting program can now be assigned registers */
       assert(effective_demand <= max_possible_regs && "spiller post-condition");
    }
