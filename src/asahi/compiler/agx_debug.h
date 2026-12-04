@@ -57,8 +57,8 @@ uint64_t agx_get_compiler_debug(void);
  * turn one off. They change the code, so agx_g15_latency_key goes into the
  * drivers' cache keys.
  *
- * AGX_G15_LAT, hiding load and sample latency (default
- * load,xblock,crloop,groups,fit), and AGX_G15_TEX_BUDGET, the occupancy tiers
+ * AGX_G15_LAT, hiding load and sample latency (default every arm but check,
+ * uniload, gcm, fence and xfence), and AGX_G15_TEX_BUDGET, the occupancy tiers
  * the early issue may take (agx_pressure_schedule; default -2). check, debug
  * builds only, verifies every wait (agx_check_waits) and is off by default.
  * fence and xfence (off) undo a cost of xblock: a shader that waits for the
@@ -94,11 +94,15 @@ enum agx_g15_lat {
 
 #define AGX_G15_LAT_DEFAULT                                                    \
    (AGX_G15_LAT_LOAD | AGX_G15_LAT_XBLOCK | AGX_G15_LAT_CRLOOP |               \
-    AGX_G15_LAT_GROUPS | AGX_G15_LAT_FIT)
+    AGX_G15_LAT_GROUPS | AGX_G15_LAT_FIT | AGX_G15_LAT_SPILLED |               \
+    AGX_G15_LAT_LASTUSE | AGX_G15_LAT_BFLY | AGX_G15_LAT_BATCH |               \
+    AGX_G15_LAT_ADDR | AGX_G15_LAT_SHUF | AGX_G15_LAT_CRSHARE |                \
+    AGX_G15_LAT_PCOMP | AGX_G15_LAT_PADDR | AGX_G15_LAT_LDFREE |               \
+    AGX_G15_LAT_PLEVEL | AGX_G15_LAT_MLEVEL | AGX_G15_LAT_VEC8 |               \
+    AGX_G15_LAT_CR3D)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
- * agx_nir_opt_preamble.c; default direct,nocollect,holdbase,lowpairs,txfss,
- * fwdbase) */
+ * agx_nir_opt_preamble.c; default every arm) */
 enum agx_g15_texops {
    AGX_G15_TEXOPS_DIRECT    = BITFIELD_BIT(0),
    AGX_G15_TEXOPS_NOCOLLECT = BITFIELD_BIT(1),
@@ -113,7 +117,8 @@ enum agx_g15_texops {
 #define AGX_G15_TEXOPS_DEFAULT                                                 \
    (AGX_G15_TEXOPS_DIRECT | AGX_G15_TEXOPS_NOCOLLECT |                         \
     AGX_G15_TEXOPS_HOLDBASE | AGX_G15_TEXOPS_LOWPAIRS |                        \
-    AGX_G15_TEXOPS_TXFSS | AGX_G15_TEXOPS_FWDBASE)
+    AGX_G15_TEXOPS_TXFSS | AGX_G15_TEXOPS_FWDBASE | AGX_G15_TEXOPS_LAYER0 |    \
+    AGX_G15_TEXOPS_MASKED)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
  * (lower_tex_min_lod_g15; default word,imm, which hw names too): word, a
@@ -134,7 +139,7 @@ enum agx_g15_minlod {
 
 uint32_t agx_g15_minlod(void);
 
-/* AGX_G15_SPILL, register pressure's code (default st,swap): st, spills
+/* AGX_G15_SPILL, register pressure's code (default every arm): st, spills
  * and fills through the stack registers (mov stN, get_stack), not ldtps and
  * sttps (agx_lower_spill, a3_stack_reg); swap, a parallel copy's cycle
  * through a free register (agx_lower_parallel_copy) */
@@ -147,7 +152,8 @@ enum agx_g15_spill {
 };
 
 #define AGX_G15_SPILL_DEFAULT                                                  \
-   (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP | AGX_G15_SPILL_PHI)
+   (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP | AGX_G15_SPILL_PHI |               \
+    AGX_G15_SPILL_WANT | AGX_G15_SPILL_PACK)
 
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
