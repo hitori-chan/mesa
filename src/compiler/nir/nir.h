@@ -6139,6 +6139,11 @@ typedef struct nir_load_store_vectorize_options {
    void *cb_data;
    bool has_shared2_amd;
    bool round_up_store_components;
+
+   /* A robust access's bounds check reads the factor of an offset's root amul,
+    * not the product: the accesses x * S and (x + n) * S merge where x + n
+    * does not wrap, whatever the 32-bit products do */
+   bool robust_amul;
 } nir_load_store_vectorize_options;
 
 bool nir_opt_load_store_vectorize(nir_shader *shader, const nir_load_store_vectorize_options *options);
@@ -7519,6 +7524,11 @@ typedef struct nir_opt_preamble_options {
     */
    void (*def_size)(nir_def *def, unsigned *size, unsigned *align,
                     nir_preamble_class *class_);
+
+   /* Store only the components of a vector that are read. def_size must be
+    * proportional to the number of components.
+    */
+   bool components_read;
 
    /* Total available size per class for load/store_preamble storage, in units
     * determined by def_size.

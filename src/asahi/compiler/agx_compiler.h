@@ -348,7 +348,7 @@ enum agx_lod_mode {
 struct agx_block;
 
 /* Keep synced with hash_instr */
-typedef struct {
+typedef struct agx_instr_s {
    /* Must be first */
    struct list_head link;
 
@@ -451,6 +451,11 @@ typedef struct {
    /* G15: a texture's first coordinate register (agx3_assign_crs) */
    unsigned g15_cr : 5;
 
+   /* G15: the texture whose coordinates this one reads too (agx3_share_crs),
+    * and whether a later one reads this one's */
+   struct agx_instr_s *g15_cr_from;
+   bool g15_cr_keep : 1;
+
    /* G15: an fmul_cf (or with AGX_G15_TEXOPS=direct or nocollect another ALU
     * op) that writes a texture's coordinate register itself, that cr plus
     * one, and the texture's slots so written, whose movs are dropped
@@ -475,6 +480,10 @@ typedef struct {
     * construction, the layer F28's immediate (AGX_G15_MINLOD's imm) */
    bool g15_layer_imm : 1;
 
+   /* G15: an array read whose layer is the immediate 0, not a coordinate
+    * (AGX_TEXTURE_FLAG_LAYER_IMM) */
+   bool g15_layer0 : 1;
+
    /* G15: a spill or fill (stack_store, stack_load) through the stack
     * registers, not the thread-private stack (agx_lower_spill under
     * AGX_G15_SPILL=st, a3_stack_reg) */
@@ -482,6 +491,10 @@ typedef struct {
 
    /* G15: such a fill waits for the spills still in flight (agx3_wait_spills) */
    bool g15_st_wait : 1;
+
+   /* G15: a load or a texture read with another close behind
+    * (agx3_batch_reads) */
+   bool g15_more : 1;
 } agx_instr;
 
 static inline void
@@ -1154,6 +1167,7 @@ void agx3_wait_tile_loads(agx_context *ctx);
 void agx3_fold_waits(agx_context *ctx);
 void agx3_wait_spills(agx_context *ctx);
 void agx3_end_helpers(agx_context *ctx);
+void agx3_batch_reads(agx_context *ctx);
 
 #ifndef NDEBUG
 void agx_validate(agx_context *ctx, const char *after_str);

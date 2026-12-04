@@ -6,6 +6,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/list.h"
+#include "agx_debug.h"
 #include "agx_nir.h"
 #include "nir_builder_opcodes.h"
 #include "nir_intrinsics.h"
@@ -171,6 +172,17 @@ static bool
 lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
 {
    const bool *g15 = data;
+
+   /* G15: a constant xor mask that swaps within the quads or whole quads is one
+    * instruction, as Apple's butterflies (simdbfly, quadbfly) */
+   if (*g15 && (agx_g15_latency() & AGX_G15_LAT_BFLY) &&
+       intr->intrinsic == nir_intrinsic_shuffle_xor &&
+       nir_src_is_const(intr->src[1]) && intr->def.num_components == 1 &&
+       (intr->def.bit_size == 16 || intr->def.bit_size == 32)) {
+      unsigned m = nir_src_as_uint(intr->src[1]);
+      if (m && m < 32 && (m < 4 || !(m & 3)))
+         return false;
+   }
 
    /* Use default behaviour for everything but scans */
    if (intr->intrinsic != nir_intrinsic_exclusive_scan &&
