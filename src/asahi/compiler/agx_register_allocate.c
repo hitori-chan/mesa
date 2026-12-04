@@ -434,7 +434,12 @@ find_regs_simple(struct ra_ctx *rctx, enum ra_class cls, unsigned count,
 {
    /* Not a register another value wants, if there is one */
    if (rctx->want && cls == RA_GPR) {
-      for (unsigned reg = 0; reg + count <= bound; reg += align) {
+      /* ...nor one that takes threads: the demand is an upper bound */
+      unsigned used = MAX2(*(rctx->count[cls]), 1);
+      unsigned end =
+         MIN2(bound, agx_occupancy_for_register_count(used).max_registers);
+
+      for (unsigned reg = 0; reg + count <= end; reg += align) {
          bool wanted = false;
 
          for (unsigned i = 0; i < count; ++i)
@@ -2117,7 +2122,8 @@ agx_ra(agx_context *ctx)
     */
    struct phi_web_node *phi_web = calloc(ctx->alloc, sizeof(*phi_web));
    uint16_t *last_reg = calloc(ctx->alloc, sizeof(*last_reg));
-   bool want_arm = g15 && (agx_g15_spill() & AGX_G15_SPILL_WANT);
+   bool want_arm = g15 && !ctx->is_preamble &&
+                   (agx_g15_spill() & AGX_G15_SPILL_WANT);
    uint16_t *want = want_arm ? calloc(ctx->alloc, sizeof(*want)) : NULL;
    uint16_t *wanted = want_arm ? calloc(AGX_NUM_REGS, sizeof(*wanted)) : NULL;
    agx_instr **phi_def =
