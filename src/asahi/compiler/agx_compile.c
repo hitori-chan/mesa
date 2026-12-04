@@ -228,7 +228,7 @@ agx_g15_spill(void)
  * and the caches made under it, stay as they were. */
 /* The ALU instructions of an if's two sides that are run on every lane, a
  * select picking the result (nir_opt_peephole_select); a G15 arm */
-DEBUG_GET_ONCE_NUM_OPTION(agx_g15_if_limit, "AGX_G15_IF_LIMIT", 64)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_if_limit, "AGX_G15_IF_LIMIT", 8)
 
 unsigned
 agx_g15_if_limit(void)
@@ -264,7 +264,7 @@ agx_g15_latency_key(void)
              (1 + (uint64_t)(uint32_t)agx_g15_tex_slack());
    }
 
-   if (agx_g15_if_limit() != 64)
+   if (agx_g15_if_limit() != 8)
       key ^= 0x27d4eb2f165667c5ull * (1 + (uint64_t)agx_g15_if_limit());
 
    return key;
