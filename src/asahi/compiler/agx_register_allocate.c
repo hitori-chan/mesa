@@ -947,15 +947,24 @@ reserve_live_in(struct ra_ctx *rctx)
 /* A variable not yet defined ends in a join whose other sources are in reg: keep
  * reg for it, and for what it is merged from before */
 static void
-want_reg(struct ra_ctx *rctx, agx_index v, unsigned reg, unsigned depth)
+want_reg(struct ra_ctx *rctx, agx_index v, unsigned reg, bool moved,
+         unsigned depth)
 {
    if (!rctx->want || v.type != AGX_INDEX_NORMAL || v.memory ||
-       BITSET_TEST(rctx->visited, v.value) || rctx->want[v.value])
+       BITSET_TEST(rctx->visited, v.value))
       return;
 
    unsigned count = rctx->ncomps[v.value];
    if (reg % count || reg + count > rctx->bound[RA_GPR])
       return;
+
+   if (rctx->want[v.value]) {
+      if (!moved || rctx->want[v.value] == reg + 1)
+         return;
+
+      for (unsigned i = 0; i < count; ++i)
+         rctx->wanted[rctx->want[v.value] - 1 + i]--;
+   }
 
    rctx->want[v.value] = reg + 1;
 
@@ -965,7 +974,7 @@ want_reg(struct ra_ctx *rctx, agx_index v, unsigned reg, unsigned depth)
    agx_instr *phi = rctx->phi_def[v.value];
    if (phi && depth) {
       agx_foreach_ssa_src(phi, s)
-         want_reg(rctx, phi->src[s], reg, depth - 1);
+         want_reg(rctx, phi->src[s], reg, moved, depth - 1);
    }
 }
 
@@ -992,6 +1001,16 @@ assign_regs(struct ra_ctx *rctx, agx_index v, unsigned reg)
          rctx->wanted[rctx->want[v.value] - 1 + i]--;
 
       rctx->want[v.value] = 0;
+   }
+
+   /* Where the other sources of the join it goes to should be */
+   if (rctx->want && cls == RA_GPR) {
+      agx_instr *phi = rctx->src_to_collect_phi[v.value];
+
+      if (phi && phi->op == AGX_OPCODE_PHI && !phi->dest[0].memory) {
+         agx_foreach_ssa_src(phi, s)
+            want_reg(rctx, phi->src[s], reg, false, 8);
+      }
    }
 
    /* Phi webs need to remember which register they're assigned to */
@@ -1524,7 +1543,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       if (rctx->want && I->op == AGX_OPCODE_PHI && !I->dest[0].memory &&
           I->dest[0].type == AGX_INDEX_NORMAL) {
          agx_foreach_ssa_src(I, s)
-            want_reg(rctx, I->src[s], rctx->ssa_to_reg[I->dest[0].value], 8);
+            want_reg(rctx, I->src[s], rctx->ssa_to_reg[I->dest[0].value], true,
+                     8);
       }
 
       /* Free late-killed sources */
@@ -1572,7 +1592,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
                 !phi->dest[0].memory && phi->dest[0].type == AGX_INDEX_NORMAL &&
                 !phi->dest[0].has_reg) {
                agx_foreach_ssa_src(phi, s)
-                  want_reg(rctx, phi->src[s], phi->src[pred_idx].reg, 8);
+                  want_reg(rctx, phi->src[s], phi->src[pred_idx].reg, true, 8);
             }
          }
       }
