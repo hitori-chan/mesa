@@ -1290,11 +1290,11 @@ rp_nearer(nir_builder *b, nir_def *x, nir_def *y)
    return nir_bcsel(b, nir_flt(b, x, y), x, y);
 }
 
-/* rp_quad_cand with a lane a leaf (HK_PERFTEST=tri4), as Apple's: the unit
- * gives a ray up to four lanes (the entry's word, HK_RAY_W1_SLOT), next to each
- * other, each with a leaf of its own at token + 0x40 + 4 lane and the group's
- * count and the lane's index in it at token + 2 lane. Every lane tests its leaf
- * against the ray's tmax, then:
+/* rp_quad_cand with a lane a leaf (unless HK_PERFTEST=tri1), as Apple's: the
+ * unit gives a ray up to four lanes (the entry's word, HK_RAY_W1_SLOT), next to
+ * each other, each with a leaf of its own at token + 0x40 + 4 lane and the
+ * group's count and the lane's index in it at token + 2 lane. Every lane tests
+ * its leaf against the ray's tmax, then:
  *
  * - Opaque hits: each lane reads the others' nearest t by shuffles (Apple's
  *   agx.commit_parallel.triangle compares the same way). The nearest lane
@@ -1649,7 +1649,7 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
    b.shader->info.workgroup_size[2] = 1;
 
    rp_user = hk_ray_user_enabled(dev);
-   if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand() && HK_PERF(dev, TRI4))
+   if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand() && !HK_PERF(dev, TRI1))
       rp_quad_cand4(&b);
    else if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
       rp_quad_cand(&b);
