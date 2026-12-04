@@ -502,6 +502,8 @@ enum hk_g15_robust {
    HK_G15_ROB_LOAD = BITFIELD_BIT(1),
    HK_G15_ROB_STORE = BITFIELD_BIT(2),
    HK_G15_ROB_ATOMIC = BITFIELD_BIT(3),
+   HK_G15_ROB_UBOW = BITFIELD_BIT(4),
+   HK_G15_ROB_AMUL = BITFIELD_BIT(5),
 };
 
 #define HK_G15_ROB_DEFAULT                                                     \
@@ -540,7 +542,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          struct vk_descriptor_set_layout *const *set_layouts,
                          bool g15, bool d3d_nearest_mip,
                          bool border_without_format, bool buffer_w_zero,
-                         bool no_variable_count_clamp);
+                         bool ubo_w_zero, bool no_variable_count_clamp);
 
 bool hk_nir_lower_image_loads_g15(nir_shader *nir);
 bool hk_nir_lower_sparse_texel_buffers_g15(nir_shader *nir);
