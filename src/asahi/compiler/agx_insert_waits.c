@@ -330,6 +330,17 @@ xb_barrier(const agx_instr *I)
    return agx_opcodes_info[I->op].schedule_class == AGX_SCHEDULE_CLASS_BARRIER;
 }
 
+/* AGX_G15_LAT=xfence: a pixel fence orders pixels, not this thread's reads, so
+ * it waits for other blocks' reads alone, as agx_insert_waits_local (its
+ * drain ends those; a block's own reads stay in flight across the fence)
+ */
+static bool
+xb_fence(const agx_instr *I)
+{
+   return (I->op == AGX_OPCODE_WAIT_PIX || I->op == AGX_OPCODE_SIGNAL_PIX) &&
+          (agx_g15_latency() & AGX_G15_LAT_XFENCE);
+}
+
 static bool
 xb_equal(const struct xb_state *a, const struct xb_state *b)
 {
@@ -408,10 +419,11 @@ xb_need(const struct xb_state *st, agx_block *block, agx_instr *I,
    for (agx_instr *J = list_entry(I->link.next, agx_instr, link);
         open && &J->link != &block->instructions && d < XB_LOOKAHEAD;
         J = list_entry(J->link.next, agx_instr, link), ++d) {
-      bool all = xb_barrier(J) || J->op == AGX_OPCODE_STOP;
+      bool all = (xb_barrier(J) && !xb_fence(J)) || J->op == AGX_OPCODE_STOP;
 
       u_foreach_bit(i, open) {
-         if (all || xb_touches(st, i, J)) {
+         if (all || (xb_fence(J) && (st->outside & BITFIELD_BIT(i))) ||
+             xb_touches(st, i, J)) {
             need[i] = d;
             open &= ~BITFIELD_BIT(i);
          }
@@ -481,10 +493,13 @@ xb_block(agx_context *ctx, agx_block *block, struct xb_state *st,
       }
 
       uint8_t wait_mask = 0;
-      bool all = xb_barrier(I) || (I->op == AGX_OPCODE_STOP && !exit);
+      bool all = (xb_barrier(I) && !xb_fence(I)) ||
+                 (I->op == AGX_OPCODE_STOP && !exit);
 
       for (unsigned i = 0; i < XB_SLOTS; ++i) {
-         if (st->nr[i] && (all || xb_touches(st, i, I)))
+         bool outside = xb_fence(I) && (st->outside & BITFIELD_BIT(i));
+
+         if (st->nr[i] && (all || outside || xb_touches(st, i, I)))
             wait_mask |= BITFIELD_BIT(i);
       }
 
@@ -670,14 +685,15 @@ wc_block(struct wc *c, agx_block *block, BITSET_WORD *cur, BITSET_WORD *skip,
 
       /* agx_insert_waits_local waits at two barriers, xblock at all */
       bool all = (I->op == AGX_OPCODE_STOP && !exit) ||
-                 (c->xblock ? xb_barrier(I)
+                 (c->xblock ? (xb_barrier(I) && !xb_fence(I))
                             : (I->op == AGX_OPCODE_THREADGROUP_BARRIER ||
                                I->op == AGX_OPCODE_MEMORY_BARRIER));
       unsigned p;
       BITSET_FOREACH_SET(p, cur, nr_ops) {
          if (!report)
             break;
-         else if (all)
+         else if (all || (c->xblock && xb_fence(I) &&
+                          c->ops[p].block != block))
             wc_report(c, I, "in flight at a barrier or stop", p);
          else if (wc_touches(I, c->ops[p].regs))
             wc_report(c, I, "a register read or written before its wait", p);
