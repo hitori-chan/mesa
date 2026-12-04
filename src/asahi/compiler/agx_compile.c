@@ -131,6 +131,10 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"groups", AGX_G15_LAT_GROUPS, "G15: loads and textures in result groups 3, 4 and 5, and 1 in fragment and compute shaders, not 3 and 4 alone (agx_insert_waits)"},
    {"uniload", AGX_G15_LAT_UNILOAD, "G15: a load from a uniform address that several branches repeat is done once (agx_nir_merge_uniform_loads)"},
    {"gcm",    AGX_G15_LAT_GCM,    "G15: code that several branches repeat moves ahead of them (nir_opt_gcm, value numbering), not on by default"},
+   {"fence",  AGX_G15_LAT_FENCE,  "G15: in control flow, the texture fence is waited for once on a path, not before each texture (agx_wait_pixel_mask)"},
+   {"xfence", AGX_G15_LAT_XFENCE, "G15: with xblock, a pixel fence waits for reads of other blocks only (agx_insert_waits)"},
+   {"spilled", AGX_G15_LAT_SPILLED, "G15: early issue in a shader whose pressure is over the registers too (agx_pressure_schedule)"},
+   {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, where no inactive lane needs the register (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -139,6 +143,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
 DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
                             AGX_G15_LAT_DEFAULT)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_spill_budget, "AGX_G15_SPILL_BUDGET", 0)
 
 /* clang-format off */
 static const struct debug_named_value agx_g15_spill_options[] = {
@@ -185,6 +190,12 @@ agx_g15_tex_budget(void)
    return debug_get_option_agx_g15_tex_budget();
 }
 
+int32_t
+agx_g15_spill_budget(void)
+{
+   return debug_get_option_agx_g15_spill_budget();
+}
+
 uint32_t
 agx_g15_spill(void)
 {
@@ -198,16 +209,35 @@ agx_g15_spill(void)
  * slack (AGX_G15_TEX_SLACK) change the code too, and no bit is left: each is
  * a 64-bit tag mixed in when it is not its default, so that the default's key,
  * and the caches made under it, stay as they were. */
+/* The ALU instructions of an if's two sides that are run on every lane, a
+ * select picking the result (nir_opt_peephole_select); a G15 arm */
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_if_limit, "AGX_G15_IF_LIMIT", 64)
+
+unsigned
+agx_g15_if_limit(void)
+{
+   return debug_get_option_agx_g15_if_limit();
+}
+
 uint64_t
 agx_g15_latency_key(void)
 {
-   uint64_t key = agx_g15_latency() | ((uint64_t)agx_g15_spill() << 8) |
+   uint64_t key = (agx_g15_latency() & 0xff) |
+                  ((uint64_t)agx_g15_spill() << 8) |
                   ((uint64_t)agx_g15_texops() << 16) |
                   ((uint64_t)agx_g15_minlod() << 24) |
                   ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
 
+   /* AGX_G15_LAT past its 8 bits */
+   if (agx_g15_latency() >> 8)
+      key ^= 0xff51afd7ed558ccdull * (1 + (uint64_t)(agx_g15_latency() >> 8));
+
    if (agx_g15_max_reg())
       key ^= 0x9e3779b97f4a7c15ull * (1 + (uint64_t)agx_g15_max_reg());
+
+   if (agx_g15_spill_budget())
+      key ^= 0xc4ceb9fe1a85ec53ull *
+             (1 + (uint64_t)(uint32_t)agx_g15_spill_budget());
 
    if (!agx_g15_wg_cap())
       key ^= 0xc2b2ae3d27d4eb4full;
@@ -216,6 +246,9 @@ agx_g15_latency_key(void)
       key ^= 0x165667b19e3779f9ull *
              (1 + (uint64_t)(uint32_t)agx_g15_tex_slack());
    }
+
+   if (agx_g15_if_limit() != 64)
+      key ^= 0x27d4eb2f165667c5ull * (1 + (uint64_t)agx_g15_if_limit());
 
    return key;
 }
@@ -1163,6 +1196,13 @@ agx_wait_pixel_mask(agx_builder *b, uint32_t mask)
     */
    if (b->shader->total_nesting == 0) {
       b->shader->already_pixel_waited |= mask;
+   } else if (b->shader->key->dev.gpu_generation >= 15 &&
+              (agx_g15_latency() & AGX_G15_LAT_FENCE)) {
+      /* Fence 0x200 is released at the program's end only, so a wait holds
+       * for the rest of this path (emit_if and emit_loop scope it). The
+       * others are left alone: fence 1 is released by the tests.
+       */
+      b->shader->already_pixel_waited |= mask & 0x200;
    }
 }
 
@@ -4737,14 +4777,20 @@ emit_if(agx_context *ctx, nir_if *nif)
    ctx->loop_nesting++;
    ctx->total_nesting++;
 
+   /* A wait on one side holds on that side; after the if, what both hold */
+   uint16_t waited = ctx->already_pixel_waited;
+
    /* Emit the two subblocks. */
    agx_block *if_block = emit_cf_list(ctx, &nif->then_list);
    agx_block *end_then = ctx->current_block;
+   uint16_t waited_then = ctx->already_pixel_waited;
 
    _b.cursor = agx_after_block(ctx->current_block);
+   ctx->already_pixel_waited = waited;
 
    agx_block *else_block = emit_cf_list(ctx, &nif->else_list);
    agx_block *end_else = ctx->current_block;
+   ctx->already_pixel_waited &= waited_then;
 
    /* If the "if" fails, we fallthrough to the else */
    if_->target = else_block;
@@ -4785,6 +4831,9 @@ emit_loop(agx_context *ctx, nir_loop *nloop)
    ctx->loop_nesting = 0;
    ctx->total_nesting++;
 
+   /* A wait in the loop holds in the loop: a thread may leave before it */
+   uint16_t waited = ctx->already_pixel_waited;
+
    agx_block *popped_break = ctx->break_block;
 
    ctx->break_block = agx_create_block(ctx);
@@ -4824,6 +4873,7 @@ emit_loop(agx_context *ctx, nir_loop *nloop)
    /* Restore loop nesting (we might be inside an if inside an outer loop) */
    ctx->loop_nesting = pushed_nesting;
    ctx->total_nesting--;
+   ctx->already_pixel_waited = waited;
 
    /* The break block, made inside the loop's nesting, runs after it, all its
     * threads active again after the pop_exec
@@ -5006,7 +5056,7 @@ agx_optimize_loop_nir(nir_shader *nir)
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_cse);
 
       nir_opt_peephole_select_options peephole_select_options = {
-         .limit = 64,
+         .limit = agx_g15_if_limit(),
          .expensive_alu_ok = true,
       };
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_peephole_select,
@@ -5406,7 +5456,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     * XXX: Set indirect_load_ok once we can investigate CTS flakes.
     */
    nir_opt_peephole_select_options peephole_select_options = {
-      .limit = 64,
+      .limit = agx_g15_if_limit(),
       .expensive_alu_ok = true,
       .tex_ok = g15 && soft_fault &&
                 !(agx_compiler_debug & AGX_DBG_NOSPECTEX),
