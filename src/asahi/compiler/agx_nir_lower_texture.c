@@ -260,6 +260,17 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
    bool is_txf = ((tex->op == nir_texop_txf) || (tex->op == nir_texop_txf_ms));
    bool layer_zero = tex->backend_flags & AGX_TEXTURE_FLAG_LAYER_ZERO;
    bool check_layer = tex->is_array && !layer_zero;
+
+   /* G15: the layer as the read's immediate (agx_pack3.c's
+    * a3_tex_code_layer0): no offset beside a level, which takes F42, and none
+    * that would share the LOD word with the layer */
+   bool layer_imm =
+      g15 && layer_zero && (agx_g15_texops() & AGX_G15_TEXOPS_LAYER0) &&
+      tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+      (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+       tex->op == nir_texop_txl || tex->op == nir_texop_txd ||
+       tex->op == nir_texop_txf) &&
+      nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0;
    nir_def *txf_valid = NULL;
 
    if (is_txf &&
@@ -327,7 +338,10 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
     */
    nir_def *layer = NULL;
 
-   if (tex->is_array && tex->op != nir_texop_lod) {
+   if (layer_imm) {
+      coord = nir_trim_vector(b, coord, coord->num_components - 1);
+      tex->backend_flags |= AGX_TEXTURE_FLAG_LAYER_IMM;
+   } else if (tex->is_array && tex->op != nir_texop_lod) {
       unsigned lidx = coord->num_components - 1;
       nir_def *unclamped_layer = nir_channel(b, coord, lidx);
       coord = nir_trim_vector(b, coord, lidx);
