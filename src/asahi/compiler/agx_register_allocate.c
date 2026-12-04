@@ -105,6 +105,13 @@ struct ra_ctx {
    /* The register each variable was last in, in any block: a hint */
    uint16_t *last_reg;
 
+   /* AGX_G15_SPILL=want, or NULL: the register a variable not yet defined goes
+    * to a join in, plus one; how many variables want each register; and the phi
+    * defining each variable */
+   uint16_t *want;
+   uint16_t *wanted;
+   agx_instr **phi_def;
+
    struct phi_web_node *phi_web;
 
    /* If bit i of used_regs is set, and register i is the first consecutive
@@ -425,6 +432,21 @@ static bool
 find_regs_simple(struct ra_ctx *rctx, enum ra_class cls, unsigned count,
                  unsigned align, unsigned bound, unsigned *out)
 {
+   /* Not a register another value wants, if there is one */
+   if (rctx->want && cls == RA_GPR) {
+      for (unsigned reg = 0; reg + count <= bound; reg += align) {
+         bool wanted = false;
+
+         for (unsigned i = 0; i < count; ++i)
+            wanted |= rctx->wanted[reg + i] != 0;
+
+         if (!wanted && !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
+            *out = reg;
+            return true;
+         }
+      }
+   }
+
    for (unsigned reg = 0; reg + count <= bound; reg += align) {
       if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
          *out = reg;
@@ -922,6 +944,31 @@ reserve_live_in(struct ra_ctx *rctx)
    }
 }
 
+/* A variable not yet defined ends in a join whose other sources are in reg: keep
+ * reg for it, and for what it is merged from before */
+static void
+want_reg(struct ra_ctx *rctx, agx_index v, unsigned reg, unsigned depth)
+{
+   if (!rctx->want || v.type != AGX_INDEX_NORMAL || v.memory ||
+       BITSET_TEST(rctx->visited, v.value) || rctx->want[v.value])
+      return;
+
+   unsigned count = rctx->ncomps[v.value];
+   if (reg % count || reg + count > rctx->bound[RA_GPR])
+      return;
+
+   rctx->want[v.value] = reg + 1;
+
+   for (unsigned i = 0; i < count; ++i)
+      rctx->wanted[reg + i]++;
+
+   agx_instr *phi = rctx->phi_def[v.value];
+   if (phi && depth) {
+      agx_foreach_ssa_src(phi, s)
+         want_reg(rctx, phi->src[s], reg, depth - 1);
+   }
+}
+
 static void
 assign_regs(struct ra_ctx *rctx, agx_index v, unsigned reg)
 {
@@ -939,6 +986,13 @@ assign_regs(struct ra_ctx *rctx, agx_index v, unsigned reg)
           "no interference");
 
    BITSET_SET_COUNT(rctx->used_regs[cls], reg, nr);
+
+   if (rctx->want && rctx->want[v.value]) {
+      for (unsigned i = 0; i < nr; ++i)
+         rctx->wanted[rctx->want[v.value] - 1 + i]--;
+
+      rctx->want[v.value] = 0;
+   }
 
    /* Phi webs need to remember which register they're assigned to */
    struct phi_web_node *node =
@@ -1078,6 +1132,14 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
 
    unsigned align = count;
    unsigned bound = ra_bound(rctx, cls, idx.value);
+
+   if (rctx->want && rctx->want[idx.value]) {
+      unsigned reg = rctx->want[idx.value] - 1;
+
+      if (reg + count <= bound &&
+          !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count))
+         return reg;
+   }
 
    /* Try to allocate entire phi webs compatibly */
    unsigned phi_idx = phi_web_find(rctx->phi_web, idx.value);
@@ -1458,6 +1520,13 @@ agx_ra_assign_local(struct ra_ctx *rctx)
          assign_regs(rctx, I->dest[d], pick_regs(rctx, I, d));
       }
 
+      /* A loop's phi: what comes round the loop goes where it is */
+      if (rctx->want && I->op == AGX_OPCODE_PHI && !I->dest[0].memory &&
+          I->dest[0].type == AGX_INDEX_NORMAL) {
+         agx_foreach_ssa_src(I, s)
+            want_reg(rctx, I->src[s], rctx->ssa_to_reg[I->dest[0].value], 8);
+      }
+
       /* Free late-killed sources */
       agx_foreach_ssa_src(I, s) {
          if (I->src[s].kill) {
@@ -1498,6 +1567,13 @@ agx_ra_assign_local(struct ra_ctx *rctx)
             unsigned value = phi->src[pred_idx].value;
             phi->src[pred_idx].reg = rctx->ssa_to_reg[value];
             phi->src[pred_idx].has_reg = true;
+
+            if (rctx->want && !phi->src[pred_idx].memory &&
+                !phi->dest[0].memory && phi->dest[0].type == AGX_INDEX_NORMAL &&
+                !phi->dest[0].has_reg) {
+               agx_foreach_ssa_src(phi, s)
+                  want_reg(rctx, phi->src[s], phi->src[pred_idx].reg, 8);
+            }
          }
       }
    }
@@ -2021,6 +2097,11 @@ agx_ra(agx_context *ctx)
     */
    struct phi_web_node *phi_web = calloc(ctx->alloc, sizeof(*phi_web));
    uint16_t *last_reg = calloc(ctx->alloc, sizeof(*last_reg));
+   bool want_arm = g15 && (agx_g15_spill() & AGX_G15_SPILL_WANT);
+   uint16_t *want = want_arm ? calloc(ctx->alloc, sizeof(*want)) : NULL;
+   uint16_t *wanted = want_arm ? calloc(AGX_NUM_REGS, sizeof(*wanted)) : NULL;
+   agx_instr **phi_def =
+      want_arm ? calloc(ctx->alloc, sizeof(*phi_def)) : NULL;
    for (unsigned i = 0; i < ctx->alloc; ++i) {
       phi_web[i].parent = i;
    }
@@ -2030,6 +2111,9 @@ agx_ra(agx_context *ctx)
          agx_foreach_ssa_src(phi, s) {
             phi_web_union(phi_web, phi->dest[0].value, phi->src[s].value);
          }
+
+         if (phi_def)
+            phi_def[phi->dest[0].value] = phi;
       }
    }
 
@@ -2142,6 +2226,9 @@ agx_ra(agx_context *ctx)
          .src_to_collect_phi = src_to_collect_phi,
          .phi_web = phi_web,
          .last_reg = last_reg,
+         .want = want,
+         .wanted = wanted,
+         .phi_def = phi_def,
          .ncomps = ncomps,
          .ncomps_unrounded = ncomps_unrounded,
          .sizes = sizes,
@@ -2303,6 +2390,9 @@ agx_ra(agx_context *ctx)
 
    free(phi_web);
    free(last_reg);
+   free(want);
+   free(wanted);
+   free(phi_def);
    free(src_to_collect_phi);
    free(ncomps);
    free(ncomps_unrounded);

@@ -162,6 +162,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"st",   AGX_G15_SPILL_ST,   "G15: spills and fills through the stack registers (mov stN, get_stack), not ldtps and sttps (agx_lower_spill, a3_stack_mem)"},
    {"swap", AGX_G15_SPILL_SWAP, "G15: a parallel copy's cycle through a free register, n + 1 moves, not n - 1 xor swaps (agx_lower_parallel_copy)"},
    {"phi",  AGX_G15_SPILL_PHI,  "a phi takes the register most of its sources are in, before the phis no source's register is free for (pick_phi_reg)"},
+   {"want", AGX_G15_SPILL_WANT, "the register a join's other sources are in is kept for the sources defined later (want_reg)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
