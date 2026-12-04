@@ -6355,6 +6355,14 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 
       uint16_t *ro = util_dynarray_grow(binary, uint16_t, size_16);
       memcpy(ro, ctx->rodata, size_16 * 2);
+
+      /* The code names them by their uniform alone */
+      if (agx_should_dump(nir, AGX_DBG_SHADERS)) {
+         printf("constants: %u", (unsigned)ctx->out->rodata.base_uniform);
+         for (unsigned i = 0; i < size_16; ++i)
+            printf(" %x", (unsigned)((const uint16_t *)ctx->rodata)[i]);
+         printf("\n");
+      }
    }
 
    unsigned offset = agx_pad_binary(binary, AGX_CODE_ALIGN);
