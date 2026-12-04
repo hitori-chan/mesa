@@ -48,6 +48,7 @@ struct lower_descriptors_ctx {
    /* HK_G15_ROBUST=vec: a buffer address's offset word is zero for any
     * binding (try_lower_load_vulkan_descriptor) */
    bool buffer_w_zero;
+   bool ubo_w_zero;
 };
 
 /* A sampled image descriptor field's offset in the generation's layout */
@@ -279,12 +280,15 @@ try_lower_load_vulkan_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
    /* Every buffer descriptor's offset word is zero (hk_buffer_address), a
     * mutable binding's too, where load_descriptor reads it: with the word
     * known, a storage buffer's accesses differ by constants the vectorizer
-    * sees (Direct3D 12's heaps are mutable bindings). Storage buffers only:
-    * a uniform buffer's constant offsets take hk_ubo_granule's path, which
-    * moved 20 of the full-size CS's preamble loads into its main (drm-shim)
+    * sees (Direct3D 12's heaps are mutable bindings), and (HK_G15_ROBUST=ubow)
+    * a uniform buffer's constant offsets are constants, whose checks
+    * hk_ubo_granule shares.
     */
-   if (ctx->buffer_w_zero && desc_type == nir_descriptor_type_storage_buffer &&
-       intrin->def.num_components == 4 && intrin->def.bit_size == 32)
+   bool w_zero = desc_type == nir_descriptor_type_storage_buffer
+                    ? ctx->buffer_w_zero
+                    : desc_type == nir_descriptor_type_uniform_buffer &&
+                         ctx->ubo_w_zero;
+   if (w_zero && intrin->def.num_components == 4 && intrin->def.bit_size == 32)
       desc = nir_vector_insert_imm(b, desc, nir_imm_int(b, 0), 3);
 
    nir_def_rewrite_uses(&intrin->def, desc);
@@ -1240,13 +1244,14 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          struct vk_descriptor_set_layout *const *set_layouts,
                          bool g15, bool d3d_nearest_mip,
                          bool border_without_format, bool buffer_w_zero,
-                         bool no_variable_count_clamp)
+                         bool ubo_w_zero, bool no_variable_count_clamp)
 {
    struct lower_descriptors_ctx ctx = {
       .g15 = g15,
       .d3d_nearest_mip = d3d_nearest_mip,
       .border_without_format = g15 && border_without_format,
       .buffer_w_zero = buffer_w_zero,
+      .ubo_w_zero = ubo_w_zero,
       .no_variable_count_clamp = no_variable_count_clamp,
       .clamp_desc_array_bounds =
          rs->storage_buffers !=

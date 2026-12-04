@@ -673,6 +673,10 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
  *    store   robust stores without their branch, out of bounds to the sink
  *            (the base and the index selected)
  *    atomic  robust atomics the same
+ *    ubow    a uniform buffer descriptor's offset word known zero in a mutable
+ *            binding too
+ *    amul    robust loads of one array merged where the index does not wrap,
+ *            whatever its product with the stride does (with vec and load)
  */
 /* clang-format off */
 static const struct debug_named_value hk_g15_robust_options[] = {
@@ -680,6 +684,8 @@ static const struct debug_named_value hk_g15_robust_options[] = {
    {"load",   HK_G15_ROB_LOAD,   "G15, soft faults: a robust load out of bounds reads unmapped memory, one select of its base"},
    {"store",  HK_G15_ROB_STORE,  "G15: a robust store out of bounds goes to a sink page, no branch"},
    {"atomic", HK_G15_ROB_ATOMIC, "G15: a robust atomic out of bounds goes to a sink page, no branch"},
+   {"ubow",   HK_G15_ROB_UBOW,   "G15: a uniform buffer descriptor's offset word known zero in a mutable binding too"},
+   {"amul",   HK_G15_ROB_AMUL,   "G15: robust storage buffer loads of x * S and (x + n) * S merge where x + n does not wrap"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -733,7 +739,7 @@ hk_g15_robust_in_force(const struct agx_device *dev)
       return 0;
 
    if (!hk_g15_oob_free(dev))
-      return flags & HK_G15_ROB_VEC;
+      return flags & (HK_G15_ROB_VEC | HK_G15_ROB_UBOW);
 
    if (!agx_has_soft_fault((struct agx_device *)dev))
       flags &= ~HK_G15_ROB_LOAD;
@@ -1850,7 +1856,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
             dev->dev.params.gpu_generation >= 15,
             instance->drirc.misc.d3d_nearest_mip,
             features & HK_FEAT_BORDER_WITHOUT_FORMAT, rob & HK_G15_ROB_VEC,
-            HK_PERF(dev, NOVARCLAMP));
+            rob & HK_G15_ROB_UBOW, HK_PERF(dev, NOVARCLAMP));
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
 
@@ -1930,6 +1936,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                   .callback = hk_rob_vectorize_cb,
                   .cb_data = &g15,
                   .robust_modes = nir_var_mem_global,
+                  .robust_amul = rob & HK_G15_ROB_AMUL,
                });
    }
 

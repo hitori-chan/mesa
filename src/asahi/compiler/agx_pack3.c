@@ -27,6 +27,7 @@
 #include "agx3_pack.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_nir.h"
 #include "agx_debug.h"
 
 /* agx3_kind_names' order */
@@ -1824,6 +1825,8 @@ a3_mov_imm(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_emit(a, emission);
 }
 
+static int a3_op_at_bit(const struct a3 *a, unsigned b);
+
 static void
 a3_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 {
@@ -1841,8 +1844,21 @@ a3_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_set(a, MEM_REG, a3_memreg(a, MEM_REG, reg, type, a3_mem_mask[I->mask]));
    a3_set(a, MEM_BASE, a3_membase(a, MEM_BASE, base));
    a3_set(a, MEM_INDEX, a3_memidx(a, MEM_INDEX, index));
-   a3_set(a, MEM_SHIFT, a3_memshift(a, I->shift + a3_format_shift(I->format)));
+   a3_set(a, MEM_SHIFT,
+          a3_memshift(a, (I->shift & AGX_MEM_BYTE_SHIFT)
+                            ? I->shift & ~AGX_MEM_BYTE_SHIFT
+                            : I->shift + a3_format_shift(I->format)));
    a3_set(a, MEM_OFFSET, 0);
+   if (!store) {
+      /* q0 (bit 20): another load follows at once (agx3_batch_reads); q1
+       * (bit 74): the base's last use, the index's its own operand's */
+      if (agx_g15_latency() & AGX_G15_LAT_BATCH)
+         a3_set(a, a3_op_at_bit(a, 20), I->g15_more);
+      if (agx_g15_latency() & AGX_G15_LAT_LASTUSE) {
+         a3_set(a, a3_op_at_bit(a, 74),
+                base.type == AGX_INDEX_REGISTER && base.discard);
+      }
+   }
    a3_emit(a, emission);
 }
 
@@ -2454,6 +2470,27 @@ static const uint16_t a3_tex_code_minlod[AGX_DIM_3D + 1][2][3][2] = {
  * the 2D's word; macOS 27.2.1's cache). */
 static const uint16_t a3_tex_code_minlod_imm[3][2] = {
    {397, 429}, {987, 1019}, {461, 493}};
+
+/* A 2D array's layer 0 as F28's immediate, not in the coordinates
+ * (AGX_G15_TEXOPS=layer0), by the LOD form and the compare, from the same tree:
+ * the level or the bias that F28 holds without a layer is F42's, an immediate
+ * or (bit 74) a uniform, in q5.6. 653 and 143 are Apple's explicit levels in
+ * Cyberpunk's compute shaders, 399 its gradients with a minimum. The last row
+ * is the gradients and a minimum in the LOD word. No offset (F42 and the word
+ * are taken). */
+static const uint16_t a3_tex_code_layer0[7][2] = {
+   [A3_LOD_AUTO] = {13, 45},
+   [A3_LOD_BIAS_F28] = {773, 805},
+   [A3_LOD_LEVEL_F28] = {653, 685},
+   [A3_LOD_BIAS_WORD] = {269, 301},
+   [A3_LOD_LEVEL_WORD] = {143, 175},
+   [A3_LOD_GRAD] = {271, 303},
+   {399, 431},
+};
+
+/* A fetch's: its level in F42 (771, most of Apple's fetches) or in the LOD word */
+#define A3_TEX_CODE_LOAD_LAYER0      771
+#define A3_TEX_CODE_LOAD_LAYER0_WORD 183
 #undef N
 
 /* Whether I has a minimum LOD (AGX_G15_MINLOD=hw: lower_tex_min_lod_g15
@@ -2480,7 +2517,7 @@ a3_tex_minlod_word2(const agx_instr *I)
 {
    return I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN &&
           (I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_CUBE_ARRAY) &&
-          !I->g15_layer_imm;
+          !I->g15_layer_imm && !I->g15_layer0;
 }
 
 /* Whether I takes its LOD or bias through the LOD word: a bias, or a level
@@ -2500,7 +2537,7 @@ a3_tex_lod_word(const agx_instr *I)
    if (I->lod_mode != AGX_LOD_MODE_LOD_MIN)
       return false;
    if (lod.type != AGX_INDEX_IMMEDIATE)
-      return true;
+      return !I->g15_bias_q56;
    return load ? lod.value >= 32 : lod.value != 0;
 }
 
@@ -2534,6 +2571,9 @@ a3_tex_coords(const agx_instr *I)
 static bool
 a3_tex_has_layer_word(const agx_instr *I)
 {
+   if (I->g15_layer0)
+      return false;
+
    switch (I->dim) {
    case AGX_DIM_1D_ARRAY:
    case AGX_DIM_2D_ARRAY:
@@ -2738,9 +2778,16 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    /* A q5.6 bias in a uniform goes in F28 (agx_nir_g15_bias_q56): its 9-bit
     * index in 16-bit units at bits 59:63 and 89:92 (the QuartzCore corpus's
     * f31 over all its uniform F28s) */
-   bool f28u = bias && I->g15_bias_q56;
+   bool f28u = bias && I->g15_bias_q56 && !I->g15_layer0;
+   /* And a bias or a level beside an immediate layer, in F42 */
+   bool f42u = I->g15_bias_q56 && I->g15_layer0;
 
-   if (!auto_lod && !imm_level && !level0 && !lodw && !grad && !f28u)
+   if (f42u && (lod.type != AGX_INDEX_UNIFORM || lod.size != AGX_SIZE_16 ||
+                lod.value >= 256))
+      a3_fail(a, "q5.6 level not in a 16-bit uniform");
+   if (I->g15_layer0 && (I->dim != AGX_DIM_2D_ARRAY || gather || I->offset))
+      a3_fail(a, "an immediate layer beside an offset, or not a 2D read's");
+   if (!auto_lod && !imm_level && !level0 && !lodw && !grad && !f28u && !f42u)
       a3_fail(a, "texture LOD other than automatic, a level, a bias or "
                  "gradients");
    if (f28u && (lod.type != AGX_INDEX_UNIFORM || lod.size != AGX_SIZE_16 ||
@@ -2762,7 +2809,7 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    /* The forms with a mode code: compares, a LOD word, gradients and an
     * offset in the LOD word (the code table); the others by name */
    bool coded =
-      I->shadow || lodw || grad || off_word || f28u ||
+      I->shadow || lodw || grad || off_word || f28u || I->g15_layer0 ||
       (gather && (I->dim == AGX_DIM_CUBE || I->dim == AGX_DIM_CUBE_ARRAY));
    enum agx3_instr instr = A3_NONE;
    const char *tmpl = load ? T_TEX_LOAD : auto_lod ? T_TEX_AUTO : T_TEX_L0;
@@ -2770,20 +2817,27 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 
    if (coded) {
       enum a3_tex_lod form = grad   ? A3_LOD_GRAD
-                             : f28u ? A3_LOD_BIAS_F28
+                             : (f28u || (f42u && bias)) ? A3_LOD_BIAS_F28
                              : lodw
                                 ? (bias ? A3_LOD_BIAS_WORD : A3_LOD_LEVEL_WORD)
                              : (auto_lod || gather) ? A3_LOD_AUTO
                                                     : A3_LOD_LEVEL_F28;
 
       /* F28's immediate stays 0 in these forms */
-      if (form == A3_LOD_LEVEL_F28 && !level0)
+      if (form == A3_LOD_LEVEL_F28 && !level0 && !f42u &&
+          !(I->g15_layer0 && imm_level))
          a3_fail(a, "texture fetch at a level with a compare or an offset in "
                     "a register");
 
       unsigned off_kind = off_word ? 2 : I->offset ? 1 : 0;
 
-      switch (I->dim) {
+      if (I->g15_layer0 && load) {
+         code = lodw ? A3_TEX_CODE_LOAD_LAYER0_WORD : A3_TEX_CODE_LOAD_LAYER0;
+      } else if (I->g15_layer0) {
+         code = minlod ? (grad ? a3_tex_code_layer0[6][I->shadow]
+                               : a3_tex_code_minlod_imm[0][I->shadow])
+                       : a3_tex_code_layer0[form][I->shadow];
+      } else switch (I->dim) {
       case AGX_DIM_2D:
       case AGX_DIM_2D_ARRAY:
       case AGX_DIM_3D:
@@ -2855,7 +2909,8 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       v.channels_m1 = 0;
       if (word && a3_tex_slot(I, c) == 3)
          layer = v;
-      else if (!(I->g15_cr_direct & BITFIELD_BIT(a3_tex_slot(I, c))))
+      else if (!I->g15_cr_from &&
+               !(I->g15_cr_direct & BITFIELD_BIT(a3_tex_slot(I, c))))
          a3_mov_cr(a, I, cr + a3_tex_slot(I, c),
                    agx_is_null(I->g15_cr_src[a3_tex_slot(I, c)])
                       ? v
@@ -2940,11 +2995,16 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       a3_set(a, a3_op_at_bit(a, 81), 1);
    a3_set(a, TEX_TS, a3_tex_index(a, TEX_TS, A3_TS, texture));
    a3_set(a, TEX_CR, a3_kind_value(a, TEX_CR, A3_CR, cr, 0));
-   a3_set(a, TEX_Q1, 1);
+   /* the crs' last use, as Apple's: 0 where a later texture reads them */
+   a3_set(a, TEX_Q1, !I->g15_cr_keep);
    /* 0 for a fetch and Apple's sample at a level in cr3 (gradients: a
     * guess) */
-   a3_set(a, TEX_Q2, (load || grad || (lodw && !bias)) ? 0 : 1);
-   a3_set(a, TEX_WAIT, 1);
+   if (agx_g15_latency() & AGX_G15_LAT_BATCH)
+      a3_set(a, TEX_Q2, !I->g15_more);
+   else
+      a3_set(a, TEX_Q2, (load || grad || (lodw && !bias)) ? 0 : 1);
+   /* shared crs: the texture that wrote them has waited */
+   a3_set(a, TEX_WAIT, I->g15_cr_from ? 0 : 1);
    a3_set(a, TEX_SS, a3_tex_index(a, TEX_SS, A3_SS, sampler));
    a3_set(a, TEX_USMP, a3_tex_pair(a, I->src[6]));
    a3_set(a, TEX_UTEX, a3_tex_pair(a, I->src[2]));
@@ -2954,6 +3014,14 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       a3_set(a, TEX_LOD, imm_level ? lod.value << 6 : 0);
    if (I->offset && !off_word)
       a3_set(a, TEX_OFFSET, offset.value);
+   /* a fetch's level beside an immediate layer: F42's immediate, q5.6 */
+   if (I->g15_layer0 && imm_level)
+      a3_set(a, TEX_OFFSET, lod.value << 6);
+   /* F42 as a uniform: bit 74, the index in 16-bit units */
+   if (f42u) {
+      a3_set(a, TEX_OFFSET, lod.value);
+      a3_set(a, a3_op_at_bit(a, 74), 1);
+   }
    /* F28 as a uniform: bit 58 of the code (the immediate form's code plus
     * 0x400 for every form the encoder tree has, f37 = 3), the index's low 5
     * bits at 59:63 */
@@ -3265,6 +3333,37 @@ a3_reads_lanes(const agx_instr *I)
              I->sr == AGX_SR_IS_ACTIVE_THREAD;
    default:
       return false;
+   }
+}
+
+/* AGX_G15_LAT=batch: which loads and texture reads have another close behind
+ * in their block. Apple's compiler sets a load's q0 to 1 when the next load is
+ * at most three instructions on and to 0 at the last of a run, and a texture's
+ * q2 to 0 in a run and 1 at its last (D3DMetal's Cyberpunk 2077 shaders: 285 of
+ * 285 and 19 of 20 loads; 50 of 53 and 39 of 45 textures). Read as "more to
+ * come": a run is issued as one. */
+void
+agx3_batch_reads(agx_context *ctx)
+{
+   if (!(agx_g15_latency() & AGX_G15_LAT_BATCH))
+      return;
+
+   agx_foreach_block(ctx, block) {
+      unsigned load = UINT16_MAX, tex = UINT16_MAX;
+
+      agx_foreach_instr_in_block_rev(block, I) {
+         bool is_load = I->op == AGX_OPCODE_DEVICE_LOAD;
+         bool is_tex = I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                       I->op == AGX_OPCODE_TEXTURE_LOAD;
+
+         if (is_load)
+            I->g15_more = load <= 3;
+         else if (is_tex)
+            I->g15_more = tex <= 5;
+
+         load = is_load ? 0 : load + 1;
+         tex = is_tex ? 0 : tex + 1;
+      }
    }
 }
 
@@ -3758,6 +3857,190 @@ struct a3_crs {
    unsigned next_vary, next_imgw, last_tex;
 };
 
+/* AGX_G15_LAT=crshare. Apple's code writes a coordinate once and reads it in
+ * every texture that takes it (Cyberpunk 2077's lighting shader: seven fetches
+ * at cr12), q1 saying which is the last; Mesa wrote it for each. Within a
+ * block, a 2D or 2D array texture whose words are those of one before it, of the
+ * same kind, reads its crs, and its copies go. The crs stay reserved from the first
+ * such texture to the last (a3_crs_block), at most A3_SHARE_MAX quads at a
+ * time, and no other instruction with crs of its own comes between. */
+#define A3_SHARE_MAX 4
+
+struct a3_word {
+   const agx_instr *def; /* the last writer in the block, null for none */
+   unsigned type, value;
+};
+
+/* The value of the 32-bit register r before I, through plain copies */
+static struct a3_word
+a3_word_before(agx_block *block, const agx_instr *I, unsigned r)
+{
+   struct a3_word w = {.type = AGX_INDEX_REGISTER, .value = r};
+   agx_instr *J = list_entry(I->link.prev, agx_instr, link);
+
+   for (; &J->link != &block->instructions;
+        J = list_entry(J->link.prev, agx_instr, link)) {
+      if (!a3_writes_reg(J, w.value, 2))
+         continue;
+
+      if (!a3_is_mov32(J) || J->dest[0].value != w.value) {
+         w.def = J;
+         return w;
+      }
+
+      w.type = J->src[0].type;
+      w.value = J->src[0].value;
+      if (w.type != AGX_INDEX_REGISTER)
+         return w;
+   }
+
+   return w;
+}
+
+static bool
+a3_is_tex(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
+}
+
+static bool
+a3_tex_flat(const agx_instr *I)
+{
+   return I->dim == AGX_DIM_1D || I->dim == AGX_DIM_1D_ARRAY ||
+          I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY;
+}
+
+/* Coordinate words (and a layer's) and nothing else in crs */
+static bool
+a3_tex_sharable(const agx_instr *I)
+{
+   return a3_is_tex(I) && a3_tex_flat(I) && a3_tex_crs(I) <= 4 &&
+          !I->shadow && !a3_tex_lod_word(I) && !a3_tex_offset_in_word(I) &&
+          I->src[0].type == AGX_INDEX_REGISTER &&
+          I->src[0].size == AGX_SIZE_32;
+}
+
+/* Whether each texture of the block that may share its crs reads a pair */
+static bool
+a3_share_pairs(agx_block *block)
+{
+   agx_foreach_instr_in_block(block, I) {
+      if (a3_tex_sharable(I) && a3_tex_crs(I) != 2)
+         return false;
+   }
+
+   return true;
+}
+
+/* Drop the copy that wrote register r, where I alone read it */
+static void
+a3_drop_copy(agx_block *block, agx_instr *I, unsigned r)
+{
+   BITSET_DECLARE(live, AGX_NUM_REGS);
+   a3_live_after(block, I, live);
+
+   agx_foreach_src(I, s) {
+      if (s != 0 && a3_reg_overlaps(I->src[s], r, 2))
+         return;
+   }
+
+   if (BITSET_TEST_COUNT(live, r, 2) && !a3_writes_reg(I, r, 2))
+      return;
+
+   agx_instr *J = list_entry(I->link.prev, agx_instr, link);
+   for (; &J->link != &block->instructions;
+        J = list_entry(J->link.prev, agx_instr, link)) {
+      if (a3_writes_reg(J, r, 2)) {
+         if (a3_is_mov32(J) && J->dest[0].value == r)
+            agx_remove_instruction(J);
+         return;
+      }
+
+      if (a3_reads_reg(J, r, 2))
+         return;
+   }
+}
+
+static void
+agx3_share_crs(agx_block *block)
+{
+   struct {
+      agx_instr *last;
+      unsigned at, n;
+      struct a3_word w[4];
+   } open[32];
+   unsigned nopen = 0, n = 0;
+   unsigned max = a3_share_pairs(block) ? 2 * A3_SHARE_MAX : A3_SHARE_MAX;
+
+   agx_foreach_instr_in_block(block, I)
+      n++;
+
+   uint8_t *busy = calloc(n + 1, 1);
+   unsigned at = 0;
+
+   agx_foreach_instr_in_block_safe(block, I) {
+      ++at;
+
+      if (!a3_tex_sharable(I)) {
+         /* its crs may be anywhere */
+         if (agx3_cr_count(I) && !a3_is_tex(I))
+            nopen = 0;
+         continue;
+      }
+
+      struct a3_word w[4] = {0};
+      unsigned nw = a3_tex_coords(I);
+      for (unsigned c = 0; c < nw; ++c)
+         w[c] = a3_word_before(block, I, I->src[0].value + 2 * c);
+
+      int hit = -1;
+      for (unsigned k = 0; k < nopen && hit < 0; ++k) {
+         bool same = open[k].n == nw && open[k].last->dim == I->dim &&
+                     open[k].at < at;
+         for (unsigned c = 0; same && c < nw; ++c) {
+            same = open[k].w[c].def == w[c].def &&
+                   open[k].w[c].type == w[c].type &&
+                   open[k].w[c].value == w[c].value;
+         }
+         if (same)
+            hit = k;
+      }
+
+      if (hit >= 0) {
+         bool room = true;
+         for (unsigned i = open[hit].at; i <= at; ++i)
+            room &= busy[i] < max;
+
+         if (room) {
+            /* the first's own position counts once */
+            for (unsigned i = open[hit].at + (open[hit].last->g15_cr_from != NULL);
+                 i <= at; ++i)
+               busy[i]++;
+
+            agx_instr *P = open[hit].last;
+            I->g15_cr_from = P;
+            P->g15_cr_keep = true;
+            for (unsigned c = 0; c < nw; ++c)
+               a3_drop_copy(block, I, I->src[0].value + 2 * c);
+            I->src[0].discard = false;
+         }
+
+         open[hit].last = I;
+         open[hit].at = at;
+         continue;
+      }
+
+      unsigned k = nopen < ARRAY_SIZE(open) ? nopen++ : at % ARRAY_SIZE(open);
+      open[k].last = I;
+      open[k].at = at;
+      open[k].n = nw;
+      memcpy(open[k].w, w, sizeof(w));
+   }
+
+   free(busy);
+}
+
 /* One block's crs: pending holds the crs still being read per group on entry
  * and on return. With emit, the waits are inserted and the direct crs set;
  * the crs are assigned either way. */
@@ -3765,11 +4048,26 @@ static void
 a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
              struct a3_crs *c, bool emit)
 {
+   /* crs a later texture of the block reads (agx3_share_crs): the quads from
+    * share_lo up, clear of what another texture may take at cr0 */
+   uint64_t reserved = 0;
+   unsigned share_lo = 8;
+   unsigned share_step = 4;
+
+   if (agx_g15_latency() & AGX_G15_LAT_CRSHARE) {
+      share_step = a3_share_pairs(block) ? 2 : 4;
+
+      agx_foreach_instr_in_block(block, I) {
+         if (a3_is_tex(I) && (a3_tex_crs(I) > 4 || !a3_tex_flat(I)))
+            share_lo = 12;
+      }
+   }
+
    agx_foreach_instr_in_block(block, I) {
       if (I->op == AGX_OPCODE_WAIT)
          pending[I->scoreboard] = 0;
 
-      uint64_t all = 0;
+      uint64_t all = reserved;
       for (unsigned g = 0; g < A3_GROUPS; g++)
          all |= pending[g];
 
@@ -3793,7 +4091,11 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
          I->vary_cr = 8 * (1 + t % A3_IMGW_TUPLES);
          crs = BITFIELD64_RANGE(I->vary_cr, 8);
       } else if (tex) {
-         /* A 1D or 2D read takes the lowest pair still free but the one
+         /* With AGX_G15_LAT=cr3d a 3D read takes a free quad too: 482 of the
+          * 887 in Apple's Cyberpunk 2077 programs are not at cr0 (cr4, cr8,
+          * cr12, cr16, cr28). Cubes: not seen there.
+          *
+          * A 1D or 2D read takes the lowest pair still free but the one
           * the texture before took, as Apple's (Grim Dawn's G-buffer shader
           * 10b36f20: cr2 and cr4 in turn down its chain of dependent
           * samples, cr0-cr7 in all, where the next pair in turn reached
@@ -3803,11 +4105,29 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
           * uniform bias as F28 instead). The others keep cr0 (Apple's 3D
           * samples all read from cr0; other firsts not verified) */
          unsigned span = a3_tex_crs(I);
-         bool flat = I->dim == AGX_DIM_1D || I->dim == AGX_DIM_1D_ARRAY ||
-                     I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY;
+         bool flat = a3_tex_flat(I) ||
+                     (I->dim == AGX_DIM_3D &&
+                      (agx_g15_latency() & AGX_G15_LAT_CR3D));
          unsigned step = span == 2 ? 2 : 4;
          I->g15_cr = 0;
-         if (span == 2 || (flat && span <= 4 &&
+         if (I->g15_cr_from) {
+            I->g15_cr = I->g15_cr_from->g15_cr;
+         } else if (I->g15_cr_keep) {
+            /* the lowest free pair, or one no later texture needs, after a
+             * wait */
+            unsigned cr = ~0u;
+            for (unsigned k = share_lo; k < A3_TEX_CRS; k += share_step) {
+               uint64_t m = BITFIELD64_RANGE(k, share_step);
+               if (!(reserved & m) && (cr == ~0u || !(all & m))) {
+                  cr = k;
+                  if (!(all & m))
+                     break;
+               }
+            }
+            assert(cr != ~0u && "at most A3_SHARE_MAX quads, or twice the pairs");
+            I->g15_cr = cr;
+            c->last_tex = cr;
+         } else if (span == 2 || (flat && span <= 4 &&
                            !(agx_compiler_debug & AGX_DBG_CRQUAD0))) {
             /* None free: the lowest but the last, after a wait */
             unsigned cr = c->last_tex == 0 ? step : 0;
@@ -3825,6 +4145,18 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
          /* Another instruction's crs (a vertex shader's texture fetch after
           * the point size's st_var: the fetch read the wrong texel) */
          crs = BITFIELD64_MASK(MIN2(agx3_cr_count(I), 64));
+      }
+
+      if (tex && I->g15_cr_keep)
+         reserved |= crs;
+      else if (tex && I->g15_cr_from)
+         reserved &= ~crs;
+
+      /* shared crs are read, not written */
+      if (tex && I->g15_cr_from) {
+         if (a3_tex_group(I) != A3_SYNC_G)
+            pending[a3_tex_group(I)] |= crs;
+         continue;
       }
 
       bool due = false;
@@ -3904,8 +4236,11 @@ agx3_assign_crs(agx_context *ctx)
    unsigned *order = calloc(ctx->num_blocks, sizeof(unsigned));
    unsigned n = 0;
 
-   agx_foreach_block(ctx, block)
+   agx_foreach_block(ctx, block) {
       order[block->index] = n++;
+      if (agx_g15_latency() & AGX_G15_LAT_CRSHARE)
+         agx3_share_crs(block);
+   }
 
    /* AGX_G15_LAT=crloop: the back edges' state to a fixed point, the
     * in-states only growing (so it ends: 64 bits a group), and the pass that
@@ -4963,6 +5298,33 @@ a3_hints(const agx_instr *I)
    case AGX_OPCODE_SIN_PT_2:
    case AGX_OPCODE_ITER:
       return BITFIELD_BIT(A3_CACHE) | BITFIELD_BIT(A3_LU);
+   /* A branch's compare, the shuffles and the ballots */
+   case AGX_OPCODE_IF_ICMP:
+   case AGX_OPCODE_IF_FCMP:
+   case AGX_OPCODE_BREAK_IF_ICMP:
+   case AGX_OPCODE_BREAK_IF_FCMP:
+   case AGX_OPCODE_SHUFFLE:
+   case AGX_OPCODE_SHUFFLE_XOR:
+   case AGX_OPCODE_SHUFFLE_UP:
+   case AGX_OPCODE_SHUFFLE_DOWN:
+   case AGX_OPCODE_QUAD_SHUFFLE:
+   case AGX_OPCODE_QUAD_SHUFFLE_XOR:
+   case AGX_OPCODE_QUAD_SHUFFLE_UP:
+   case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
+   case AGX_OPCODE_ICMP_BALLOT:
+   case AGX_OPCODE_FCMP_BALLOT:
+      return (agx_g15_latency() & AGX_G15_LAT_LASTUSE)
+                ? BITFIELD_BIT(A3_CACHE) | BITFIELD_BIT(A3_LU)
+                : 0;
+   /* A load's index (its base: a3_mem) */
+   case AGX_OPCODE_DEVICE_LOAD:
+      return (agx_g15_latency() & AGX_G15_LAT_LASTUSE) ? BITFIELD_BIT(A3_LU)
+                                                       : 0;
+   /* A spill to a stack register, as Apple's `mov stN, ^rM` */
+   case AGX_OPCODE_STACK_STORE:
+      return I->g15_st && (agx_g15_latency() & AGX_G15_LAT_LASTUSE)
+                ? BITFIELD_BIT(A3_LU)
+                : 0;
    /* Apple's encoder takes no last use on a derivative's source (its trees'
     * f29 == 0): the other lanes of the quad read it */
    case AGX_OPCODE_DFDX:
@@ -4990,7 +5352,14 @@ a3_pack_hinted(struct util_dynarray *emission, struct util_dynarray *fixups,
 
    a3_pack_instr(emission, fixups, I, scratch_B, hints, &emitted, trial);
 
-   if (emitted > 1 && (hints & BITFIELD_BIT(A3_LU))) {
+   /* (a spill's words are registers of their own, and a branch's compare alone
+    * reads registers) */
+   bool once = I->op == AGX_OPCODE_STACK_STORE ||
+               I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP ||
+               I->op == AGX_OPCODE_BREAK_IF_ICMP ||
+               I->op == AGX_OPCODE_BREAK_IF_FCMP;
+
+   if (emitted > 1 && (hints & BITFIELD_BIT(A3_LU)) && !once) {
       emission->size = start;
       emitted = 0;
       a3_pack_instr(emission, fixups, I, scratch_B,
