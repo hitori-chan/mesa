@@ -85,67 +85,6 @@ writes_reg(const agx_instr *I, unsigned reg)
 }
 
 /*
- * The registers that lanes inactive in each block may still need, for the
- * last-use marks in divergent blocks. An inactive lane left the layout's
- * straight line along some edge and waits at its target, so block B keeps the
- * registers live into:
- *
- *  - the target of every edge that jumps over B in layout order (the lanes of
- *    the other side of an if, those that left a loop);
- *  - inside a loop, the header (lanes that continued) and the target of every
- *    edge leaving the loop (lanes that left in an earlier iteration).
- *
- * A loop's blocks are contiguous in the layout. Indexed by layout position:
- * pos[block->index].
- */
-static BITSET_WORD *
-inactive_live(agx_context *ctx, unsigned words, unsigned *pos)
-{
-   unsigned n = 0;
-   agx_block **at = calloc(ctx->num_blocks, sizeof(*at));
-
-   agx_foreach_block(ctx, block) {
-      pos[block->index] = n;
-      at[n++] = block;
-   }
-
-   BITSET_WORD *keep = calloc(n * words, sizeof(BITSET_WORD));
-
-   for (unsigned a = 0; a < n; ++a) {
-      agx_foreach_successor(at[a], succ) {
-         unsigned t = pos[succ->index];
-         const BITSET_WORD *live = succ->reg_live_in;
-
-         /* a forward edge jumps over the blocks between */
-         for (unsigned b = a + 1; b < t; ++b) {
-            for (unsigned w = 0; w < words; ++w)
-               keep[b * words + w] |= live[w];
-         }
-
-         /* a back edge: a loop of blocks t to a */
-         if (t <= a) {
-            for (unsigned b = t; b <= a; ++b) {
-               for (unsigned w = 0; w < words; ++w)
-                  keep[b * words + w] |= live[w];
-
-               for (unsigned c = t; c <= a; ++c) {
-                  agx_foreach_successor(at[c], out) {
-                     if (pos[out->index] <= a)
-                        continue;
-                     for (unsigned w = 0; w < words; ++w)
-                        keep[b * words + w] |= out->reg_live_in[w];
-                  }
-               }
-            }
-         }
-      }
-   }
-
-   free(at);
-   return keep;
-}
-
-/*
  * Mark last-use sources to allow the hardware to discard from the register
  * cache. Last use information follows immediately from (post-RA) liveness
  * analysis: a register is dead immediately after its last use.
@@ -159,13 +98,15 @@ agx_opt_register_cache(agx_context *ctx)
    /* Analyze the shader globally */
    agx_compute_postra_liveness(ctx);
 
-   /* G15: last uses in divergent blocks too, as Apple's compiler marks them */
-   unsigned words = BITSET_WORDS(AGX_NUM_REGS);
-   BITSET_WORD *inactive = NULL;
-   unsigned *pos = calloc(ctx->num_blocks, sizeof(*pos));
-   if (ctx->key->dev.gpu_generation >= 15 && !ctx->key->is_helper &&
-       (agx_g15_latency() & AGX_G15_LAT_LASTUSE))
-      inactive = inactive_live(ctx, words, pos);
+   /* G15: a last use drops the register of the lanes that run it alone, so a
+    * divergent block has them by the same liveness. Apple's code marks one in
+    * one side of an if on a register the other side reads (Cyberpunk 2077's
+    * lighting shader: r7 and r8 at 0x442, read again at 0x46a). Not r0, which
+    * shuffles need from the other lanes too (agx_lower_divergent_shuffle).
+    */
+   const bool divergent_ok = ctx->key->dev.gpu_generation >= 15 &&
+                             !ctx->key->is_helper &&
+                             (agx_g15_latency() & AGX_G15_LAT_LASTUSE);
 
    agx_foreach_block(ctx, block) {
       /* Live-set at each point in the program */
@@ -178,6 +119,13 @@ agx_opt_register_cache(agx_context *ctx)
       BITSET_DECLARE(alu_reads, AGX_NUM_REGS) = {0};
 
       agx_foreach_instr_in_block_rev(block, I) {
+         /* agx_opt_break_if moves a break into the block after its if, which is
+          * not a predecessor of the loop's end: what the end reads is live here.
+          */
+         if (I->op == AGX_OPCODE_BREAK_IF_ICMP ||
+             I->op == AGX_OPCODE_BREAK_IF_FCMP)
+            BITSET_OR(live, live, I->target->reg_live_in);
+
          agx_foreach_reg_dest(I, d) {
             uint64_t reg = I->dest[d].value;
             unsigned nr = agx_index_size_16(I->dest[d]);
@@ -204,10 +152,7 @@ agx_opt_register_cache(agx_context *ctx)
              * Just bail for now, skipping this pass won't affect correctness.
              */
             I->src[s].discard =
-               lu && (!block->divergent ||
-                      (inactive && reg >= 2 &&
-                       !BITSET_TEST_COUNT(inactive + pos[block->index] * words, reg,
-                                          nr)));
+               lu && (!block->divergent || (divergent_ok && reg >= 2));
 
             /* Mark any source read by an ALU instruction in the same block as
              * wanting a .cache hint. This is better than just marking
@@ -225,7 +170,4 @@ agx_opt_register_cache(agx_context *ctx)
          postra_liveness_ins(live, I);
       }
    }
-
-   free(inactive);
-   free(pos);
 }
