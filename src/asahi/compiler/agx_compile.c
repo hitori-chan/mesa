@@ -135,7 +135,19 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"fence",  AGX_G15_LAT_FENCE,  "G15: in control flow, the texture fence is waited for once on a path, not before each texture (agx_wait_pixel_mask)"},
    {"xfence", AGX_G15_LAT_XFENCE, "G15: with xblock, a pixel fence waits for reads of other blocks only (agx_insert_waits)"},
    {"spilled", AGX_G15_LAT_SPILLED, "G15: early issue in a shader whose pressure is over the registers too (agx_pressure_schedule)"},
-   {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, where no inactive lane needs the register (agx_opt_register_cache)"},
+   {"bfly", AGX_G15_LAT_BFLY, "G15: a shuffle_xor by a constant is one instruction, not four shuffles (agx_nir_lower_subgroups)"},
+   {"batch", AGX_G15_LAT_BATCH, "G15: a load and a texture read say whether another follows at once, as Apple's (agx3_batch_reads)"},
+   {"addr", AGX_G15_LAT_ADDR, "G15: a load's and a store's index in bytes where its shift is not the format's, not a 64-bit add before it (agx_nir_lower_address)"},
+   {"shuf", AGX_G15_LAT_SHUF, "G15: a shuffle's lane from its own register, not copied to r0h first (agx_lower_divergent_shuffle)"},
+   {"crshare", AGX_G15_LAT_CRSHARE, "G15: texture reads at the same coordinates in a block share their coordinate registers, written once (agx3_share_crs)"},
+   {"pcomp",   AGX_G15_LAT_PCOMP, "G15: the preamble stores only the components of a vector that are read"},
+   {"paddr",   AGX_G15_LAT_PADDR, "G15: a texture's descriptor address in the preamble is its table plus its whole index times 32, not the index's halves added one by one"},
+   {"ldfree",  AGX_G15_LAT_LDFREE, "G15: the scheduler may reorder loads that no store or barrier separates"},
+   {"plevel",  AGX_G15_LAT_PLEVEL, "G15: the preamble issues its loads level by level: all that need no other first, then those that need those"},
+   {"mlevel",  AGX_G15_LAT_MLEVEL, "G15: the main program's blocks in the same way, within the early loads' budget, where they wait less by the same model"},
+   {"vec8",    AGX_G15_LAT_VEC8, "G15: a vector of bytes in one load"},
+   {"cr3d",    AGX_G15_LAT_CR3D, "G15: a 3D read takes any free quad of coordinate registers, as Apple's, not cr0 alone"},
+   {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -151,6 +163,8 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"st",   AGX_G15_SPILL_ST,   "G15: spills and fills through the stack registers (mov stN, get_stack), not ldtps and sttps (agx_lower_spill, a3_stack_mem)"},
    {"swap", AGX_G15_SPILL_SWAP, "G15: a parallel copy's cycle through a free register, n + 1 moves, not n - 1 xor swaps (agx_lower_parallel_copy)"},
    {"phi",  AGX_G15_SPILL_PHI,  "a phi takes the register most of its sources are in, before the phis no source's register is free for (pick_phi_reg)"},
+   {"want", AGX_G15_SPILL_WANT, "the register a join's other sources are in is kept for the sources defined later (want_reg)"},
+   {"pack", AGX_G15_SPILL_PACK, "a value takes the free register in the fullest group of 8 halves, which keeps whole groups free (find_regs_packed)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -166,6 +180,8 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"lowpairs",  AGX_G15_TEXOPS_LOWPAIRS,  "G15: a uniform texture or sampler index's descriptor address in a preamble pair below u32, named with index 0 (agx_nir_opt_preamble)"},
    {"txfss",     AGX_G15_TEXOPS_TXFSS,     "G15, with lowpairs: a fetch's sampler, the entry after its texture, from the texture's pair with index 1"},
    {"fwdbase",   AGX_G15_TEXOPS_FWDBASE,   "G15: a register table base read by one texture alone is computed into its reserved pair (agx_lower_g15_tex_base)"},
+   {"layer0",    AGX_G15_TEXOPS_LAYER0,    "G15: a 2D array's layer 0 by construction is the sample's immediate, an explicit level F42's (a constant or a uniform), as Apple's"},
+   {"masked",    AGX_G15_TEXOPS_MASKED,    "G15: a read of some channels takes registers for those alone, as Apple's (G13's reads write four whatever the mask)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -1667,7 +1683,7 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
    enum agx_format fmt = agx_format_for_pipe(nir_intrinsic_format(instr));
    unsigned shift = nir_intrinsic_base(instr);
 
-   assert(shift <= 3);
+   assert(shift <= 3 || (shift & AGX_MEM_BYTE_SHIFT));
 
    unsigned nr = instr->def.num_components;
    bool sign_extend = nir_intrinsic_sign_extend(instr);
@@ -1682,6 +1698,33 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
       unsigned mask = 0xff;
 
       assert(nr <= 4);
+
+      /* Or the bytes as the load packs them, two to a half */
+      if (nr > 1 && (agx_g15_latency() & AGX_G15_LAT_VEC8)) {
+         unsigned n = DIV_ROUND_UP(nr, 2);
+         agx_index packed = agx_vec_temp(b->shader, AGX_SIZE_16, n);
+         agx_index halves[2];
+
+         agx_device_load_to(b, packed, addr,
+                            sign_extend ? offset : agx_abs(offset), fmt,
+                            BITFIELD_MASK(nr), shift, nir_is_coherent(instr));
+         agx_emit_split(b, halves, packed, n);
+
+         for (unsigned c = 0; c < nr; ++c) {
+            agx_index half = halves[c / 2];
+            comps[c] = agx_temp(b->shader, dest.size);
+            if (c & 1) {
+               agx_bfeil_to(b, comps[c], agx_zero(), half, agx_immediate(8), 8);
+            } else {
+               agx_and_to(b, comps[c], half, agx_immediate(mask));
+            }
+         }
+
+         agx_emit_collect_to(b, dest, nr, comps);
+         agx_emit_cached_split(b, dest, nr);
+         return;
+      }
+
       for (unsigned c = 0; c < nr; ++c) {
          agx_index idx = offset;
          unsigned idx_shift = shift;
@@ -1750,7 +1793,7 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
    enum agx_format fmt = agx_format_for_pipe(nir_intrinsic_format(instr));
    unsigned shift = nir_intrinsic_base(instr);
 
-   assert(shift <= 3);
+   assert(shift <= 3 || (shift & AGX_MEM_BYTE_SHIFT));
 
    /* Zero-extend offset if we're not sign-extending */
    if (!nir_intrinsic_sign_extend(instr))
@@ -3063,6 +3106,27 @@ agx_emit_store_scratch(agx_builder *b, nir_intrinsic_instr *instr)
    b->shader->any_scratch = true;
 }
 
+/*
+ * The channels of a texture's or an image load's destination. G13 writes four
+ * registers whatever the mask. G15 writes the mask's alone: Apple's programs
+ * hold one read's result in the registers after another's while both are in
+ * flight (Cyberpunk 2077: one-channel samples at once into r8 to r12, in order
+ * and out of it; two and three channels and 16-bit results too).
+ */
+static unsigned
+agx_tex_channels(agx_builder *b, nir_def *def, bool masked, bool sparse)
+{
+   if (sparse)
+      return 8;
+
+   if (!masked || b->shader->key->dev.gpu_generation < 15 ||
+       !(agx_g15_texops() & AGX_G15_TEXOPS_MASKED))
+      return 4;
+
+   unsigned n = util_bitcount(nir_def_components_read(def));
+   return n ? n : 4;
+}
+
 static unsigned
 agx_expand_tex_to(agx_builder *b, nir_def *def, agx_index src, bool masked)
 {
@@ -3076,12 +3140,15 @@ agx_expand_tex_to(agx_builder *b, nir_def *def, agx_index src, bool masked)
    agx_index unpacked_channels[8] = {agx_null()};
 
    /* Hardware writes the masked components contiguously, expand out for NIR */
-   agx_emit_split(b, packed_channels, src,
-                  ALIGN_POT(nr_channels, 4) /* XXX: why not nr_channels */);
+   unsigned nr_packed = agx_channels(src);
+   if (nr_packed == 1)
+      packed_channels[0] = src;
+   else
+      agx_emit_split(b, packed_channels, src, nr_packed);
 
    /* A result sampled at 32 bits for a 16-bit def (agx_emit_tex) */
    if (src.size == AGX_SIZE_32 && def->bit_size == 16) {
-      for (unsigned i = 0; i < ALIGN_POT(nr_channels, 4); ++i) {
+      for (unsigned i = 0; i < nr_packed; ++i) {
          agx_index h = agx_temp(b->shader, AGX_SIZE_16);
          agx_fmov_to(b, h, packed_channels[i]);
          packed_channels[i] = h;
@@ -3188,7 +3255,9 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
    }
 
    agx_index coords = agx_emit_collect(b, coord_comps, coord);
-   agx_index tmp = agx_vec_temp(b->shader, dst.size, sparse ? 8 : 4);
+   agx_index tmp =
+      agx_vec_temp(b->shader, dst.size,
+                   agx_tex_channels(b, &intr->def, !sparse, sparse));
    agx_index sampler = agx_immediate(0), sampler_base = agx_null();
 
    /* G15 reads an image as a fetch with the txf sampler, whose handle its
@@ -3343,6 +3412,22 @@ translate_simd_op(nir_op op)
       UNREACHABLE("unknown simd op");
    }
 #undef CASE
+}
+
+/* A shuffle by a lane in a register, in a shader with control flow: before G15
+ * an inactive thread's lane counts too (agx_lower_divergent_shuffle). Apple's
+ * G15 code has no such care: Cyberpunk 2077's full-size compute shader writes
+ * over the lane's register in the shuffle itself, in an if in an if in a loop
+ * (simd_shuffle $r1, $r2, ^r1l at 0x17b4).
+ */
+static void
+agx_note_divergent_shuffle(agx_context *ctx)
+{
+   if (ctx->key->dev.gpu_generation >= 15 &&
+       (agx_g15_latency() & AGX_G15_LAT_SHUF))
+      return;
+
+   ctx->any_quad_divergent_shuffle |= ctx->any_cf;
 }
 
 static agx_instr *
@@ -3736,7 +3821,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_read_invocation: {
       /* TODO: Check if we're actually inside divergent control flow */
-      b->shader->any_quad_divergent_shuffle |= b->shader->any_cf;
+      agx_note_divergent_shuffle(b->shader);
 
       /* Lane ID guaranteed to be uniform */
       return agx_shuffle_to(b, dst, agx_src_index(&instr->src[0]),
@@ -3745,7 +3830,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_quad_broadcast: {
       /* TODO: Check if we're actually inside divergent control flow */
-      b->shader->any_quad_divergent_shuffle |= b->shader->any_cf;
+      agx_note_divergent_shuffle(b->shader);
 
       /* Lane ID guaranteed to be uniform */
       return agx_quad_shuffle_to(b, dst, agx_src_index(&instr->src[0]),
@@ -3765,6 +3850,18 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_quad_swap_diagonal: {
       return agx_quad_shuffle_xor_to(b, dst, agx_src_index(&instr->src[0]),
                                      agx_immediate(3));
+   }
+
+   case nir_intrinsic_shuffle_xor: {
+      unsigned m = nir_src_as_uint(instr->src[1]);
+
+      if (m < 4) {
+         return agx_quad_shuffle_xor_to(b, dst, agx_src_index(&instr->src[0]),
+                                        agx_immediate(m));
+      }
+
+      return agx_shuffle_xor_to(b, dst, agx_src_index(&instr->src[0]),
+                                agx_immediate(m));
    }
 
    case nir_intrinsic_simd_shuffle_up_agx:
@@ -4576,8 +4673,11 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
     * sample at 32 bits and narrow (agx_expand_tex_to) */
    bool narrow = g15 && dst.size == AGX_SIZE_16 &&
                  (instr->op == nir_texop_tg4 || !agx_is_null(compare));
-   agx_index tmp = agx_vec_temp(b->shader, narrow ? AGX_SIZE_32 : dst.size,
-                                instr->is_sparse ? 8 : 4);
+   bool masked = (instr->op != nir_texop_tg4) && !instr->is_sparse;
+   agx_index tmp = agx_vec_temp(
+      b->shader, narrow ? AGX_SIZE_32 : dst.size,
+      agx_tex_channels(b, &instr->def, masked && instr->op != nir_texop_lod,
+                       instr->is_sparse));
    agx_instr *I = agx_texture_sample_to(
       b, tmp, coords, lod, bindless, texture, sampler, compare_offset,
       sampler_base, agx_tex_dim(instr->sampler_dim, instr->is_array), lod_mode,
@@ -4586,13 +4686,18 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
 
    /* G15: a q5.6 bias names its uniform, which F28 takes */
    if (instr->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56) {
-      int bi = nir_tex_instr_src_index(instr, nir_tex_src_bias);
+      bool level = instr->op == nir_texop_txl;
+      int bi = nir_tex_instr_src_index(
+         instr, level ? nir_tex_src_lod : nir_tex_src_bias);
       nir_intrinsic_instr *load = nir_src_as_intrinsic(instr->src[bi].src);
-      assert(g15 && lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS && load &&
-             load->intrinsic == nir_intrinsic_load_preamble);
+      assert(g15 && load && load->intrinsic == nir_intrinsic_load_preamble &&
+             lod_mode == (level ? AGX_LOD_MODE_LOD_MIN
+                                : AGX_LOD_MODE_AUTO_LOD_BIAS));
       I->src[1] = agx_uniform(nir_intrinsic_base(load), AGX_SIZE_16);
       I->g15_bias_q56 = true;
    }
+
+   I->g15_layer0 = instr->backend_flags & AGX_TEXTURE_FLAG_LAYER_IMM;
 
    /* G15: a bias and a minimum with a layer 0 by construction, the layer as
     * F28's immediate (AGX_G15_MINLOD's imm, g15_minlod_hw) */
@@ -4614,7 +4719,6 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
     *
     * TODO: Check if it works with sparse.
     */
-   bool masked = (instr->op != nir_texop_tg4) && !instr->is_sparse;
    I->mask = agx_expand_tex_to(b, &instr->def, tmp, masked);
 }
 
@@ -5483,7 +5587,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     * want to vectorize first since nir_opt_load_store_vectorize doesn't know
     * how to handle our loads. Likewise for uniform atomic optimization.
     */
-   NIR_PASS(_, nir, agx_nir_lower_address);
+   NIR_PASS(_, nir, agx_nir_lower_address,
+            g15 && (agx_g15_latency() & AGX_G15_LAT_ADDR));
 
    NIR_PASS(progress, nir, nir_opt_uniform_subgroup, &subgroups_options);
    if (progress) {
