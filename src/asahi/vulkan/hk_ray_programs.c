@@ -1290,11 +1290,11 @@ rp_nearer(nir_builder *b, nir_def *x, nir_def *y)
    return nir_bcsel(b, nir_flt(b, x, y), x, y);
 }
 
-/* rp_quad_cand with a lane a leaf (HK_PERFTEST=tri4), as Apple's: the unit
- * gives a ray up to four lanes (the entry's word, HK_RAY_W1_SLOT), next to each
- * other, each with a leaf of its own at token + 0x40 + 4 lane and the group's
- * count and the lane's index in it at token + 2 lane. Every lane tests its leaf
- * against the ray's tmax, then:
+/* rp_quad_cand with a lane a leaf (unless HK_PERFTEST=tri1), as Apple's: the
+ * unit gives a ray up to four lanes (the entry's word, HK_RAY_W1_SLOT), next to
+ * each other, each with a leaf of its own at token + 0x40 + 4 lane and the
+ * group's count and the lane's index in it at token + 2 lane. Every lane tests
+ * its leaf against the ray's tmax, then:
  *
  * - Opaque hits: each lane reads the others' nearest t by shuffles (Apple's
  *   agx.commit_parallel.triangle compares the same way). The nearest lane
@@ -1358,13 +1358,15 @@ rp_quad_cand4(nir_builder *b)
    nir_def *mine = nir_bcsel(
       b, nir_iand(b, opaque, nir_ior(b, x.hit[0], x.hit[1])), t, inf);
 
-   /* the group's, of the lanes before this one and of those after it */
+   /* the group's, of the lanes before this one and of those after it; a
+    * count of 0 read as 1, as rp_quad_cand does (the unit gave 1 to 4) */
+   nir_def *count = nir_umax(b, p.count, nir_imm_int(b, 1));
    nir_def *before = NULL, *after = NULL;
    for (unsigned k = 1; k < 4; ++k) {
       nir_def *up = nir_bcsel(b, nir_uge_imm(b, p.index, k),
                               nir_simd_shuffle_up_agx(b, mine, .base = k), inf);
       nir_def *down =
-         nir_bcsel(b, nir_ult(b, nir_iadd_imm(b, p.index, k), p.count),
+         nir_bcsel(b, nir_ult(b, nir_iadd_imm(b, p.index, k), count),
                    nir_simd_shuffle_down_agx(b, mine, .base = k), inf);
       before = k == 1 ? up : rp_nearer(b, up, before);
       after = k == 1 ? down : rp_nearer(b, down, after);
@@ -1381,7 +1383,7 @@ rp_quad_cand4(nir_builder *b)
       votes[k] = nir_ballot(b, 1, 32, keep[k]);
    }
    nir_def *group =
-      nir_ishl(b, nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), p.count), -1),
+      nir_ishl(b, nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), count), -1),
                nir_isub(b, p.lane, p.index));
    nir_def *lower = nir_iadd_imm(b, nir_ishl(b, nir_imm_int(b, 1), p.lane), -1);
    nir_def *slot = kept, *total = kept;
@@ -1649,7 +1651,7 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
    b.shader->info.workgroup_size[2] = 1;
 
    rp_user = hk_ray_user_enabled(dev);
-   if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand() && HK_PERF(dev, TRI4))
+   if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand() && !HK_PERF(dev, TRI1))
       rp_quad_cand4(&b);
    else if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
       rp_quad_cand(&b);
