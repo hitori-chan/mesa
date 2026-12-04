@@ -6032,6 +6032,18 @@ lower_load_from_texture_handle(nir_builder *b, nir_intrinsic_instr *intr,
    nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
 
    b->cursor = nir_instr_remove(&intr->instr);
+
+   /* G15, a table base in registers (a wide index, the ray unit's any-hits:
+    * hk_ray_user_lower_uniforms): the entry is the index's low 16 bits, as
+    * the texture instructions read it, its high bits already in the base */
+   if (handle->intrinsic == nir_intrinsic_bindless_image_base_agx) {
+      nir_def *entry = nir_iand_imm(b, handle->src[0].ssa, 0xffff);
+      nir_def_rewrite_uses(
+         &intr->def, nir_iadd(b, handle->src[1].ssa,
+                              nir_u2u64(b, nir_imul_imm(b, entry, 32))));
+      return true;
+   }
+
    nir_def *base = nir_load_preamble(b, 1, 64, nir_intrinsic_desc_set(handle));
    nir_def *offset = nir_u2u64(b, handle->src[0].ssa);
 
