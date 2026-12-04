@@ -59,6 +59,10 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
       (intr->intrinsic == nir_intrinsic_global_atomic_swap);
    unsigned max_shift = format_shift + (shift_must_match ? 0 : 2);
 
+   /* G15 shifts a load's and a store's index by bytes, whatever the format */
+   bool byte_index =
+      data && *(const bool *)data && !shift_must_match && format_shift > 0;
+
    if (nir_scalar_is_alu(base)) {
       nir_op op = nir_scalar_alu_op(base);
       if (op == nir_op_ulea_agx || op == nir_op_ilea_agx) {
@@ -68,6 +72,13 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
                .base = nir_scalar_chase_alu_src(base, 0),
                .offset = nir_scalar_chase_alu_src(base, 1),
                .shift = shift - format_shift,
+               .sign_extend = (op == nir_op_ilea_agx),
+            };
+         } else if (byte_index && shift <= 4) {
+            match = (struct match){
+               .base = nir_scalar_chase_alu_src(base, 0),
+               .offset = nir_scalar_chase_alu_src(base, 1),
+               .shift = AGX_MEM_BYTE_SHIFT | shift,
                .sign_extend = (op == nir_op_ilea_agx),
             };
          }
@@ -153,7 +164,7 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 bool
-agx_nir_lower_address(nir_shader *nir)
+agx_nir_lower_address(nir_shader *nir, bool byte_index)
 {
    bool progress = false;
 
@@ -173,7 +184,7 @@ agx_nir_lower_address(nir_shader *nir)
 
    /* Next, lower load/store using the lea's */
    NIR_PASS(progress, nir, nir_shader_intrinsics_pass, pass,
-            nir_metadata_control_flow, NULL);
+            nir_metadata_control_flow, &byte_index);
 
    /* Finally, lower any leftover lea instructions back to ALU to let
     * nir_opt_algebraic simplify them from here.
