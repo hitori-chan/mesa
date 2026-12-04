@@ -62,6 +62,9 @@ typedef struct {
    unsigned size, align;
    nir_preamble_class class;
 
+   /* The components that are stored */
+   nir_component_mask_t mask;
+
    nir_intrinsic_instr *store;
    nir_instr *cloned_instr;
    unsigned offset;
@@ -906,6 +909,15 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
             if (state->benefit > 0) {
                options->def_size(def, &state->size, &state->align,
                                  &state->class);
+
+               state->mask = nir_component_mask(def->num_components);
+               if (options->components_read && def->num_components > 1 &&
+                   nir_def_components_read(def)) {
+                  state->mask = nir_def_components_read(def);
+                  state->size = state->size / def->num_components *
+                                util_bitcount(state->mask);
+               }
+
                total_size = ALIGN_POT(total_size, state->align);
                total_size += state->size;
                candidates[candidate_idx++] = state;
@@ -969,6 +981,35 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
     */
    struct hash_table candidate_store_map;
    _mesa_pointer_hash_table_init(&candidate_store_map, NULL);
+
+   /* Candidates that share a store store the components any of them reads */
+   if (options->components_read) {
+      for (unsigned i = 0; i < num_candidates; i++) {
+         def_state *state = candidates[i];
+         struct hash_entry *entry =
+            _mesa_hash_table_search(&candidate_store_map, state->cloned_instr);
+         if (entry) {
+            def_state *first = entry->data;
+            unsigned size = first->size / util_bitcount(first->mask);
+            first->mask |= state->mask;
+            first->size = size * util_bitcount(first->mask);
+         } else {
+            _mesa_hash_table_insert(&candidate_store_map, state->cloned_instr,
+                                    state);
+         }
+      }
+
+      for (unsigned i = 0; i < num_candidates; i++) {
+         def_state *first =
+            _mesa_hash_table_search(&candidate_store_map,
+                                    candidates[i]->cloned_instr)->data;
+         candidates[i]->mask = first->mask;
+         candidates[i]->size = first->size;
+      }
+
+      _mesa_hash_table_clear(&candidate_store_map, NULL);
+   }
+
    for (unsigned i = 0; i < num_candidates; i++) {
       def_state *state = candidates[i];
       nir_preamble_class c = state->class;
@@ -1007,8 +1048,10 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
          size[c] += state->size;
 
          b->cursor = nir_after_instr_and_phis(instr);
-         state->store = nir_store_preamble(b, nir_instr_def(instr), .base = state->offset,
-                                           .preamble_class = state->class);
+         state->store =
+            nir_store_preamble(b, nir_channels(b, nir_instr_def(instr), state->mask),
+                               .base = state->offset,
+                               .preamble_class = state->class);
          _mesa_hash_table_insert(&candidate_store_map, instr, state->store);
       }
    }
@@ -1034,9 +1077,20 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
          b->cursor = nir_after_instr_and_phis(instr);
 
          nir_def *new_def =
-            nir_load_preamble(b, def->num_components, def->bit_size,
+            nir_load_preamble(b, util_bitcount(state->mask), def->bit_size,
                               .base = state->offset,
                               .preamble_class = state->class);
+
+         if (state->mask != nir_component_mask(def->num_components)) {
+            nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+            unsigned n = 0;
+            for (unsigned c = 0; c < def->num_components; ++c) {
+               comps[c] = (state->mask & BITFIELD_BIT(c))
+                             ? nir_channel(b, new_def, n++)
+                             : nir_undef(b, 1, def->bit_size);
+            }
+            new_def = nir_vec(b, comps, def->num_components);
+         }
 
          nir_def_rewrite_uses(def, new_def);
          nir_instr_free_and_dce(instr);

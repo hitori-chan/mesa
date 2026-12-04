@@ -1462,7 +1462,28 @@ check_for_robustness(struct vectorize_ctx *ctx, struct entry *low, uint64_t high
    max_low = low->offset;
    if (stride)
       max_low = round_down(BITFIELD64_MASK(addition_bits), stride) + (low->offset % stride);
-   return addition_wraps(max_low, high_offset, addition_bits);
+   if (!addition_wraps(max_low, high_offset, addition_bits))
+      return false;
+
+   /* Third, an amul is taken as not wrapping: only the addition to its other
+    * factor, the element's index, may */
+   nir_scalar offset =
+      nir_scalar_resolved(low->intrin->src[low->info->base_src].ssa, 0);
+   if (ctx->options->robust_amul && addition_bits == 32 &&
+       nir_scalar_is_alu(offset) && nir_scalar_alu_op(offset) == nir_op_amul) {
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar s = nir_scalar_chase_alu_src(offset, i);
+         if (!nir_scalar_is_const(s) || !nir_scalar_as_uint(s))
+            continue;
+
+         uint64_t steps = DIV_ROUND_UP(high_offset, nir_scalar_as_uint(s));
+         nir_scalar x = nir_scalar_chase_alu_src(offset, 1 - i);
+         uint64_t max_x = nir_unsigned_upper_bound(ctx->shader, &ctx->uub_ht, x);
+         return max_x + steps > UINT32_MAX;
+      }
+   }
+
+   return true;
 }
 
 static bool
