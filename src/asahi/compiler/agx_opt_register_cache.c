@@ -6,6 +6,7 @@
 
 #include "util/bitset.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 #include "shader_enums.h"
 
 static void
@@ -97,6 +98,16 @@ agx_opt_register_cache(agx_context *ctx)
    /* Analyze the shader globally */
    agx_compute_postra_liveness(ctx);
 
+   /* G15: a last use drops the register of the lanes that run it alone, so a
+    * divergent block has them by the same liveness. Apple's code marks one in
+    * one side of an if on a register the other side reads (Cyberpunk 2077's
+    * lighting shader: r7 and r8 at 0x442, read again at 0x46a). Not r0, which
+    * shuffles need from the other lanes too (agx_lower_divergent_shuffle).
+    */
+   const bool divergent_ok = ctx->key->dev.gpu_generation >= 15 &&
+                             !ctx->key->is_helper &&
+                             (agx_g15_latency() & AGX_G15_LAT_LASTUSE);
+
    agx_foreach_block(ctx, block) {
       /* Live-set at each point in the program */
       BITSET_DECLARE(live, AGX_NUM_REGS);
@@ -108,6 +119,13 @@ agx_opt_register_cache(agx_context *ctx)
       BITSET_DECLARE(alu_reads, AGX_NUM_REGS) = {0};
 
       agx_foreach_instr_in_block_rev(block, I) {
+         /* agx_opt_break_if moves a break into the block after its if, which is
+          * not a predecessor of the loop's end: what the end reads is live here.
+          */
+         if (I->op == AGX_OPCODE_BREAK_IF_ICMP ||
+             I->op == AGX_OPCODE_BREAK_IF_FCMP)
+            BITSET_OR(live, live, I->target->reg_live_in);
+
          agx_foreach_reg_dest(I, d) {
             uint64_t reg = I->dest[d].value;
             unsigned nr = agx_index_size_16(I->dest[d]);
@@ -133,7 +151,8 @@ agx_opt_register_cache(agx_context *ctx)
             /* Handling divergent blocks would require physical CFG awareness.
              * Just bail for now, skipping this pass won't affect correctness.
              */
-            I->src[s].discard = lu && !block->divergent;
+            I->src[s].discard =
+               lu && (!block->divergent || (divergent_ok && reg >= 2));
 
             /* Mark any source read by an ALU instruction in the same block as
              * wanting a .cache hint. This is better than just marking
