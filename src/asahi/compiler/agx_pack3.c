@@ -5632,10 +5632,15 @@ agx3_wait_spills(agx_context *ctx)
          agx_foreach_instr_in_block(block, I)
             a3_st_step(I, cur, n, mark);
 
+         /* What was in flight at a block's end stays so. With more in flight a
+          * fill waits, which ends every spill, so with the sets replaced
+          * they may change for ever. Kept, they only grow, and hold what
+          * is in flight with the fills that are marked.
+          */
          BITSET_WORD *o = &out[block->index * words];
-         if (!mark && memcmp(o, cur, size)) {
-            memcpy(o, cur, size);
-            progress = true;
+         for (unsigned w = 0; w < words && !mark; ++w) {
+            progress |= (cur[w] & ~o[w]) != 0;
+            o[w] |= cur[w];
          }
       }
 
