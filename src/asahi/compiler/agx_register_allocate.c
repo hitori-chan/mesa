@@ -431,8 +431,8 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
    return max_demand;
 }
 
-/* AGX_G15_SPILL=pack: the free registers in the fullest group of 8 halves, none
- * of them wanted */
+/* AGX_G15_SPILL=pack: the free registers in the fullest group of 8 halves, of
+ * those the ones nothing else wants */
 static bool
 find_regs_packed(struct ra_ctx *rctx, unsigned count, unsigned align,
                  unsigned bound, unsigned *out)
@@ -450,15 +450,14 @@ find_regs_packed(struct ra_ctx *rctx, unsigned count, unsigned align,
       for (unsigned i = 0; rctx->wanted && i < count; ++i)
          wanted |= rctx->wanted[reg + i] != 0;
 
-      if (wanted)
-         continue;
-
-      unsigned group = reg & ~7, free = 0;
+      unsigned group = ROUND_DOWN_TO(reg, 8), free = 0;
       for (unsigned i = group; i < MIN2(group + 8, bound); ++i)
          free += !BITSET_TEST(rctx->used_regs[RA_GPR], i);
 
-      if (free < best) {
-         best = free;
+      unsigned score = free * 2 + wanted;
+
+      if (score < best) {
+         best = score;
          *out = reg;
       }
    }
