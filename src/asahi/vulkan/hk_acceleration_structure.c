@@ -384,8 +384,22 @@ hk_get_build_config(VkDevice device,
 {
    VK_FROM_HANDLE(hk_device, dev, device);
 
-   if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
-      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+   if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC) {
+      /* [exp] how much a tree's quality is worth: LBVH's worse tree */
+      bool top = state->build_info->type ==
+                 VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+      if (top ? HK_PERF(dev, TLASLBVH) : HK_PERF(dev, BLASLBVH)) {
+         static bool said[2];
+         if (!said[top]) {
+            said[top] = true;
+            fprintf(stderr, "hk-exp: %s built with LBVH\n",
+                    top ? "a top level" : "a traced bottom level");
+         }
+         state->config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH;
+      } else {
+         state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+      }
+   }
 
    state->config.u64_keys = true;
 
