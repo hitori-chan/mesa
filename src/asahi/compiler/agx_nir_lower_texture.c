@@ -27,11 +27,12 @@
  * loop's earlier reads run again; otherwise, with structured control flow,
  * only what follows INTR in source order. A texture instruction is a read,
  * and so is an intrinsic named for images or textures that loads or compares
- * texels; not a size or a descriptor, a store or another atomic (atomics
- * meet in memory, not in the texture cache).
+ * texels; not a size or a descriptor, a store, nor another atomic unless
+ * ATOMICS_READ (after an atomic they meet in memory, not in the texture
+ * cache; after a store they read what the PBE wrote).
  */
 static bool
-image_read_may_follow(nir_intrinsic_instr *intr)
+image_read_may_follow(nir_intrinsic_instr *intr, bool atomics_read)
 {
    for (nir_cf_node *n = intr->instr.block->cf_node.parent; n; n = n->parent) {
       if (n->type == nir_cf_node_loop)
@@ -51,7 +52,8 @@ image_read_may_follow(nir_intrinsic_instr *intr)
             const char *name =
                nir_intrinsic_infos[nir_instr_as_intrinsic(i)->intrinsic].name;
             if ((strstr(name, "image") || strstr(name, "tex")) &&
-                (strstr(name, "load") || strstr(name, "identical")) &&
+                (strstr(name, "load") || strstr(name, "identical") ||
+                 (atomics_read && strstr(name, "atomic"))) &&
                 !strstr(name, "texture_handle"))
                return true;
          }
@@ -61,10 +63,11 @@ image_read_may_follow(nir_intrinsic_instr *intr)
    return false;
 }
 
-/* [exp] AGX_IMG_FENCE=tail: no fence after an image atomic that no texture or
- * image read can follow (Apple's compiler puts none after the atomics at the
- * end of Cyberpunk 2077's full-size compute shader). The default fences after
- * every one. In the drivers' cache keys (agx_g15_latency_key).
+/* [exp] AGX_IMG_FENCE=tail: no fence after an image atomic or store that no
+ * texture or image read can follow (Apple's compiler puts none after the
+ * atomics at the end of Cyberpunk 2077's full-size compute shader). The
+ * default fences after every one. In the drivers' cache keys
+ * (agx_g15_latency_key).
  */
 bool
 agx_img_fence_tail(void)
@@ -93,6 +96,9 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    switch (intr->intrinsic) {
    case nir_intrinsic_image_store:
    case nir_intrinsic_bindless_image_store:
+      /* a later atomic reads memory the PBE may not have written yet */
+      if (agx_img_fence_tail() && !image_read_may_follow(intr, true))
+         return false;
       nir_fence_pbe_to_tex_agx(b);
       return true;
 
@@ -100,7 +106,7 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_bindless_image_atomic:
    case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_bindless_image_atomic_swap:
-      if (agx_img_fence_tail() && !image_read_may_follow(intr))
+      if (agx_img_fence_tail() && !image_read_may_follow(intr, false))
          return false;
       nir_fence_mem_to_tex_agx(b);
       return true;
