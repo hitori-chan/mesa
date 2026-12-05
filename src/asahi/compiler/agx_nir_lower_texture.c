@@ -64,10 +64,10 @@ image_read_may_follow(nir_intrinsic_instr *intr)
 /* [exp] AGX_IMG_FENCE=tail: no fence after an image atomic that no texture or
  * image read can follow (Apple's compiler puts none after the atomics at the
  * end of Cyberpunk 2077's full-size compute shader). The default fences after
- * every one.
+ * every one. In the drivers' cache keys (agx_g15_latency_key).
  */
-static bool
-fence_tail_only(void)
+bool
+agx_img_fence_tail(void)
 {
    static int v = -1;
    if (v < 0) {
@@ -100,7 +100,7 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_bindless_image_atomic:
    case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_bindless_image_atomic_swap:
-      if (fence_tail_only() && !image_read_may_follow(intr))
+      if (agx_img_fence_tail() && !image_read_may_follow(intr))
          return false;
       nir_fence_mem_to_tex_agx(b);
       return true;
