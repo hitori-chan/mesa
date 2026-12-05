@@ -277,9 +277,10 @@ reconstruct_index(struct spill_ctx *ctx, unsigned node)
    return agx_get_vec_index(node, ctx->size[node], ctx->channels[node]);
 }
 
-/* AGX_G15_SPILL=far: the next-use distance, in instructions, past which a
- * join does not reload a value some predecessors lack (compute_w_entry).
- * Under 150 or over 300 the largest Cyberpunk 2077 kernel spills more. */
+/* AGX_G15_SPILL=far: the next-use distance, in instructions, from which a
+ * join does not reload a value some predecessors lack (compute_w_entry). Of
+ * 150, 200 and 250, 200 leaves Cyberpunk 2077's ray-tracing kernels the
+ * fewest spills and fills. */
 #define AGX_SPILL_FAR_DIST 200
 
 static bool
@@ -1014,6 +1015,39 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    free(candidates);
 }
 
+static bool
+in_list(const unsigned *a, unsigned n, unsigned v)
+{
+   for (unsigned i = 0; i < n; ++i) {
+      if (a[i] == v)
+         return true;
+   }
+
+   return false;
+}
+
+/* AGX_G15_SPILL=far: whether a join can leave node out of its registers with
+ * no new spill: node is no phi of the join, and every predecessor that holds
+ * it in a register has stored it already */
+static bool
+far_in_memory(struct spill_ctx *ctx, unsigned node)
+{
+   agx_foreach_phi_in_block(ctx->block, I) {
+      if (I->dest[0].value == node)
+         return false;
+   }
+
+   agx_foreach_predecessor(ctx->block, pred) {
+      struct spill_block *sp = spill_block(ctx, *pred);
+
+      if (in_list(sp->W_exit, sp->nW_exit, node) &&
+          !in_list(sp->S_exit, sp->nS_exit, node))
+         return false;
+   }
+
+   return true;
+}
+
 /*
  * Compute W_entry for a block. Section 4.2 in the paper.
  */
@@ -1099,15 +1133,18 @@ compute_w_entry(struct spill_ctx *ctx)
    util_qsort_r(candidates, j, sizeof(struct candidate), cmp_dist, ctx);
 
    /* G15 under AGX_G15_SPILL=far: a value that only some predecessors hold
-    * in a register is reloaded on the others' edges only if it is used
-    * soon; a phi of such values is kept in memory likewise. Taken by next
-    * use alone, the free registers after `if (c) { long code } else { }`
-    * fill with values the long side evicted, and code that follows at the
-    * same pressure evicts the far ones again before their use. In Cyberpunk
-    * 2077's largest ray-tracing kernel, 80 % of the fills were such edge
-    * reloads; of those followed to their end, 982 were evicted unused on
-    * every path, 870 of them 200 instructions or more from their next use,
-    * and 1,067 of the 1,376 used ones were under 200.
+    * in a register is not reloaded on the others' edges when its next use is
+    * far and every predecessor holding it has stored it already: it is
+    * filled at its use instead. Taken by next use alone, the free registers
+    * after `if (c) { long code } else { }` fill with values the long side
+    * evicted, and the code after the join, at the same pressure, evicts the
+    * far ones again before their use. In Cyberpunk 2077's largest
+    * ray-tracing kernel, 80 % of the fills were such edge reloads; of those
+    * followed to their end, 982 were evicted unused on every path, 870 of
+    * them 200 instructions or more from their next use, and 1,067 of the
+    * 1,376 used ones were under 200. Leaving out a value not stored yet
+    * costs a spill on each edge that holds it: more spills than fills saved
+    * in the game's fragment shaders.
     */
    bool far = ctx->shader->key->dev.gpu_generation >= 15 &&
               (agx_g15_spill() & AGX_G15_SPILL_FAR) && !ctx->remat_only;
@@ -1117,7 +1154,8 @@ compute_w_entry(struct spill_ctx *ctx)
       unsigned node = candidates[i].node;
       unsigned comps = node_size(ctx, node);
 
-      if (far && candidates[i].dist >= AGX_SPILL_FAR_DIST)
+      if (far && candidates[i].dist >= AGX_SPILL_FAR_DIST &&
+          far_in_memory(ctx, node))
          continue;
 
       if ((ctx->nW + comps) <= ctx->k) {

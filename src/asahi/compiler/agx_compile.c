@@ -165,7 +165,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"want", AGX_G15_SPILL_WANT, "the register a join's other sources are in is kept for the sources defined later (want_reg)"},
    {"pack", AGX_G15_SPILL_PACK, "a value takes the free register in the fullest group of 8 halves, which keeps whole groups free (find_regs_packed)"},
    {"immphi", AGX_G15_SPILL_IMMPHI, "G15: a spilled phi's constant or uniform source is written to its slot on the edge, not copied there from a slot the program's start fills (agx_spill, do_copy)"},
-   {"far", AGX_G15_SPILL_FAR, "G15: a join reloads a value that only some of its predecessors hold in a register only if its next use is under 200 instructions; else it stays in memory until its use (compute_w_entry)"},
+   {"far", AGX_G15_SPILL_FAR, "G15: a join does not reload a value that only some of its predecessors hold in a register when its next use is 200 instructions or more away and every predecessor holding it has stored it already; it is filled at its use (compute_w_entry)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
