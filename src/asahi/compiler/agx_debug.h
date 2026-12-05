@@ -139,11 +139,13 @@ enum agx_g15_minlod {
 
 uint32_t agx_g15_minlod(void);
 
-/* AGX_G15_SPILL, register pressure's code (default every arm but immphi):
+/* AGX_G15_SPILL, register pressure's code (default every arm but immphi and
+ * far):
  * st, spills and fills through the stack registers (mov stN, get_stack), not
  * ldtps and sttps (agx_lower_spill, a3_stack_reg); swap, a parallel copy's
  * cycle through a free register (agx_lower_parallel_copy); immphi, a spilled
- * phi's constant source written to its slot on the edge (do_copy) */
+ * phi's constant source written to its slot on the edge (do_copy); far, a
+ * join reloads only what is used soon (compute_w_entry) */
 enum agx_g15_spill {
    AGX_G15_SPILL_ST   = BITFIELD_BIT(0),
    AGX_G15_SPILL_SWAP = BITFIELD_BIT(1),
@@ -151,6 +153,7 @@ enum agx_g15_spill {
    AGX_G15_SPILL_WANT = BITFIELD_BIT(3),
    AGX_G15_SPILL_PACK = BITFIELD_BIT(4),
    AGX_G15_SPILL_IMMPHI = BITFIELD_BIT(5),
+   AGX_G15_SPILL_FAR = BITFIELD_BIT(6),
 };
 
 #define AGX_G15_SPILL_DEFAULT                                                  \

@@ -277,6 +277,11 @@ reconstruct_index(struct spill_ctx *ctx, unsigned node)
    return agx_get_vec_index(node, ctx->size[node], ctx->channels[node]);
 }
 
+/* AGX_G15_SPILL=far: the next-use distance, in instructions, past which a
+ * join does not reload a value some predecessors lack (compute_w_entry).
+ * Under 150 or over 300 the largest Cyberpunk 2077 kernel spills more. */
+#define AGX_SPILL_FAR_DIST 200
+
 static bool
 can_remat(agx_instr *I)
 {
@@ -1093,10 +1098,27 @@ compute_w_entry(struct spill_ctx *ctx)
    /* Sort by next-use distance */
    util_qsort_r(candidates, j, sizeof(struct candidate), cmp_dist, ctx);
 
+   /* G15 under AGX_G15_SPILL=far: a value that only some predecessors hold
+    * in a register is reloaded on the others' edges only if it is used
+    * soon; a phi of such values is kept in memory likewise. Taken by next
+    * use alone, the free registers after `if (c) { long code } else { }`
+    * fill with values the long side evicted, and code that follows at the
+    * same pressure evicts the far ones again before their use. In Cyberpunk
+    * 2077's largest ray-tracing kernel, 80 % of the fills were such edge
+    * reloads; of those followed to their end, 982 were evicted unused on
+    * every path, 870 of them 200 instructions or more from their next use,
+    * and 1,067 of the 1,376 used ones were under 200.
+    */
+   bool far = ctx->shader->key->dev.gpu_generation >= 15 &&
+              (agx_g15_spill() & AGX_G15_SPILL_FAR) && !ctx->remat_only;
+
    /* Take as much as we can */
    for (unsigned i = 0; i < j; ++i) {
       unsigned node = candidates[i].node;
       unsigned comps = node_size(ctx, node);
+
+      if (far && candidates[i].dist >= AGX_SPILL_FAR_DIST)
+         continue;
 
       if ((ctx->nW + comps) <= ctx->k) {
          insert_W(ctx, node);
