@@ -164,6 +164,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"phi",  AGX_G15_SPILL_PHI,  "a phi takes the register most of its sources are in, before the phis no source's register is free for (pick_phi_reg)"},
    {"want", AGX_G15_SPILL_WANT, "the register a join's other sources are in is kept for the sources defined later (want_reg)"},
    {"pack", AGX_G15_SPILL_PACK, "a value takes the free register in the fullest group of 8 halves, which keeps whole groups free (find_regs_packed)"},
+   {"immphi", AGX_G15_SPILL_IMMPHI, "G15: a spilled phi's constant or uniform source is written to its slot on the edge, not copied there from a slot the program's start fills (agx_spill, do_copy)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
