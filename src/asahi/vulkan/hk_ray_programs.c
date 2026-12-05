@@ -23,6 +23,7 @@
 #include "hk_device.h"
 #include "hk_nir_ray_tracing.h"
 #include "util/os_misc.h"
+#include "util/u_debug.h"
 
 /* The candidate path, the default; HK_HWRT_CAND=0 the opaque path
  * (hk_nir_ray_tracing.h)
@@ -1639,6 +1640,15 @@ static const char *const rp_name[HK_RAY_PROGRAMS] = {
  * stack, and the compiler keeps a ray program within r63: a driver program
  * that spilled would fail the assertion here.
  */
+/* [exp] HK_TOKREL=MASK: the programs in MASK (a bit by enum hk_ray_program)
+ * free their token's 0xC0-0xDF before they end, as 58 of Metal's 162 programs
+ * do (scs_release 3 at the token's 512 bytes + 192, the same address on every
+ * lane). The unit writes the words the program reads at +0xC4 and +0xC6
+ * there; the push's +0x80 words of lanes 16-23 lie there too, so the push is
+ * left out unless MASK names it. Default 0: none.
+ */
+DEBUG_GET_ONCE_NUM_OPTION(hk_tokrel, "HK_TOKREL", 0)
+
 void
 hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
                        struct agx_shader_part *bin)
@@ -1659,6 +1669,18 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
       rp_push_build(&b, true);
    else
       rp_build[p](&b);
+   uint64_t tokrel = debug_get_option_hk_tokrel();
+   if (tokrel & BITFIELD64_BIT(p)) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "hk-exp: the programs of mask 0x%" PRIx64
+                         " free their token's 0xC0-0xDF\n", tokrel);
+      }
+      nir_def *tok =
+         nir_imul_imm(&b, nir_u2u32(&b, nir_load_ray_token_agx(&b)), 512);
+      nir_release_scs_agx(&b, tok, .base = 0xc0, .flags = 0x3);
+   }
    nir_barrier_ray_agx(&b, .base = 2312);
 
    agx_preprocess_nir(b.shader);
