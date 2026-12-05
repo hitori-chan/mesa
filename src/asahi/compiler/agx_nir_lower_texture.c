@@ -9,6 +9,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "agx_debug.h"
+#include "util/os_misc.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "glsl_types.h"
@@ -21,6 +22,62 @@
 
 /* Residency flags are inverted from NIR */
 #define AGX_RESIDENT (0)
+
+/* Whether a texture or image read can run after INTR. Inside a loop, the
+ * loop's earlier reads run again; otherwise, with structured control flow,
+ * only what follows INTR in source order. A texture instruction is a read,
+ * and so is an intrinsic named for images or textures that loads or compares
+ * texels; not a size or a descriptor, a store or another atomic (atomics
+ * meet in memory, not in the texture cache).
+ */
+static bool
+image_read_may_follow(nir_intrinsic_instr *intr)
+{
+   for (nir_cf_node *n = intr->instr.block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return true;
+   }
+
+   nir_instr *i = nir_instr_next(&intr->instr);
+   for (nir_block *block = intr->instr.block; block;
+        block = nir_block_cf_tree_next(block)) {
+      if (block != intr->instr.block)
+         i = nir_block_first_instr(block);
+
+      for (; i; i = nir_instr_next(i)) {
+         if (i->type == nir_instr_type_tex)
+            return true;
+         if (i->type == nir_instr_type_intrinsic) {
+            const char *name =
+               nir_intrinsic_infos[nir_instr_as_intrinsic(i)->intrinsic].name;
+            if ((strstr(name, "image") || strstr(name, "tex")) &&
+                (strstr(name, "load") || strstr(name, "identical")) &&
+                !strstr(name, "texture_handle"))
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+/* [exp] AGX_IMG_FENCE=tail: no fence after an image atomic that no texture or
+ * image read can follow (Apple's compiler puts none after the atomics at the
+ * end of Cyberpunk 2077's full-size compute shader). The default fences after
+ * every one.
+ */
+static bool
+fence_tail_only(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = os_get_option("AGX_IMG_FENCE");
+      v = e && !strcmp(e, "tail");
+      if (v)
+         fprintf(stderr, "agx-exp: no image fence where no read follows\n");
+   }
+   return v;
+}
 
 static bool
 fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -43,6 +100,8 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_bindless_image_atomic:
    case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_bindless_image_atomic_swap:
+      if (fence_tail_only() && !image_read_may_follow(intr))
+         return false;
       nir_fence_mem_to_tex_agx(b);
       return true;
 
