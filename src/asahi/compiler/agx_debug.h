@@ -163,6 +163,10 @@ uint32_t agx_g15_spill(void);
 unsigned agx_g15_max_reg(void);
 int agx_g15_tex_slack(void);
 unsigned agx_g15_if_limit(void);
+
+/* AGX_IMG_FENCE=tail: no fence after an image atomic that no read follows
+ * (agx_nir_lower_texture.c) */
+bool agx_img_fence_tail(void);
 uint64_t agx_g15_latency_key(void);
 
 #ifdef __cplusplus
