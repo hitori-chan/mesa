@@ -483,6 +483,20 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          assert(I->src[s].type == AGX_INDEX_IMMEDIATE ||
                 I->src[s].type == AGX_INDEX_UNIFORM);
 
+         /* G15 under AGX_G15_SPILL=immphi: the phi's copy on the edge writes
+          * the constant to the slot through the spiller's temporary register
+          * (do_copy), which spilling reserves. Else the program's start fills
+          * a slot of its own, and the edge copies it slot to slot: a fill, its
+          * wait and a spill, and the slot is live from the start, in every
+          * loop the edge is in. In Cyberpunk 2077's largest ray-tracing
+          * kernel, 511 phis: 1,016 instructions at the start, 512 fills.
+          */
+         if (ctx->shader->key->dev.gpu_generation >= 15 &&
+             (agx_g15_spill() & AGX_G15_SPILL_IMMPHI)) {
+            ctx->shader->has_spill_pcopy_reserved = true;
+            continue;
+         }
+
          agx_index mem = agx_temp_like(ctx->shader, I->dest[0]);
          assert(mem.memory);
 
