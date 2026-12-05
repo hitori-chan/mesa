@@ -58,12 +58,12 @@ uint64_t agx_get_compiler_debug(void);
  * drivers' cache keys.
  *
  * AGX_G15_LAT, hiding load and sample latency (default every arm but check,
- * uniload, gcm, fence and xfence), and AGX_G15_TEX_BUDGET, the occupancy tiers
- * the early issue may take (agx_pressure_schedule; default -2). check, debug
- * builds only, verifies every wait (agx_check_waits) and is off by default.
- * fence and xfence (off) undo a cost of xblock: a shader that waits for the
- * texture fence before each texture inside an if had its reads waited for one
- * at a time, as xblock waits for every read at a fence.
+ * uniload and gcm), and AGX_G15_TEX_BUDGET, the occupancy tiers the early
+ * issue may take (agx_pressure_schedule; default -2). check, debug builds
+ * only, verifies every wait (agx_check_waits) and is off by default. fence and
+ * xfence undo a cost of xblock: a shader that waits for the texture fence
+ * before each texture inside an if had its reads waited for one at a time, as
+ * xblock waits for every read at a fence.
  */
 enum agx_g15_lat {
    AGX_G15_LAT_LOAD   = BITFIELD_BIT(0),
@@ -99,7 +99,7 @@ enum agx_g15_lat {
     AGX_G15_LAT_ADDR | AGX_G15_LAT_SHUF | AGX_G15_LAT_CRSHARE |                \
     AGX_G15_LAT_PCOMP | AGX_G15_LAT_PADDR | AGX_G15_LAT_LDFREE |               \
     AGX_G15_LAT_PLEVEL | AGX_G15_LAT_MLEVEL | AGX_G15_LAT_VEC8 |               \
-    AGX_G15_LAT_CR3D)
+    AGX_G15_LAT_CR3D | AGX_G15_LAT_FENCE | AGX_G15_LAT_XFENCE)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
  * agx_nir_opt_preamble.c; default every arm) */
@@ -121,21 +121,21 @@ enum agx_g15_texops {
     AGX_G15_TEXOPS_MASKED)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
- * (lower_tex_min_lod_g15; default word,imm, which hw names too): word, a
+ * (lower_tex_min_lod_g15; default word,imm,txf; hw names word,imm): word, a
  * bias's and gradients' minimum on 2D, 2D array and 3D textures, but an
  * array's bias; imm, an array's bias and minimum where its layer is 0 by
  * construction (a plain view read as an array of one:
  * hk_sampled_views_as_arrays), as F28's immediate layer and a 2D's LOD word
- * (Apple's Cyberpunk form). txf, not in the default: a fetch of level 0 under
- * a view's minimum goes past the edge, not to a replaced result
- * (agx_nir_lower_texture). */
+ * (Apple's Cyberpunk form). txf: a fetch of level 0 under a view's minimum
+ * goes past the edge, not to a replaced result (agx_nir_lower_texture). */
 enum agx_g15_minlod {
    AGX_G15_MINLOD_WORD    = BITFIELD_BIT(0),
    AGX_G15_MINLOD_ARR_IMM = BITFIELD_BIT(1),
    AGX_G15_MINLOD_TXF     = BITFIELD_BIT(2),
 };
 
-#define AGX_G15_MINLOD_DEFAULT (AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM)
+#define AGX_G15_MINLOD_DEFAULT                                                 \
+   (AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM | AGX_G15_MINLOD_TXF)
 
 uint32_t agx_g15_minlod(void);
 
