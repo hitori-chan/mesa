@@ -10,7 +10,9 @@
 #include "util/ralloc.h"
 #include "util/sparse_bitset.h"
 #include "util/u_dynarray.h"
+#include "util/u_debug.h"
 #include "util/u_qsort.h"
+#include <stdio.h>
 #include "agx_builder.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
@@ -283,6 +285,32 @@ reconstruct_index(struct spill_ctx *ctx, unsigned node)
  * fewest spills and fills. */
 #define AGX_SPILL_FAR_DIST 200
 
+/* [tr] AGX_TR_SPILL=1: every spill and fill the spiller inserts, with its
+ * value's definition, on stderr */
+static bool tr_on;
+static const char *tr_why = "?";
+static agx_instr **tr_def;
+static agx_block **tr_def_blk;
+static agx_block *tr_at;
+static dist_t tr_dist;
+static int tr_succ = -1;
+static BITSET_WORD *tr_fresh;
+static struct util_dynarray *tr_carry;
+
+static void
+tr_event(const char *kind, struct spill_ctx *ctx, unsigned node,
+         agx_block *at)
+{
+   if (!tr_on)
+      return;
+   agx_instr *D = tr_def[node];
+   fprintf(stderr, "[tr] %s n%u at b%u why %s def %s db%d size %u dist %d to b%d\n",
+           kind, node, at ? at->index : 9999, tr_why,
+           D ? agx_opcodes_info[D->op].name : "none",
+           tr_def_blk[node] ? (int)tr_def_blk[node]->index : -1,
+           node_size(ctx, node), (int)tr_dist, tr_succ);
+}
+
 static bool
 can_remat(agx_instr *I)
 {
@@ -314,6 +342,8 @@ remat_to(agx_builder *b, agx_index dst, struct spill_ctx *ctx, unsigned node)
 static void
 insert_spill(agx_builder *b, struct spill_ctx *ctx, unsigned node)
 {
+   tr_event(ctx->remat[node] ? "RS" : "SP", ctx, node, tr_at);
+
    if (!ctx->remat[node]) {
       assert(!ctx->remat_only && "must have remat something");
 
@@ -333,6 +363,8 @@ insert_reload(struct spill_ctx *ctx, agx_block *block, agx_cursor cursor,
 {
    agx_builder b = agx_init_builder(ctx->shader, cursor);
    agx_index idx = reconstruct_index(ctx, node);
+
+   tr_event(ctx->remat[node] ? "RM" : "FL", ctx, node, block);
 
    /* Reloading breaks SSA, but agx_repair_ssa will repair */
    if (ctx->remat[node]) {
@@ -445,9 +477,18 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
           * another use
           */
          if (!BITSET_TEST(ctx->S, v) && candidates[i].dist < DIST_INFINITY) {
+            tr_why = "limit";
+            tr_at = ctx->block;
+            tr_dist = candidates[i].dist;
+            tr_succ = -1;
             agx_builder b = agx_init_builder(ctx->shader, agx_before_instr(I));
             insert_spill(&b, ctx, v);
             BITSET_SET(ctx->S, v);
+         }
+
+         if (tr_on && BITSET_TEST(tr_fresh, v)) {
+            fprintf(stderr, "[tr] WASTE n%u at b%u\n", v, ctx->block->index);
+            BITSET_CLEAR(tr_fresh, v);
          }
 
          remove_W(ctx, v);
@@ -489,6 +530,11 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          assert(I->src[s].type == AGX_INDEX_IMMEDIATE ||
                 I->src[s].type == AGX_INDEX_UNIFORM);
 
+         if (tr_on)
+            fprintf(stderr, "[tr] IP phi n%u at b%u from b%u %s\n",
+                    I->dest[0].value, succ->index, pred->index,
+                    I->src[s].type == AGX_INDEX_IMMEDIATE ? "imm" : "uni");
+
          /* G15 under AGX_G15_SPILL=immphi: the phi's copy on the edge writes
           * the constant to the slot through the spiller's temporary register
           * (do_copy), which spilling reserves. Else the program's start fills
@@ -526,6 +572,11 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
             break;
          }
       }
+
+      tr_why = "phisrc";
+      tr_at = pred;
+      tr_dist = 0;
+      tr_succ = succ->index;
 
       if (!spilled) {
          /* Spill the phi source. TODO: avoid redundant spills here */
@@ -573,6 +624,10 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
       if (spilled)
          continue;
 
+      tr_why = "sentry";
+      tr_at = agx_edge_to_block(pred, succ);
+      tr_dist = 0;
+      tr_succ = succ->index;
       agx_builder b = agx_init_builder(ctx->shader, agx_along_edge(pred, succ));
       insert_spill(&b, ctx, v);
    }
@@ -602,6 +657,9 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          continue;
 
       /* Otherwise, inserting a reload defines the variable along the edge */
+      tr_why = "wentry";
+      tr_dist = search_next_uses(&ss->next_use_in, node);
+      tr_succ = succ->index;
       agx_block *reload_block = agx_edge_to_block(pred, succ);
       insert_reload(ctx, reload_block, agx_along_edge(pred, succ), node);
    }
@@ -634,6 +692,9 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
 
       /* Fill the phi source in the predecessor */
       if (!live) {
+         tr_why = "phifill";
+         tr_dist = 0;
+         tr_succ = succ->index;
          agx_block *reload_block = agx_edge_to_block(pred, succ);
          insert_reload(ctx, reload_block, agx_along_edge(pred, succ),
                        I->src[s].value);
@@ -731,6 +792,45 @@ min_algorithm(struct spill_ctx *ctx)
    unsigned next_use_cursor =
       util_dynarray_num_elements(&local_next_ip, dist_t);
 
+   if (tr_on) {
+      memset(tr_fresh, 0, BITSET_BYTES(ctx->n));
+
+      /* Reloaded on an edge into the block: a join's values from some of its
+       * predecessors, a loop header's that the preheader lacks */
+      agx_block *pre = NULL;
+      if (ctx->block->loop_header) {
+         agx_foreach_predecessor(ctx->block, p) {
+            if ((*p)->index < ctx->block->index)
+               pre = *p;
+         }
+      }
+
+      for (unsigned i = 0; i < sblock->nW_entry; ++i) {
+         unsigned v = sblock->W_entry[i];
+         bool held = false;
+
+         if (pre) {
+            struct spill_block *sp = spill_block(ctx, pre);
+            for (unsigned j = 0; j < sp->nW_exit; ++j)
+               held |= sp->W_exit[j] == v;
+         }
+
+         if (!held)
+            BITSET_SET(tr_fresh, v);
+      }
+
+      /* ...or carried unused from a forward predecessor */
+      agx_foreach_predecessor(ctx->block, p) {
+         if ((*p)->index >= ctx->block->index)
+            continue;
+
+         util_dynarray_foreach(&tr_carry[(*p)->index], unsigned, v) {
+            if (BITSET_TEST(ctx->W, *v))
+               BITSET_SET(tr_fresh, *v);
+         }
+      }
+   }
+
    /* Iterate each instruction in forward order */
    agx_foreach_instr_in_block(ctx->block, I) {
       assert(ctx->nW <= ctx->k && "invariant");
@@ -764,6 +864,11 @@ min_algorithm(struct spill_ctx *ctx)
 
       agx_foreach_ssa_src(I, s) {
          unsigned node = I->src[s].value;
+         if (tr_on && BITSET_TEST(tr_fresh, node)) {
+            fprintf(stderr, "[tr] USED n%u at b%u\n", node, ctx->block->index);
+            BITSET_CLEAR(tr_fresh, node);
+         }
+
          if (BITSET_TEST(ctx->W, node))
             continue;
 
@@ -835,6 +940,9 @@ min_algorithm(struct spill_ctx *ctx)
        * must be big enough for everything exported, so it must be big enough
        * for all the reloaded values right before the parallel exports.
        */
+      tr_why = "use";
+      tr_dist = 0;
+      tr_succ = -1;
       for (unsigned i = 0; i < nR; ++i) {
          insert_reload(ctx, ctx->block, agx_before_instr_logical(ctx->block, I),
                        R[i]);
@@ -844,6 +952,16 @@ min_algorithm(struct spill_ctx *ctx)
    }
 
    assert(next_use_cursor == 0 && "exactly sized");
+
+   if (tr_on) {
+      int f;
+      BITSET_FOREACH_SET(f, tr_fresh, ctx->n) {
+         if (BITSET_TEST(ctx->W, f)) {
+            fprintf(stderr, "[tr] CARRY n%u at b%u\n", f, ctx->block->index);
+            util_dynarray_append(&tr_carry[ctx->block->index], (unsigned)f);
+         }
+      }
+   }
 
    int i;
    BITSET_FOREACH_SET(i, ctx->W, ctx->n)
@@ -1367,6 +1485,26 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    enum agx_size *sizes = rzalloc_array(memctx, enum agx_size, ctx->alloc);
    agx_instr **remat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
 
+   tr_on = debug_get_bool_option("AGX_TR_SPILL", false) && !remat_only;
+   tr_def = rzalloc_array(memctx, agx_instr *, ctx->alloc * 2);
+   tr_def_blk = rzalloc_array(memctx, agx_block *, ctx->alloc * 2);
+   tr_fresh = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
+   tr_carry = rzalloc_array(memctx, struct util_dynarray, ctx->num_blocks);
+   for (unsigned i = 0; i < ctx->num_blocks; ++i)
+      util_dynarray_init(&tr_carry[i], memctx);
+
+   if (tr_on) {
+      fprintf(stderr, "[tr] begin k %u blocks %u\n", k, ctx->num_blocks);
+      agx_foreach_block(ctx, blk) {
+         agx_foreach_instr_in_block(blk, I) {
+            agx_foreach_ssa_dest(I, d) {
+               tr_def[I->dest[d].value] = I;
+               tr_def_blk[I->dest[d].value] = blk;
+            }
+         }
+      }
+   }
+
    agx_foreach_instr_global(ctx, I) {
       if (can_remat(I))
          remat[I->dest[0].value] = I;
@@ -1444,6 +1582,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       }
    }
 
+   if (tr_on)
+      fprintf(stderr, "[tr] end\n");
+   tr_on = false;
    ralloc_free(memctx);
 
    /* Spilling breaks SSA, so we need to repair before validating */
