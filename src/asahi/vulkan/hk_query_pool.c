@@ -601,6 +601,9 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
       cmd->state.gfx.occlusion.index = oq_index[query];
       cmd->state.gfx.dirty |= HK_DIRTY_OCCLUSION;
       graphics = true;
+
+      /* [tr] HK_TR_LADDER: the occlusion state is the application's now */
+      cmd->state.gfx.render.tr_lad_oq = false;
       break;
    }
 

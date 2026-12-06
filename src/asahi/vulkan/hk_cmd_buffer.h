@@ -307,6 +307,17 @@ struct hk_rendering_state {
     * barriers between ask of the shaders (HK_RPM_ORDER_*) */
    bool merge;
    uint8_t merge_order;
+
+   /* [tr] HK_TR_LADDER (hk_tr_lad_begin): the selected pass's sequence + 1
+    * (0: not selected), the draws its arm keeps (-1: all) and whether it
+    * counts their samples, its next draw's index, the draws dropped, its
+    * occlusion ring entry + 1, and whether the occlusion state is the
+    * ladder's (cleared when the application begins or ends a query)
+    */
+   uint32_t tr_lad, tr_lad_draw, tr_lad_skip;
+   int32_t tr_lad_keep;
+   uint16_t tr_lad_ring;
+   bool tr_lad_count, tr_lad_oq;
 };
 
 /* rpmerge: what the barriers between two passes joined in one
@@ -743,6 +754,14 @@ struct hk_cs {
          uint64_t threads;
       } tr_k[8];
       uint32_t tr_k_used, tr_k_other;
+      /* [tr] HK_TR_LADDER: the selected pass's sequence + 1, its arm, the
+       * render's draw indices this stream ran [first, end), the draws the
+       * arm dropped (in the pass's last stream), its occlusion ring entry + 1
+       */
+      uint32_t tr_lad, tr_lad_first, tr_lad_end, tr_lad_skip;
+      int32_t tr_lad_keep;
+      uint16_t tr_lad_ring;
+      bool tr_lad_count;
    } stats;
 
    /* Timestamp writes. Currently just compute end / fragment end. We could
@@ -1497,3 +1516,12 @@ void agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
                          unsigned nr_keys);
 
 struct agx_robustness hk_prolog_robustness(struct hk_device *dev);
+
+/* [tr] HK_TR_LADDER (hk_cmd_draw.c): the occlusion ring the selected passes'
+ * draws count their samples in, TR_OQ_RING passes of TR_OQ_DRAWS draws, by
+ * the device's occlusion table indices; hk_queue.c's timestamp drain reads a
+ * pass's counts once its slot finishes (FILE.oq)
+ */
+enum { TR_OQ_RING = 16, TR_OQ_DRAWS = 256 };
+extern uint16_t hk_tr_oq_index[TR_OQ_RING][TR_OQ_DRAWS];
+extern bool hk_tr_oq_ok;
