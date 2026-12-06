@@ -34,6 +34,18 @@ struct sched_ctx {
    bool early_tex, early_load;
    signed pressure, budget;
 
+   /* AGX_G15_LAT=tg: threadgroup memory loads issued early as textures,
+    * waited for at their first reader (agx3_wait_tile_loads), and free among
+    * the loads with ldfree; early only within the shader's own occupancy
+    * tier (tg_budget), as their latency is a texture's fraction: with the
+    * textures' two tiers, a reduction's kernel went from 1,024 threads to
+    * 640 (Cyberpunk 2077's 80ebb44f, 67 to 151 registers). The tier's
+    * allocator margin is doubled: the loads' vectors take aligned registers
+    * the model does not count (80ebb44f: a modelled peak of 65 halves took
+    * 79, the early loads' 90 took 111, past the tier's 104) */
+   bool early_tg;
+   signed tg_budget;
+
    /* The pressure choose_instr keeps under: the budget, or with
     * AGX_G15_LAT=fit lower on a retry (agx_pressure_schedule) */
    signed target;
@@ -161,7 +173,7 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
          serialize(node, &memory_load);
 
       if (ldfree && dep == AGX_SCHEDULE_CLASS_LOAD && !I->coherent &&
-          I->op != AGX_OPCODE_LOCAL_LOAD) {
+          (I->op != AGX_OPCODE_LOCAL_LOAD || s->early_tg)) {
          add_dep(node, memory_store);
          util_dynarray_append(&loads, node);
       } else if (dep == AGX_SCHEDULE_CLASS_LOAD ||
@@ -241,8 +253,9 @@ calculate_pressure_delta(agx_instr *I, const BITSET_WORD *live)
 /* An instruction G15 issues early, its result waited for at its first reader:
  * a texture, or a tile load (agx3_wait_tile_loads). Only G15 asks. With
  * AGX_G15_LAT=load a device load too: it delivers in its scoreboard slot's
- * group as a texture does (a3_mem). The IR's other asynchronous instructions
- * with a result do not gain: G15's local loads and device atomics wait for
+ * group as a texture does (a3_mem); with AGX_G15_LAT=tg a local load, waited
+ * for as a tile load. The IR's other asynchronous instructions with a result
+ * do not gain: G15's local loads (without tg) and device atomics wait for
  * theirs at once (a3_local_mem, a3_atomic), and the stack loads (fills) come
  * after scheduling. */
 static bool
@@ -251,7 +264,8 @@ is_texture(const struct sched_ctx *s, const agx_instr *I)
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD ||
           I->op == AGX_OPCODE_LD_TILE ||
-          (s->early_load && I->op == AGX_OPCODE_DEVICE_LOAD);
+          (s->early_load && I->op == AGX_OPCODE_DEVICE_LOAD) ||
+          (s->early_tg && I->op == AGX_OPCODE_LOCAL_LOAD);
 }
 
 /*
@@ -307,7 +321,12 @@ choose_instr(struct sched_ctx *s)
        * Apple's B1 code samples back to back. Its result stays live meanwhile,
        * so only while the pressure allows.
        */
-      if (s->early_tex && is_texture(s, n->instr) && s->pressure <= s->target) {
+      bool early = s->early_tex && is_texture(s, n->instr) &&
+                   s->pressure <= s->target;
+      if (early && n->instr->op == AGX_OPCODE_LOCAL_LOAD)
+         early = s->pressure <= MIN2(s->target, s->tg_budget);
+
+      if (early) {
          if (delta < tex_delta) {
             tex = n;
             tex_delta = delta;
@@ -685,7 +704,8 @@ agx_g15_tex_slack(void)
 }
 
 static signed
-early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
+early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
+                 signed *own)
 {
    BITSET_WORD *live = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
    signed max = 0;
@@ -715,11 +735,16 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
       /* AGX_G15_SPILL_BUDGET=N sets the target, past the registers too: the
        * spiller then pays for it. 0 keeps it within them. */
       signed n = agx_g15_spill_budget();
-      return (n > 0 ? n : AGX_G15_MAX_HALFREGS) - 16;
+      *own = (n > 0 ? n : AGX_G15_MAX_HALFREGS) - 16;
+      return *own;
    }
 
    signed regs =
       agx_occupancy_for_register_count(ALIGN_POT(MAX2(max, 1), 8)).max_registers;
+   signed slack = agx_g15_tex_slack();
+
+   /* The shader's own tier, for AGX_G15_LAT=tg's local loads */
+   *own = MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 
    /* AGX_G15_TEX_BUDGET=N (default -2) trades occupancy for samples and
     * loads in flight: N > 0 lets the early issue take the shader's registers
@@ -741,7 +766,6 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
       }
    }
 
-   signed slack = agx_g15_tex_slack();
    return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 }
 
@@ -821,16 +845,27 @@ agx_pressure_schedule(agx_context *ctx)
    bool early_tex = ctx->key->dev.gpu_generation >= 15 &&
                     !(agx_compiler_debug & AGX_DBG_NOLATENCY);
    uint8_t *size = NULL;
-   signed budget = -1;
+   signed budget = -1, own = -1;
 
    if (early_tex) {
+      /* AGX_G15_LAT=tg: a local load's vector counted at the registers the
+       * allocator gives it, a power of two (a vec3 takes a vec4's): the
+       * early local loads stay within their tier where vec3s left holes
+       * (Cyberpunk 2077's 80ebb44f: eleven xyz loads, 1,024 threads to 896) */
+      bool tg = agx_g15_latency() & AGX_G15_LAT_TG;
+
       size = rzalloc_array(memctx, uint8_t, ctx->alloc);
       agx_foreach_instr_global(ctx, I) {
-         agx_foreach_ssa_dest(I, d)
-            size[I->dest[d].value] = agx_index_size_16(I->dest[d]);
+         agx_foreach_ssa_dest(I, d) {
+            unsigned n = agx_index_size_16(I->dest[d]);
+            if (tg && I->op == AGX_OPCODE_LOCAL_LOAD)
+               n = util_next_power_of_two(n);
+
+            size[I->dest[d].value] = n;
+         }
       }
 
-      budget = early_tex_budget(ctx, size, memctx);
+      budget = early_tex_budget(ctx, size, memctx, &own);
       early_tex = budget >= 0;
    }
 
@@ -845,7 +880,9 @@ agx_pressure_schedule(agx_context *ctx)
       .alloc = ctx->alloc,
       .early_tex = early_tex,
       .early_load = early_tex && (agx_g15_latency() & AGX_G15_LAT_LOAD),
+      .early_tg = early_tex && (agx_g15_latency() & AGX_G15_LAT_TG),
       .budget = budget,
+      .tg_budget = own - 16,
       .first_reader = first_reader,
    };
    util_dynarray_init(&sctx.readers, memctx);
