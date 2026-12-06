@@ -266,6 +266,9 @@ agx_g15_latency_key(void)
    if (agx_g15_if_limit() != 8)
       key ^= 0x27d4eb2f165667c5ull * (1 + (uint64_t)agx_g15_if_limit());
 
+   if (!agx_img_fence_tail())
+      key ^= 0x94d049bb133111ebull;
+
    return key;
 }
 
