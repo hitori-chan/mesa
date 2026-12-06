@@ -494,8 +494,8 @@ uint64_t
 hk_physical_device_compiler_flags(const struct hk_physical_device *pdev);
 
 /* G15 storage buffer access as Apple's compiler does it, read once from
- * HK_G15_ROBUST (named in hk_shader.c), every arm on by default; each stays a
- * switch for an A/B. They change the code, so the value goes into the cache
+ * HK_G15_ROBUST (named in hk_shader.c), every arm but addr on by default; each
+ * stays a switch for an A/B. They change the code, so the value goes into the cache
  * keys (hk_physical_device_init_pipeline_cache). */
 enum hk_g15_robust {
    HK_G15_ROB_VEC = BITFIELD_BIT(0),
@@ -504,6 +504,7 @@ enum hk_g15_robust {
    HK_G15_ROB_ATOMIC = BITFIELD_BIT(3),
    HK_G15_ROB_UBOW = BITFIELD_BIT(4),
    HK_G15_ROB_AMUL = BITFIELD_BIT(5),
+   HK_G15_ROB_ADDR = BITFIELD_BIT(6),
 };
 
 #define HK_G15_ROB_DEFAULT                                                     \

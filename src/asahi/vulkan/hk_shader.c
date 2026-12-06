@@ -653,7 +653,7 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
    nir_def_replace(&intr->def, val);
 }
 
-/* HK_G15_ROBUST (default vec,load,store,atomic; empty, none): G15's
+/* HK_G15_ROBUST (default all but addr; empty, none): G15's
  * storage buffer access as Apple's compiler does it (D3DMetal's Cyberpunk 2077
  * shaders, macOS 27.2.1): a load whose index is out of bounds keeps its offset
  * and takes a base that points at unmapped memory, where a soft fault reads
@@ -675,6 +675,12 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr)
  *            binding too
  *    amul    robust loads of one array merged where the index does not wrap,
  *            whatever its product with the stride does (with vec and load)
+ *    addr    (off by default) a robust load whose components share one check
+ *            selects its base before the read, nothing after it: a storage
+ *            buffer's vector as the shader loaded it (the object is out of
+ *            bounds whole), any storage vector of up to 16 bytes under
+ *            robustBufferAccess (its 16-byte rule), and a uniform buffer's
+ *            dynamically indexed load (checked whole on its 64-B granule)
  */
 /* clang-format off */
 static const struct debug_named_value hk_g15_robust_options[] = {
@@ -684,6 +690,7 @@ static const struct debug_named_value hk_g15_robust_options[] = {
    {"atomic", HK_G15_ROB_ATOMIC, "G15: a robust atomic out of bounds goes to a sink page, no branch"},
    {"ubow",   HK_G15_ROB_UBOW,   "G15: a uniform buffer descriptor's offset word known zero in a mutable binding too"},
    {"amul",   HK_G15_ROB_AMUL,   "G15: robust storage buffer loads of x * S and (x + n) * S merge where x + n does not wrap"},
+   {"addr",   HK_G15_ROB_ADDR,   "G15, soft faults: a robust load checked whole selects its base before the read, no select after it"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -740,7 +747,7 @@ hk_g15_robust_in_force(const struct agx_device *dev)
       return flags & (HK_G15_ROB_VEC | HK_G15_ROB_UBOW);
 
    if (!agx_has_soft_fault((struct agx_device *)dev))
-      flags &= ~HK_G15_ROB_LOAD;
+      flags &= ~(HK_G15_ROB_LOAD | HK_G15_ROB_ADDR);
 
    return flags;
 }
@@ -920,9 +927,21 @@ hk_rob_base(nir_builder *b, nir_def *base, nir_def *valid, uint32_t hi_oob)
  * component at robustStorageBufferAccessSizeAlignment = 4, the same bytes as
  * the per-component loads before. The base is selected on the first, the
  * others select their value; out of bounds the first reads the window's zero.
+ *
+ * whole (HK_G15_ROBUST=addr): the components share one check, the last
+ * component's, so the base is selected on it and nothing after the read, as
+ * Apple's code is. That is exact for a vector the shader loaded as one (the
+ * object is out of bounds when any byte is, and reads zero whole: robustness2's
+ * expectedOOB for a straddling vector, its partial vector being the other
+ * allowed result) and for up to 16 bytes under robustBufferAccess (accesses
+ * within 16 bytes of one out of bounds may be too). A vector the vectorizer
+ * merged from separate loads keeps a check a component: each is an object of
+ * its own. Apple's code checks the first word alone and reads the rest past the
+ * end (554055f7's bone palette, u34 = the size in words): not robustness2.
  */
 static void
-lower_load_global_bounded_g15(nir_builder *b, nir_intrinsic_instr *intr)
+lower_load_global_bounded_g15(nir_builder *b, nir_intrinsic_instr *intr,
+                              bool whole)
 {
    b->cursor = nir_before_instr(&intr->instr);
 
@@ -930,6 +949,19 @@ lower_load_global_bounded_g15(nir_builder *b, nir_intrinsic_instr *intr)
    unsigned sz = bit_size / 8;
    nir_def *bound = intr->src[2].ssa;
    struct hk_rob_offset o = hk_rob_offset(b, intr->src[1].ssa);
+
+   if (whole && n > 1) {
+      nir_def *valid =
+         nir_ult(b, o.x, hk_rob_limit(b, bound, o.stride, o.c + n * sz));
+      nir_def *base = hk_rob_base(b, intr->src[0].ssa, valid, HK_G15_OOB_HI);
+      nir_def *val = nir_load_global(
+         b, n, bit_size, nir_iadd(b, base, nir_u2u64(b, o.offset)),
+         .align_mul = nir_intrinsic_align_mul(intr),
+         .align_offset = nir_intrinsic_align_offset(intr),
+         .access = nir_intrinsic_access(intr));
+      nir_def_replace(&intr->def, val);
+      return;
+   }
 
    nir_def *valid[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < n; ++c)
@@ -1169,20 +1201,77 @@ hk_rob_branchless(nir_shader *nir, uint32_t flags)
    return progress;
 }
 
+/* The robust vectorizer's data: agx_mem_vectorize_cb's, and with
+ * HK_G15_ROBUST=addr the bounded vector loads as the shader loaded them */
+struct hk_rob_vec {
+   bool g15;
+   struct set *whole;
+};
+
 /* The vectorizer's test for robust loads: a component checked as before, so no
- * new bit size */
+ * new bit size. A load merged (or about to be) is no longer one object. */
 static bool
 hk_rob_vectorize_cb(unsigned align_mul, unsigned align_offset,
                     unsigned bit_size, unsigned num_components,
                     int64_t hole_size, nir_intrinsic_instr *low,
                     nir_intrinsic_instr *high, void *data)
 {
+   struct hk_rob_vec *ctx = data;
    if (low->intrinsic == nir_intrinsic_load_global_bounded &&
        (low->def.bit_size != bit_size || high->def.bit_size != bit_size))
       return false;
 
-   return agx_mem_vectorize_cb(align_mul, align_offset, bit_size,
-                               num_components, hole_size, low, high, data);
+   if (!agx_mem_vectorize_cb(align_mul, align_offset, bit_size,
+                             num_components, hole_size, low, high, &ctx->g15))
+      return false;
+
+   if (ctx->whole) {
+      _mesa_set_remove_key(ctx->whole, low);
+      _mesa_set_remove_key(ctx->whole, high);
+   }
+
+   return true;
+}
+
+/* HK_G15_ROBUST=addr: the robust storage loads the shader made as vectors,
+ * before any merge */
+static void
+hk_rob_gather_whole(nir_shader *nir, struct set *whole)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_bounded &&
+                intr->def.num_components > 1)
+               _mesa_set_add(whole, intr);
+         }
+      }
+   }
+}
+
+/* Those still unmerged, lowered checked whole before CSE could give an
+ * identical merged load (separate objects, a check a component) their value */
+static bool
+hk_rob_lower_whole_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct set *whole = data;
+   if (intr->intrinsic != nir_intrinsic_load_global_bounded ||
+       !_mesa_set_search(whole, intr))
+      return false;
+
+   lower_load_global_bounded_g15(b, intr, true);
+   return true;
+}
+
+static bool
+hk_rob_lower_whole(nir_shader *nir, struct set *whole)
+{
+   return nir_shader_intrinsics_pass(nir, hk_rob_lower_whole_instr,
+                                     nir_metadata_control_flow, whole);
 }
 
 /* agx_nir_options, with explicit IO keeping a robust SSBO vector load whole */
@@ -1222,6 +1311,12 @@ struct hk_ubo_lower {
    /* HK_G15_ROBUST=load: robust SSBO loads lowered by
     * lower_load_global_bounded_g15 */
    bool g15_rob_load;
+
+   /* HK_G15_ROBUST=addr: a robust load checked whole selects its base: a
+    * storage load of up to 16 bytes under robustBufferAccess (rob_v1), and a
+    * dynamically indexed uniform buffer load (rob_ubo_addr). The storage
+    * vectors as the shader loaded them went before (hk_rob_lower_whole). */
+   bool rob_v1, rob_ubo_addr;
 };
 
 static unsigned
@@ -1329,6 +1424,69 @@ hk_ubo_count_granules(nir_shader *nir, struct hk_ubo_lower *ctx)
    }
 }
 
+/* A dynamically indexed uniform buffer load's check: in bounds while x < lim,
+ * or x <= lim with le */
+struct hk_ubo_check {
+   nir_def *x, *lim;
+   bool le;
+};
+
+static struct hk_ubo_check
+hk_ubo_dyn_check(nir_builder *b, nir_def *offset, nir_def *bound,
+                 unsigned load_size)
+{
+   /* Against the range rounded up to the 64-B granule, as the constant
+    * case's check: robustness2 rounds it so for its bounds checks
+    * (robustUniformBufferAccessSizeAlignment), and a vector the
+    * vectorizer merged then reads what its components did. Once a
+    * buffer after CSE; a range that would wrap stays as it is.
+    */
+   nir_def *rounded =
+      nir_iand_imm(b, nir_iadd_imm(b, bound, HK_MIN_UBO_ALIGNMENT - 1),
+                   ~(HK_MIN_UBO_ALIGNMENT - 1));
+   rounded = nir_umax(b, rounded, bound);
+
+   /* An element of an array, amul(x, stride) as check_in_bounds',
+    * checks its index: x * stride + load_size <= R, amul not wrapping,
+    * is x < (R - load_size) / stride + 1, and no x where R < load_size.
+    * The limit is uniform and x the load's own, so the end offset's
+    * arithmetic a load goes (Direct3D 9 rows i, i + 1, i + 2).
+    */
+   nir_scalar offs = nir_scalar_resolved(offset, 0);
+   nir_scalar srcs[2], mx;
+   unsigned i = 0;
+   uint32_t stride = 0, c = 0;
+   if (is_op(offs, nir_op_amul)) {
+      srcs[0] = nir_scalar_chase_alu_src(offs, 0);
+      srcs[1] = nir_scalar_chase_alu_src(offs, 1);
+      i = nir_scalar_is_const(srcs[0]) ? 1 : 0;
+      if (nir_scalar_is_const(srcs[1 - i])) {
+         stride = nir_scalar_as_uint(srcs[1 - i]);
+         mx = srcs[i];
+      }
+   } else if (!hk_rob_member(offs, &mx, &stride, &c)) {
+      stride = 0;
+   }
+
+   /* A member's c is part of the bytes it needs (hk_rob_member) */
+   if (stride != 0) {
+      unsigned end = c + load_size;
+      nir_def *x = nir_mov_scalar(b, mx);
+      nir_def *lim = nir_iadd_imm(
+         b, nir_udiv_imm(b, nir_iadd_imm(b, rounded, -(int64_t)end), stride),
+         1);
+      lim = nir_bcsel(b, nir_uge_imm(b, rounded, end), lim, nir_imm_int(b, 0));
+      return (struct hk_ubo_check){.x = x, .lim = lim};
+   }
+
+   /* Bounds checks are `offset > bound ? 0 : val`: offset + load_size <= R */
+   return (struct hk_ubo_check){
+      .x = nir_iadd_imm(b, offset, load_size),
+      .lim = rounded,
+      .le = true,
+   };
+}
+
 static bool
 lower_load_global_constant_offset_instr(nir_builder *b,
                                         nir_intrinsic_instr *intrin, void *data)
@@ -1338,7 +1496,8 @@ lower_load_global_constant_offset_instr(nir_builder *b,
 
    if (intrin->intrinsic == nir_intrinsic_load_global_bounded &&
        ctx->g15_rob_load) {
-      lower_load_global_bounded_g15(b, intrin);
+      unsigned bytes = intrin->def.num_components * intrin->def.bit_size / 8;
+      lower_load_global_bounded_g15(b, intrin, ctx->rob_v1 && bytes <= 16);
       return true;
    }
 
@@ -1385,13 +1544,25 @@ lower_load_global_constant_offset_instr(nir_builder *b,
                             nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
    }
 
+   /* HK_G15_ROBUST=addr: a dynamically indexed load's check (the select after
+    * the read below) selects its base's words to the window instead, where a
+    * soft fault reads zeros, as Apple's code bounds its reads: the vector is
+    * checked whole either way, so nothing changes but where the check is */
+   bool addr = ctx->rob_ubo_addr && bound && !select_base &&
+               !nir_scalar_is_const(nir_scalar_resolved(offset, 0));
+   if (addr) {
+      struct hk_ubo_check k = hk_ubo_dyn_check(b, offset, bound, load_size);
+      nir_def *valid = k.le ? nir_uge(b, k.lim, k.x) : nir_ult(b, k.x, k.lim);
+      base_addr = hk_rob_base(b, base_addr, valid, HK_G15_OOB_HI);
+   }
+
    nir_def *val = nir_load_global_constant(
       b, intrin->def.num_components, intrin->def.bit_size,
       nir_iadd(b, base_addr, nir_u2u64(b, offset)), .align_mul = align_mul,
       .align_offset = align_offset, .access = nir_intrinsic_access(intrin));
 
    if (intrin->intrinsic == nir_intrinsic_load_global_constant_bounded &&
-       !select_base) {
+       !select_base && !addr) {
       nir_scalar offs = nir_scalar_resolved(offset, 0);
       if (nir_scalar_is_const(offs)) {
          /* The last byte loaded */
@@ -1423,53 +1594,12 @@ lower_load_global_constant_offset_instr(nir_builder *b,
             val = bounds_check(b, val, nir_imm_int(b, first + 1), bound);
          }
       } else {
-         /* Against the range rounded up to the 64-B granule, as the constant
-          * case's check: robustness2 rounds it so for its bounds checks
-          * (robustUniformBufferAccessSizeAlignment), and a vector the
-          * vectorizer merged then reads what its components did. Once a
-          * buffer after CSE; a range that would wrap stays as it is.
-          */
-         nir_def *rounded = nir_iand_imm(
-            b, nir_iadd_imm(b, bound, HK_MIN_UBO_ALIGNMENT - 1),
-            ~(HK_MIN_UBO_ALIGNMENT - 1));
-         rounded = nir_umax(b, rounded, bound);
-
-         /* An element of an array, amul(x, stride) as check_in_bounds',
-          * checks its index: x * stride + load_size <= R, amul not wrapping,
-          * is x < (R - load_size) / stride + 1, and no x where R < load_size.
-          * The limit is uniform and x the load's own, so the end offset's
-          * arithmetic a load goes (Direct3D 9 rows i, i + 1, i + 2).
-          */
-         nir_scalar offs = nir_scalar_resolved(offset, 0);
-         nir_scalar srcs[2], mx;
-         unsigned i = 0;
-         uint32_t stride = 0, c = 0;
-         if (is_op(offs, nir_op_amul)) {
-            srcs[0] = nir_scalar_chase_alu_src(offs, 0);
-            srcs[1] = nir_scalar_chase_alu_src(offs, 1);
-            i = nir_scalar_is_const(srcs[0]) ? 1 : 0;
-            if (nir_scalar_is_const(srcs[1 - i])) {
-               stride = nir_scalar_as_uint(srcs[1 - i]);
-               mx = srcs[i];
-            }
-         } else if (!hk_rob_member(offs, &mx, &stride, &c)) {
-            stride = 0;
-         }
-
-         /* A member's c is part of the bytes it needs (hk_rob_member) */
-         if (stride != 0) {
-            unsigned end = c + load_size;
-            nir_def *x = nir_mov_scalar(b, mx);
-            nir_def *lim = nir_iadd_imm(
-               b, nir_udiv_imm(b, nir_iadd_imm(b, rounded, -(int64_t)end), stride),
-               1);
-            lim = nir_bcsel(b, nir_uge_imm(b, rounded, end), lim,
-                            nir_imm_int(b, 0));
-            val = nir_bcsel(b, nir_ult(b, x, lim), val,
-                            nir_imm_zero(b, val->num_components, bit_size));
+         struct hk_ubo_check k = hk_ubo_dyn_check(b, offset, bound, load_size);
+         if (k.le) {
+            val = bounds_check(b, val, k.x, k.lim);
          } else {
-            offset = nir_iadd_imm(b, offset, load_size);
-            val = bounds_check(b, val, offset, rounded);
+            val = nir_bcsel(b, nir_ult(b, k.x, k.lim), val,
+                            nir_imm_zero(b, val->num_components, bit_size));
          }
       }
    }
@@ -1982,25 +2112,46 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    if (robust_ssbo && (rob & (HK_G15_ROB_STORE | HK_G15_ROB_ATOMIC)))
       NIR_PASS(_, nir, hk_rob_branchless, rob);
 
+   /* HK_G15_ROBUST=addr: the vectors as the shader loaded them, followed
+    * through the merges */
+   const bool rob_addr = (rob & HK_G15_ROB_ADDR) && (rob & HK_G15_ROB_LOAD);
+   struct hk_rob_vec rob_vec = {.g15 = g15};
+   if (robust_ssbo && rob_addr)
+      rob_vec.whole = _mesa_pointer_set_create(NULL);
+
    if (robust_ssbo && (rob & HK_G15_ROB_VEC) && (rob & HK_G15_ROB_LOAD)) {
       NIR_PASS(_, nir, nir_opt_cse);
+      if (rob_vec.whole)
+         hk_rob_gather_whole(nir, rob_vec.whole);
+
       NIR_PASS(_, nir, nir_opt_load_store_vectorize,
                &(const nir_load_store_vectorize_options){
                   .modes = nir_var_mem_global,
                   .callback = hk_rob_vectorize_cb,
-                  .cb_data = &g15,
+                  .cb_data = &rob_vec,
                   .robust_modes = nir_var_mem_global,
                   .robust_amul = rob & HK_G15_ROB_AMUL,
                });
+   } else if (rob_vec.whole) {
+      hk_rob_gather_whole(nir, rob_vec.whole);
    }
 
    nir_move_options opts = nir_move_load_ssbo | nir_move_load_ubo;
    NIR_PASS(progress, nir, nir_opt_sink, opts);
    NIR_PASS(progress, nir, nir_opt_move, opts);
 
+   if (rob_vec.whole) {
+      NIR_PASS(_, nir, hk_rob_lower_whole, rob_vec.whole);
+      _mesa_set_destroy(rob_vec.whole, NULL);
+   }
+
    struct hk_ubo_lower ubo = {
       .soft_fault = agx_has_soft_fault(&dev->dev),
       .g15_rob_load = robust_ssbo && (rob & HK_G15_ROB_LOAD),
+      .rob_v1 = robust_ssbo && rob_addr &&
+                rs->storage_buffers ==
+                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT,
+      .rob_ubo_addr = robust_ubo && (rob & HK_G15_ROB_ADDR),
    };
    util_dynarray_init(&ubo.granules, NULL);
    bool split = false;
