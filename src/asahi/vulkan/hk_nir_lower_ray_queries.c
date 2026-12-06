@@ -1058,6 +1058,15 @@ rq_unit_load_prim(nir_builder *b, nir_def *rec, nir_def *lane, nir_def *type)
                     nir_imm_int64(b, 0));
 }
 
+/* intersect_ray's D: the instanced variant (bit 0); with HK_HWRT_CLIQUE=1
+ * Metal's clique mask in the high half too (hk_nir_ray_tracing.h)
+ */
+static nir_def *
+rq_unit_d(nir_builder *b)
+{
+   return nir_imm_int(b, hk_hwrt_clique() ? 0x0FE00001 : 1);
+}
+
 static void
 rq_unit_params(nir_builder *b, nir_def *heap, nir_def *slot, nir_def *z,
                nir_def *z4)
@@ -1173,11 +1182,11 @@ rq_unit_query(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
                          tmax, w7),
                 ray, 0x10);
 
-   /* cr4096 the flags and the slot, cr4097 0; D 1, the instanced variant */
+   /* cr4096 the flags and the slot, cr4097 0; D the instanced variant */
    nir_def *cr4096 =
       nir_ior_imm(b, nir_iand_imm(b, slot, 0xFFFF), HK_RQ_FLAGS << 16);
    /* the packer puts Metal's barrier after the control-register moves */
-   nir_intersect_ray_agx(b, heap, as_slot, z, nir_imm_int(b, 1), cr4096, z);
+   nir_intersect_ray_agx(b, heap, as_slot, z, rq_unit_d(b), cr4096, z);
 
    /* While bit 62 of CommittedCommon is set, the unit waits on the kernel */
    nir_push_loop(b);
@@ -1486,7 +1495,7 @@ rq_unit_start(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
 
    nir_def *cr4096 = nir_ior(b, nir_iand_imm(b, u->slot, 0xFFFF),
                              nir_ishl_imm(b, u53, 16));
-   nir_intersect_ray_agx(b, heap, as_slot, z, nir_imm_int(b, 1), cr4096, z);
+   nir_intersect_ray_agx(b, heap, as_slot, z, rq_unit_d(b), cr4096, z);
    return rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
 }
 

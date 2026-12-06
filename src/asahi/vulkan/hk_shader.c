@@ -21,6 +21,7 @@
 #include "glsl_types.h"
 #include "hk_instance.h"
 #include "hk_nir_ray_tracing.h"
+#include "util/os_misc.h"
 #include "libagx.h"
 #include "nir.h"
 #include "nir_builder.h"
@@ -139,9 +140,12 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
 
    /* under hwrt the kernel's ray-query feature picks the queries' lowering,
     * HK_HWRT_CAND their path, HK_HWRT_PIPE the pipelines' traces and
-    * HK_PERFTEST=noahunit their any-hits; novarclamp, descriptor indices. Every
-    * bit of the key is taken (the compiler's flags 0-25 and 60-61), so each of
-    * the five is a 64-bit tag XORed in, no tag in the key when it is off. */
+    * HK_PERFTEST=noahunit their any-hits; novarclamp, descriptor indices;
+    * HK_HWRT_ELECT and HK_HWRT_CLIQUE the walk's start, HK_HWRT_CAP a
+    * kernel's residency (no code, but a cache UUID of its own proves the
+    * variable read). Every bit of the key is taken (the compiler's flags 0-25
+    * and 60-61), so each is a 64-bit tag XORed in, no tag in the key when it
+    * is off. */
    const uint64_t rq_unit =
       !!(pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY);
    const bool hwrt = pdev->dev.params.gpu_generation >= 15 &&
@@ -152,7 +156,12 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                              (pdev->perftest & HK_PERF_NOAHUNIT
                                  ? 0x27d4eb2f165667c5ull : 0) ^
                              (pdev->perftest & HK_PERF_NOVARCLAMP
-                                 ? 0x85ebca77c2b2ae63ull : 0);
+                                 ? 0x85ebca77c2b2ae63ull : 0) ^
+                             (hk_hwrt_elect() ? 0x4cf5ad432745937full : 0) ^
+                             (hk_hwrt_clique() ? 0xd6e8feb86659fd93ull : 0) ^
+                             (hk_hwrt_cap() != HK_HWRT_CAP
+                                 ? 0xa0761d6478bd642full * (hk_hwrt_cap() + 1)
+                                 : 0);
 
    return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
            (perf_key << 56) | (((cdbg >> 24) & 1) << 60) |
@@ -4601,14 +4610,19 @@ const struct vk_device_shader_ops hk_device_shader_ops = {
  * 3.66.
  */
 #define HK_G15_SHARED_A_CORE (80 * 1024)
-#define HK_HWRT_CAP          1024
 
-/* The threads a core keeps of a kernel that issues the unit's walk, 0 for
- * no cap */
-static unsigned
+/* HK_HWRT_CAP (hk_nir_ray_tracing.h) */
+unsigned
 hk_hwrt_cap(void)
 {
-   return HK_HWRT_CAP;
+   static int cap = -1;
+   if (cap < 0) {
+      const char *v = os_get_option("HK_HWRT_CAP");
+      cap = v ? atoi(v) : HK_HWRT_CAP;
+      if (cap < 0)
+         cap = HK_HWRT_CAP;
+   }
+   return cap;
 }
 
 /* The threadgroup memory added to such a kernel's own so that a core holds

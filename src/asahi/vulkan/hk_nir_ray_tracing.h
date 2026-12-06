@@ -178,10 +178,25 @@ bool hk_hwrt_cand(void);
 bool hk_hwrt_pipe(bool hwrt);
 
 /* HK_HWRT_ELECT=1: one lane a SIMD group writes the unit's DriverParameters
- * and clique words (hk_nir_lower_ray_queries.c, rq_unit_params). Not in the
- * shader cache's key: an A/B runs with the cache off.
+ * and clique words (hk_nir_lower_ray_queries.c, rq_unit_params). In the
+ * shader cache's key.
  */
 bool hk_hwrt_elect(void);
+
+/* HK_HWRT_CLIQUE=1: intersect_ray's D is Metal's, 0x0FE00000 with the
+ * instanced variant's bit 0, where it is 1 without it: its high half is the
+ * mask that takes a slot to its clique's first (Metal's kernels' and t8's
+ * u62; spec ray-tracing.md, The uniforms), which the unit may read too (not
+ * known). In the shader cache's key.
+ */
+bool hk_hwrt_clique(void);
+
+/* The threads a core keeps of a kernel that issues the unit's walk
+ * (hk_shader.c, hk_hwrt_shared_pad), 0 for no cap: HK_HWRT_CAP, 1,024 without
+ * it. In the shader cache's key when it is not 1,024.
+ */
+#define HK_HWRT_CAP 1024
+unsigned hk_hwrt_cap(void);
 
 /* G15's instance leaf's getters (the ray query's on the unit: instance and
  * custom index, the transforms by column, the object-space ray from the

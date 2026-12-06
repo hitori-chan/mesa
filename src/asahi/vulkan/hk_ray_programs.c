@@ -62,6 +62,18 @@ hk_hwrt_elect(void)
    return elect;
 }
 
+/* HK_HWRT_CLIQUE=1 (hk_nir_ray_tracing.h) */
+bool
+hk_hwrt_clique(void)
+{
+   static int clique = -1;
+   if (clique < 0) {
+      const char *v = os_get_option("HK_HWRT_CLIQUE");
+      clique = v && atoi(v);
+   }
+   return clique;
+}
+
 /* A program's inputs: the token's SCS memory (sr104 x 512), the lane (sr2),
  * the lane's count and index in its ray's group (token + 2 lane), the
  * leaves' address bits 47:32 and in 31:16 the unit's request for the ray
