@@ -58,8 +58,9 @@ uint64_t agx_get_compiler_debug(void);
  * drivers' cache keys.
  *
  * AGX_G15_LAT, hiding load and sample latency (default every arm but check,
- * uniload, gcm, fence and xfence), and AGX_G15_TEX_BUDGET, the occupancy tiers
- * the early issue may take (agx_pressure_schedule; default -2). check, debug
+ * uniload, gcm, fence, xfence and vsgroups), and AGX_G15_TEX_BUDGET, the
+ * occupancy tiers the early issue may take (agx_pressure_schedule; default
+ * -2). check, debug
  * builds only, verifies every wait (agx_check_waits) and is off by default.
  * fence and xfence (off) undo a cost of xblock: a shader that waits for the
  * texture fence before each texture inside an if had its reads waited for one
@@ -90,6 +91,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_MLEVEL = BITFIELD_BIT(21),
    AGX_G15_LAT_VEC8 = BITFIELD_BIT(22),
    AGX_G15_LAT_CR3D = BITFIELD_BIT(23),
+   AGX_G15_LAT_VSGROUPS = BITFIELD_BIT(24),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \

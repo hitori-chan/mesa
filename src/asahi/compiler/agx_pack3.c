@@ -3412,9 +3412,10 @@ void
 agx3_assign_groups(agx_context *ctx)
 {
    /* AGX_G15_LAT=groups (agx_num_slots): slots 2 and 3 take group 5, which
-    * nothing else uses, and group 1, st_vary's, where there is none. With
-    * spills through the stack registers group 5 is theirs (A3_SPILL_G), and
-    * slot 2 takes group 1 (fragment and compute shaders' third slot). */
+    * nothing else uses, and group 1, st_vary's, where there is none (and in
+    * vertex shaders with vsgroups). With spills through the stack registers
+    * group 5 is theirs (A3_SPILL_G), and slot 2 takes group 1 (fragment and
+    * compute shaders' third slot). */
    static const uint8_t group[AGX_MAX_SLOTS] = {A3_SLOT_G, A3_SLOT_G + 1,
                                                 A3_SLOT_G + 2, 1};
    static const uint8_t group_st[AGX_MAX_SLOTS] = {A3_SLOT_G, A3_SLOT_G + 1,

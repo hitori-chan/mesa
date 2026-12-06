@@ -51,13 +51,20 @@ agx_num_slots(const agx_context *ctx)
       return 2;
 
    /* Spills through the stack registers keep group 5 (A3_SPILL_G) to
-    * themselves: a slot fewer, not a fill waiting for a load in flight */
-   return ((ctx->stage == MESA_SHADER_FRAGMENT ||
-            ctx->stage == MESA_SHADER_COMPUTE ||
-            ctx->stage == MESA_SHADER_KERNEL)
-              ? 4
-              : 3) -
-          ctx->g15_st_spills;
+    * themselves: a slot fewer, not a fill waiting for a load in flight.
+    * AGX_G15_LAT=vsgroups: a vertex shader's reads take group 1 as well,
+    * which its st_var's read their coordinate registers in (A3_VARY_G): a
+    * wait for one then waits for the other's too, a stall but no hazard, as
+    * the outputs are stored at the end. Apple's vertex shaders read in all
+    * six groups, the skinning one (554055f7, the 4-target G-buffer pass)
+    * with up to 17 reads in flight against our 9 in two. */
+   bool four = ctx->stage == MESA_SHADER_FRAGMENT ||
+               ctx->stage == MESA_SHADER_COMPUTE ||
+               ctx->stage == MESA_SHADER_KERNEL ||
+               (ctx->stage == MESA_SHADER_VERTEX &&
+                (agx_g15_latency() & AGX_G15_LAT_VSGROUPS));
+
+   return (four ? 4 : 3) - ctx->g15_st_spills;
 }
 
 /*
