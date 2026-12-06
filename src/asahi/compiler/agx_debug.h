@@ -155,6 +155,7 @@ enum agx_g15_spill {
    AGX_G15_SPILL_PACK = BITFIELD_BIT(4),
    AGX_G15_SPILL_IMMPHI = BITFIELD_BIT(5),
    AGX_G15_SPILL_FAR = BITFIELD_BIT(6),
+   AGX_G15_SPILL_TOP = BITFIELD_BIT(7),
 };
 
 #define AGX_G15_SPILL_DEFAULT                                                  \

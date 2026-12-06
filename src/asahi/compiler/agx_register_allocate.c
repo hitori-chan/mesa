@@ -530,7 +530,9 @@ find_best_region_to_evict(struct ra_ctx *rctx, unsigned size, unsigned bound,
                           BITSET_WORD *already_evicted, unsigned *region_size)
 {
    assert(util_is_power_of_two_or_zero(size) && "precondition");
-   assert((bound % size) == 0 &&
+   /* ...or, AGX_G15_SPILL=top, a region of 8 under a file that ends at a
+    * multiple of 4 (agx_g15_file_align) */
+   assert(((bound % size) == 0 || (size == 8 && (bound % 4) == 0)) &&
           "register file size must be aligned to the maximum vector size");
 
    /* Useful for testing RA */
@@ -1887,6 +1889,21 @@ agx_g15_wg_cap(void)
    return debug_get_option_agx_g15_wg_cap();
 }
 
+/* G15, AGX_G15_SPILL=top: the alignment the register file's end needs. Live
+ * range splitting (find_best_region_to_evict) takes a region of the value's
+ * size with a register free and moves what is there elsewhere. Where the
+ * widest value is 8 halves, a region of 8 with a register free holds values
+ * of 4 halves or fewer, and a file that ends at a multiple of 4 is whole
+ * regions of 4 for them: the last 4 halves, never a region of 8, still take
+ * what moves. So such a file may end at a multiple of 4. */
+static unsigned
+agx_g15_file_align(agx_context *ctx, unsigned max_ncomps)
+{
+   bool top = ctx->key->dev.gpu_generation >= 15 &&
+              (agx_g15_spill() & AGX_G15_SPILL_TOP);
+   return (top && max_ncomps == 8) ? 4 : max_ncomps;
+}
+
 static unsigned
 agx_g15_max_regs(agx_context *ctx)
 {
@@ -1913,7 +1930,7 @@ agx_g15_max_regs(agx_context *ctx)
       }
    }
 
-   return MAX2(ROUND_DOWN_TO(halfregs, max_ncomps),
+   return MAX2(ROUND_DOWN_TO(halfregs, agx_g15_file_align(ctx, max_ncomps)),
                ALIGN_POT(fixed, max_ncomps));
 }
 
@@ -2260,14 +2277,16 @@ agx_ra(agx_context *ctx)
    /* ...within the register file */
    max_regs = MIN2(max_regs, max_possible_regs);
 
-   max_regs = ROUND_DOWN_TO(max_regs, reg_file_alignment);
+   unsigned file_align = g15 ? agx_g15_file_align(ctx, reg_file_alignment)
+                             : reg_file_alignment;
+   max_regs = ROUND_DOWN_TO(max_regs, file_align);
 
    /* Or, we can bound tightly for debugging */
    if (agx_compiler_debug & AGX_DBG_DEMAND)
       max_regs = ALIGN_POT(MAX2(demand, 12), reg_file_alignment);
 
    /* ...but not too tightly */
-   assert((max_regs % reg_file_alignment) == 0 && "occupancy limits aligned");
+   assert((max_regs % file_align) == 0 && "occupancy limits aligned");
    assert(max_regs >= (6 * 2) && "space for vertex shader preloading");
    assert(max_regs <= max_possible_regs);
 
