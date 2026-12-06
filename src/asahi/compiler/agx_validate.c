@@ -517,6 +517,87 @@ agx_validate_sr(const agx_instr *I)
    }
 }
 
+static bool
+agx_waits_fence_g15(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_WAIT_PIX && (I->writeout & 0x200);
+}
+
+static bool
+agx_reads_texture(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
+}
+
+/*
+ * G15: a fragment shader waits on pixel fence 0x200 before each texture or
+ * image read (agx_emit_tex: unwaited, neighbouring primitives' reads take
+ * each other's coordinates). The fence is released at the program's end, so
+ * a wait on every path before the read is enough: AGX_G15_LAT=fence keeps one
+ * wait on a path in control flow. A must-analysis over the CFG: a block
+ * starts waited only if every predecessor ends waited.
+ */
+static bool
+agx_validate_pixel_fence(agx_context *ctx)
+{
+   if (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
+       ctx->key->dev.gpu_generation < 15)
+      return true;
+
+   bool *out = calloc(ctx->num_blocks, sizeof(bool));
+   bool changed = true, ok = true;
+
+   agx_foreach_block(ctx, block)
+      out[block->index] = true;
+
+   while (changed) {
+      changed = false;
+
+      agx_foreach_block(ctx, block) {
+         bool waited = block != agx_start_block(ctx);
+
+         agx_foreach_predecessor(block, pred)
+            waited &= out[(*pred)->index];
+
+         agx_foreach_instr_in_block(block, I) {
+            if (agx_waits_fence_g15(I))
+               waited = true;
+            else if (I->op == AGX_OPCODE_SIGNAL_PIX && (I->writeout & 0x200))
+               waited = false;
+         }
+
+         if (out[block->index] != waited) {
+            out[block->index] = waited;
+            changed = true;
+         }
+      }
+   }
+
+   agx_foreach_block(ctx, block) {
+      bool waited = block != agx_start_block(ctx);
+
+      agx_foreach_predecessor(block, pred)
+         waited &= out[(*pred)->index];
+
+      agx_foreach_instr_in_block(block, I) {
+         if (agx_waits_fence_g15(I)) {
+            waited = true;
+         } else if (I->op == AGX_OPCODE_SIGNAL_PIX && (I->writeout & 0x200)) {
+            waited = false;
+         } else if (agx_reads_texture(I) && !waited) {
+            fprintf(stderr, "block %u: a read on a path with no 0x200 wait\n",
+                    block->index);
+            agx_print_instr(I, stderr);
+            ok = false;
+         }
+      }
+   }
+
+   free(out);
+   return ok;
+}
+
 void
 agx_validate(agx_context *ctx, const char *after)
 {
@@ -594,6 +675,12 @@ agx_validate(agx_context *ctx, const char *after)
 
    if (!agx_validate_width(ctx)) {
       fprintf(stderr, "Invalid vectors after %s\n", after);
+      fail = true;
+   }
+
+   if (!agx_validate_pixel_fence(ctx)) {
+      fprintf(stderr, "A texture read before pixel fence 0x200 after %s\n",
+              after);
       fail = true;
    }
 
