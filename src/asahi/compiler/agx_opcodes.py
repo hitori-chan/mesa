@@ -491,6 +491,13 @@ op("block_image_store", (0xB1, 10, _), dests = 0, srcs = 4,
 op("threadgroup_barrier", (0x0068, 2, _), dests = 0, srcs = 0,
    can_eliminate = False, schedule_class = "barrier")
 
+# G15, AGX_G15_LAT=tg: a threadgroup memory fence (a barrier at workgroup scope
+# or below on shared memory alone, which needs no instruction of its own): no
+# memory access is scheduled across it, and the threadgroup loads issued before
+# it are waited for there (agx3_wait_tile_loads, which removes it)
+op("tg_fence", _, dests = 0, can_eliminate = False, can_reorder = False,
+   schedule_class = "barrier")
+
 def memory_barrier(name, a, b, c):
     op(name, (0xF5 | (a << 10) | (b << 8) | (c << 12), 2, _), dests = 0, srcs = 0,
        can_eliminate = False, schedule_class = "barrier")
