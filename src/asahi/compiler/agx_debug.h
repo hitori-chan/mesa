@@ -164,6 +164,17 @@ enum agx_g15_spill {
     AGX_G15_SPILL_WANT | AGX_G15_SPILL_PACK | AGX_G15_SPILL_IMMPHI |          \
     AGX_G15_SPILL_FAR | AGX_G15_SPILL_TOP)
 
+/* AGX_G15_PRE, the preamble's code beside Apple's constant programs (default
+ * scal): scal, a uniform store of each element, not of a vector gathered into
+ * registers first (G15 moves each element anyway) */
+enum agx_g15_pre {
+   AGX_G15_PRE_SCAL = BITFIELD_BIT(0),
+};
+
+#define AGX_G15_PRE_DEFAULT AGX_G15_PRE_SCAL
+
+uint32_t agx_g15_pre(void);
+
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
 int32_t agx_g15_spill_budget(void);
