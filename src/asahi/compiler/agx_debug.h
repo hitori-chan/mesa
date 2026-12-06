@@ -166,9 +166,12 @@ enum agx_g15_spill {
 
 /* AGX_G15_PRE, the preamble's code beside Apple's constant programs (default
  * scal): scal, a uniform store of each element, not of a vector gathered into
- * registers first (G15 moves each element anyway) */
+ * registers first (G15 moves each element anyway); udst, an ALU result that
+ * only a uniform store reads is written to the uniform by its own instruction
+ * (agx_opt_uniform_dest_g15) */
 enum agx_g15_pre {
    AGX_G15_PRE_SCAL = BITFIELD_BIT(0),
+   AGX_G15_PRE_UDST = BITFIELD_BIT(1),
 };
 
 #define AGX_G15_PRE_DEFAULT AGX_G15_PRE_SCAL
