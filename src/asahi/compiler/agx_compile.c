@@ -6100,9 +6100,13 @@ lower_load_from_texture_handle(nir_builder *b, nir_intrinsic_instr *intr,
    /* AGX_G15_PRE=heap32: the entries' bytes in 32 bits, as the wide index's
     * (a table's offsets fit 32 bits: lower_wide_handle_g15), which the load
     * takes as its index (agx_nir_lower_address), not a 64-bit product added
-    * to the base: a descriptor crawl's address was four instructions */
+    * to the base: a descriptor crawl's address was four instructions. For a
+    * uniform handle only, whose crawl the preamble runs: in a main program
+    * the 64-bit address serves the crawl's loads at once, where the 32-bit
+    * index is added to each (the ray-tracing kernels' main +0.13 %). */
    if (key->dev.gpu_generation >= 15 &&
-       (agx_g15_pre() & AGX_G15_PRE_HEAP32)) {
+       (agx_g15_pre() & AGX_G15_PRE_HEAP32) &&
+       !nir_src_is_divergent(&handle->src[0])) {
       nir_def *index = nir_u2u32(b, handle->src[0].ssa);
       offset = nir_u2u64(b, nir_imul_imm(b, index, 32));
    } else if (key->dev.gpu_generation >= 15) {
@@ -6753,6 +6757,11 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    NIR_PASS(_, nir, nir_opt_idiv_const, 16);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
+
+   /* heap32 asks whether a handle is uniform */
+   if (key->dev.gpu_generation >= 15 && (agx_g15_pre() & AGX_G15_PRE_HEAP32))
+      nir_divergence_analysis(nir);
+
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_load_from_texture_handle,
             nir_metadata_control_flow, key);
 
