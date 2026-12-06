@@ -9,6 +9,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "agx_debug.h"
+#include "util/os_misc.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "glsl_types.h"
@@ -21,6 +22,65 @@
 
 /* Residency flags are inverted from NIR */
 #define AGX_RESIDENT (0)
+
+/* Whether a texture or image read can run after INTR. Inside a loop, the
+ * loop's earlier reads run again; otherwise, with structured control flow,
+ * only what follows INTR in source order. A texture instruction is a read,
+ * and so is an intrinsic named for images or textures that loads or compares
+ * texels; not a size or a descriptor, a store, nor another atomic unless
+ * ATOMICS_READ (after an atomic they meet in memory, not in the texture
+ * cache; after a store they read what the PBE wrote).
+ */
+static bool
+image_read_may_follow(nir_intrinsic_instr *intr, bool atomics_read)
+{
+   for (nir_cf_node *n = intr->instr.block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return true;
+   }
+
+   nir_instr *i = nir_instr_next(&intr->instr);
+   for (nir_block *block = intr->instr.block; block;
+        block = nir_block_cf_tree_next(block)) {
+      if (block != intr->instr.block)
+         i = nir_block_first_instr(block);
+
+      for (; i; i = nir_instr_next(i)) {
+         if (i->type == nir_instr_type_tex)
+            return true;
+         if (i->type == nir_instr_type_intrinsic) {
+            const char *name =
+               nir_intrinsic_infos[nir_instr_as_intrinsic(i)->intrinsic].name;
+            if ((strstr(name, "image") || strstr(name, "tex")) &&
+                (strstr(name, "load") || strstr(name, "identical") ||
+                 (atomics_read && strstr(name, "atomic"))) &&
+                !strstr(name, "texture_handle"))
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+/* No fence after an image atomic or store that no texture or image read can
+ * follow, as Apple's compiler puts none after the atomics at the end of
+ * Cyberpunk 2077's full-size compute shader. AGX_IMG_FENCE=all fences after
+ * every one, as before; it is in the drivers' cache keys
+ * (agx_g15_latency_key).
+ */
+bool
+agx_img_fence_tail(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = os_get_option("AGX_IMG_FENCE");
+      v = !(e && !strcmp(e, "all"));
+      if (!v)
+         fprintf(stderr, "agx: an image fence after every atomic and store\n");
+   }
+   return v;
+}
 
 static bool
 fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -36,6 +96,9 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    switch (intr->intrinsic) {
    case nir_intrinsic_image_store:
    case nir_intrinsic_bindless_image_store:
+      /* a later atomic reads memory the PBE may not have written yet */
+      if (agx_img_fence_tail() && !image_read_may_follow(intr, true))
+         return false;
       nir_fence_pbe_to_tex_agx(b);
       return true;
 
@@ -43,6 +106,8 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_bindless_image_atomic:
    case nir_intrinsic_image_atomic_swap:
    case nir_intrinsic_bindless_image_atomic_swap:
+      if (agx_img_fence_tail() && !image_read_may_follow(intr, false))
+         return false;
       nir_fence_mem_to_tex_agx(b);
       return true;
 
