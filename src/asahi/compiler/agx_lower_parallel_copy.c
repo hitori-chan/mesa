@@ -58,6 +58,18 @@ do_copy(agx_builder *b, const struct agx_copy *copy)
       agx_index scratch_reg = agx_register(2, copy->src.size);
       agx_mov_to(b, scratch_reg, copy->src);
       agx_mov_to(b, dst, scratch_reg);
+   } else if (copy->dest_mem && copy->src.type != AGX_INDEX_REGISTER) {
+      /* A constant or a uniform to memory (AGX_G15_SPILL=immphi) goes through
+       * the same register: the memory copies are lowered after the registers'
+       */
+      agx_index scratch_reg = agx_register(2, copy->src.size);
+
+      if (copy->src.type == AGX_INDEX_IMMEDIATE)
+         agx_mov_imm_to(b, scratch_reg, copy->src.value);
+      else
+         agx_mov_to(b, scratch_reg, copy->src);
+
+      agx_mov_to(b, dst, scratch_reg);
    } else if (copy->src.type == AGX_INDEX_IMMEDIATE) {
       agx_mov_imm_to(b, dst, copy->src.value);
    } else {
