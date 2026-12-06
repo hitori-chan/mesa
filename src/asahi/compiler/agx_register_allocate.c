@@ -1417,9 +1417,12 @@ try_kill_early_sources(struct ra_ctx *rctx, const agx_instr *I,
    /* We can only early-kill a region if we can trivially allocate the
     * destination to it. That way we never shuffle killed sources.
     *
-    * To ensure that, the region must be aligned and cover the destination.
+    * To ensure that, the region must be aligned and cover the destination,
+    * within the destination's bound: past a file that ends at a multiple of 4
+    * (agx_g15_file_align), the registers read as free.
     */
    if (region_base == region_end ||
+       dest_end > ra_bound(rctx, RA_GPR, I->dest[0].value) ||
        (rctx->ssa_to_reg[I->src[first_source].value] & (dest_size - 1)) ||
        ((region_end < dest_end) &&
         BITSET_TEST_RANGE(rctx->used_regs[RA_GPR], region_end, dest_end - 1)))
