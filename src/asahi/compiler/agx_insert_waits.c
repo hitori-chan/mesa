@@ -64,6 +64,16 @@ agx_num_slots(const agx_context *ctx)
                (ctx->stage == MESA_SHADER_VERTEX &&
                 (agx_g15_latency() & AGX_G15_LAT_VSGROUPS));
 
+   /* [tr] the first vertex shader compiled with vsgroups says so */
+   if (ctx->stage == MESA_SHADER_VERTEX &&
+       (agx_g15_latency() & AGX_G15_LAT_VSGROUPS)) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "agx: [tr] vsgroups\n");
+      }
+   }
+
    return (four ? 4 : 3) - ctx->g15_st_spills;
 }
 
