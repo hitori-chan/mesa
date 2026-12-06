@@ -998,6 +998,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (hk_cmd_buffer_is_video(cmd))
       return;
 
+   /* [tr] HK_TR_PASSLOG */
+   cmd->tr_bar++;
+
    hk_rp_merge_barrier(cmd, pDependencyInfo);
    hk_cmd_buffer_dependency(cmd, pDependencyInfo);
 
