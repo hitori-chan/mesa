@@ -165,6 +165,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"mlevel",  AGX_G15_LAT_MLEVEL, "G15: the main program's blocks in the same way, within the early loads' budget, where they wait less by the same model"},
    {"vec8",    AGX_G15_LAT_VEC8, "G15: a vector of bytes in one load"},
    {"cr3d",    AGX_G15_LAT_CR3D, "G15: a 3D read takes any free quad of coordinate registers, as Apple's, not cr0 alone"},
+   {"tg",      AGX_G15_LAT_TG, "G15: threadgroup memory as Apple's: vector accesses, a constant offset in the instruction, loads issued early and waited for at their first reader"},
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
@@ -3085,6 +3086,18 @@ format_for_bitsize(unsigned bitsize)
    }
 }
 
+/* A local load's or store's constant byte offset, NIR's base: G15's ldtg and
+ * sttg add it to the address (a3_local_mem). Only AGX_G15_LAT=tg puts one
+ * there (agx_optimize_nir). */
+static uint32_t
+agx_local_offset(agx_builder *b, nir_intrinsic_instr *instr)
+{
+   uint32_t offset = nir_intrinsic_base(instr);
+   assert(offset == 0 || b->shader->key->dev.gpu_generation >= 15);
+   assert(offset <= INT16_MAX);
+   return offset;
+}
+
 static void
 agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
 {
@@ -3096,7 +3109,8 @@ agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
    unsigned nr = instr->def.num_components;
    unsigned mask = BITFIELD_MASK(nr);
 
-   agx_local_load_to(b, dst, base, index, format, mask);
+   agx_instr *I = agx_local_load_to(b, dst, base, index, format, mask);
+   I->imm = agx_local_offset(b, instr);
    agx_emit_cached_split(b, dst, nr);
 }
 
@@ -3112,7 +3126,8 @@ agx_emit_local_store(agx_builder *b, nir_intrinsic_instr *instr)
    unsigned mask = BITFIELD_MASK(
       nir_src_num_components(instr->src[0])); /* XXX: there's a write mask */
 
-   agx_local_store(b, value, base, index, format, mask);
+   agx_instr *I = agx_local_store(b, value, base, index, format, mask);
+   I->imm = agx_local_offset(b, instr);
 }
 
 static void
@@ -3739,6 +3754,19 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
          agx_threadgroup_barrier(b);
       }
+
+      /* AGX_G15_LAT=tg: a fence on shared memory alone emits nothing, but the
+       * threadgroup loads, freed from their order and waited for at their
+       * reader, must not cross it: the message-passing guard read before its
+       * payload (dEQP-VK memory_model.message_passing's workgroup payloads) */
+      nir_variable_mode tg_modes = nir_intrinsic_memory_modes(instr);
+      if (b->shader->key->dev.gpu_generation >= 15 &&
+          (agx_g15_latency() & AGX_G15_LAT_TG) &&
+          nir_intrinsic_memory_scope(instr) > SCOPE_INVOCATION &&
+          (tg_modes & nir_var_mem_shared) &&
+          !(tg_modes & (nir_var_mem_global | nir_var_image)) &&
+          nir_intrinsic_execution_scope(instr) < SCOPE_WORKGROUP)
+         agx_tg_fence(b);
 
       if (needs_image_barriers) {
          agx_image_barrier_3(b);
@@ -5251,6 +5279,40 @@ agx_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
         low->intrinsic == nir_intrinsic_store_scratch))
       return false;
 
+   /* A local store writes every component of its vector (its write mask is
+    * not encoded: agx_emit_local_store), so only whole stores merge */
+   if (low->intrinsic == nir_intrinsic_store_shared &&
+       (nir_intrinsic_write_mask(low) !=
+           nir_component_mask(nir_src_num_components(low->src[0])) ||
+        nir_intrinsic_write_mask(high) !=
+           nir_component_mask(nir_src_num_components(high->src[0]))))
+      return false;
+
+   return true;
+}
+
+/* AGX_G15_LAT=tg: a shared access's offset taken back to its 32 bits, the
+ * u2u16 agx_nir_lower_shared_bitsize put on it dropped, so that the
+ * vectorizer and nir_opt_offsets see its arithmetic; agx_optimize_nir puts the
+ * conversion back after them. */
+static bool
+agx_widen_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *_)
+{
+   if (intr->intrinsic != nir_intrinsic_load_shared &&
+       intr->intrinsic != nir_intrinsic_store_shared)
+      return false;
+
+   nir_src *offset = nir_get_io_offset_src(intr);
+   if (!nir_def_is_alu(offset->ssa))
+      return false;
+
+   nir_alu_instr *cvt = nir_def_as_alu(offset->ssa);
+   if (cvt->op != nir_op_u2u16 || cvt->src[0].src.ssa->bit_size != 32 ||
+       cvt->src[0].src.ssa->num_components != 1)
+      return false;
+
+   nir_src_rewrite(offset, cvt->src[0].src.ssa);
    return true;
 }
 
@@ -5610,13 +5672,29 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
    };
    NIR_PASS(_, nir, nir_opt_peephole_select, &peephole_select_options);
 
+   /* AGX_G15_LAT=tg: threadgroup memory read as Apple's G15 compute code
+    * reads it (D3DMetal's Cyberpunk 2077 kernels, 27.2): a vector a load or
+    * store where the IR has its components one by one (threadgroup_load i32
+    * xyzw), and the constant part of the address in the instruction's offset
+    * (`threadgroup_load ..., 0, 0, 3072`), where each access had its own
+    * add; the loads waited for at their first reader (agx3_wait_tile_loads)
+    * and issued early (agx_pressure_schedule). ldtg's offset is a signed 16-bit
+    * byte offset (AGX3.xml). The arithmetic is seen in 32 bits until the
+    * offsets are folded, below. */
+   bool tg = g15 && (agx_g15_latency() & AGX_G15_LAT_TG);
+   if (tg) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_widen_shared_offset,
+               nir_metadata_control_flow, NULL);
+   }
+
    NIR_PASS(_, nir, nir_opt_load_store_vectorize,
             &(const nir_load_store_vectorize_options){
                .modes = nir_var_mem_global | nir_var_mem_constant |
-                        nir_var_shader_temp,
+                        nir_var_shader_temp | (tg ? nir_var_mem_shared : 0),
                .callback = agx_mem_vectorize_cb,
                .cb_data = &g15,
             });
+
    NIR_PASS(_, nir, nir_lower_pack);
    NIR_PASS(_, nir, nir_opt_algebraic);
 
@@ -5655,6 +5733,16 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_dce);
    } while (progress);
    _mesa_set_destroy(skip, NULL);
+
+   /* AGX_G15_LAT=tg: the constants into the instructions' offsets once
+    * nir_opt_algebraic has made explicit I/O's amul an imul, whose range
+    * nir_opt_offsets' no-wrap proof reads (an amul has none: no offset was
+    * folded before it), then the 16-bit offsets the instructions take */
+   if (tg) {
+      NIR_PASS(_, nir, nir_opt_offsets,
+               &(const nir_opt_offsets_options){.shared_max = INT16_MAX});
+      NIR_PASS(_, nir, agx_nir_lower_shared_bitsize);
+   }
 
    progress = false;
 
