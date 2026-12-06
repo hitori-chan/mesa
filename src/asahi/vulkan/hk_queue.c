@@ -1469,8 +1469,14 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
                  util_format_short_name(cs->tib.logical_format[i]),
                  (cs->cr.tr_cload & BITFIELD_BIT(i)) ? ":L" : ":",
                  (cs->cr.tr_cstore & BITFIELD_BIT(i)) ? "S" : "");
+         /* the image and the view's level and layer: same address, same
+          * target (ld3.py skips tokens with no colon) */
+         fprintf(tr_passlog, " @%" PRIx64 "/%u/%u", cs->cr.tr_caddr[i],
+                 cs->cr.tr_cview[i] >> 16, cs->cr.tr_cview[i] & 0xffff);
       }
       fprintf(tr_passlog, " zls=%x", zls);
+      if (cs->cr.tr_bar)
+         fprintf(tr_passlog, " bar=%u", cs->cr.tr_bar);
    }
    fprintf(tr_passlog, " cmds=%u calls=%u", cs->stats.cmds, cs->stats.calls);
    if (cs->type == HK_CS_VDM)
