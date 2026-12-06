@@ -204,6 +204,13 @@ struct hk_render_registers {
    /* [tr] HK_TR_PASSLOG: the colour attachments the pass loads and stores */
    uint16_t tr_cload, tr_cstore;
 
+   /* [tr] HK_TR_PASSLOG: each colour attachment's image address, its view's
+    * first level (high 16 bits) and layer (low 16), and the barriers recorded
+    * since the render before it ended: which passes could run as one */
+   uint64_t tr_caddr[AGX_MAX_RENDER_TARGETS];
+   uint32_t tr_cview[AGX_MAX_RENDER_TARGETS];
+   uint32_t tr_bar;
+
    /* G15: the pass reads what the pass before stored (a resolve pass): its
     * vertex stage waits until those stores are visible */
    bool wait_stores;
@@ -825,6 +832,9 @@ struct hk_uploader {
 
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
+
+   /* [tr] HK_TR_PASSLOG: barriers since the last render ended */
+   uint32_t tr_bar;
 
    struct {
       struct hk_graphics_state gfx;

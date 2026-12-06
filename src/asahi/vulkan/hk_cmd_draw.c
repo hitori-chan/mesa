@@ -827,6 +827,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    /* [tr] HK_TR_PASSLOG */
    render->cr.tr_cload = render->cr.tr_cstore = 0;
+   memset(render->cr.tr_caddr, 0, sizeof(render->cr.tr_caddr));
+   memset(render->cr.tr_cview, 0, sizeof(render->cr.tr_cview));
+   render->cr.tr_bar = cmd->tr_bar;
    for (unsigned i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
       const VkRenderingAttachmentInfo *a =
          &pRenderingInfo->pColorAttachments[i];
@@ -834,6 +837,13 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          continue;
       if (a->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || incomplete_render_area)
          render->cr.tr_cload |= BITFIELD_BIT(i);
+      VK_FROM_HANDLE(hk_image_view, tr_view, a->imageView);
+      struct hk_image *tr_image =
+         container_of(tr_view->vk.image, struct hk_image, vk);
+      render->cr.tr_caddr[i] =
+         hk_image_base_address(tr_image, tr_view->planes[0].image_plane);
+      render->cr.tr_cview[i] = (tr_view->vk.base_mip_level << 16) |
+                               (tr_view->vk.base_array_layer & 0xffff);
       if (is_attachment_stored(a))
          render->cr.tr_cstore |= BITFIELD_BIT(i);
    }
@@ -1232,6 +1242,9 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                        const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+
+   /* [tr] HK_TR_PASSLOG: barriers count from here */
+   cmd->tr_bar = 0;
    struct hk_rendering_state *render = &cmd->state.gfx.render;
 
    /* The last control stream of the render pass is special since it gets its
