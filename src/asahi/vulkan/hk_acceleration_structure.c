@@ -360,9 +360,12 @@ hk_get_encode_scratch_size(
           MAX2(state->leaf_node_count, 2) * sizeof(struct hk_g15_task);
 }
 
-/* H-PLOC where the common builder takes PLOC (a top level, a bottom level
- * built to be traced), LBVH where it takes LBVH (four leaves or fewer, a fast
- * or updatable build). PLOC's workgroups wait on each other's progress at
+/* H-PLOC where the common builder takes PLOC for a bottom level (one built to
+ * be traced), LBVH for a top level and where it takes LBVH (four leaves or
+ * fewer, a fast or updatable build). A top level is rebuilt each frame and
+ * holds few leaves: LBVH builds it in less time, and its worse tree costs the
+ * rays nothing measurable (Cyberpunk 2077's RT Ultra 7.58 fps against
+ * H-PLOC's 7.55, r245). PLOC's workgroups wait on each other's progress at
  * every pass, which G15 does not promise; H-PLOC's subgroups climb LBVH's
  * radix tree, the second to reach a node going on with both halves, as
  * LBVH's own build does, so none waits. Its clusters merge by surface area,
@@ -384,8 +387,12 @@ hk_get_build_config(VkDevice device,
 {
    VK_FROM_HANDLE(hk_device, dev, device);
 
-   if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
-      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_HPLOC;
+   if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC) {
+      state->config.internal_type =
+         state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+            ? VK_INTERNAL_BUILD_TYPE_LBVH
+            : VK_INTERNAL_BUILD_TYPE_HPLOC;
+   }
 
    state->config.u64_keys = true;
 
