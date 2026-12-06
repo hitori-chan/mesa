@@ -34,6 +34,11 @@ struct sched_ctx {
    bool early_tex, early_load;
    signed pressure, budget;
 
+   /* AGX_G15_LAT=tg: threadgroup memory loads issued early as textures,
+    * waited for at their first reader (agx3_wait_tile_loads), and free among
+    * the loads with ldfree */
+   bool early_tg;
+
    /* The pressure choose_instr keeps under: the budget, or with
     * AGX_G15_LAT=fit lower on a retry (agx_pressure_schedule) */
    signed target;
@@ -161,7 +166,7 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
          serialize(node, &memory_load);
 
       if (ldfree && dep == AGX_SCHEDULE_CLASS_LOAD && !I->coherent &&
-          I->op != AGX_OPCODE_LOCAL_LOAD) {
+          (I->op != AGX_OPCODE_LOCAL_LOAD || s->early_tg)) {
          add_dep(node, memory_store);
          util_dynarray_append(&loads, node);
       } else if (dep == AGX_SCHEDULE_CLASS_LOAD ||
@@ -241,8 +246,9 @@ calculate_pressure_delta(agx_instr *I, const BITSET_WORD *live)
 /* An instruction G15 issues early, its result waited for at its first reader:
  * a texture, or a tile load (agx3_wait_tile_loads). Only G15 asks. With
  * AGX_G15_LAT=load a device load too: it delivers in its scoreboard slot's
- * group as a texture does (a3_mem). The IR's other asynchronous instructions
- * with a result do not gain: G15's local loads and device atomics wait for
+ * group as a texture does (a3_mem); with AGX_G15_LAT=tg a local load, waited
+ * for as a tile load. The IR's other asynchronous instructions with a result
+ * do not gain: G15's local loads (without tg) and device atomics wait for
  * theirs at once (a3_local_mem, a3_atomic), and the stack loads (fills) come
  * after scheduling. */
 static bool
@@ -251,7 +257,8 @@ is_texture(const struct sched_ctx *s, const agx_instr *I)
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
           I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD ||
           I->op == AGX_OPCODE_LD_TILE ||
-          (s->early_load && I->op == AGX_OPCODE_DEVICE_LOAD);
+          (s->early_load && I->op == AGX_OPCODE_DEVICE_LOAD) ||
+          (s->early_tg && I->op == AGX_OPCODE_LOCAL_LOAD);
 }
 
 /*
@@ -845,6 +852,7 @@ agx_pressure_schedule(agx_context *ctx)
       .alloc = ctx->alloc,
       .early_tex = early_tex,
       .early_load = early_tex && (agx_g15_latency() & AGX_G15_LAT_LOAD),
+      .early_tg = early_tex && (agx_g15_latency() & AGX_G15_LAT_TG),
       .budget = budget,
       .first_reader = first_reader,
    };

@@ -1892,7 +1892,9 @@ a3_tgsrc(struct a3 *a, unsigned op, agx_index idx)
 
 /* local_load/local_store (ldtg/sttg): the IR's base is a byte address in a
  * 16-bit register (or zero) and its index zero; the index is scaled by the
- * format as on device memory. */
+ * format as on device memory. imm is a constant byte offset the instruction
+ * adds (AGX_G15_LAT=tg: agx_local_offset), as Apple's
+ * `threadgroup_load 5, i32, xyzw, r15_r16_r17_r18, 0, 0, 3072`. */
 static void
 a3_local_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 {
@@ -1911,7 +1913,9 @@ a3_local_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_set(a, r + 1, a3_tgsrc(a, r + 1, base));
    a3_set(a, r + 2, a3_tgsrc(a, r + 2, index));
    a3_set(a, r + 3, a3_memshift(a, a3_format_shift(I->format)));
-   a3_set(a, r + 4, 0);
+   if (I->imm > INT16_MAX)
+      a3_fail(a, "threadgroup offset out of range");
+   a3_set(a, r + 4, I->imm);
    a3_emit(a, emission);
 
    if (!store && !I->g15_nosync)
@@ -5470,18 +5474,33 @@ a3_touches(const agx_instr *I, const BITSET_WORD *regs)
  * for every load issued before it: with the loads issued together
  * (agx_nir_hoist_tile_loads_g15), about one load's latency. The loads are
  * marked g15_nosync, their waits placed.
+ *
+ * AGX_G15_LAT=tg: a threadgroup memory load (ldtg) in any stage too, as
+ * Apple's compute code waits for its ldtg at the first reader (Cyberpunk
+ * 2077's kernels, 27.2: a median 16 instructions on), with a wait before a
+ * threadgroup store or atomic and a barrier as well, which order threadgroup
+ * memory against the loads.
  */
+static bool
+a3_tg_order(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_LOCAL_STORE || I->op == AGX_OPCODE_LOCAL_ATOMIC ||
+          agx_opcodes_info[I->op].schedule_class == AGX_SCHEDULE_CLASS_BARRIER;
+}
+
 void
 agx3_wait_tile_loads(agx_context *ctx)
 {
-   if (ctx->stage != MESA_SHADER_FRAGMENT ||
-       (agx_compiler_debug & AGX_DBG_WAIT))
+   bool frag = ctx->stage == MESA_SHADER_FRAGMENT;
+   bool tg = agx_g15_latency() & AGX_G15_LAT_TG;
+
+   if ((!frag && !tg) || (agx_compiler_debug & AGX_DBG_WAIT))
       return;
 
    BITSET_DECLARE(pending, AGX_NUM_REGS);
 
    agx_foreach_block(ctx, block) {
-      bool any = false;
+      bool any = false, any_tg = false;
       BITSET_ZERO(pending);
 
       agx_foreach_instr_in_block(block, I) {
@@ -5490,19 +5509,23 @@ agx3_wait_tile_loads(agx_context *ctx)
 
          if (any &&
              (I->op == AGX_OPCODE_ST_TILE || I->op == AGX_OPCODE_SIGNAL_PIX ||
-              a3_touches(I, pending))) {
+              (any_tg && a3_tg_order(I)) || a3_touches(I, pending))) {
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
             agx_wait(&b, A3_SYNC_G);
             BITSET_ZERO(pending);
-            any = false;
+            any = any_tg = false;
          }
 
-         if (I->op == AGX_OPCODE_LD_TILE && !agx_is_null(I->dest[0])) {
+         bool tile = frag && I->op == AGX_OPCODE_LD_TILE;
+         bool local = tg && I->op == AGX_OPCODE_LOCAL_LOAD;
+
+         if ((tile || local) && !agx_is_null(I->dest[0])) {
             assert(I->dest[0].type == AGX_INDEX_REGISTER);
             I->g15_nosync = true;
             BITSET_SET_COUNT(pending, I->dest[0].value,
                              agx_index_size_16(I->dest[0]));
             any = true;
+            any_tg |= local;
          }
       }
 
