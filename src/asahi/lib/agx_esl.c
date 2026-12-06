@@ -12,6 +12,7 @@
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "util/u_math.h"
+#include "agx_abi.h"
 #include "agx_pack.h"
 #include "agx_tilebuffer.h"
 
@@ -375,6 +376,37 @@ esl_tr_pad(struct util_dynarray *out, struct esl_rec *rec,
    }
 }
 
+/* [tr] AGX_TR_ESL_VPAD=N: a vertex entry program first loads one word of the
+ * zero page N times, each load waited before the next, so each run of the
+ * entry program and the preamble it reaches costs N load latencies more.
+ * Whether a render's TA time grows with its draws, or with nothing, says
+ * whether the vertex setup is on the TA's path and what a draw's costs
+ * (work/scratch/agents/gbuf-ta.md). r90:r91 and r92 are free: the stub's
+ * words and the push registers end at r89, the entry's own loads use r0-r5. */
+DEBUG_GET_ONCE_NUM_OPTION(esl_tr_vpad, "AGX_TR_ESL_VPAD", 0)
+
+static void
+esl_tr_vpad(struct util_dynarray *out)
+{
+   static bool said;
+   int64_t n = debug_get_option_esl_tr_vpad();
+
+   if (n <= 0)
+      return;
+
+   if (!said) {
+      said = true;
+      fprintf(stderr, "agx: [tr] esl vpad %" PRId64 "\n", n);
+   }
+
+   agx3_emit_mov_imm(out, 90, (uint32_t)AGX_ZERO_PAGE_ADDRESS);
+   agx3_emit_mov_imm(out, 91, AGX_ZERO_PAGE_ADDRESS >> 32);
+   for (int64_t k = 0; k < MIN2(n, 256); k++) {
+      agx3_emit_load(out, ESL_SLOT, 92, 90, 0, 1);
+      agx3_emit_wait(out, ESL_SLOT);
+   }
+}
+
 /* A stub can provide the words: every range within reach (out of it, the
  * loads go through r2 up, which hold the stub's values), each range wholly
  * provided or not at all, each provided word in a range */
@@ -498,6 +530,8 @@ esl_build(struct util_dynarray *out, const uint8_t *usc, uint64_t shader_base,
 
    if (stage == AGX_ESL_FRAGMENT)
       esl_tr_pad(out, rec, ranges, nr_ranges);
+   if (stage == AGX_ESL_VERTEX)
+      esl_tr_vpad(out);
 
    /* The words out of reach go through r2-r5 first, before the push
     * registers hold anything */
