@@ -5666,8 +5666,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     * (`threadgroup_load ..., 0, 0, 3072`), where each access had its own
     * add; the loads waited for at their first reader (agx3_wait_tile_loads)
     * and issued early (agx_pressure_schedule). ldtg's offset is a signed 16-bit
-    * byte offset (AGX3.xml). The arithmetic is seen in 32 bits, before the
-    * 16-bit conversion the instructions take. */
+    * byte offset (AGX3.xml). The arithmetic is seen in 32 bits until the
+    * offsets are folded, below. */
    bool tg = g15 && (agx_g15_latency() & AGX_G15_LAT_TG);
    if (tg) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, agx_widen_shared_offset,
@@ -5682,11 +5682,6 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                .cb_data = &g15,
             });
 
-   if (tg) {
-      NIR_PASS(_, nir, nir_opt_offsets,
-               &(const nir_opt_offsets_options){.shared_max = INT16_MAX});
-      NIR_PASS(_, nir, agx_nir_lower_shared_bitsize);
-   }
    NIR_PASS(_, nir, nir_lower_pack);
    NIR_PASS(_, nir, nir_opt_algebraic);
 
@@ -5725,6 +5720,16 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_dce);
    } while (progress);
    _mesa_set_destroy(skip, NULL);
+
+   /* AGX_G15_LAT=tg: the constants into the instructions' offsets once
+    * nir_opt_algebraic has made explicit I/O's amul an imul, whose range
+    * nir_opt_offsets' no-wrap proof reads (an amul has none: no offset was
+    * folded before it), then the 16-bit offsets the instructions take */
+   if (tg) {
+      NIR_PASS(_, nir, nir_opt_offsets,
+               &(const nir_opt_offsets_options){.shared_max = INT16_MAX});
+      NIR_PASS(_, nir, agx_nir_lower_shared_bitsize);
+   }
 
    progress = false;
 
