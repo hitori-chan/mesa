@@ -123,6 +123,22 @@ agx_g15_minlod(void)
 }
 
 /* clang-format off */
+static const struct debug_named_value agx_g15_pre_options[] = {
+   {"scal", AGX_G15_PRE_SCAL, "G15: the preamble stores each element of a vector to its uniform, not the vector gathered into registers first (G15 moves each element anyway)"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_pre_opt, "AGX_G15_PRE",
+                            agx_g15_pre_options, AGX_G15_PRE_DEFAULT)
+
+uint32_t
+agx_g15_pre(void)
+{
+   return debug_get_option_agx_g15_pre_opt();
+}
+
+/* clang-format off */
 static const struct debug_named_value agx_g15_lat_options[] = {
    {"load",   AGX_G15_LAT_LOAD,   "G15: issue device loads early as textures (agx_pressure_schedule)"},
    {"xblock", AGX_G15_LAT_XBLOCK, "G15: wait for a load or texture at its first reader in any block, not at each block's end (agx_insert_waits)"},
@@ -270,7 +286,10 @@ agx_g15_latency_key(void)
       key ^= 0x27d4eb2f165667c5ull * (1 + (uint64_t)agx_g15_if_limit());
 
    if (!agx_img_fence_tail())
-      key ^= 0x94d049bb133111ebull;
+      key ^= 0xbf58476d1ce4e5b9ull;
+
+   if (agx_g15_pre() != AGX_G15_PRE_DEFAULT)
+      key ^= 0x94d049bb133111ebull * (1 + (uint64_t)agx_g15_pre());
 
    return key;
 }
@@ -2796,9 +2815,16 @@ agx_emit_store_preamble(agx_builder *b, nir_intrinsic_instr *instr)
    unsigned stride = agx_size_align_16(vec.size);
    unsigned nr = nir_src_num_components(instr->src[0]);
 
-   for (unsigned i = 0; i < nr; i += (4 / stride)) {
+   /* G15 packs a store of n elements as n movs (a3_uniform_store): a store of
+    * each saves the copies that would gather them into one vector */
+   unsigned per = 4 / stride;
+   if (b->shader->key->dev.gpu_generation >= 15 &&
+       (agx_g15_pre() & AGX_G15_PRE_SCAL))
+      per = 1;
+
+   for (unsigned i = 0; i < nr; i += per) {
       agx_index data[4] = {0};
-      unsigned count = MIN2(4 / stride, nr - i);
+      unsigned count = MIN2(per, nr - i);
 
       for (unsigned c = 0; c < count; ++c) {
          data[c] = agx_extract_nir_src(b, instr->src[0], i + c);
