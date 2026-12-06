@@ -211,6 +211,10 @@ struct hk_render_registers {
    uint32_t tr_cview[AGX_MAX_RENDER_TARGETS];
    uint32_t tr_bar;
 
+   /* [tr] HK_TR_PASSLOG: the vertex stage's dependency came from the command
+    * buffer's start (hk_BeginCommandBuffer), no barrier set it */
+   bool tr_vdep_begin;
+
    /* G15: the pass reads what the pass before stored (a resolve pass): its
     * vertex stage waits until those stores are visible */
    bool wait_stores;
@@ -833,8 +837,10 @@ struct hk_uploader {
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
-   /* [tr] HK_TR_PASSLOG: barriers since the last render ended */
+   /* [tr] HK_TR_PASSLOG: barriers since the last render ended; whether the
+    * next render's vertex_dep is the command buffer start's alone */
    uint32_t tr_bar;
+   bool tr_vdep_begin;
 
    struct {
       struct hk_graphics_state gfx;

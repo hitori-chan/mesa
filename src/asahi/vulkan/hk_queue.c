@@ -1441,7 +1441,8 @@ hk_tr_submit_end(void)
  * other times only, its end printed 0) and its line
  */
 static struct hk_tr_slot
-hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
+hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs,
+         const struct hk_queue *queue)
 {
    struct hk_tr_slot r = {0};
 
@@ -1539,6 +1540,37 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
     */
    if (cs->type == HK_CS_VDM && cs->stats.merged)
       fprintf(tr_passlog, " chain=%u", cs->stats.merged + 1);
+   /* [tr] what holds the render's vertex stage back, asahi_fill_vdm_command's
+    * inputs: b the command buffer's start set its dependency (no barrier
+    * did), d a dependency, i and e one through images or of execution only,
+    * p one pending from an earlier render, I and S its vertex side reads
+    * images or stores, w it waits for stores, c it waits for the compute
+    * command before it (a marker's, a query's, an event's or a dispatch);
+    * none: it may run under the renders before it */
+   if (cs->type == HK_CS_VDM) {
+      char vx[12], *p = vx;
+      if (cs->cr.tr_vdep_begin)
+         *p++ = 'b';
+      if (cs->cr.vertex_dep)
+         *p++ = 'd';
+      if (cs->cr.vertex_dep_image)
+         *p++ = 'i';
+      if (cs->cr.vertex_dep_exec)
+         *p++ = 'e';
+      if (queue->vertex_dep_pending)
+         *p++ = 'p';
+      if (cs->cr.vertex_images)
+         *p++ = 'I';
+      if (cs->cr.vertex_stores)
+         *p++ = 'S';
+      if (cs->cr.wait_stores)
+         *p++ = 'w';
+      if (queue->compute_pending)
+         *p++ = 'c';
+      *p = 0;
+      if (p != vx)
+         fprintf(tr_passlog, " vx=%s", vx);
+   }
    if (r.ts)
       fprintf(tr_passlog, " ts=%u", r.slot);
    fputc('\n', tr_passlog);
@@ -1552,7 +1584,7 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
              unsigned *nr_cdm, struct hk_tr_sub *tr)
 {
    /* [tr] HK_TR_PASSLOG */
-   struct hk_tr_slot tr_slot = hk_tr_cs(tr, cs);
+   struct hk_tr_slot tr_slot = hk_tr_cs(tr, cs, queue);
 
    /* Barrier on previous command */
    struct drm_asahi_cmd_header header =

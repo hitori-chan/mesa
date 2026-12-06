@@ -283,6 +283,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
    /* What the command buffers before this one recorded is not known here */
    cmd->vertex_dep = true;
+   cmd->tr_vdep_begin = true;
    cmd->avail_mem = cmd->avail_img = 0;
 
    hk_cmd_buffer_begin_compute(cmd, pBeginInfo);
@@ -1449,6 +1450,8 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.vertex_dep = cmd->vertex_dep;
    cs->cr.vertex_dep_image = cmd->vertex_dep_image;
    cs->cr.vertex_dep_exec = cmd->vertex_dep_exec;
+   cs->cr.tr_vdep_begin = cmd->tr_vdep_begin;
+   cmd->tr_vdep_begin = false;
    /* A vertex stage that waits follows every render before it */
    if (cmd->vertex_dep)
       cmd->avail_mem = cmd->avail_img = 0;
