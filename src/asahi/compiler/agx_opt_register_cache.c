@@ -240,6 +240,35 @@ touches_uniform(const agx_instr *I, unsigned base, unsigned n)
    return false;
 }
 
+/* The instruction of S's block that sets the register r S stores, if nothing
+ * between reads r or reads or writes the uniform */
+static agx_instr *
+stored_def(agx_block *block, agx_instr *S, agx_index r)
+{
+   unsigned n = agx_index_size_16(r);
+
+   if (S->link.prev == &block->instructions)
+      return NULL;
+
+   agx_foreach_instr_in_block_from_rev(block, J, agx_prev_op(S)) {
+      bool writes = false, reads = false;
+
+      agx_foreach_dest(J, d)
+         writes |= overlaps(J->dest[d], AGX_INDEX_REGISTER, r.value, n);
+
+      agx_foreach_src(J, s)
+         reads |= overlaps(J->src[s], AGX_INDEX_REGISTER, r.value, n);
+
+      if (writes)
+         return J;
+
+      if (reads || touches_uniform(J, S->src[1].value, n))
+         return NULL;
+   }
+
+   return NULL;
+}
+
 /*
  * G15's preamble: an ALU result that only a uniform store reads is written to
  * the uniform by its own instruction, and the store (a mov) is gone, as in
@@ -260,37 +289,22 @@ agx_opt_uniform_dest_g15(agx_context *ctx)
       memcpy(live, block->reg_live_out, sizeof(live));
 
       agx_foreach_instr_in_block_safe_rev(block, S) {
-         agx_index r = S->op == AGX_OPCODE_UNIFORM_STORE ? S->src[0] : agx_null();
-         unsigned n = agx_index_size_16(r);
-         agx_instr *D = NULL;
-
-         if (r.type == AGX_INDEX_REGISTER && S->src[1].type == AGX_INDEX_IMMEDIATE &&
-             (r.size == AGX_SIZE_16 || r.size == AGX_SIZE_32) && S->mask == 1 &&
-             !BITSET_TEST_COUNT(live, r.value, n) &&
-             S->link.prev != &block->instructions) {
-
-            agx_foreach_instr_in_block_from_rev(block, J, agx_prev_op(S)) {
-               bool writes = false, reads = false;
-
-               agx_foreach_dest(J, d)
-                  writes |= overlaps(J->dest[d], AGX_INDEX_REGISTER, r.value, n);
-
-               agx_foreach_src(J, s)
-                  reads |= overlaps(J->src[s], AGX_INDEX_REGISTER, r.value, n);
-
-               if (writes) {
-                  D = J;
-                  break;
-               }
-
-               if (reads || touches_uniform(J, S->src[1].value, n))
-                  break;
-            }
+         if (S->op != AGX_OPCODE_UNIFORM_STORE) {
+            postra_liveness_ins(live, S);
+            continue;
          }
 
+         agx_index r = S->src[0];
+         agx_instr *D = NULL;
+
+         if (S->mask == 1 && r.type == AGX_INDEX_REGISTER &&
+             (r.size == AGX_SIZE_16 || r.size == AGX_SIZE_32) &&
+             S->src[1].type == AGX_INDEX_IMMEDIATE &&
+             !BITSET_TEST_COUNT(live, r.value, agx_index_size_16(r)))
+            D = stored_def(block, S, r);
+
          if (D && D->nr_dests == 1 && uniform_dest_op(D->op) &&
-             D->dest[0].type == AGX_INDEX_REGISTER &&
-             D->dest[0].value == r.value && D->dest[0].size == r.size &&
+             agx_is_equiv(D->dest[0], r) && D->dest[0].size == r.size &&
              !D->g15_cr_dst) {
             agx_index old = D->dest[0];
             unsigned before = agx3_packed_count(D);
