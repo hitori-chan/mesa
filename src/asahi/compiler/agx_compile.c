@@ -125,6 +125,7 @@ agx_g15_minlod(void)
 /* clang-format off */
 static const struct debug_named_value agx_g15_pre_options[] = {
    {"scal", AGX_G15_PRE_SCAL, "G15: the preamble stores each element of a vector to its uniform, not the vector gathered into registers first (G15 moves each element anyway)"},
+   {"udst", AGX_G15_PRE_UDST, "G15: in the preamble, an ALU result only a uniform store reads is written to the uniform by its own instruction, as Apple's constant programs (agx_opt_uniform_dest_g15)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -6382,6 +6383,10 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       agx_lower_divergent_shuffle(ctx);
 
    agx_lower_pseudo(ctx);
+
+   if (ctx->is_preamble && ctx->key->dev.gpu_generation >= 15 &&
+       (agx_g15_pre() & AGX_G15_PRE_UDST))
+      agx_opt_uniform_dest_g15(ctx);
 
    /* Set last-use bits after lowering pseudo for best results. */
    agx_opt_register_cache(ctx);
