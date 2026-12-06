@@ -284,12 +284,35 @@ struct hk_rendering_state {
    uint32_t nr_gfx_cs;
    struct agx_zls zls_args;
    struct ail_layout *z_layout, *s_layout;
+
+   /* The colour attachments whose store op is VK_ATTACHMENT_STORE_OP_STORE
+    * (depth and stencil are stored whatever theirs: hk_trim_zls) */
+   uint8_t stored;
+
+   /* HK_PERFTEST=rpmerge: the pass may continue the one that ended before it
+    * in this command buffer as one render (hk_rp_merge_begin), with what the
+    * barriers between ask of the shaders (HK_RPM_ORDER_*) */
+   bool merge;
+   uint8_t merge_order;
 };
+
+/* HK_PERFTEST=rpmerge: what the barriers between two passes joined in one
+ * render ask of their shaders (hk_rp_merge_barrier). The later pass's
+ * fragment stage, and its vertex stage, run before the earlier pass's
+ * fragment stage has finished on every tile: a barrier whose destination
+ * stages reach them has them store nothing (B_FS, B_ALL), since its earlier
+ * reads might be of that memory. One that makes writes other than the
+ * attachments' visible has the earlier passes store nothing (A).
+ */
+#define HK_RPM_ORDER_B_FS  BITFIELD_BIT(0)
+#define HK_RPM_ORDER_B_ALL BITFIELD_BIT(1)
+#define HK_RPM_ORDER_A     BITFIELD_BIT(2)
 
 #define HK_ZS_READ_Z  BITFIELD_BIT(0)
 #define HK_ZS_WRITE_Z BITFIELD_BIT(1)
 #define HK_ZS_READ_S  BITFIELD_BIT(2)
 #define HK_ZS_WRITE_S BITFIELD_BIT(3)
+#define HK_ZS_ALL     BITFIELD_MASK(4)
 
 struct hk_index_buffer_state {
    struct hk_addr_range buffer;
@@ -641,6 +664,24 @@ struct hk_cs {
     * stencil, which the streams of a render chain share */
    const void *att_views[HK_MAX_RTS + 2];
 
+   /* VDM, HK_PERFTEST=rpmerge: the stream is the last of a render pass
+    * instance that the next one in this command buffer continues
+    * (merge_next), or the first of that next one (merge_prev, with what the
+    * barriers between ask: HK_RPM_ORDER_*): a submission runs them as a
+    * render chain's streams (hk_queue.c) */
+   bool merge_next, merge_prev;
+   uint8_t merge_order;
+
+   /* VDM: a draw's fragment shader writes memory */
+   bool fs_stores;
+
+   /* VDM: the ZLS word before hk_trim_zls, and the depth and stencil
+    * accesses of its pass's draws (HK_ZS_*; all of its attachments' for a
+    * stream that is not its pass's last): a render chain that joins passes
+    * loads and stores what its streams use (hk_queue.c) */
+   struct agx_zls_control_packed zls_full;
+   uint8_t zs_use;
+
    /* VDM: every Depth bias/Scissor word the stream wrote (struct hk_vp_word),
     * its indices into this stream's arrays; a render chain adds the arrays'
     * offsets in the chain's (vp_rebased until the next submission)
@@ -780,6 +821,22 @@ struct hk_cmd_buffer {
    /* The next render's vertex_dep, vertex_dep_image and vertex_dep_exec
     * (struct hk_render_registers) */
    bool vertex_dep, vertex_dep_image, vertex_dep_exec;
+
+   /* HK_PERFTEST=rpmerge: the render pass instance that ended last, which
+    * the next may continue as one render (hk_rp_merge_begin): its last
+    * stream (NULL for none), its attachments' views and memory, the colour
+    * attachments it stored, its shape, and what the barriers recorded since
+    * ask (HK_RPM_ORDER_*) */
+   struct {
+      struct hk_cs *cs;
+      const struct hk_image_view *views[HK_MAX_RTS + 2];
+      struct {
+         uint64_t lo, hi;
+      } mem[HK_MAX_RTS + 2];
+      uint32_t color_count, layer_count, view_mask, samples;
+      uint8_t stored;
+      uint8_t order;
+   } rpm;
 
    /* G15: the stages that writes from render work reach through barriers
     * that left the next render's vertex stage free, as memory (avail_mem)
@@ -927,6 +984,15 @@ hk_pool_usc_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
 void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *info);
+
+void hk_rp_merge_count(struct hk_device *dev, enum hk_rpm what);
+void hk_rp_merge_report(struct hk_device *dev, bool final);
+void hk_rp_merge_refuse(struct hk_cmd_buffer *cmd, enum hk_rpm why);
+void hk_rp_merge_barrier(struct hk_cmd_buffer *cmd,
+                         const VkDependencyInfo *info);
+void hk_rp_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_rp_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+                       bool incomplete_render_area);
 uint32_t hk_default_sample_positions(unsigned nr_samples);
 
 static inline struct hk_cs *
@@ -1103,6 +1169,9 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
       if (clears) {
          cs->cr.process_empty_tiles = true;
       } else {
+         if (cmd->rpm.cs == cs)
+            cmd->rpm.cs = NULL;
+
          list_del(&cs->node);
          hk_cs_destroy(cs);
          cs = NULL;

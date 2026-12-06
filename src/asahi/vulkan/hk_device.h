@@ -78,6 +78,35 @@ struct hk_result_cache {
 #define HK_RAY_USER_SLOTS 110
 #define HK_RAY_USER_FIRST 2
 
+/*
+ * HK_PERFTEST=rpmerge's counts (hk_cmd_buffer.c, hk_queue.c): the render
+ * passes that may continue the one before them as one render, the joins a
+ * submission made, and why the others were refused.
+ */
+enum hk_rpm {
+   /* A pass whose recording allows it to continue the pass before */
+   HK_RPM_CANDIDATE,
+   /* A submission ran it with the pass before as one render */
+   HK_RPM_JOINED,
+   /* Refused at the next pass's start: a barrier between needs memory (the
+    * attachments read through memory, a queue transfer), an event wait,
+    * another kind of pass (meta, resuming, secondary contents), other
+    * attachments or shape, a clear in its background program, a store op of
+    * none after a store */
+   HK_RPM_BARRIER,
+   HK_RPM_EVENT,
+   HK_RPM_PASS,
+   HK_RPM_TARGETS,
+   HK_RPM_CLEAR,
+   HK_RPM_STORE_NONE,
+   /* Refused at submission: another stream between them, another render
+    * shape or the chain's limits, shader stores that the barriers between
+    * order */
+   HK_RPM_STREAM,
+   HK_RPM_STORES,
+   HK_RPM_COUNT,
+};
+
 struct hk_device {
    struct vk_device vk;
    struct agx_device dev;
@@ -144,6 +173,13 @@ struct hk_device {
 
    uint32_t perftest;
 
+   /* HK_PERFTEST=rpmerge: the render passes joined and refused, by
+    * enum hk_rpm (hk_cmd_buffer.h), and when they were last printed */
+   struct {
+      uint64_t count[HK_RPM_COUNT];
+      uint64_t printed_ns;
+   } rpm;
+
    /* A pipeline's stages but its last, compiled beside the calling thread
     * (hk_compile_shaders): started at the first pipeline of several stages,
     * busy counting the stages it holds */
@@ -208,6 +244,7 @@ enum hk_perftest {
    HK_PERF_TRI1 = BITFIELD_BIT(26),
    HK_PERF_INSTCULL = BITFIELD_BIT(27),
    HK_PERF_NOVARCLAMP = BITFIELD_BIT(28),
+   HK_PERF_RPMERGE = BITFIELD_BIT(29),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
