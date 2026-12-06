@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include "util/macros.h"
 
 #ifdef __cplusplus
@@ -163,6 +164,10 @@ uint32_t agx_g15_spill(void);
 unsigned agx_g15_max_reg(void);
 int agx_g15_tex_slack(void);
 unsigned agx_g15_if_limit(void);
+
+/* No fence after an image atomic or store that no read follows; off with
+ * AGX_IMG_FENCE=all (agx_nir_lower_texture.c) */
+bool agx_img_fence_tail(void);
 uint64_t agx_g15_latency_key(void);
 
 #ifdef __cplusplus
