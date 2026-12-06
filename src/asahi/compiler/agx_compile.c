@@ -6676,8 +6676,12 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    };
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &lower_mem_access_options);
 
-   /* Optimize scratch access for silly internal CL shaders */
-   if (nir->info.internal) {
+   /* Optimize scratch access for silly internal CL shaders; HK_RT_PAYMEM
+    * leaves a ray-tracing kernel's payloads in scratch (WIP) */
+   bool rt_paymem = nir->info.name &&
+                    !strcmp(nir->info.name, "hk-ray-tracing-pipeline") &&
+                    debug_get_bool_option("HK_RT_PAYMEM", false);
+   if (nir->info.internal && !rt_paymem) {
       NIR_PASS(_, nir, nir_lower_scratch_to_var);
       NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
                glsl_get_natural_size_align_bytes,

@@ -26,6 +26,7 @@
 #include "nir/nir_deref.h"
 #include "spirv/spirv.h"
 #include "util/hash_table.h"
+#include "util/u_debug.h"
 #include "util/u_dynarray.h"
 
 #define HIT_ATTRIBS_SIZE 32
@@ -1766,7 +1767,13 @@ hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,
    unrestrict_shared_bindings(s);
    NIR_PASS(_, s, nir_lower_global_vars_to_local);
    NIR_PASS(_, s, nir_lower_vars_to_ssa);
-   NIR_PASS(_, s, nir_lower_scratch_to_var);
+
+   /* HK_RT_PAYMEM=1 (WIP, not in the cache key): the payloads and hit
+    * attributes stay in scratch, as Metal's stay in the ray's memory, rather
+    * than become values that every inlined if merges (agx_compile skips its
+    * own pass for this kernel too) */
+   if (!debug_get_bool_option("HK_RT_PAYMEM", false))
+      NIR_PASS(_, s, nir_lower_scratch_to_var);
    NIR_PASS(_, s, nir_remove_dead_variables,
             nir_var_shader_temp | nir_var_function_temp, NULL);
 
