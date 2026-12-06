@@ -342,6 +342,14 @@ agx_g15_roc_dist(void)
    return debug_get_option_agx_g15_roc_dist();
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(agx_g15_roc_across, "AGX_G15_ROCX", false)
+
+bool
+agx_g15_roc_across(void)
+{
+   return debug_get_option_agx_g15_roc_across();
+}
+
 unsigned
 agx_g15_if_limit(void)
 {
@@ -377,6 +385,9 @@ agx_g15_latency_key(void)
 
    if (agx_g15_roc_dist())
       key ^= 0xd6e8feb86659fd93ull * (1 + (uint64_t)agx_g15_roc_dist());
+
+   if (agx_g15_roc_across())
+      key ^= 0x94d049bb133111ebull;
 
    if (agx_g15_spill_budget())
       key ^= 0xc4ceb9fe1a85ec53ull *

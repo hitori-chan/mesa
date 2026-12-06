@@ -108,6 +108,41 @@ agx_opt_register_cache(agx_context *ctx)
                              !ctx->key->is_helper &&
                              (agx_g15_latency() & AGX_G15_LAT_LASTUSE);
 
+   /* AGX_G15_ROCX: an ALU read in a successor block counts as a later read,
+    * so a value read again past its block's end keeps its .cache hint: each
+    * block's ALU reads of the registers it has not written before them.
+    * The hint never changes a result.
+    */
+   const unsigned words = BITSET_WORDS(AGX_NUM_REGS);
+   BITSET_WORD *upexp = NULL;
+
+   if (agx_g15_roc_across()) {
+      upexp = rzalloc_array(NULL, BITSET_WORD, ctx->num_blocks * words);
+
+      agx_foreach_block(ctx, block) {
+         BITSET_WORD *in = upexp + block->index * words;
+         BITSET_DECLARE(written, AGX_NUM_REGS) = {0};
+
+         agx_foreach_instr_in_block(block, I) {
+            if (agx_is_alu(I)) {
+               agx_foreach_reg_src(I, s) {
+                  unsigned reg = I->src[s].value;
+
+                  for (unsigned h = 0; h < agx_index_size_16(I->src[s]); ++h) {
+                     if (!BITSET_TEST(written, reg + h))
+                        BITSET_SET(in, reg + h);
+                  }
+               }
+            }
+
+            agx_foreach_reg_dest(I, d) {
+               BITSET_SET_COUNT(written, I->dest[d].value,
+                                agx_index_size_16(I->dest[d]));
+            }
+         }
+      }
+   }
+
    agx_foreach_block(ctx, block) {
       /* Live-set at each point in the program */
       BITSET_DECLARE(live, AGX_NUM_REGS);
@@ -122,6 +157,16 @@ agx_opt_register_cache(agx_context *ctx)
        * ahead, the position counted from the block's end */
       const unsigned dist = agx_g15_roc_dist();
       unsigned at[AGX_NUM_REGS], pos = 0;
+
+      if (upexp) {
+         agx_foreach_successor(block, succ) {
+            __bitset_or(alu_reads, alu_reads, upexp + succ->index * words,
+                        words);
+         }
+
+         /* read at the block's end, as far as AGX_G15_ROCDIST counts */
+         memset(at, 0, sizeof(at));
+      }
 
       agx_foreach_instr_in_block_rev(block, I) {
          pos++;
@@ -183,6 +228,8 @@ agx_opt_register_cache(agx_context *ctx)
          postra_liveness_ins(live, I);
       }
    }
+
+   ralloc_free(upexp);
 }
 
 /* The opcodes Apple's constant programs write uniforms with (the 8,027 of
