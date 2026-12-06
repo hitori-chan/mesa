@@ -708,6 +708,219 @@ hk_add_slc_range(struct hk_render_registers *cr, uint64_t va,
    };
 }
 
+/* [tr] HK_TR_LADDER=ARMS, with HK_TR_PASSLOG and HK_TR_PASSTS: a timing
+ * ladder over one pass's draws. The pass is a render whose colour
+ * attachments' formats are HK_TR_LADDER_RT's, in order, as the pass log
+ * prints them (util_format_short_name; by default r16g16b16a16_float,r8_unorm:
+ * Cyberpunk 2077's blended pass). Each such render takes the next of ARMS, a
+ * comma-separated list, in turn: N keeps its first N draws and drops the rest
+ * (a wrong picture by design), a keeps them all; both count each kept draw's
+ * samples that pass the depth and stencil tests in an occlusion counter of its
+ * own (its first TR_OQ_DRAWS draws, none under an application's occlusion
+ * query); n keeps them all and counts nothing (the counting's control). The
+ * pass log's line gains lad=SEQ/ARM/FIRST-END/DROPPED (the draw indices the
+ * stream ran, the draws its arm dropped), FILE.draws a line a draw as it is
+ * recorded, and FILE.oq the counts once the render's slot finishes
+ * (hk_queue.c).
+ */
+#define TR_LAD_MAX 64
+static simple_mtx_t tr_lad_mtx = SIMPLE_MTX_INITIALIZER;
+static int tr_lad_n = -1; /* the arms; 0: off */
+static int32_t tr_lad_keep[TR_LAD_MAX];
+static bool tr_lad_cnt[TR_LAD_MAX];
+static char tr_lad_rt[HK_MAX_RTS][32];
+static unsigned tr_lad_nrt;
+static uint32_t tr_lad_seq;
+static FILE *tr_lad_log;
+uint16_t hk_tr_oq_index[TR_OQ_RING][TR_OQ_DRAWS];
+bool hk_tr_oq_ok;
+
+static void
+hk_tr_lad_init(struct hk_device *dev)
+{
+   simple_mtx_lock(&tr_lad_mtx);
+   if (p_atomic_read(&tr_lad_n) >= 0) {
+      simple_mtx_unlock(&tr_lad_mtx);
+      return;
+   }
+
+   int n = 0;
+   const char *arms = getenv("HK_TR_LADDER");
+   const char *path = getenv("HK_TR_PASSLOG");
+   if (arms && path) {
+      char buf[512];
+      snprintf(buf, sizeof(buf), "%s", arms);
+      for (char *save = NULL, *t = strtok_r(buf, ",", &save);
+           t && n < TR_LAD_MAX; t = strtok_r(NULL, ",", &save)) {
+         tr_lad_keep[n] = (t[0] == 'a' || t[0] == 'n') ? -1 : atoi(t);
+         tr_lad_cnt[n] = t[0] != 'n';
+         n++;
+      }
+   }
+
+   if (n) {
+      const char *rt = getenv("HK_TR_LADDER_RT");
+      char buf[512];
+      snprintf(buf, sizeof(buf), "%s",
+               rt ? rt : "r16g16b16a16_float,r8_unorm");
+      for (char *save = NULL, *t = strtok_r(buf, ",", &save);
+           t && tr_lad_nrt < HK_MAX_RTS; t = strtok_r(NULL, ",", &save))
+         snprintf(tr_lad_rt[tr_lad_nrt++], sizeof(tr_lad_rt[0]), "%s", t);
+
+      /* FILE.draws beside the pass log, a %p in its path the process's ID */
+      char pid_path[4096], name[4096];
+      const char *pp = strstr(path, "%p");
+      if (pp) {
+         snprintf(pid_path, sizeof(pid_path), "%.*s%d%s", (int)(pp - path),
+                  path, (int)getpid(), pp + 2);
+         path = pid_path;
+      }
+      snprintf(name, sizeof(name), "%s.draws", path);
+      tr_lad_log = fopen(name, "w");
+      if (tr_lad_log) {
+         setvbuf(tr_lad_log, NULL, _IOLBF, 0);
+         fprintf(tr_lad_log,
+                 "# seq idx kept fs instrs alu pt blend mask ztest zwrite zop "
+                 "stencil count instances indirect indexed oq sx sy sw sh\n");
+      }
+
+      hk_tr_oq_ok = true;
+      for (unsigned r = 0; r < TR_OQ_RING && hk_tr_oq_ok; ++r) {
+         for (unsigned d = 0; d < TR_OQ_DRAWS; ++d) {
+            uint64_t zero = 0;
+            uint32_t index;
+            if (hk_descriptor_table_add(dev, &dev->occlusion_queries, &zero,
+                                        sizeof(uint64_t),
+                                        &index) != VK_SUCCESS) {
+               hk_tr_oq_ok = false;
+               break;
+            }
+            hk_tr_oq_index[r][d] = index;
+         }
+      }
+      fprintf(stderr, "agx: [tr] ladder %s on %s, %d arms, counting %s\n",
+              arms, rt ? rt : "r16g16b16a16_float,r8_unorm", n,
+              hk_tr_oq_ok ? "on" : "off (no occlusion slots)");
+   }
+
+   p_atomic_set(&tr_lad_n, n);
+   simple_mtx_unlock(&tr_lad_mtx);
+}
+
+/* At a render's start: selected or not, its arm, its counters zeroed */
+static void
+hk_tr_lad_begin(struct hk_cmd_buffer *cmd, struct hk_rendering_state *render)
+{
+   int n = p_atomic_read(&tr_lad_n);
+   if (likely(n == 0))
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (n < 0) {
+      hk_tr_lad_init(dev);
+      n = p_atomic_read(&tr_lad_n);
+   }
+
+   if (n <= 0 || render->color_att_count != tr_lad_nrt ||
+       (render->flags & VK_RENDERING_RESUMING_BIT))
+      return;
+
+   for (unsigned i = 0; i < tr_lad_nrt; ++i) {
+      const char *f = util_format_short_name(
+         vk_format_to_pipe_format(render->color_att[i].vk_format));
+      if (strcmp(f, tr_lad_rt[i]))
+         return;
+   }
+
+   uint32_t seq = p_atomic_inc_return(&tr_lad_seq) - 1;
+   render->tr_lad = seq + 1;
+   render->tr_lad_keep = tr_lad_keep[seq % n];
+   render->tr_lad_count = tr_lad_cnt[seq % n] && hk_tr_oq_ok;
+   if (render->tr_lad_count) {
+      unsigned ring = seq % TR_OQ_RING;
+      uint64_t *q = agx_bo_map(dev->occlusion_queries.bo);
+      render->tr_lad_ring = ring + 1;
+      for (unsigned d = 0; d < TR_OQ_DRAWS; ++d)
+         q[hk_tr_oq_index[ring][d]] = 0;
+   }
+}
+
+/* A draw's line in FILE.draws: the render, the draw's index, kept or
+ * dropped, its fragment shader (its address, instructions and ALU cycles,
+ * the linked pass type, -1 when dropped: not linked), blending and masking
+ * of a colour target, the depth test, write and compare op, stencil, its
+ * counts (-1 indirect), its counter on or not, the first scissor
+ */
+static void
+hk_tr_lad_log(struct hk_cmd_buffer *cmd, uint32_t idx, bool kept, int pt,
+              struct agx_draw draw)
+{
+   if (!tr_lad_log)
+      return;
+
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_shader *fs =
+      hk_only_variant(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]);
+   bool blend = false, mask = false;
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].vk_format == VK_FORMAT_UNDEFINED)
+         continue;
+      const struct vk_color_blend_attachment_state *cb =
+         &dyn->cb.attachments[i];
+      bool on = dyn->cb.color_write_enables & BITFIELD_BIT(i);
+      blend |= on && cb->blend_enable;
+      mask |= !on || (cb->write_mask & 0xf) != 0xf;
+   }
+   bool ind = agx_is_indirect(draw.b);
+   const VkRect2D *sc = &dyn->vp.scissors[0];
+   fprintf(tr_lad_log,
+           "%u %u %u %08x %u %u %d %u %u %u %u %u %u %d %d %u %u %u %d %d %u "
+           "%u\n",
+           render->tr_lad - 1, idx, kept, (uint32_t)(uintptr_t)fs,
+           fs ? fs->b.info.stats.instrs : 0, fs ? fs->b.info.stats.alu : 0, pt,
+           blend, mask, dyn->ds.depth.test_enable, dyn->ds.depth.write_enable,
+           dyn->ds.depth.compare_op, dyn->ds.stencil.test_enable,
+           ind ? -1 : (int)draw.b.count[0], ind ? -1 : (int)draw.b.count[1],
+           ind, draw.indexed, kept && render->tr_lad_oq, sc->offset.x,
+           sc->offset.y, sc->extent.width, sc->extent.height);
+}
+
+/* A draw of a selected render: its index, or -1 if its arm drops it; a kept
+ * one's occlusion counter set (or the ladder's cleared) before the draw's
+ * state is flushed
+ */
+static int
+hk_tr_lad_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   uint32_t idx = render->tr_lad_draw++;
+   bool kept = render->tr_lad_keep < 0 || idx < (uint32_t)render->tr_lad_keep;
+
+   if (!kept) {
+      render->tr_lad_skip++;
+      hk_tr_lad_log(cmd, idx, false, -1, draw);
+      return -1;
+   }
+
+   /* an occlusion query of the application's, active: left alone */
+   bool app = !render->tr_lad_oq &&
+              cmd->state.gfx.occlusion.mode != AGX_VISIBILITY_MODE_NONE;
+   if (render->tr_lad_count && !app && idx < TR_OQ_DRAWS) {
+      cmd->state.gfx.occlusion.mode = AGX_VISIBILITY_MODE_COUNTING;
+      cmd->state.gfx.occlusion.index =
+         hk_tr_oq_index[render->tr_lad_ring - 1][idx];
+      cmd->state.gfx.dirty |= HK_DIRTY_OCCLUSION;
+      render->tr_lad_oq = true;
+   } else if (render->tr_lad_oq) {
+      cmd->state.gfx.occlusion.mode = AGX_VISIBILITY_MODE_NONE;
+      cmd->state.gfx.dirty |= HK_DIRTY_OCCLUSION;
+      render->tr_lad_oq = false;
+   }
+   return idx;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -746,6 +959,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       hk_merge_render_iview(render, render->color_att[i].iview, false);
    }
+
+   /* [tr] HK_TR_LADDER */
+   hk_tr_lad_begin(cmd, render);
 
    hk_merge_render_iview(
       render, render->depth_att.iview ?: render->stencil_att.iview, true);
@@ -1286,6 +1502,20 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     * stores dropped. Swap it in.
     */
    struct hk_cs *cs = cmd->current_cs.gfx;
+
+   /* [tr] HK_TR_LADDER: the draws dropped, on the pass's last stream; the
+    * occlusion state as the application left it
+    */
+   if (unlikely(render->tr_lad)) {
+      if (cs && cs->stats.tr_lad == render->tr_lad)
+         cs->stats.tr_lad_skip = render->tr_lad_skip;
+      if (render->tr_lad_oq) {
+         cmd->state.gfx.occlusion.mode = AGX_VISIBILITY_MODE_NONE;
+         cmd->state.gfx.dirty |= HK_DIRTY_OCCLUSION;
+         render->tr_lad_oq = false;
+      }
+   }
+
    if (cs) {
       cs->cr.eot.main = render->cr.eot.main;
       cs->zls_full = cs->cr.zls_control;
@@ -5194,6 +5424,14 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
                    hk_stat_enabled(stat_c_inv) || hk_stat_enabled(stat_c_prims);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   /* [tr] HK_TR_LADDER: a selected pass's draw its arm drops goes no further */
+   int tr_lad_idx = -1;
+   if (unlikely(cmd->state.gfx.render.tr_lad) && !cmd->in_meta) {
+      tr_lad_idx = hk_tr_lad_draw(cmd, draw_);
+      if (tr_lad_idx < 0)
+         return;
+   }
+
    hk_foreach_view(cmd) {
       struct agx_draw draw = draw_;
       struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, draw);
@@ -5265,6 +5503,26 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
          }
          if (k == ARRAY_SIZE(cs->stats.tr_fs))
             cs->stats.tr_fs_other++;
+      }
+
+      /* [tr] HK_TR_LADDER: the stream's share of the selected pass */
+      if (tr_lad_idx >= 0) {
+         struct hk_rendering_state *render = &cmd->state.gfx.render;
+         if (cs->stats.tr_lad != render->tr_lad) {
+            cs->stats.tr_lad = render->tr_lad;
+            cs->stats.tr_lad_keep = render->tr_lad_keep;
+            cs->stats.tr_lad_count = render->tr_lad_count;
+            cs->stats.tr_lad_ring = render->tr_lad_ring;
+            cs->stats.tr_lad_first = tr_lad_idx;
+         }
+         cs->stats.tr_lad_end = tr_lad_idx + 1;
+         int pt = -1;
+         if (tr_fs) {
+            agx_unpack(NULL, &tr_fs->b.fragment_control, FRAGMENT_CONTROL,
+                       lad_fc);
+            pt = lad_fc.pass_type & 3;
+         }
+         hk_tr_lad_log(cmd, tr_lad_idx, true, pt, draw);
       }
 
       if (geom || tess) {

@@ -1572,6 +1572,26 @@ static uint32_t tr_ts_handle, tr_ts_w, tr_ts_r;
  */
 static uint8_t tr_ts_open[TR_TS_SLOTS];
 static FILE *tr_tslog;
+/* [tr] HK_TR_LADDER: a slot's selected pass's occlusion counts to print when
+ * it finishes, its ring entry + 1 | its first draw << 5 | its end << 14, and
+ * FILE.oq: SLOT FIRST and a count a draw from FIRST
+ */
+static uint32_t tr_ts_oq[TR_TS_SLOTS];
+static FILE *tr_oqlog;
+
+static void
+hk_tr_oq_print(struct hk_device *dev, uint32_t slot, uint32_t oq)
+{
+   unsigned ring = (oq & 31) - 1, first = (oq >> 5) & 511,
+            end = (oq >> 14) & 511;
+   uint64_t *q = agx_bo_map(dev->occlusion_queries.bo);
+   fprintf(tr_oqlog, "%u %u", slot, first);
+   for (unsigned d = first; d < end && d < TR_OQ_DRAWS; ++d) {
+      fprintf(tr_oqlog, " %" PRIu64, q[hk_tr_oq_index[ring][d]]);
+      q[hk_tr_oq_index[ring][d]] = 0;
+   }
+   fputc('\n', tr_oqlog);
+}
 
 /* One submission's: its number and the next command's index */
 struct hk_tr_sub {
@@ -1632,6 +1652,12 @@ hk_tr_submit_begin(struct hk_device *dev, struct hk_queue *queue,
             fprintf(tr_tslog, "# %s\n",
                     tr_ts_bo ? "slot ta_start ta_end 3d_start 3d_end, ns"
                              : "no timestamp buffer");
+         if (tr_tslog && tr_ts_bo && getenv("HK_TR_LADDER")) {
+            snprintf(name, sizeof(name), "%s.oq", path);
+            tr_oqlog = fopen(name, "w");
+            if (tr_oqlog)
+               fprintf(tr_oqlog, "# slot first, then each draw's samples\n");
+         }
          if (!tr_tslog)
             tr_ts_bo = NULL;
       }
@@ -1655,6 +1681,10 @@ hk_tr_submit_begin(struct hk_device *dev, struct hk_queue *queue,
                     t[1] ? agx_gpu_timestamp_to_ns(&dev->dev, t[1]) : 0,
                     agx_gpu_timestamp_to_ns(&dev->dev, t[2]),
                     t[3] ? agx_gpu_timestamp_to_ns(&dev->dev, t[3]) : 0);
+            /* the counts are whole at the render's end, not when an open
+             * slot is passed at its start */
+            if (tr_oqlog && tr_ts_oq[tr_ts_r % TR_TS_SLOTS] && t[3])
+               hk_tr_oq_print(dev, tr_ts_r, tr_ts_oq[tr_ts_r % TR_TS_SLOTS]);
          } else if (w - tr_ts_r < TR_TS_SLOTS / 2) {
             break;
          }
@@ -1663,9 +1693,12 @@ hk_tr_submit_begin(struct hk_device *dev, struct hk_queue *queue,
           */
          memset(t, 0, 4 * sizeof(uint64_t));
          tr_ts_open[tr_ts_r % TR_TS_SLOTS] = 0;
+         tr_ts_oq[tr_ts_r % TR_TS_SLOTS] = 0;
          p_atomic_set(&tr_ts_r, tr_ts_r + 1);
       }
       fflush(tr_tslog);
+      if (tr_oqlog)
+         fflush(tr_oqlog);
       simple_mtx_unlock(&tr_mtx);
    }
 
@@ -1705,6 +1738,13 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
    r.slot = r.ts ? p_atomic_inc_return(&tr_ts_w) - 1 : 0;
    if (r.open)
       tr_ts_open[r.slot % TR_TS_SLOTS] = 1;
+   /* [tr] HK_TR_LADDER: the selected pass's counts, read at the drain */
+   if (r.ts && cs->stats.tr_lad_ring &&
+       cs->stats.tr_lad_end > cs->stats.tr_lad_first)
+      tr_ts_oq[r.slot % TR_TS_SLOTS] = cs->stats.tr_lad_ring |
+                                       (cs->stats.tr_lad_first << 5) |
+                                       (MIN2(cs->stats.tr_lad_end, TR_OQ_DRAWS)
+                                        << 14);
 
    if (likely(!tr_passlog))
       return r;
@@ -1737,6 +1777,19 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
       fprintf(tr_passlog, " pt=%u/%u/%u/%u blend=%u mask=%u", cs->stats.tr_pt[0],
               cs->stats.tr_pt[1], cs->stats.tr_pt[2], cs->stats.tr_pt[3],
               cs->stats.tr_blend, cs->stats.tr_mask);
+   /* [tr] HK_TR_LADDER: the selected pass's sequence, arm (draws kept, a all
+    * counted, n all uncounted), the draw indices this stream ran and the
+    * draws the arm dropped
+    */
+   if (cs->type == HK_CS_VDM && cs->stats.tr_lad) {
+      fprintf(tr_passlog, " lad=%u/", cs->stats.tr_lad - 1);
+      if (cs->stats.tr_lad_keep >= 0)
+         fprintf(tr_passlog, "%d", cs->stats.tr_lad_keep);
+      else
+         fputc(cs->stats.tr_lad_count ? 'a' : 'n', tr_passlog);
+      fprintf(tr_passlog, "/%u-%u/%u", cs->stats.tr_lad_first,
+              cs->stats.tr_lad_end, cs->stats.tr_lad_skip);
+   }
    /* [tr] the main fragment shaders:
     * instructions/bytes/threads/registers/ALU cycles/spills and fills*draws
     */
