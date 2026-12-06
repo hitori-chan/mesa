@@ -324,10 +324,13 @@ xb_async(const agx_instr *I)
    }
 }
 
+/* A tg_fence orders threadgroup memory alone (agx3_wait_tile_loads) */
 static bool
 xb_barrier(const agx_instr *I)
 {
-   return agx_opcodes_info[I->op].schedule_class == AGX_SCHEDULE_CLASS_BARRIER;
+   return agx_opcodes_info[I->op].schedule_class ==
+             AGX_SCHEDULE_CLASS_BARRIER &&
+          I->op != AGX_OPCODE_TG_FENCE;
 }
 
 /* AGX_G15_LAT=xfence: a pixel fence orders pixels, not this thread's reads, so
