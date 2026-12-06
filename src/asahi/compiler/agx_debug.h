@@ -168,10 +168,12 @@ enum agx_g15_spill {
  * scal): scal, a uniform store of each element, not of a vector gathered into
  * registers first (G15 moves each element anyway); udst, an ALU result that
  * only a uniform store reads is written to the uniform by its own instruction
- * (agx_opt_uniform_dest_g15) */
+ * (agx_opt_uniform_dest_g15); heap32, a texture descriptor's address for
+ * a crawl in 32 bits, the load's index (lower_load_from_texture_handle) */
 enum agx_g15_pre {
    AGX_G15_PRE_SCAL = BITFIELD_BIT(0),
    AGX_G15_PRE_UDST = BITFIELD_BIT(1),
+   AGX_G15_PRE_HEAP32 = BITFIELD_BIT(2),
 };
 
 #define AGX_G15_PRE_DEFAULT AGX_G15_PRE_SCAL

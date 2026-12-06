@@ -125,6 +125,7 @@ agx_g15_minlod(void)
 /* clang-format off */
 static const struct debug_named_value agx_g15_pre_options[] = {
    {"scal", AGX_G15_PRE_SCAL, "G15: the preamble stores each element of a vector to its uniform, not the vector gathered into registers first (G15 moves each element anyway)"},
+   {"heap32", AGX_G15_PRE_HEAP32, "G15: a texture descriptor's address for a crawl is the table plus the entries' bytes in 32 bits, which the load takes as its index, not a 64-bit product"},
    {"udst", AGX_G15_PRE_UDST, "G15: in the preamble, an ALU result only a uniform store reads is written to the uniform by its own instruction, as Apple's constant programs (agx_opt_uniform_dest_g15)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -6095,8 +6096,17 @@ lower_load_from_texture_handle(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *base = nir_load_preamble(b, 1, 64, nir_intrinsic_desc_set(handle));
    nir_def *offset = nir_u2u64(b, handle->src[0].ssa);
 
-   if (key->dev.gpu_generation >= 15)
+   /* AGX_G15_PRE=heap32: the entries' bytes in 32 bits, as the wide index's
+    * (a table's offsets fit 32 bits: lower_wide_handle_g15), which the load
+    * takes as its index (agx_nir_lower_address), not a 64-bit product added
+    * to the base: a descriptor crawl's address was four instructions */
+   if (key->dev.gpu_generation >= 15 &&
+       (agx_g15_pre() & AGX_G15_PRE_HEAP32)) {
+      nir_def *index = nir_u2u32(b, handle->src[0].ssa);
+      offset = nir_u2u64(b, nir_imul_imm(b, index, 32));
+   } else if (key->dev.gpu_generation >= 15) {
       offset = nir_imul_imm(b, offset, 32);
+   }
 
    nir_def_rewrite_uses(&intr->def, nir_iadd(b, base, offset));
    return true;
