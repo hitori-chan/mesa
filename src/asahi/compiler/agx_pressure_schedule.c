@@ -845,10 +845,21 @@ agx_pressure_schedule(agx_context *ctx)
    signed budget = -1, own = -1;
 
    if (early_tex) {
+      /* AGX_G15_LAT=tg: a local load's vector counted at the registers the
+       * allocator gives it, a power of two (a vec3 takes a vec4's): the
+       * early local loads stay within their tier where vec3s left holes
+       * (Cyberpunk 2077's 80ebb44f: eleven xyz loads, 1,024 threads to 896) */
+      bool tg = agx_g15_latency() & AGX_G15_LAT_TG;
+
       size = rzalloc_array(memctx, uint8_t, ctx->alloc);
       agx_foreach_instr_global(ctx, I) {
-         agx_foreach_ssa_dest(I, d)
-            size[I->dest[d].value] = agx_index_size_16(I->dest[d]);
+         agx_foreach_ssa_dest(I, d) {
+            unsigned n = agx_index_size_16(I->dest[d]);
+            if (tg && I->op == AGX_OPCODE_LOCAL_LOAD)
+               n = util_next_power_of_two(n);
+
+            size[I->dest[d].value] = n;
+         }
       }
 
       budget = early_tex_budget(ctx, size, memctx, &own);
