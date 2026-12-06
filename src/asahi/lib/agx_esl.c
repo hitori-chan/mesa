@@ -81,7 +81,7 @@ struct esl_patch {
 
 struct esl_rec {
    unsigned nr, usc_size;
-   struct esl_patch p[2 * ESL_MAX_RANGES];
+   struct esl_patch p[2 * ESL_MAX_RANGES + 1];
 };
 
 /* A range's buffer address, plus addend, into the register pair at base */
@@ -341,6 +341,40 @@ esl_preamble(struct util_dynarray *out, const struct agx_esl_code *code,
 /* Read once: the entry program is built for every draw */
 DEBUG_GET_ONCE_BOOL_OPTION(esl_fs_notpr, "AGX_G15_FS_NOTPR", false)
 
+/* [tr] AGX_TR_ESL_PAD=N: a fragment entry program first loads one word of a
+ * uniform range N times, each load waited before the next, so each run of the
+ * entry program and the preamble it reaches costs N load latencies more. A
+ * pass's time then says whether that setup runs per tile and draw or per draw,
+ * and what it costs (work/scratch/agents/raster-next.md). */
+DEBUG_GET_ONCE_NUM_OPTION(esl_tr_pad, "AGX_TR_ESL_PAD", 0)
+
+static void
+esl_tr_pad(struct util_dynarray *out, struct esl_rec *rec,
+           const struct esl_range *ranges, unsigned nr_ranges)
+{
+   static bool said;
+   int64_t n = debug_get_option_esl_tr_pad();
+   unsigned i;
+
+   for (i = 0; i < nr_ranges && ranges[i].size_halfs < 2; i++)
+      ;
+
+   if (n <= 0 || i == nr_ranges)
+      return;
+
+   if (!said) {
+      said = true;
+      fprintf(stderr, "agx: [tr] esl pad %" PRId64 "\n", n);
+   }
+
+   /* r0:r1 and r2 are free until the uniforms' loads, which set them again */
+   esl_addr(out, rec, &ranges[i], ESL_BASE, 0);
+   for (int64_t k = 0; k < MIN2(n, 256); k++) {
+      agx3_emit_load(out, ESL_SLOT, ESL_DATA, ESL_BASE, 0, 1);
+      agx3_emit_wait(out, ESL_SLOT);
+   }
+}
+
 /* A stub can provide the words: every range within reach (out of it, the
  * loads go through r2 up, which hold the stub's values), each range wholly
  * provided or not at all, each provided word in a range */
@@ -461,6 +495,9 @@ esl_build(struct util_dynarray *out, const uint8_t *usc, uint64_t shader_base,
    if (shared &&
        (stage != AGX_ESL_VERTEX || !esl_shared_ok(ranges, nr_ranges, provided)))
       return false;
+
+   if (stage == AGX_ESL_FRAGMENT)
+      esl_tr_pad(out, rec, ranges, nr_ranges);
 
    /* The words out of reach go through r2-r5 first, before the push
     * registers hold anything */
