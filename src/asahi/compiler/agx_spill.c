@@ -1015,33 +1015,17 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    free(candidates);
 }
 
-static bool
-in_list(const unsigned *a, unsigned n, unsigned v)
-{
-   for (unsigned i = 0; i < n; ++i) {
-      if (a[i] == v)
-         return true;
-   }
-
-   return false;
-}
-
 /* AGX_G15_SPILL=far: whether a join can leave node out of its registers with
- * no new spill: node is no phi of the join, and every predecessor that holds
- * it in a register has stored it already */
+ * no new spill. A phi of the join cannot: in memory, each edge would store its
+ * source. Any other candidate is in memory on a predecessor that lacks it in a
+ * register, so it is in S_entry (compute_s_entry takes the union of S_exit),
+ * and each edge whose predecessor holds it unstored spills it whether or not
+ * the join takes it into its registers. */
 static bool
 far_in_memory(struct spill_ctx *ctx, unsigned node)
 {
    agx_foreach_phi_in_block(ctx->block, I) {
       if (I->dest[0].value == node)
-         return false;
-   }
-
-   agx_foreach_predecessor(ctx->block, pred) {
-      struct spill_block *sp = spill_block(ctx, *pred);
-
-      if (in_list(sp->W_exit, sp->nW_exit, node) &&
-          !in_list(sp->S_exit, sp->nS_exit, node))
          return false;
    }
 
@@ -1134,17 +1118,17 @@ compute_w_entry(struct spill_ctx *ctx)
 
    /* G15 under AGX_G15_SPILL=far: a value that only some predecessors hold
     * in a register is not reloaded on the others' edges when its next use is
-    * far and every predecessor holding it has stored it already: it is
-    * filled at its use instead. Taken by next use alone, the free registers
+    * far and it is no phi of the join (far_in_memory): it is filled at its
+    * use instead. Taken by next use alone, the free registers
     * after `if (c) { long code } else { }` fill with values the long side
     * evicted, and the code after the join, at the same pressure, evicts the
     * far ones again before their use. In Cyberpunk 2077's largest
     * ray-tracing kernel, 80 % of the fills were such edge reloads; of those
     * followed to their end, 982 were evicted unused on every path, 870 of
     * them 200 instructions or more from their next use, and 1,067 of the
-    * 1,376 used ones were under 200. Leaving out a value not stored yet
-    * costs a spill on each edge that holds it: more spills than fills saved
-    * in the game's fragment shaders.
+    * 1,376 used ones were under 200. Leaving out a phi of the join costs a
+    * spill on each edge: more spills than fills saved in the game's fragment
+    * shaders.
     */
    bool far = ctx->shader->key->dev.gpu_generation >= 15 &&
               (agx_g15_spill() & AGX_G15_SPILL_FAR) && !ctx->remat_only;
