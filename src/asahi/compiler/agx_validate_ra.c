@@ -245,7 +245,10 @@ validate_block(agx_context *ctx, agx_block *block, struct regfile *blocks)
                unsigned idx = agx_predecessor_index(block, *pred);
                agx_index src = I->src[idx];
 
-               assert(ra_class_for_index(src) == cls);
+               /* A constant or uniform source is a register's class, also
+                * for a spilled phi's (AGX_G15_SPILL=immphi) */
+               assert(src.type != AGX_INDEX_NORMAL ||
+                      ra_class_for_index(src) == cls);
                if (!src.has_reg) {
                   all_same = false;
                   first = false;
