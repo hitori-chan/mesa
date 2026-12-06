@@ -2264,7 +2264,9 @@ agx_ra(agx_context *ctx)
    assert(util_is_power_of_two_nonzero(reg_file_alignment));
    assert(reg_file_alignment <= 16 && "max size");
 
-   unsigned demand = ALIGN_POT(effective_demand, reg_file_alignment);
+   unsigned file_align = g15 ? agx_g15_file_align(ctx, reg_file_alignment)
+                             : reg_file_alignment;
+   unsigned demand = ALIGN_POT(effective_demand, file_align);
    assert(demand <= max_possible_regs && "Invariant");
 
    /* Round up the demand to the maximum number of registers we can use without
@@ -2277,8 +2279,6 @@ agx_ra(agx_context *ctx)
    /* ...within the register file */
    max_regs = MIN2(max_regs, max_possible_regs);
 
-   unsigned file_align = g15 ? agx_g15_file_align(ctx, reg_file_alignment)
-                             : reg_file_alignment;
    max_regs = ROUND_DOWN_TO(max_regs, file_align);
 
    /* Or, we can bound tightly for debugging */
