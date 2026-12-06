@@ -529,7 +529,9 @@ find_best_region_to_evict(struct ra_ctx *rctx, unsigned size, unsigned bound,
                           BITSET_WORD *already_evicted, unsigned *region_size)
 {
    assert(util_is_power_of_two_or_zero(size) && "precondition");
-   assert((bound % size) == 0 &&
+   /* ...or, AGX_G15_SPILL=top, a region of 8 under a file that ends at a
+    * multiple of 4 (agx_g15_file_align) */
+   assert(((bound % size) == 0 || (size == 8 && (bound % 4) == 0)) &&
           "register file size must be aligned to the maximum vector size");
 
    /* Useful for testing RA */
@@ -1416,9 +1418,12 @@ try_kill_early_sources(struct ra_ctx *rctx, const agx_instr *I,
    /* We can only early-kill a region if we can trivially allocate the
     * destination to it. That way we never shuffle killed sources.
     *
-    * To ensure that, the region must be aligned and cover the destination.
+    * To ensure that, the region must be aligned and cover the destination,
+    * within the destination's bound: past a file that ends at a multiple of 4
+    * (agx_g15_file_align), the registers read as free.
     */
    if (region_base == region_end ||
+       dest_end > ra_bound(rctx, RA_GPR, I->dest[0].value) ||
        (rctx->ssa_to_reg[I->src[first_source].value] & (dest_size - 1)) ||
        ((region_end < dest_end) && dest_end <= AGX_NUM_REGS &&
         BITSET_TEST_RANGE(rctx->used_regs[RA_GPR], region_end, dest_end - 1)))
@@ -1819,6 +1824,54 @@ agx_g15_wg_cap(void)
    return debug_get_option_agx_g15_wg_cap();
 }
 
+/* Whether a value must sit below AGX_G15_TEX_INDEX_REGS: rcp_cf's and
+ * fmul_cf's operands, and a texture's or sampler's index in a register
+ * (low_only in agx_ra) */
+static bool
+agx_g15_any_low_only(agx_context *ctx)
+{
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_RCP_CF || I->op == AGX_OPCODE_FMUL_CF)
+         return true;
+
+      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+          I->op != AGX_OPCODE_TEXTURE_LOAD && I->op != AGX_OPCODE_IMAGE_LOAD)
+         continue;
+
+      for (unsigned s = 3; s <= 4; ++s) {
+         if (I->src[s].type == AGX_INDEX_NORMAL)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+/* G15, AGX_G15_SPILL=top: the alignment the register file's end needs. Live
+ * range splitting (find_best_region_to_evict) takes a region of the value's
+ * size with a register free and moves what is there elsewhere. Where the
+ * widest value is 8 halves, a region of 8 with a register free holds values
+ * of 4 halves or fewer, and a file that ends at a multiple of 4 is whole
+ * regions of 4 for them: the last 4 halves, never a region of 8, still take
+ * what moves. So such a file may end at a multiple of 4.
+ *
+ * Unless a value is bound below the file: its region may hold a larger value
+ * (the fallback in find_best_region_to_evict), which then needs a region of
+ * its own size after smaller ones have taken parts of the last ones free.
+ * Elden Ring: a texture index of 2 halves took r64-r65 and moved a 4-half
+ * source, whose only regions with a register free, r64-r67 and the last 4
+ * halves, each had 2 halves just taken. */
+static unsigned
+agx_g15_file_align(agx_context *ctx, unsigned max_ncomps)
+{
+   bool top = ctx->key->dev.gpu_generation >= 15 &&
+              (agx_g15_spill() & AGX_G15_SPILL_TOP);
+   if (!top || max_ncomps != 8 || agx_g15_any_low_only(ctx))
+      return max_ncomps;
+
+   return 4;
+}
+
 static unsigned
 agx_g15_max_regs(agx_context *ctx)
 {
@@ -1845,7 +1898,7 @@ agx_g15_max_regs(agx_context *ctx)
       }
    }
 
-   return MAX2(ROUND_DOWN_TO(halfregs, max_ncomps),
+   return MAX2(ROUND_DOWN_TO(halfregs, agx_g15_file_align(ctx, max_ncomps)),
                ALIGN_POT(fixed, max_ncomps));
 }
 
@@ -2215,7 +2268,9 @@ agx_ra(agx_context *ctx)
    assert(util_is_power_of_two_nonzero(reg_file_alignment));
    assert(reg_file_alignment <= 16 && "max size");
 
-   unsigned demand = ALIGN_POT(effective_demand, reg_file_alignment);
+   unsigned file_align = g15 ? agx_g15_file_align(ctx, reg_file_alignment)
+                             : reg_file_alignment;
+   unsigned demand = ALIGN_POT(effective_demand, file_align);
    assert(demand <= max_possible_regs && "Invariant");
 
    /* Round up the demand to the maximum number of registers we can use without
@@ -2228,14 +2283,14 @@ agx_ra(agx_context *ctx)
    /* ...within the register file */
    max_regs = MIN2(max_regs, max_possible_regs);
 
-   max_regs = ROUND_DOWN_TO(max_regs, reg_file_alignment);
+   max_regs = ROUND_DOWN_TO(max_regs, file_align);
 
    /* Or, we can bound tightly for debugging */
    if (agx_compiler_debug & AGX_DBG_DEMAND)
       max_regs = ALIGN_POT(MAX2(demand, 12), reg_file_alignment);
 
    /* ...but not too tightly */
-   assert((max_regs % reg_file_alignment) == 0 && "occupancy limits aligned");
+   assert((max_regs % file_align) == 0 && "occupancy limits aligned");
    assert(max_regs >= (6 * 2) && "space for vertex shader preloading");
    assert(max_regs <= max_possible_regs);
 

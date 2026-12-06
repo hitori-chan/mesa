@@ -285,6 +285,28 @@ TEST_F(LowerParallelCopy, StackCopies)
    });
 }
 
+/* A spilled phi's constant or uniform source (AGX_G15_SPILL=immphi) goes to
+ * its slot through the spiller's temporary */
+TEST_F(LowerParallelCopy, StackConstants)
+{
+   agx_index imm = agx_immediate(0);
+   imm.size = AGX_SIZE_32;
+
+   struct agx_copy test[] = {
+      {.dest = 20, .dest_mem = true, .src = imm},
+      {.dest = 24, .dest_mem = true, .src = agx_uniform(4, AGX_SIZE_32)},
+   };
+
+   CASE(test, {
+      agx_index temp = agx_register(2, AGX_SIZE_32);
+
+      agx_mov_imm_to(b, temp, 0);
+      agx_mov_to(b, agx_memory_register(20, AGX_SIZE_32), temp);
+      agx_mov_to(b, temp, agx_uniform(4, AGX_SIZE_32));
+      agx_mov_to(b, agx_memory_register(24, AGX_SIZE_32), temp);
+   });
+}
+
 #if 0
 TEST_F(LowerParallelCopy, LooksLikeASwap) {
    struct agx_copy test[] = {
