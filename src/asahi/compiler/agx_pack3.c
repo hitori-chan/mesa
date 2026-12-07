@@ -3140,7 +3140,9 @@ a3_barrier(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 
    switch (I->op) {
    case AGX_OPCODE_THREADGROUP_BARRIER:
-      flags = 0x361;
+      /* Apple's threadgroup_barrier(mem_threadgroup) is 0x961, the scope bit
+       * 11 where ours has 9 (compute-program.md; Cyberpunk 2077's 9643e8b8) */
+      flags = (agx_g15_cf() & AGX_G15_CF_TGBAR) ? 0x961 : 0x361;
       break;
    case AGX_OPCODE_MEMORY_BARRIER:
       flags = 0x284;
