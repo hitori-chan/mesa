@@ -687,9 +687,13 @@ struct hk_cs {
     * its command buffer ask (as struct hk_rpm_state's) */
    bool xrpm_tail, xrpm_susp, xrpm_first, xrpm_clear;
    uint8_t xrpm_store_none;
+
+   /* xrpm: for a first, the attachments its ops write (hk_rp_merge_writes) */
+   uint16_t xrpm_writes;
    struct {
       uint32_t color_count, layer_count, view_mask, samples;
       uint8_t stored, order;
+      uint16_t release;
       VkPipelineStageFlags2 reach;
    } xrpm;
 
@@ -830,6 +834,12 @@ struct hk_rpm_state {
     * no pass has resumed it yet (susp), or one resumed it and ended with no
     * stream of its own, so that it ended with cs (resumed) */
    bool susp, resumed;
+
+   /* xrpm: the attachments (by slot, views[]'s) whose memory a barrier
+    * between made available to accesses other than as attachments inside a
+    * render, which the next pass must write by its ops
+    * (hk_rp_merge_dependency) */
+   uint16_t release;
 };
 
 /* xrpm: a barrier recorded before a command buffer's first control stream,

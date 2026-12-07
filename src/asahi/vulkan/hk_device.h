@@ -107,6 +107,10 @@ enum hk_rpm {
     * order */
    HK_RPM_STREAM,
    HK_RPM_STORES,
+   /* xrpm: a barrier between made the attachments' memory available to
+    * other accesses inside a render, and the second pass may make them
+    * (it does not store each such attachment, or has a feedback loop) */
+   HK_RPM_RELEASE,
    /* xrpm, across command buffers: a command buffer's last pass and a later
     * one's first, with no stream between, weighed at submission; joined, or
     * refused for the heads' commands (an event, a stream-less pass that does
@@ -118,6 +122,7 @@ enum hk_rpm {
    HK_RPM_XBARRIER,
    HK_RPM_XPASS,
    HK_RPM_XSTREAM,
+   HK_RPM_XRELEASE,
    HK_RPM_COUNT,
 };
 
