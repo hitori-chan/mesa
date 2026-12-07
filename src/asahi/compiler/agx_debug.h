@@ -188,6 +188,20 @@ enum agx_g15_pre {
 
 uint32_t agx_g15_pre(void);
 
+/* AGX_G15_CF, control flow and barriers as Apple's G15 code has them (default
+ * both): jmp, a jmp_exec_none over every if and else side of 5 instructions
+ * or more, none over a shorter one, as Apple's, not Mesa's cost estimate,
+ * which a side holding a barrier or a pixel fence keeps (agx_opt_jmp_none);
+ * tgbar, a threadgroup barrier at threadgroup scope, 0x961 (a3_barrier) */
+enum agx_g15_cf {
+   AGX_G15_CF_JMP = BITFIELD_BIT(0),
+   AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
+};
+
+#define AGX_G15_CF_DEFAULT (AGX_G15_CF_JMP | AGX_G15_CF_TGBAR)
+
+uint32_t agx_g15_cf(void);
+
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
 int32_t agx_g15_spill_budget(void);
