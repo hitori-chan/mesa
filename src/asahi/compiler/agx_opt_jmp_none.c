@@ -5,6 +5,7 @@
 
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 #include "agx_opcodes.h"
 
 /*
@@ -91,6 +92,66 @@ cost_between(agx_context *ctx, agx_block *from, agx_instr *from_I,
    return cost;
 }
 
+/*
+ * G15 with AGX_G15_CF=jmp: Apple's compiler skips every side of an if or else
+ * of 5 instructions or more, the jump not counted, and none shorter: over
+ * D3DMetal's Cyberpunk 2077 compute binaries (macOS 27.2.1, 1,897 programs)
+ * 25,024 of 25,106 such sides against 0 of 3,318. Mesa's estimate (COST_JMP
+ * at odds of one in two) leaves sides of up to 37 ALU instructions, and a
+ * group with no thread active still issues each of them: in that game's
+ * full-size compute kernel (bd9701fe, Apple's 9643e8b8) 319 of our
+ * instructions sit in such sides, 46 of them in its light loop, against
+ * Apple's 14. A side holding a barrier or a pixel fence keeps Mesa's rule.
+ * Returns whether the rule applies, its answer in *jump.
+ */
+#define G15_JMP_MIN (5)
+
+static bool
+g15_side_jumps(agx_context *ctx, agx_block *from, agx_instr *from_I,
+               agx_block *target, bool skip_to_end_of_target, bool *jump)
+{
+   unsigned n = 0;
+   bool sync = false;
+
+   /* cost_between's walk, counting instructions alone */
+   if (from_I != agx_last_instr(from)) {
+      agx_foreach_instr_in_block_from(from, J, from_I) {
+         if (from == target && skip_to_end_of_target &&
+             J == agx_last_instr(target))
+            break;
+
+         n += J != from_I;
+         sync |= agx_opcodes_info[J->op].schedule_class ==
+                 AGX_SCHEDULE_CLASS_BARRIER;
+      }
+   }
+
+   if (from != target) {
+      agx_foreach_block_from(ctx, from, block) {
+         if (block == from)
+            continue;
+
+         if (block == target && !skip_to_end_of_target)
+            break;
+
+         agx_foreach_instr_in_block(block, I) {
+            if (block == target && I == agx_last_instr(target))
+               break;
+
+            n++;
+            sync |= agx_opcodes_info[I->op].schedule_class ==
+                    AGX_SCHEDULE_CLASS_BARRIER;
+         }
+
+         if (block == target)
+            break;
+      }
+   }
+
+   *jump = n >= G15_JMP_MIN;
+   return !sync;
+}
+
 static void
 try_insert_jmp(agx_context *ctx, agx_block *from, agx_instr *from_I,
                agx_block *target, bool skip_to_end_of_target,
@@ -103,6 +164,25 @@ try_insert_jmp(agx_context *ctx, agx_block *from, agx_instr *from_I,
     */
    if (!target)
       return;
+
+   /* An if's or else's side; a break keeps Mesa's odds */
+   bool side = from_I->op == AGX_OPCODE_IF_ICMP ||
+               from_I->op == AGX_OPCODE_IF_FCMP ||
+               from_I->op == AGX_OPCODE_ELSE_ICMP ||
+               from_I->op == AGX_OPCODE_ELSE_FCMP;
+   bool jump;
+   if (side && ctx->key->dev.gpu_generation >= 15 &&
+       (agx_g15_cf() & AGX_G15_CF_JMP) &&
+       g15_side_jumps(ctx, from, from_I, target, skip_to_end_of_target,
+                      &jump)) {
+      if (!jump)
+         return;
+      else if (skip_to_end_of_target)
+         agx_jmp_exec_none_after(&b, target);
+      else
+         agx_jmp_exec_none(&b, target);
+      return;
+   }
 
    /* If we do not insert a jump, we execute the predicated instructions
     * unconditionally, with an expected cost C.
