@@ -904,6 +904,16 @@ agx_pressure_schedule(agx_context *ctx)
    bool mlevel = early_tex && !ctx->is_preamble &&
                  (agx_g15_latency() & AGX_G15_LAT_MLEVEL);
    bool mgain = mlevel && (agx_g15_latency() & AGX_G15_LAT_MGAIN);
+
+   /* [tr] AGX_G15_MGAIN_SCOPE */
+   const char *name = ctx->nir->info.name;
+   uint32_t scope = ctx->key->ray_program
+                       ? (name && !strncmp(name, "hk_ray_", 7)
+                             ? AGX_G15_MGAIN_RPD
+                             : AGX_G15_MGAIN_RPU)
+                    : ctx->out->uses_ray_unit ? AGX_G15_MGAIN_RK
+                                              : AGX_G15_MGAIN_OTHER;
+   mgain &= !!(agx_g15_mgain_scope() & scope);
    uint32_t *ready = early_tex && !ctx->is_preamble
                         ? rzalloc_array(memctx, uint32_t, ctx->alloc)
                         : NULL;

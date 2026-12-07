@@ -235,6 +235,26 @@ agx_g15_texops(void)
    return debug_get_option_agx_g15_texops_opt();
 }
 
+/* clang-format off */
+static const struct debug_named_value agx_g15_mgain_scope_options[] = {
+   {"rp",    AGX_G15_MGAIN_RP,    "[tr] mgain in the programs the ray unit runs"},
+   {"rpd",   AGX_G15_MGAIN_RPD,   "[tr] mgain in the device's ray programs (hk_ray_*)"},
+   {"rpu",   AGX_G15_MGAIN_RPU,   "[tr] mgain in the pipelines' slot programs (any-hits)"},
+   {"rk",    AGX_G15_MGAIN_RK,    "[tr] mgain in the programs that issue to the ray unit"},
+   {"other", AGX_G15_MGAIN_OTHER, "[tr] mgain in every other program"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_mgain_scope_opt, "AGX_G15_MGAIN_SCOPE",
+                            agx_g15_mgain_scope_options, AGX_G15_MGAIN_ALL)
+
+uint32_t
+agx_g15_mgain_scope(void)
+{
+   return debug_get_option_agx_g15_mgain_scope_opt();
+}
+
 uint32_t
 agx_g15_latency(void)
 {
@@ -315,6 +335,9 @@ agx_g15_latency_key(void)
 
    if (agx_g15_cf() != AGX_G15_CF_DEFAULT)
       key ^= 0xd6e8feb86659fd93ull * (1 + (uint64_t)agx_g15_cf());
+
+   if (agx_g15_mgain_scope() != AGX_G15_MGAIN_ALL)
+      key ^= 0x8cb92ba72f3d8dd7ull * (1 + (uint64_t)agx_g15_mgain_scope());
 
    return key;
 }

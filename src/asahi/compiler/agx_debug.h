@@ -212,6 +212,20 @@ unsigned agx_g15_max_reg(void);
 int agx_g15_tex_slack(void);
 unsigned agx_g15_if_limit(void);
 
+/* [tr] AGX_G15_MGAIN_SCOPE: the programs mgain applies to (mgain-stop's
+ * bisect): rp the programs the ray unit runs (rpd the device's, hk_ray_*;
+ * rpu the pipelines' slot programs), rk the programs that issue to the ray
+ * unit, other the rest; default all */
+enum agx_g15_mgain_scope {
+   AGX_G15_MGAIN_RPD = BITFIELD_BIT(0),
+   AGX_G15_MGAIN_RK = BITFIELD_BIT(1),
+   AGX_G15_MGAIN_OTHER = BITFIELD_BIT(2),
+   AGX_G15_MGAIN_RPU = BITFIELD_BIT(3),
+   AGX_G15_MGAIN_RP = AGX_G15_MGAIN_RPD | AGX_G15_MGAIN_RPU,
+   AGX_G15_MGAIN_ALL = BITFIELD_MASK(4),
+};
+uint32_t agx_g15_mgain_scope(void);
+
 /* No fence after an image atomic or store that no read follows; off with
  * AGX_IMG_FENCE=all (agx_nir_lower_texture.c) */
 bool agx_img_fence_tail(void);
