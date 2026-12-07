@@ -65,7 +65,7 @@ struct hk_physical_device {
 
    /* HK_PERFTEST as every device starts with it (hk_parse_perftest); its
     * HK_PERF_SHADER_CODE bits are part of the shader cache's key */
-   uint32_t perftest;
+   uint64_t perftest;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_physical_device, vk.base, VkPhysicalDevice,
