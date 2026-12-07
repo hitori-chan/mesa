@@ -216,10 +216,14 @@ struct hk_render_registers {
     * before it, which the firmware writes after that stream has retired */
    bool wait_cdm_ts;
 
-   /* G15: a barrier from render work to render work came before the pass (or
-    * it is the command buffer's first), so its vertex stage does not run
-    * under the previous pass's fragment stage */
+   /* G15: a barrier from render work to render work came before the pass in
+    * its command buffer, so its vertex stage does not run under the previous
+    * pass's fragment stage */
    bool vertex_dep;
+
+   /* G15: the pass is its command buffer's first: what the command buffers
+    * submitted before it left counts too (hk_queue_head) */
+   bool vertex_dep_head;
 
    /* G15: barriers that reach the pass's vertex stage only
     * through images (vertex_dep_image) or only to order its writes after
@@ -824,6 +828,24 @@ struct hk_cmd_buffer {
    /* The next render's vertex_dep, vertex_dep_image and vertex_dep_exec
     * (struct hk_render_registers) */
    bool vertex_dep, vertex_dep_image, vertex_dep_exec;
+
+   /* G15: no render recorded yet: the next is the command buffer's first
+    * (head); no render whose vertex stage waits recorded yet (head_live), and
+    * the barriers recorded until one is: their source stages (head_src) and
+    * destination stages (head_dst), and the source stages of those that reach
+    * the next render's vertex stage, as memory (head_mem) or through an image
+    * (head_img). A chain from the writes that the command buffers before
+    * made available runs through these (hk_queue_head). */
+   bool head, head_live;
+   VkPipelineStageFlags2 head_src, head_dst, head_mem, head_img;
+
+   /* G15: at the end, what the barriers after the last render leave for the
+    * next command buffer's first render: a dependency (tail_dep) or one
+    * through images or of execution only (tail_soft), and the stages that
+    * avail_mem and avail_img reach (tail_avail); whether it recorded a render
+    * (rendered) */
+   bool tail_dep, tail_soft, rendered;
+   VkPipelineStageFlags2 tail_avail;
 
    /* rpmerge: the render pass instance that ended last, which
     * the next may continue as one render (hk_rp_merge_begin): its last
