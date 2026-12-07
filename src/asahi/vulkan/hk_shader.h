@@ -509,7 +509,7 @@ enum hk_g15_robust {
 
 #define HK_G15_ROB_DEFAULT                                                     \
    (HK_G15_ROB_VEC | HK_G15_ROB_LOAD | HK_G15_ROB_STORE | HK_G15_ROB_ATOMIC |  \
-    HK_G15_ROB_UBOW | HK_G15_ROB_AMUL)
+    HK_G15_ROB_UBOW | HK_G15_ROB_AMUL | HK_G15_ROB_ADDR)
 
 uint32_t hk_g15_robust(void);
 
