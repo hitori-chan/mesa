@@ -1892,19 +1892,52 @@ agx_g15_wg_cap(void)
    return debug_get_option_agx_g15_wg_cap();
 }
 
+/* Whether a value must sit below AGX_G15_TEX_INDEX_REGS: rcp_cf's and
+ * fmul_cf's operands, and a texture's or sampler's index in a register
+ * (low_only in agx_ra) */
+static bool
+agx_g15_any_low_only(agx_context *ctx)
+{
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_RCP_CF || I->op == AGX_OPCODE_FMUL_CF)
+         return true;
+
+      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+          I->op != AGX_OPCODE_TEXTURE_LOAD && I->op != AGX_OPCODE_IMAGE_LOAD)
+         continue;
+
+      for (unsigned s = 3; s <= 4; ++s) {
+         if (I->src[s].type == AGX_INDEX_NORMAL)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 /* G15, AGX_G15_SPILL=top: the alignment the register file's end needs. Live
  * range splitting (find_best_region_to_evict) takes a region of the value's
  * size with a register free and moves what is there elsewhere. Where the
  * widest value is 8 halves, a region of 8 with a register free holds values
  * of 4 halves or fewer, and a file that ends at a multiple of 4 is whole
  * regions of 4 for them: the last 4 halves, never a region of 8, still take
- * what moves. So such a file may end at a multiple of 4. */
+ * what moves. So such a file may end at a multiple of 4.
+ *
+ * Unless a value is bound below the file: its region may hold a larger value
+ * (the fallback in find_best_region_to_evict), which then needs a region of
+ * its own size after smaller ones have taken parts of the last ones free.
+ * Elden Ring: a texture index of 2 halves took r64-r65 and moved a 4-half
+ * source, whose only regions with a register free, r64-r67 and the last 4
+ * halves, each had 2 halves just taken. */
 static unsigned
 agx_g15_file_align(agx_context *ctx, unsigned max_ncomps)
 {
    bool top = ctx->key->dev.gpu_generation >= 15 &&
               (agx_g15_spill() & AGX_G15_SPILL_TOP);
-   return (top && max_ncomps == 8) ? 4 : max_ncomps;
+   if (!top || max_ncomps != 8 || agx_g15_any_low_only(ctx))
+      return max_ncomps;
+
+   return 4;
 }
 
 static unsigned
