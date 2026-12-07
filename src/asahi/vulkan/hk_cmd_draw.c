@@ -1120,7 +1120,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       memcpy(render->color_att[i].clear_colour, &att_info->clearValue,
              sizeof(att_info->clearValue));
 
-      resolved_clear |= is_attachment_stored(att_info);
+      render->color_att[i].store = is_attachment_stored(att_info);
+      resolved_clear |= render->color_att[i].store;
    }
 
    clear_att[clear_count] = (VkClearAttachment){
@@ -1137,7 +1138,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->depth_att.clear_colour[0] =
          fui(attach_z->clearValue.depthStencil.depth);
 
-      resolved_clear |= is_attachment_stored(attach_z);
+      render->depth_att.store = is_attachment_stored(attach_z);
+      resolved_clear |= render->depth_att.store;
    }
 
    if (attach_s != NULL && attach_s->imageView != VK_NULL_HANDLE &&
@@ -1150,7 +1152,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->stencil_att.clear_colour[1] =
          attach_s->clearValue.depthStencil.stencil;
 
-      resolved_clear |= is_attachment_stored(attach_s);
+      render->stencil_att.store = is_attachment_stored(attach_s);
+      resolved_clear |= render->stencil_att.store;
    }
 
    if (clear_att[clear_count].aspectMask != 0)
