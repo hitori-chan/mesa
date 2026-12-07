@@ -839,6 +839,11 @@ struct hk_cmd_buffer {
       uint32_t color_count, layer_count, view_mask, samples;
       uint8_t stored;
       uint8_t order;
+
+      /* rpmerge2 (unless HK_PERFTEST=norpmerge2): the stages the
+       * attachments' accesses reach through the barriers recorded since
+       * (hk_rp_merge_dependency) */
+      VkPipelineStageFlags2 reach;
    } rpm;
 
    /* G15: the stages that writes from render work reach through barriers
