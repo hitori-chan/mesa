@@ -65,6 +65,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"noahunit",  HK_PERF_NOAHUNIT, "G15: a non-opaque triangle's any-hit runs in the issuing kernel after a hand-back, not in the ray unit's program"},
    {"instcull",  HK_PERF_INSTCULL, "G15: a ray tested against an instance's box before it enters the instance"},
    {"varclamp",  HK_PERF_VARCLAMP, "a descriptor index of a variable-count binding is clamped to the layout's count, an upper bound of the set's, as other bindings' are"},
+   {"ahuloop",   HK_PERF_AHULOOP,  "G15: a ray's non-opaque leaves tested and their any-hits run one after another on its first lane in the user slot's program, not a lane each, and a payload word written back as read stays a store"},
+   {"ahustats",  HK_PERF_AHUSTATS, "G15: each user slot's program on stderr as it is built (hk-exp: ahu:)"},
    {"keepvary",  HK_PERF_KEEPVARY, "A pipeline with no fragment shader keeps its last vertex stage's varyings, which nothing reads"},
    DEBUG_NAMED_VALUE_END
 };
