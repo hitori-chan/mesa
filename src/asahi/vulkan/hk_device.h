@@ -107,6 +107,32 @@ enum hk_rpm {
    HK_RPM_COUNT,
 };
 
+/*
+ * The fast clears' counts (HK_PERFTEST=cfstats, hk_cmd_buffer.c): the render passes with no
+ * draw whose clears ran by compute, their attachments by kind, and why the
+ * others kept their render.
+ */
+enum hk_cf {
+   /* A pass dropped, its clears by compute */
+   HK_CF_PASSES,
+   /* Its attachments: a compressed level's tiles set solid
+    * (libagx_fast_clear), an uncompressed one filled (libagx_fill_uint4,
+    * HK_PERFTEST=clearfill)
+    */
+   HK_CF_FAST,
+   HK_CF_FILL,
+   /* Kept: a stored clear on an uncompressed level (without clearfill), an
+    * image of another shape (multisampled, 3D, multi-planar, linear or
+    * interchange), another kind of pass (suspending or resuming, secondary
+    * contents, a timestamp, a resolve in its end-of-tile program, spilled
+    * render targets, compute streams of its own)
+    */
+   HK_CF_UNCOMPRESSED,
+   HK_CF_SHAPE,
+   HK_CF_PASS,
+   HK_CF_COUNT,
+};
+
 struct hk_device {
    struct vk_device vk;
    struct agx_device dev;
@@ -171,7 +197,7 @@ struct hk_device {
       uint32_t user[DIV_ROUND_UP(HK_RAY_USER_SLOTS, 32)];
    } ray_unit;
 
-   uint32_t perftest;
+   uint64_t perftest;
 
    /* HK_PERFTEST=rpmstats: the render passes joined and refused, by
     * enum hk_rpm (hk_cmd_buffer.h), and when they were last printed */
@@ -179,6 +205,13 @@ struct hk_device {
       uint64_t count[HK_RPM_COUNT];
       uint64_t printed_ns;
    } rpm;
+
+   /* HK_PERFTEST=cfstats: the passes cleared by compute and kept, by enum
+    * hk_cf, and when they were last printed */
+   struct {
+      uint64_t count[HK_CF_COUNT];
+      uint64_t printed_ns;
+   } cf;
 
    /* A pipeline's stages but its last, compiled beside the calling thread
     * (hk_compile_shaders): started at the first pipeline of several stages,
@@ -246,6 +279,9 @@ enum hk_perftest {
    HK_PERF_NOVARCLAMP = BITFIELD_BIT(28),
    HK_PERF_NORPMERGE = BITFIELD_BIT(29),
    HK_PERF_RPMSTATS = BITFIELD_BIT(30),
+   HK_PERF_CLEARFILL = BITFIELD64_BIT(31),
+   HK_PERF_NOCLEARFAST = BITFIELD64_BIT(32),
+   HK_PERF_CFSTATS = BITFIELD64_BIT(33),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
@@ -256,7 +292,7 @@ enum hk_perftest {
    (HK_PERF_NOBORDER | HK_PERF_NOROBUST | HK_PERF_HWTESS | HK_PERF_HWTESS32)
 
 /* HK_PERFTEST, with the driconf options and the defaults that set its bits */
-uint32_t hk_parse_perftest(const struct hk_physical_device *pdev);
+uint64_t hk_parse_perftest(const struct hk_physical_device *pdev);
 
 static inline struct hk_physical_device *
 hk_device_physical(struct hk_device *dev)
