@@ -65,7 +65,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"nochain",   HK_PERF_NOCHAIN,  "G15: a suspended render pass and the one resuming it run as two renders"},
    {"noahunit",  HK_PERF_NOAHUNIT, "G15: a non-opaque triangle's any-hit runs in the issuing kernel after a hand-back, not in the ray unit's program"},
    {"instcull",  HK_PERF_INSTCULL, "G15: a ray tested against an instance's box before it enters the instance"},
-   {"novarclamp", HK_PERF_NOVARCLAMP, "a descriptor index of a variable-count binding is not clamped to the layout's count, an upper bound of the set's"},
+   {"varclamp",  HK_PERF_VARCLAMP, "a descriptor index of a variable-count binding is clamped to the layout's count, an upper bound of the set's, as other bindings' are"},
    {"norpmerge", HK_PERF_NORPMERGE, "G15: a render pass and the next one on its attachments run as two renders, not one"},
    {"rpmstats",  HK_PERF_RPMSTATS, "G15: the render passes joined and refused on stderr (hk-exp: rpmerge:)"},
    {"noclearfast", HK_PERF_NOCLEARFAST, "G15: a render pass with no draw whose stored clears are all on compressed levels runs as a render, not as Metal's fast clear (its tiles set solid by compute)"},
