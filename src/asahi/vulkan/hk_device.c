@@ -66,6 +66,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"noahunit",  HK_PERF_NOAHUNIT, "G15: a non-opaque triangle's any-hit runs in the issuing kernel after a hand-back, not in the ray unit's program"},
    {"instcull",  HK_PERF_INSTCULL, "G15: a ray tested against an instance's box before it enters the instance"},
    {"novarclamp", HK_PERF_NOVARCLAMP, "a descriptor index of a variable-count binding is not clamped to the layout's count, an upper bound of the set's"},
+   {"norpmerge", HK_PERF_NORPMERGE, "G15: a render pass and the next one on its attachments run as two renders, not one"},
+   {"rpmstats",  HK_PERF_RPMSTATS, "G15: the render passes joined and refused on stderr (hk-exp: rpmerge:)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -564,6 +566,8 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    if (!dev)
       return;
+
+   hk_rp_merge_report(dev, true);
 
    util_dynarray_fini(&dev->external_bos.counts);
    util_dynarray_fini(&dev->external_bos.list);

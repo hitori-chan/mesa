@@ -894,6 +894,9 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
 struct hk_chain_span {
    unsigned first, last;
 
+   /* A link joins two render pass instances (rpmerge) */
+   bool joins;
+
    /* A chain's arrays, the concatenation of its streams' */
    uint64_t scissor, zbias;
 };
@@ -937,11 +940,19 @@ hk_queue_free_chain_bos(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->chain_bos);
 }
 
+/* A stream that a render chain may continue: one that suspends its pass, or
+ * the last of a pass the next one continues (rpmerge) */
+static bool
+hk_chain_links(struct hk_device *dev, const struct hk_cs *cs)
+{
+   return (cs->suspends && !HK_PERF(dev, NOCHAIN)) || cs->merge_next;
+}
+
 static bool
 hk_chain_starts(struct hk_device *dev, struct hk_cs *cs)
 {
-   return dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, NOCHAIN) &&
-          cs->type == HK_CS_VDM && cs->suspends && !cs->cmd->simultaneous &&
+   return dev->dev.params.gpu_generation >= 15 && cs->type == HK_CS_VDM &&
+          hk_chain_links(dev, cs) && !cs->cmd->simultaneous &&
           !cs->timestamp.end.handle && !agx_tilebuffer_spills(&cs->tib);
 }
 
@@ -978,6 +989,58 @@ hk_chain_resumes(const struct hk_cs *first, struct hk_cs *cs,
            dbias == b->dbias_is_int);
 }
 
+/* Whether all[next], the stream after the chain's all[first..last] whose last
+ * is a pass's last that the next pass continues (rpmerge), is that pass's
+ * first and may run in the chain's render: with no stream between, the same
+ * render shape as the chain's, and none of the shader stores the barriers
+ * between order (HK_RPM_ORDER_*) */
+static bool
+hk_chain_merges(struct hk_device *dev, struct hk_cs **all, unsigned n,
+                unsigned first, unsigned last, enum u_tristate dbias)
+{
+   const struct hk_cs *head = all[first], *prev = all[last];
+
+   unsigned next = last + 1;
+   while (next < n && all[next]->type != HK_CS_VDM)
+      ++next;
+
+   /* The next pass had no stream (nothing to draw or clear) */
+   if (next == n || !all[next]->merge_prev || all[next]->cmd != prev->cmd)
+      return false;
+
+   struct hk_cs *cs = all[next];
+   const struct hk_render_registers *a = &head->cr, *b = &cs->cr;
+
+   if (next != last + 1 || agx_tilebuffer_spills(&cs->tib) ||
+       memcmp(&head->tib, &cs->tib, sizeof(cs->tib)) || a->width != b->width ||
+       a->height != b->height || a->layers != b->layers ||
+       a->zls_width != b->zls_width || a->zls_height != b->zls_height ||
+       a->depth.buffer != b->depth.buffer ||
+       a->stencil.buffer != b->stencil.buffer ||
+       head->ppp_multisamplectl != cs->ppp_multisamplectl ||
+       (dbias != U_TRISTATE_UNSET && b->dbias_is_int != U_TRISTATE_UNSET &&
+        dbias != b->dbias_is_int)) {
+      hk_rp_merge_count(dev, HK_RPM_STREAM);
+      return false;
+   }
+
+   bool stores = false;
+   for (unsigned j = first; j <= last; ++j) {
+      if (all[j]->type == HK_CS_VDM)
+         stores |= all[j]->fs_stores || all[j]->cr.vertex_stores;
+   }
+
+   uint8_t order = cs->merge_order;
+   if (((order & HK_RPM_ORDER_A) && stores) ||
+       ((order & (HK_RPM_ORDER_B_FS | HK_RPM_ORDER_B_ALL)) && cs->fs_stores) ||
+       ((order & HK_RPM_ORDER_B_ALL) && b->vertex_stores)) {
+      hk_rp_merge_count(dev, HK_RPM_STORES);
+      return false;
+   }
+
+   return true;
+}
+
 /* The submission's streams in spans: each stream alone, or a render chain */
 static unsigned
 hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
@@ -994,29 +1057,51 @@ hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
          size_t zbias = first->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
          enum u_tristate dbias = first->cr.dbias_is_int;
 
-         while (all[last]->suspends && !all[last]->timestamp.end.handle) {
-            unsigned k = last + 1;
-            while (k < n && hk_chain_movable(all[k]))
-               ++k;
+         bool joins = false;
 
-            if (k == n || !hk_chain_resumes(first, all[k], dbias))
-               break;
+         while (hk_chain_links(dev, all[last]) &&
+                !all[last]->timestamp.end.handle) {
+            unsigned k = last + 1;
+            bool merge = !all[last]->suspends;
+
+            if (merge) {
+               if (!hk_chain_merges(dev, all, n, i, last, dbias))
+                  break;
+            } else {
+               while (k < n && hk_chain_movable(all[k]))
+                  ++k;
+
+               if (k == n || !hk_chain_resumes(first, all[k], dbias))
+                  break;
+            }
 
             /* The indices are 16 bits */
             size_t s = scissors + all[k]->scissor.size / AGX_SCISSOR_LENGTH;
             size_t z = zbias + all[k]->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
-            if (s > (1 << 16) || z > (1 << 16))
+            if (s > (1 << 16) || z > (1 << 16)) {
+               if (merge)
+                  hk_rp_merge_count(dev, HK_RPM_STREAM);
                break;
+            }
 
+            if (merge)
+               hk_rp_merge_count(dev, HK_RPM_JOINED);
+
+            joins |= merge;
             scissors = s;
             zbias = z;
             if (dbias == U_TRISTATE_UNSET)
                dbias = all[k]->cr.dbias_is_int;
             last = k;
          }
+
+         spans[nr] =
+            (struct hk_chain_span){.first = i, .last = last, .joins = joins};
+      } else {
+         spans[nr] = (struct hk_chain_span){.first = i, .last = last};
       }
 
-      spans[nr++] = (struct hk_chain_span){.first = i, .last = last};
+      nr++;
       i = last + 1;
    }
 
@@ -1194,6 +1279,38 @@ hk_chain_zls(struct agx_zls_control_packed *out,
    AGX_ZLS_CONTROL_pack((uint32_t *)out, &l);
 }
 
+/* The depth and stencil loads and stores of a chain that joins passes: the
+ * first stream's loads and the last one's stores as hk_chain_zls, each aspect
+ * loaded only if a pass of the chain reads or writes it, and stored only if
+ * one writes it, as hk_trim_zls does for one pass's stream. The streams'
+ * words before that trim, which knew only their own pass. */
+static void
+hk_join_zls(struct agx_zls_control_packed *out, struct hk_cs **all,
+            const struct hk_chain_span *span)
+{
+   const struct hk_cs *first = all[span->first], *last = all[span->last];
+   uint8_t use = 0;
+
+   for (unsigned j = span->first; j <= span->last; ++j) {
+      if (all[j]->type == HK_CS_VDM)
+         use |= all[j]->zs_use;
+   }
+
+   agx_unpack(NULL, &first->zls_full, ZLS_CONTROL, f);
+   agx_unpack(NULL, &last->zls_full, ZLS_CONTROL, l);
+
+   l.z_load = f.z_load && (use & (HK_ZS_READ_Z | HK_ZS_WRITE_Z));
+   l.z_load_tiling = f.z_load_tiling;
+   l.z_load_compress = f.z_load_compress;
+   l.s_load = f.s_load && (use & (HK_ZS_READ_S | HK_ZS_WRITE_S));
+   l.s_load_tiling = f.s_load_tiling;
+   l.s_load_compress = f.s_load_compress;
+   l.z_store = l.z_store && (use & HK_ZS_WRITE_Z);
+   l.s_store = l.s_store && (use & HK_ZS_WRITE_S);
+
+   AGX_ZLS_CONTROL_pack((uint32_t *)out, &l);
+}
+
 /* A chain's render command, as one stream's: the first's, which links to the
  * others */
 static void
@@ -1204,8 +1321,12 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
 
    *merged = *first;
    merged->cr.eot.main = last->cr.eot.main;
-   hk_chain_zls(&merged->cr.zls_control, &first->cr.zls_control,
-                &last->cr.zls_control);
+   if (span->joins) {
+      hk_join_zls(&merged->cr.zls_control, all, span);
+   } else {
+      hk_chain_zls(&merged->cr.zls_control, &first->cr.zls_control,
+                   &last->cr.zls_control);
+   }
    merged->timestamp = last->timestamp;
    merged->uploaded_scissor = span->scissor;
    merged->uploaded_zbias = span->zbias;
@@ -1233,6 +1354,15 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
       merged->cr.wait_stores |= cs->cr.wait_stores;
       merged->cr.vertex_stores |= cs->cr.vertex_stores;
       merged->cr.vertex_images |= cs->cr.vertex_images;
+
+      /* A joined pass's vertex stage waited for the renders before it, but
+       * for the passes it joins: the render waits for those (rpmerge) */
+      if (cs->merge_prev) {
+         merged->cr.vertex_dep |= cs->cr.vertex_dep;
+         merged->cr.vertex_dep_image |= cs->cr.vertex_dep_image;
+         merged->cr.vertex_dep_exec |= cs->cr.vertex_dep_exec;
+      }
+
       if (merged->cr.dbias_is_int == U_TRISTATE_UNSET)
          merged->cr.dbias_is_int = cs->cr.dbias_is_int;
 
@@ -1508,8 +1638,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       /* The chain's render, then what ran between its streams */
       struct hk_cs merged;
       hk_merge_chain(all, span, &merged);
-      perf_debug_dev(&dev->dev, "Render chain: %u streams as one render",
-                     merged.stats.merged + 1);
+      perf_debug_dev(&dev->dev, "Render chain: %u streams as one render%s",
+                     merged.stats.merged + 1,
+                     span->joins ? ", joining passes (rpmerge)" : "");
       hk_submit_cs(dev, queue, &payload, &merged, &nr_vdm, &nr_cdm);
 
       for (unsigned j = span->first + 1; j < span->last; ++j) {
@@ -1520,6 +1651,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
    free(all);
    free(spans);
+   hk_rp_merge_report(dev, false);
 
    /* Fewer commands than streams when render chains merged */
    command_count = nr_vdm + nr_cdm;
