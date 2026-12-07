@@ -63,6 +63,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"tri1",      HK_PERF_TRI1,     "G15: a ray's leaves tested one after another on one lane, not a lane each"},
    {"noahunit",  HK_PERF_NOAHUNIT, "G15: a non-opaque triangle's any-hit runs in the issuing kernel after a hand-back, not in the ray unit's program"},
    {"instcull",  HK_PERF_INSTCULL, "G15: a ray tested against an instance's box before it enters the instance"},
+   {"varclamp",  HK_PERF_VARCLAMP, "a descriptor index of a variable-count binding is clamped to the layout's count, an upper bound of the set's, as other bindings' are"},
    {"keepvary",  HK_PERF_KEEPVARY, "A pipeline with no fragment shader keeps its last vertex stage's varyings, which nothing reads"},
    DEBUG_NAMED_VALUE_END
 };
