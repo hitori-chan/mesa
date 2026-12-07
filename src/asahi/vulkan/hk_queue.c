@@ -1699,6 +1699,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (result != VK_SUCCESS)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
 
+   hk_clear_fast_report(dev, false);
+
    if (dev->dev.debug & AGX_DBG_SYNC) {
       /* Wait for completion */
       int err = drmSyncobjTimelineWait(
