@@ -1011,9 +1011,15 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * the clears. Create it and swap in the clear.
     */
    assert(!cmd->current_cs.gfx && "not already in a render pass");
+   bool xrpm_head = cmd->xrpm.open;
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
    if (!cs)
       return;
+
+   /* The command buffer's first stream: its pass may continue the last one
+    * of a command buffer before (xrpm, hk_cmd_buffer.c) */
+   if (xrpm_head)
+      hk_xrpm_first(cmd, cs, pRenderingInfo, incomplete_render_area);
 
    cs->cr.bg.main = render->cr.bg.main;
    cs->cr.zls_control = render->cr.zls_control;
@@ -1265,8 +1271,11 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cs->suspends = render->flags & VK_RENDERING_SUSPENDING_BIT;
    }
 
-   /* The next pass may continue this one (rpmerge) */
+   /* The next pass may continue this one (rpmerge); a resumed pass ended
+    * with no stream ends a suspended one (xrpm) */
    hk_rp_merge_end(cmd, cs);
+   if (!cs)
+      hk_xrpm_resume_end(cmd);
 
    /* Only that control stream's end-of-tile program resolves, on every tile,
     * drawn or not: with no control stream (a resumed pass with no draws),
