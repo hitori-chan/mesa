@@ -287,9 +287,17 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    cmd->simultaneous =
       pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
 
-   /* What the command buffers before this one recorded is not known here */
-   cmd->vertex_dep = true;
+   /* G15: what the command buffers before this one left for its first render
+    * is the queue's to add at submission (hk_queue_head; HK_PERFTEST=headwait:
+    * the first render waits, as nothing before is known here) */
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   bool headwait = HK_PERF(dev, HEADWAIT);
+
+   cmd->vertex_dep = headwait;
+   cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
    cmd->avail_mem = cmd->avail_img = 0;
+   cmd->head = cmd->head_live = !headwait;
+   cmd->head_src = cmd->head_dst = cmd->head_mem = cmd->head_img = 0;
 
    hk_cmd_buffer_begin_compute(cmd, pBeginInfo);
    hk_cmd_buffer_begin_graphics(cmd, pBeginInfo);
@@ -334,6 +342,15 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    perf_debug(cmd, "End command buffer");
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+
+   /* G15: what the barriers after the last render leave for the next
+    * command buffer's first render (hk_queue_head) */
+   cmd->tail_dep = cmd->vertex_dep;
+   cmd->tail_soft = cmd->vertex_dep_image || cmd->vertex_dep_exec;
+   cmd->tail_avail = cmd->avail_mem | cmd->avail_img;
+   cmd->rendered = false;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
+      cmd->rendered |= cs->type == HK_CS_VDM;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE))) {
@@ -521,6 +538,33 @@ hk_memory_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
 }
 
 /*
+ * G15: a barrier recorded before any render of the command buffer waited
+ * (head_live) may chain to writes that the command buffers before made
+ * available, which are known only at submission (hk_queue_head): keep its
+ * stages, and its source stages by what it asks of the next render's vertex
+ * stage if it chains, as hk_chained_dependency and hk_chained_vertex_dep
+ * decide (taking such writes as memory).
+ */
+static void
+hk_head_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
+                   VkPipelineStageFlags2 dst, bool image)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   cmd->head_src |= src;
+   cmd->head_dst |= dst;
+
+   if (hk_fragment_side(dst) ||
+       !hk_render_stages(dst, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
+      return;
+
+   if (image && !HK_PERF(dev, IMGCHAIN))
+      cmd->head_img |= src;
+   else
+      cmd->head_mem |= src;
+}
+
+/*
  * G15: a dependency from render work to render work keeps the next render's
  * vertex stage behind the previous render's fragment stage, as without
  * DRM_ASAHI_RENDER_OVERLAP_VERTEX every render's is. The fragment stages run
@@ -532,6 +576,21 @@ void
 hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info)
 {
+   if (cmd->head_live) {
+      for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+         const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+         hk_head_dependency(cmd, b->srcStageMask, b->dstStageMask, false);
+      }
+      for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+         const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+         hk_head_dependency(cmd, b->srcStageMask, b->dstStageMask, false);
+      }
+      for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+         const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+         hk_head_dependency(cmd, b->srcStageMask, b->dstStageMask, true);
+      }
+   }
+
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
       hk_memory_dependency(cmd, b->srcStageMask, b->dstStageMask,
@@ -2043,10 +2102,14 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.vertex_dep = cmd->vertex_dep;
    cs->cr.vertex_dep_image = cmd->vertex_dep_image;
    cs->cr.vertex_dep_exec = cmd->vertex_dep_exec;
+   cs->cr.vertex_dep_head = cmd->head;
+   cmd->head = false;
    /* A vertex stage that waits follows every render before it; one in the
     * render of the pass it continues (rpmerge) does not follow that pass */
-   if (cmd->vertex_dep && !cs->merge_prev)
+   if (cmd->vertex_dep && !cs->merge_prev) {
       cmd->avail_mem = cmd->avail_img = 0;
+      cmd->head_live = false;
+   }
    cmd->vertex_dep = cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
    cs->cr.bg.main = render->cr.bg.partial;
    cs->cr.eot.main = render->cr.eot.partial;
@@ -2190,8 +2253,10 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
                              VK_IMAGE_ASPECT_STENCIL_BIT);
 
    /* Remove the VDM control stream from the command buffer, now that it is
-    * replaced by equivalent other operations.
+    * replaced by equivalent other operations. Were it the command buffer's
+    * first render, the next one is (hk_queue_head).
     */
+   cmd->head |= cs->cr.vertex_dep_head;
    list_del(&cs->node);
    hk_cs_destroy(cs);
 }
@@ -2332,7 +2397,9 @@ hk_clear_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_clear_fast_count(dev, &dev->cf.count[kind[i]]);
    }
 
-   /* The stream is replaced by the clears' */
+   /* The stream is replaced by the clears'; were it the command buffer's
+    * first render, the next one is (hk_queue_head) */
+   cmd->head |= cs->cr.vertex_dep_head;
    list_del(&cs->node);
    hk_cs_destroy(cs);
    hk_clear_fast_count(dev, &dev->cf.count[HK_CF_PASSES]);
