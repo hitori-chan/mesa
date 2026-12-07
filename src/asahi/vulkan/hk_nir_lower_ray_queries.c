@@ -1040,9 +1040,9 @@ hk_nir_ray_word7(nir_builder *b, nir_def *o, nir_def *d, nir_def *bmin,
  * at 0x6030 (where our push reads it), DriverData's start at 0x6050; then
  * the clique's {0, 1} at 0x6100 + 48 a clique. Metal stores its descriptor's
  * first words at 0x6040 and 0x6034-0x603f's own values; zeros there are not
- * verified. HK_HWRT_ELECT=1: one lane a SIMD group writes them (every lane's
- * values are the same; the group's intersect_ray comes after in its own
- * program order), 11 stores a group instead of 11 a lane.
+ * verified. One lane a SIMD group writes them (every lane's values are the
+ * same; the group's intersect_ray comes after in its own program order), 11
+ * stores a group instead of 11 a lane; HK_HWRT_ELECT=0, every lane.
  */
 /* The committed triangle's quad leaf (HK_RAY_PRIM_LO, _HI: the quad
  * programs' commits and the confirm's keep it), the triangle in bit 0; 0 but
