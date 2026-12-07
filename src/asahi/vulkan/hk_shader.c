@@ -139,7 +139,7 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
 
    /* under hwrt the kernel's ray-query feature picks the queries' lowering,
     * HK_HWRT_CAND their path, HK_HWRT_PIPE the pipelines' traces and
-    * HK_PERFTEST=noahunit their any-hits; novarclamp, descriptor indices. Every
+    * HK_PERFTEST=noahunit their any-hits; varclamp, descriptor indices. Every
     * bit of the key is taken (the compiler's flags 0-25 and 60-61), so each of
     * the five is a 64-bit tag XORed in, no tag in the key when it is off. */
    const uint64_t rq_unit =
@@ -151,7 +151,7 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                              (hk_hwrt_pipe(hwrt) ? 0x165667b19e3779f9ull : 0) ^
                              (pdev->perftest & HK_PERF_NOAHUNIT
                                  ? 0x27d4eb2f165667c5ull : 0) ^
-                             (pdev->perftest & HK_PERF_NOVARCLAMP
+                             (pdev->perftest & HK_PERF_VARCLAMP
                                  ? 0x85ebca77c2b2ae63ull : 0);
 
    return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
@@ -2040,7 +2040,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
             dev->dev.params.gpu_generation >= 15,
             instance->drirc.misc.d3d_nearest_mip,
             features & HK_FEAT_BORDER_WITHOUT_FORMAT, rob & HK_G15_ROB_VEC,
-            rob & HK_G15_ROB_UBOW, HK_PERF(dev, NOVARCLAMP));
+            rob & HK_G15_ROB_UBOW, !HK_PERF(dev, VARCLAMP));
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
 
