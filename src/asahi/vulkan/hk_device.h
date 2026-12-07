@@ -284,6 +284,7 @@ enum hk_perftest {
    HK_PERF_CFSTATS = BITFIELD64_BIT(33),
    HK_PERF_NORPMERGE2 = BITFIELD64_BIT(34),
    HK_PERF_HEADWAIT = BITFIELD64_BIT(35),
+   HK_PERF_NOMFCOMP = BITFIELD64_BIT(36),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
@@ -295,6 +296,10 @@ enum hk_perftest {
 
 /* HK_PERFTEST, with the driconf options and the defaults that set its bits */
 uint64_t hk_parse_perftest(const struct hk_physical_device *pdev);
+
+/* HK_PERFTEST as the process's environment gives it, for code that has only
+ * an agx_device at hand (hk_can_compress) */
+uint64_t hk_perftest_env(void);
 
 static inline struct hk_physical_device *
 hk_device_physical(struct hk_device *dev)
