@@ -29,8 +29,9 @@ struct lower_descriptors_ctx {
 
    bool clamp_desc_array_bounds;
 
-   /* HK_PERFTEST=novarclamp: not for a variable-count binding, whose layout
-    * holds an upper bound and not the set's count */
+   /* Not for a variable-count binding (unless HK_PERFTEST=varclamp), whose
+    * layout holds an upper bound and not the set's count, so the clamp stops
+    * little; RADV's and ANV's clamp no array index */
    bool no_variable_count_clamp;
    nir_address_format ubo_addr_format;
    nir_address_format ssbo_addr_format;
