@@ -123,6 +123,25 @@ agx_g15_minlod(void)
 }
 
 /* clang-format off */
+static const struct debug_named_value agx_g15_pre_options[] = {
+   {"scal", AGX_G15_PRE_SCAL, "G15: the preamble stores each element of a vector to its uniform, not the vector gathered into registers first (G15 moves each element anyway)"},
+   {"heap32", AGX_G15_PRE_HEAP32, "G15: a uniform texture handle's descriptor address for a crawl is the table plus the entries' bytes in 32 bits, which the load takes as its index, not a 64-bit product"},
+   {"udst", AGX_G15_PRE_UDST, "G15: in the preamble, an ALU result only a uniform store reads is written to the uniform by its own instruction, as Apple's constant programs (agx_opt_uniform_dest_g15)"},
+   {"regs", AGX_G15_PRE_REGS, "G15: the preamble is allocated in the whole register file, not the demand's occupancy step, and its constants are not rematerialized to save a wave"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_pre_opt, "AGX_G15_PRE",
+                            agx_g15_pre_options, AGX_G15_PRE_DEFAULT)
+
+uint32_t
+agx_g15_pre(void)
+{
+   return debug_get_option_agx_g15_pre_opt();
+}
+
+/* clang-format off */
 static const struct debug_named_value agx_g15_lat_options[] = {
    {"load",   AGX_G15_LAT_LOAD,   "G15: issue device loads early as textures (agx_pressure_schedule)"},
    {"xblock", AGX_G15_LAT_XBLOCK, "G15: wait for a load or texture at its first reader in any block, not at each block's end (agx_insert_waits)"},
@@ -270,7 +289,10 @@ agx_g15_latency_key(void)
       key ^= 0x27d4eb2f165667c5ull * (1 + (uint64_t)agx_g15_if_limit());
 
    if (!agx_img_fence_tail())
-      key ^= 0x94d049bb133111ebull;
+      key ^= 0xbf58476d1ce4e5b9ull;
+
+   if (agx_g15_pre() != AGX_G15_PRE_DEFAULT)
+      key ^= 0x94d049bb133111ebull * (1 + (uint64_t)agx_g15_pre());
 
    return key;
 }
@@ -2796,9 +2818,16 @@ agx_emit_store_preamble(agx_builder *b, nir_intrinsic_instr *instr)
    unsigned stride = agx_size_align_16(vec.size);
    unsigned nr = nir_src_num_components(instr->src[0]);
 
-   for (unsigned i = 0; i < nr; i += (4 / stride)) {
+   /* G15 packs a store of n elements as n movs (a3_uniform_store): a store of
+    * each saves the copies that would gather them into one vector */
+   unsigned per = 4 / stride;
+   if (b->shader->key->dev.gpu_generation >= 15 &&
+       (agx_g15_pre() & AGX_G15_PRE_SCAL))
+      per = 1;
+
+   for (unsigned i = 0; i < nr; i += per) {
       agx_index data[4] = {0};
-      unsigned count = MIN2(4 / stride, nr - i);
+      unsigned count = MIN2(per, nr - i);
 
       for (unsigned c = 0; c < count; ++c) {
          data[c] = agx_extract_nir_src(b, instr->src[0], i + c);
@@ -6068,8 +6097,21 @@ lower_load_from_texture_handle(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *base = nir_load_preamble(b, 1, 64, nir_intrinsic_desc_set(handle));
    nir_def *offset = nir_u2u64(b, handle->src[0].ssa);
 
-   if (key->dev.gpu_generation >= 15)
+   /* AGX_G15_PRE=heap32: the entries' bytes in 32 bits, as the wide index's
+    * (a table's offsets fit 32 bits: lower_wide_handle_g15), which the load
+    * takes as its index (agx_nir_lower_address), not a 64-bit product added
+    * to the base: a descriptor crawl's address was four instructions. For a
+    * uniform handle only, whose crawl the preamble runs: in a main program
+    * the 64-bit address serves the crawl's loads at once, where the 32-bit
+    * index is added to each (the ray-tracing kernels' main +0.13 %). */
+   if (key->dev.gpu_generation >= 15 &&
+       (agx_g15_pre() & AGX_G15_PRE_HEAP32) &&
+       !nir_src_is_divergent(&handle->src[0])) {
+      nir_def *index = nir_u2u32(b, handle->src[0].ssa);
+      offset = nir_u2u64(b, nir_imul_imm(b, index, 32));
+   } else if (key->dev.gpu_generation >= 15) {
       offset = nir_imul_imm(b, offset, 32);
+   }
 
    nir_def_rewrite_uses(&intr->def, nir_iadd(b, base, offset));
    return true;
@@ -6356,6 +6398,10 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       agx_lower_divergent_shuffle(ctx);
 
    agx_lower_pseudo(ctx);
+
+   if (ctx->is_preamble && ctx->key->dev.gpu_generation >= 15 &&
+       (agx_g15_pre() & AGX_G15_PRE_UDST))
+      agx_opt_uniform_dest_g15(ctx);
 
    /* Set last-use bits after lowering pseudo for best results. */
    agx_opt_register_cache(ctx);
@@ -6711,6 +6757,11 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    NIR_PASS(_, nir, nir_opt_idiv_const, 16);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
+
+   /* heap32 asks whether a handle is uniform */
+   if (key->dev.gpu_generation >= 15 && (agx_g15_pre() & AGX_G15_PRE_HEAP32))
+      nir_divergence_analysis(nir);
+
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_load_from_texture_handle,
             nir_metadata_control_flow, key);
 
