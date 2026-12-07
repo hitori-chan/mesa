@@ -34,6 +34,7 @@
 #include "pool.h"
 #include "shader_enums.h"
 #include "vk_pipeline_layout.h"
+#include "vk_render_pass.h"
 #include "vk_synchronization.h"
 
 #include "util/list.h"
@@ -91,6 +92,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
 
    util_dynarray_fini(&cmd->large_bos);
+   util_dynarray_fini(&cmd->xrpm.bars);
    hk_free_resettable_cmd_buffer(cmd);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
@@ -124,6 +126,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    }
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
+   cmd->xrpm.bars = UTIL_DYNARRAY_INIT;
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
    cmd->vk.dynamic_graphics_state.ms.sample_locations =
@@ -161,6 +164,10 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->current_cs.post_gfx = NULL;
    cmd->current_cs.pre_gfx = NULL;
    memset(&cmd->rpm, 0, sizeof(cmd->rpm));
+   cmd->xrpm.open = true;
+   cmd->xrpm.refused = cmd->xrpm.resume_end = false;
+   cmd->xrpm.bars_at_resume = 0;
+   util_dynarray_clear(&cmd->xrpm.bars);
 
    assert(!cmd->in_meta);
    cmd->geom_index_buffer = 0;
@@ -356,6 +363,8 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE))) {
       merge_control_streams(cmd);
    }
+
+   hk_xrpm_tail(cmd);
 
    /* We cannot terminate CDM control streams until after merging, since merging
     * needs to append stream links late. Now that we've merged, insert all the
@@ -867,12 +876,20 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
 
    fprintf(stderr,
            "hk-exp: rpmerge: joined %" PRIu64 " of %" PRIu64
-           " candidates; refused: barrier %" PRIu64 " event %" PRIu64
+           " candidates (%" PRIu64 " after a suspension); refused: barrier %" PRIu64 " event %" PRIu64
            " pass %" PRIu64 " targets %" PRIu64 " clear %" PRIu64
-           " store-none %" PRIu64 " stream %" PRIu64 " stores %" PRIu64 "%s\n",
-           c[HK_RPM_JOINED], c[HK_RPM_CANDIDATE], c[HK_RPM_BARRIER],
+           " store-none %" PRIu64 " stream %" PRIu64 " stores %" PRIu64
+           " release %" PRIu64
+           "; across command buffers joined %" PRIu64 " of %" PRIu64
+           " candidates; refused: head %" PRIu64 " barrier %" PRIu64
+           " pass %" PRIu64 " render %" PRIu64 " release %" PRIu64 "%s\n",
+           c[HK_RPM_JOINED], c[HK_RPM_CANDIDATE], c[HK_RPM_RESUMED],
+           c[HK_RPM_BARRIER],
            c[HK_RPM_EVENT], c[HK_RPM_PASS], c[HK_RPM_TARGETS], c[HK_RPM_CLEAR],
            c[HK_RPM_STORE_NONE], c[HK_RPM_STREAM], c[HK_RPM_STORES],
+           c[HK_RPM_RELEASE], c[HK_RPM_XJOINED], c[HK_RPM_XCANDIDATE],
+           c[HK_RPM_XHEAD], c[HK_RPM_XBARRIER], c[HK_RPM_XPASS],
+           c[HK_RPM_XSTREAM], c[HK_RPM_XRELEASE],
            final ? " (end)" : "");
 }
 
@@ -880,6 +897,11 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
 void
 hk_rp_merge_refuse(struct hk_cmd_buffer *cmd, enum hk_rpm why)
 {
+   /* xrpm: nor, before the command buffer's first stream (an event there),
+    * the last pass of a command buffer before */
+   if (cmd->xrpm.open)
+      cmd->xrpm.refused = true;
+
    if (!cmd->rpm.cs)
       return;
 
@@ -903,31 +925,31 @@ hk_rp_merge_image_range(const struct hk_image *image, uint64_t *lo,
 }
 
 static bool
-hk_rp_merge_overlaps(const struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi,
+hk_rp_merge_overlaps(const struct hk_rpm_state *rpm, uint64_t lo, uint64_t hi,
                      const struct vk_image *skip)
 {
-   for (unsigned i = 0; i < ARRAY_SIZE(cmd->rpm.views); ++i) {
-      const struct hk_image_view *view = cmd->rpm.views[i];
+   for (unsigned i = 0; i < ARRAY_SIZE(rpm->views); ++i) {
+      const struct hk_image_view *view = rpm->views[i];
 
-      if (view && view->vk.image != skip && lo < cmd->rpm.mem[i].hi &&
-          cmd->rpm.mem[i].lo < hi)
+      if (view && view->vk.image != skip && lo < rpm->mem[i].hi &&
+          rpm->mem[i].lo < hi)
          return true;
    }
 
    return false;
 }
 
-/* Whether an image barrier concerns an attachment of the pass that ended
- * last: one of its views' subresources, or memory it aliases */
-static bool
-hk_rp_merge_covers_image(const struct hk_cmd_buffer *cmd,
-                         const VkImageMemoryBarrier2 *b)
+/* The attachments (by slot) of the pass that ended whose subresources an
+ * image barrier names; *alias: it names memory they alias */
+static uint16_t
+hk_rp_merge_image_slots(const struct hk_rpm_state *rpm,
+                        const struct hk_image *image,
+                        const VkImageSubresourceRange *r, bool *alias)
 {
-   VK_FROM_HANDLE(hk_image, image, b->image);
-   const VkImageSubresourceRange *r = &b->subresourceRange;
+   uint16_t slots = 0;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(cmd->rpm.views); ++i) {
-      const struct hk_image_view *view = cmd->rpm.views[i];
+   for (unsigned i = 0; i < ARRAY_SIZE(rpm->views); ++i) {
+      const struct hk_image_view *view = rpm->views[i];
       if (!view || view->vk.image != &image->vk)
          continue;
 
@@ -940,23 +962,73 @@ hk_rp_merge_covers_image(const struct hk_cmd_buffer *cmd,
           (image->vk.image_type == VK_IMAGE_TYPE_3D ||
            (layer < r->baseArrayLayer + layers &&
             r->baseArrayLayer < layer + view->vk.layer_count)))
-         return true;
+         slots |= BITFIELD_BIT(i);
    }
 
    uint64_t lo, hi;
    hk_rp_merge_image_range(image, &lo, &hi);
-   return hk_rp_merge_overlaps(cmd, lo, hi, &image->vk);
+   *alias = hk_rp_merge_overlaps(rpm, lo, hi, &image->vk);
+   return slots;
 }
 
-static bool
-hk_rp_merge_covers_buffer(const struct hk_cmd_buffer *cmd,
-                          const VkBufferMemoryBarrier2 *b)
+/* A barrier of a command, the memory, buffer and image barriers in order */
+static unsigned
+hk_rpm_bar_count(const VkDependencyInfo *info)
 {
-   VK_FROM_HANDLE(hk_buffer, buffer, b->buffer);
-   uint64_t size = vk_buffer_range(&buffer->vk, b->offset, b->size);
-   uint64_t addr = hk_buffer_address(buffer, b->offset, false);
+   return info->memoryBarrierCount + info->bufferMemoryBarrierCount +
+          info->imageMemoryBarrierCount;
+}
 
-   return size && hk_rp_merge_overlaps(cmd, addr, addr + size, NULL);
+static struct hk_rpm_bar
+hk_rpm_bar_get(const VkDependencyInfo *info, unsigned i)
+{
+   struct hk_rpm_bar out = {.first = i == 0};
+   const void *pNext;
+
+   if (i < info->memoryBarrierCount) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+
+      out.src = b->srcStageMask;
+      out.dst = b->dstStageMask;
+      out.src_access = b->srcAccessMask;
+      out.dst_access = b->dstAccessMask;
+      out.memory = true;
+      pNext = b->pNext;
+   } else if ((i -= info->memoryBarrierCount) <
+              info->bufferMemoryBarrierCount) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      VK_FROM_HANDLE(hk_buffer, buffer, b->buffer);
+      uint64_t size = vk_buffer_range(&buffer->vk, b->offset, b->size);
+
+      out.src = b->srcStageMask;
+      out.dst = b->dstStageMask;
+      out.src_access = b->srcAccessMask;
+      out.dst_access = b->dstAccessMask;
+      out.lo = hk_buffer_address(buffer, b->offset, false);
+      out.hi = out.lo + size;
+      out.refuse = b->srcQueueFamilyIndex != b->dstQueueFamilyIndex;
+      pNext = b->pNext;
+   } else {
+      i -= info->bufferMemoryBarrierCount;
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(hk_image, image, b->image);
+
+      out.src = b->srcStageMask;
+      out.dst = b->dstStageMask;
+      out.src_access = b->srcAccessMask;
+      out.dst_access = b->dstAccessMask;
+      out.image = image;
+      out.range = b->subresourceRange;
+      out.refuse = b->srcQueueFamilyIndex != b->dstQueueFamilyIndex;
+      pNext = b->pNext;
+   }
+
+   const VkMemoryBarrierAccessFlags3KHR *access3 =
+      vk_find_struct_const(pNext, MEMORY_BARRIER_ACCESS_FLAGS_3_KHR);
+   if (access3 && (access3->srcAccessMask3 || access3->dstAccessMask3))
+      out.refuse = true;
+
+   return out;
 }
 
 /* What a barrier names: no attachment, an attachment's memory, or all memory
@@ -968,44 +1040,87 @@ enum hk_rpm_covers {
 };
 
 /* One barrier between the passes: whether one render honours it, and what it
- * asks of the passes' shaders then. reach: the stages the attachments'
- * accesses reached before its command (rpmerge2) */
+ * asks of the passes' shaders then (rpm->order). reach: the stages the
+ * attachments' accesses reached before its command (rpmerge2) */
 static bool
-hk_rp_merge_dependency(struct hk_cmd_buffer *cmd, const void *pNext,
-                       VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
-                       VkAccessFlags2 src_access, VkAccessFlags2 dst_access,
-                       enum hk_rpm_covers covers, VkPipelineStageFlags2 reach)
+hk_rp_merge_dependency(struct hk_device *dev, struct hk_rpm_state *rpm,
+                       const struct hk_rpm_bar *b, VkPipelineStageFlags2 reach)
 {
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-
-   const VkMemoryBarrierAccessFlags3KHR *access3 =
-      vk_find_struct_const(pNext, MEMORY_BARRIER_ACCESS_FLAGS_3_KHR);
-   if (access3 && (access3->srcAccessMask3 || access3->dstAccessMask3))
+   if (b->refuse)
       return false;
+
+   /* The attachments it names, and whether it names other memory of theirs
+    * (another image or a buffer aliasing it) */
+   enum hk_rpm_covers covers;
+   uint16_t slots = 0;
+   bool alias = false;
+   if (b->memory) {
+      covers = HK_RPM_COVERS_ALL;
+      for (unsigned i = 0; i < ARRAY_SIZE(rpm->views); ++i)
+         slots |= rpm->views[i] ? BITFIELD_BIT(i) : 0;
+   } else if (b->image) {
+      slots = hk_rp_merge_image_slots(rpm, b->image, &b->range, &alias);
+      covers = slots || alias ? HK_RPM_COVERS_NAMED : HK_RPM_COVERS_NONE;
+   } else {
+      alias = b->hi > b->lo && hk_rp_merge_overlaps(rpm, b->lo, b->hi, NULL);
+      covers = alias ? HK_RPM_COVERS_NAMED : HK_RPM_COVERS_NONE;
+   }
 
    bool att = covers != HK_RPM_COVERS_NONE;
    bool inside = true;
 
    if (!HK_PERF(dev, NORPMERGE2)) {
       if (covers == HK_RPM_COVERS_ALL)
-         att = hk_rpm_reaches(src, reach);
+         att = hk_rpm_reaches(b->src, reach);
 
-      inside = hk_rpm_expand(dst) & ~HK_RPM_OUTSIDE_STAGES;
+      inside = hk_rpm_expand(b->dst) & ~HK_RPM_OUTSIDE_STAGES;
    }
 
-   /* The attachments read through memory: sampled, as input attachments */
-   if (att && inside && (dst_access & ~HK_RPM_ATT_ACCESS))
-      return false;
+   /* The attachments accessed through memory (sampled, as storage) inside a
+    * render. xrpm: but for an alias, the next pass may not access them so
+    * if it writes each by its ops (hk_rp_merge_writes), which it must then */
+   if (att && inside && (b->dst_access & ~HK_RPM_ATT_ACCESS)) {
+      if (alias || HK_PERF(dev, NOXRPMERGE))
+         return false;
 
-   if (src_access & ~(HK_RPM_ATT_ACCESS | HK_READ_ACCESSES))
-      cmd->rpm.order |= HK_RPM_ORDER_A;
+      rpm->release |= slots;
+   }
 
-   if (dst & HK_RPM_FS_STAGES)
-      cmd->rpm.order |= HK_RPM_ORDER_B_FS;
+   if (b->src_access & ~(HK_RPM_ATT_ACCESS | HK_READ_ACCESSES))
+      rpm->order |= HK_RPM_ORDER_A;
 
-   if (dst & ~(HK_RPM_FS_STAGES | HK_RPM_LATE_STAGES))
-      cmd->rpm.order |= HK_RPM_ORDER_B_ALL;
+   if (b->dst & HK_RPM_FS_STAGES)
+      rpm->order |= HK_RPM_ORDER_B_FS;
 
+   if (b->dst & ~(HK_RPM_FS_STAGES | HK_RPM_LATE_STAGES))
+      rpm->order |= HK_RPM_ORDER_B_ALL;
+
+   return true;
+}
+
+/* Barriers between the passes, by command (hk_rpm_bar's first): the barriers
+ * of one command take effect together, each meeting the stages reached
+ * before it, and those it reaches count from the next command */
+static bool
+hk_rp_merge_weigh(struct hk_device *dev, struct hk_rpm_state *rpm,
+                  const struct hk_rpm_bar *bars, unsigned n)
+{
+   VkPipelineStageFlags2 reached = 0;
+
+   for (unsigned i = 0; i < n; ++i) {
+      if (bars[i].first) {
+         rpm->reach |= reached;
+         reached = 0;
+      }
+
+      if (!hk_rp_merge_dependency(dev, rpm, &bars[i], rpm->reach))
+         return false;
+
+      if (hk_rpm_reaches(bars[i].src, rpm->reach))
+         reached |= hk_rpm_later(bars[i].dst);
+   }
+
+   rpm->reach |= reached;
    return true;
 }
 
@@ -1015,63 +1130,46 @@ hk_rp_merge_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
    if (!cmd->rpm.cs)
       return;
 
-   /* The barriers of one command take effect together: each meets the stages
-    * reached before it, and those it reaches count from the next command */
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    VkPipelineStageFlags2 reach = cmd->rpm.reach, reached = 0;
+   unsigned n = hk_rpm_bar_count(info);
 
-   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
-      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+   for (unsigned i = 0; i < n; ++i) {
+      struct hk_rpm_bar b = hk_rpm_bar_get(info, i);
 
-      if (!hk_rp_merge_dependency(cmd, b->pNext, b->srcStageMask,
-                                  b->dstStageMask, b->srcAccessMask,
-                                  b->dstAccessMask, HK_RPM_COVERS_ALL, reach)) {
+      if (!hk_rp_merge_dependency(dev, &cmd->rpm, &b, reach)) {
          hk_rp_merge_refuse(cmd, HK_RPM_BARRIER);
          return;
       }
 
-      if (hk_rpm_reaches(b->srcStageMask, reach))
-         reached |= hk_rpm_later(b->dstStageMask);
-   }
-
-   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
-      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-
-      if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
-          !hk_rp_merge_dependency(cmd, b->pNext, b->srcStageMask,
-                                  b->dstStageMask, b->srcAccessMask,
-                                  b->dstAccessMask,
-                                  hk_rp_merge_covers_buffer(cmd, b)
-                                     ? HK_RPM_COVERS_NAMED
-                                     : HK_RPM_COVERS_NONE,
-                                  reach)) {
-         hk_rp_merge_refuse(cmd, HK_RPM_BARRIER);
-         return;
-      }
-
-      if (hk_rpm_reaches(b->srcStageMask, reach))
-         reached |= hk_rpm_later(b->dstStageMask);
-   }
-
-   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
-      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-
-      if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
-          !hk_rp_merge_dependency(cmd, b->pNext, b->srcStageMask,
-                                  b->dstStageMask, b->srcAccessMask,
-                                  b->dstAccessMask,
-                                  hk_rp_merge_covers_image(cmd, b)
-                                     ? HK_RPM_COVERS_NAMED
-                                     : HK_RPM_COVERS_NONE,
-                                  reach)) {
-         hk_rp_merge_refuse(cmd, HK_RPM_BARRIER);
-         return;
-      }
-
-      if (hk_rpm_reaches(b->srcStageMask, reach))
-         reached |= hk_rpm_later(b->dstStageMask);
+      if (hk_rpm_reaches(b.src, reach))
+         reached |= hk_rpm_later(b.dst);
    }
 
    cmd->rpm.reach |= reached;
+}
+
+/* xrpm: a command buffer's barriers before its first stream, kept for a
+ * submission to weigh (hk_xrpm_joins) */
+void
+hk_xrpm_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
+{
+   if (!cmd->xrpm.open || cmd->xrpm.refused)
+      return;
+
+   unsigned n = hk_rpm_bar_count(info);
+   unsigned have = util_dynarray_num_elements(&cmd->xrpm.bars,
+                                              struct hk_rpm_bar);
+
+   if (have + n > HK_XRPM_MAX_BARS) {
+      cmd->xrpm.refused = true;
+      return;
+   }
+
+   for (unsigned i = 0; i < n; ++i) {
+      struct hk_rpm_bar b = hk_rpm_bar_get(info, i);
+      util_dynarray_append(&cmd->xrpm.bars, b);
+   }
 }
 
 static bool
@@ -1096,59 +1194,84 @@ hk_rp_merge_view(const struct hk_rendering_state *render, unsigned i)
       return i < render->color_att_count ? render->color_att[i].iview : NULL;
 }
 
-/* A pass ends with its last stream cs: the next may continue it as one render
- * if this one leaves nothing for after its end-of-tile program (a resolve, a
- * suspension) and reads its attachments only through its tiles */
-void
-hk_rp_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+/* The attachments' memory, by their views */
+static void
+hk_rp_merge_fill_mem(struct hk_rpm_state *rpm)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(rpm->views); ++i) {
+      rpm->mem[i].lo = rpm->mem[i].hi = 0;
+
+      if (rpm->views[i]) {
+         hk_rp_merge_image_range(
+            container_of(rpm->views[i]->vk.image, struct hk_image, vk),
+            &rpm->mem[i].lo, &rpm->mem[i].hi);
+      }
+   }
+}
+
+/* Whether the next pass may continue the one that ends with its last
+ * stream cs as one render (out: its views and shape): it leaves nothing for
+ * after its end-of-tile program (a resolve) and reads its attachments only
+ * through its tiles. A suspension is the caller's. */
+static bool
+hk_rp_merge_ends(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                 struct hk_rpm_state *out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
 
-   cmd->rpm.cs = NULL;
-
    if (HK_PERF(dev, NORPMERGE) || dev->dev.params.gpu_generation < 15 || !cs ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd->in_meta ||
        cmd->resolving ||
-       (render->flags &
-        (VK_RENDERING_SUSPENDING_BIT |
-         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
+       (render->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
        render->eot_resolve || agx_tilebuffer_spills(&render->tilebuffer) ||
        hk_rp_merge_has_flags(render) ||
        render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE ||
        render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE)
-      return;
+      return false;
 
    bool any = false;
-   for (unsigned i = 0; i < ARRAY_SIZE(cmd->rpm.views); ++i) {
+   for (unsigned i = 0; i < ARRAY_SIZE(out->views); ++i) {
       const struct hk_image_view *view = hk_rp_merge_view(render, i);
 
       if (i < render->color_att_count &&
           render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE)
-         return;
+         return false;
 
-      cmd->rpm.views[i] = view;
-      cmd->rpm.mem[i].lo = cmd->rpm.mem[i].hi = 0;
-
-      if (view) {
-         hk_rp_merge_image_range(
-            container_of(view->vk.image, struct hk_image, vk),
-            &cmd->rpm.mem[i].lo, &cmd->rpm.mem[i].hi);
-         any = true;
-      }
+      out->views[i] = view;
+      any |= view != NULL;
    }
 
    if (!any)
-      return;
+      return false;
 
-   cmd->rpm.color_count = render->color_att_count;
-   cmd->rpm.layer_count = render->layer_count;
-   cmd->rpm.view_mask = render->view_mask;
-   cmd->rpm.samples = render->tilebuffer.nr_samples;
-   cmd->rpm.stored = render->stored;
-   cmd->rpm.order = 0;
-   cmd->rpm.reach = HK_RPM_ATT_STAGES;
-   cmd->rpm.cs = cs;
+   hk_rp_merge_fill_mem(out);
+   out->color_count = render->color_att_count;
+   out->layer_count = render->layer_count;
+   out->view_mask = render->view_mask;
+   out->samples = render->tilebuffer.nr_samples;
+   out->stored = render->stored;
+   out->order = 0;
+   out->reach = HK_RPM_ATT_STAGES;
+   out->susp = out->resumed = false;
+   out->release = 0;
+   out->cs = cs;
+   return true;
+}
+
+/* xrpm: a stream's pass shape, and as a tail what it stored and what the
+ * barriers after it ask */
+static void
+hk_xrpm_keep(struct hk_cs *cs, const struct hk_rpm_state *rpm)
+{
+   cs->xrpm.color_count = rpm->color_count;
+   cs->xrpm.layer_count = rpm->layer_count;
+   cs->xrpm.view_mask = rpm->view_mask;
+   cs->xrpm.samples = rpm->samples;
+   cs->xrpm.stored = rpm->stored;
+   cs->xrpm.order = rpm->order;
+   cs->xrpm.release = rpm->release;
+   cs->xrpm.reach = rpm->reach;
 }
 
 /* Two views that render to the same memory the same way */
@@ -1166,6 +1289,180 @@ hk_rp_merge_same_view(const struct hk_image_view *a,
           a->vk.layer_count == b->vk.layer_count;
 }
 
+/* A pass that resumed the suspended one of prev ends with no stream: the
+ * suspended pass ended with prev->cs, if that is still the command buffer's
+ * last stream and the two parts agree (Vulkan has them agree) */
+static void
+hk_rp_merge_resumed(struct hk_cmd_buffer *cmd, const struct hk_rpm_state *prev)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   VkRenderingFlags sr =
+      render->flags & (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT);
+
+   /* Suspended again with nothing drawn: still pending */
+   if (sr == (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT)) {
+      cmd->rpm = *prev;
+      return;
+   }
+
+   struct hk_rpm_state now;
+   if (sr != VK_RENDERING_RESUMING_BIT ||
+       list_is_empty(&cmd->control_streams) ||
+       prev->cs != list_last_entry(&cmd->control_streams, struct hk_cs, node) ||
+       !hk_rp_merge_ends(cmd, prev->cs, &now) ||
+       now.stored != prev->stored || now.color_count != prev->color_count ||
+       now.layer_count != prev->layer_count ||
+       now.view_mask != prev->view_mask || now.samples != prev->samples)
+      return;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(now.views); ++i) {
+      if (!hk_rp_merge_same_view(now.views[i], prev->views[i]))
+         return;
+   }
+
+   cmd->rpm = *prev;
+   cmd->rpm.susp = false;
+   cmd->rpm.resumed = true;
+   cmd->rpm.cs->xrpm_susp = false;
+}
+
+/* A pass ends with its last stream cs: the next may continue it as one
+ * render (hk_rp_merge_ends) */
+void
+hk_rp_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_rpm_state prev = cmd->rpm;
+   struct hk_rpm_state st;
+
+   cmd->rpm.cs = NULL;
+
+   /* xrpm: vkd3d-proton suspends every pass it begins, in case the list
+    * ends in it, and ends one the list goes past by resuming it with
+    * nothing drawn */
+   if (!cs) {
+      if (prev.cs && prev.susp)
+         hk_rp_merge_resumed(cmd, &prev);
+
+      return;
+   }
+
+   if (!hk_rp_merge_ends(cmd, cs, &st))
+      return;
+
+   /* xrpm: a suspended pass goes on where it resumes. A pass that resumes it
+    * with no stream ends it: in this command buffer (vkd3d-proton's end of a
+    * pass inside a list), the next pass here may continue it; in a later one
+    * (vkd3d-proton's fix-up, when the next list begins with a barrier), a
+    * submission may join it to a later command buffer's first pass
+    * (hk_queue.c) */
+   if (render->flags & VK_RENDERING_SUSPENDING_BIT) {
+      if (!HK_PERF(dev, NOXRPMERGE)) {
+         hk_xrpm_keep(cs, &st);
+         cs->xrpm_susp = true;
+         st.susp = true;
+         cmd->rpm = st;
+      }
+
+      return;
+   }
+
+   cmd->rpm = st;
+}
+
+/* A pass that may not continue another: meta, a resolve, a resumption, one
+ * recorded in secondaries, a spilled tilebuffer, attachment flags */
+static bool
+hk_rp_merge_alone(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   return cmd->in_meta || cmd->resolving ||
+          (render->flags &
+           (VK_RENDERING_RESUMING_BIT |
+            VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
+          agx_tilebuffer_spills(&render->tilebuffer) ||
+          hk_rp_merge_has_flags(render);
+}
+
+/* A pass's attachments loaded by a clear in its background program (a clear
+ * by draw, an incomplete render area's, runs in the pass), and its colour
+ * attachments with no store */
+static void
+hk_rp_merge_ops(const VkRenderingInfo *info, bool incomplete_render_area,
+                bool *clear, uint8_t *store_none)
+{
+   const VkRenderingAttachmentInfo *atts[HK_MAX_RTS + 2] = {
+      [HK_MAX_RTS] = info->pDepthAttachment,
+      [HK_MAX_RTS + 1] = info->pStencilAttachment,
+   };
+   for (unsigned i = 0; i < info->colorAttachmentCount; ++i)
+      atts[i] = &info->pColorAttachments[i];
+
+   *clear = false;
+   *store_none = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(atts); ++i) {
+      if (!atts[i] || atts[i]->imageView == VK_NULL_HANDLE)
+         continue;
+
+      if (atts[i]->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+          !incomplete_render_area)
+         *clear = true;
+
+      /* The render's stores are the last pass's: depth and stencil are
+       * stored whatever the op (hk_trim_zls), a colour attachment not */
+      if (i < HK_MAX_RTS && atts[i]->storeOp == VK_ATTACHMENT_STORE_OP_NONE)
+         *store_none |= BITFIELD_BIT(i);
+   }
+}
+
+/*
+ * xrpm: the attachments (by slot, as hk_rp_merge_view's) a pass writes by its
+ * ops alone (a store op other than NONE, a clear, a resolve) with no
+ * feedback loop possible: no attachment flags, and its image made without
+ * VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT (which a feedback loop
+ * needs: VUID-VkRenderingAttachmentInfo-imageView-10780). None of the pass's
+ * commands may access such an attachment other than as an attachment
+ * (VUID-vkCmdDraw-None-10795, 10796, 10797), and a later command that does
+ * waits for the pass's own stores through a barrier after the pass: a
+ * barrier before it that makes the attachment's memory available to such
+ * accesses orders nothing that joining the pass to the one before moves
+ * (Elden Ring's lists hand each render target to the shaders after their
+ * pass and back to the next pass's head, vkd3d-proton's G-buffer).
+ */
+static uint16_t
+hk_rp_merge_writes(const VkRenderingInfo *info)
+{
+   const VkRenderingAttachmentInfo *atts[HK_MAX_RTS + 2] = {
+      [HK_MAX_RTS] = info->pDepthAttachment,
+      [HK_MAX_RTS + 1] = info->pStencilAttachment,
+   };
+   for (unsigned i = 0; i < MIN2(info->colorAttachmentCount, HK_MAX_RTS); ++i)
+      atts[i] = &info->pColorAttachments[i];
+
+   uint16_t writes = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(atts); ++i) {
+      const VkRenderingAttachmentInfo *a = atts[i];
+      if (!a || a->imageView == VK_NULL_HANDLE)
+         continue;
+
+      VK_FROM_HANDLE(hk_image_view, view, a->imageView);
+      VkImageUsageFlags2KHR usage =
+         view->vk.usage | view->vk.image->usage | view->vk.image->stencil_usage;
+
+      if ((a->storeOp != VK_ATTACHMENT_STORE_OP_NONE ||
+           a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+           a->resolveMode != VK_RESOLVE_MODE_NONE) &&
+          !(usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) &&
+          !vk_get_rendering_attachment_flags(a))
+         writes |= BITFIELD_BIT(i);
+   }
+
+   return writes;
+}
+
 /* A pass begins (render filled in from info): it may continue the pass that
  * ended last, which its first stream then follows in one render */
 void
@@ -1178,12 +1475,16 @@ hk_rp_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    if (!prev)
       return;
 
-   if (cmd->in_meta || cmd->resolving ||
-       (render->flags &
-        (VK_RENDERING_RESUMING_BIT |
-         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
-       agx_tilebuffer_spills(&render->tilebuffer) ||
-       hk_rp_merge_has_flags(render)) {
+   /* A suspended pass: only its resumption may follow (Vulkan), which ends
+    * it with no stream or goes on in a chain (hk_rp_merge_end) */
+   if (cmd->rpm.susp) {
+      if (!(render->flags & VK_RENDERING_RESUMING_BIT))
+         cmd->rpm.cs = NULL;
+
+      return;
+   }
+
+   if (hk_rp_merge_alone(cmd)) {
       hk_rp_merge_refuse(cmd, HK_RPM_PASS);
       return;
    }
@@ -1202,31 +1503,23 @@ hk_rp_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       return;
    }
 
-   const VkRenderingAttachmentInfo *atts[HK_MAX_RTS + 2] = {
-      [HK_MAX_RTS] = info->pDepthAttachment,
-      [HK_MAX_RTS + 1] = info->pStencilAttachment,
-   };
-   for (unsigned i = 0; i < info->colorAttachmentCount; ++i)
-      atts[i] = &info->pColorAttachments[i];
+   bool clear;
+   uint8_t store_none;
+   hk_rp_merge_ops(info, incomplete_render_area, &clear, &store_none);
 
-   for (unsigned i = 0; i < ARRAY_SIZE(atts); ++i) {
-      if (!atts[i] || atts[i]->imageView == VK_NULL_HANDLE)
-         continue;
+   if (clear) {
+      hk_rp_merge_refuse(cmd, HK_RPM_CLEAR);
+      return;
+   }
 
-      /* A clear by draw (an incomplete render area's) runs in the pass */
-      if (atts[i]->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
-          !incomplete_render_area) {
-         hk_rp_merge_refuse(cmd, HK_RPM_CLEAR);
-         return;
-      }
+   if (store_none & cmd->rpm.stored) {
+      hk_rp_merge_refuse(cmd, HK_RPM_STORE_NONE);
+      return;
+   }
 
-      /* The render's stores are the last pass's: depth and stencil are
-       * stored whatever the op (hk_trim_zls), a colour attachment not */
-      if (i < HK_MAX_RTS && atts[i]->storeOp == VK_ATTACHMENT_STORE_OP_NONE &&
-          (cmd->rpm.stored & BITFIELD_BIT(i))) {
-         hk_rp_merge_refuse(cmd, HK_RPM_STORE_NONE);
-         return;
-      }
+   if (cmd->rpm.release & ~hk_rp_merge_writes(info)) {
+      hk_rp_merge_refuse(cmd, HK_RPM_RELEASE);
+      return;
    }
 
    render->merge = true;
@@ -1234,6 +1527,200 @@ hk_rp_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    prev->merge_next = true;
    cmd->rpm.cs = NULL;
    hk_rp_merge_count(hk_cmd_buffer_device(cmd), HK_RPM_CANDIDATE);
+   if (cmd->rpm.resumed)
+      hk_rp_merge_count(hk_cmd_buffer_device(cmd), HK_RPM_RESUMED);
+}
+
+/*
+ * xrpm (unless HK_PERFTEST=noxrpmerge): rpmerge across a submission's command
+ * buffers. vkd3d-proton chains a Direct3D 12 list's last pass to the next
+ * list's first by suspending and resuming it (hk_queue.c's render chains),
+ * but not when the next list begins with a barrier (its block_resume): the
+ * pass then ends, in a fix-up command buffer that resumes it with nothing
+ * drawn when it was suspended, and the next list's pass begins anew on the
+ * same attachments. Elden Ring's shadow atlas and light targets split so
+ * (r312's pass log). D3DMetal joins those lists' render encoders when the
+ * barriers between do not need the encoder to end (MPLCommandList::
+ * CheckBarrierDependencies, MergeEncoders); rpmerge's rule tells the same
+ * here, with the barriers kept until the submission sees both passes.
+ *
+ * A command buffer keeps, until its first stream, the barriers it records
+ * (hk_xrpm_barrier) and a stream-less pass that ends a resumed one
+ * (hk_xrpm_resume_end); anything else that orders work there (an event)
+ * refuses. Its first pass, beginning its first stream, records its shape and
+ * ops (hk_xrpm_first); its last stream, if it ends a pass rpmerge would let
+ * the next continue, the pass's shape, stores and the barriers since
+ * (hk_xrpm_tail).
+ */
+void
+hk_xrpm_first(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+              const VkRenderingInfo *info, bool incomplete_render_area)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   if (HK_PERF(dev, NOXRPMERGE) || HK_PERF(dev, NORPMERGE) ||
+       dev->dev.params.gpu_generation < 15 || cmd->xrpm.refused ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       hk_rp_merge_alone(cmd))
+      return;
+
+   bool clear;
+   hk_rp_merge_ops(info, incomplete_render_area, &clear,
+                   &cs->xrpm_store_none);
+   cs->xrpm_clear = clear;
+   cs->xrpm_writes = hk_rp_merge_writes(info);
+   cs->xrpm.color_count = render->color_att_count;
+   cs->xrpm.layer_count = render->layer_count;
+   cs->xrpm.view_mask = render->view_mask;
+   cs->xrpm.samples = render->tilebuffer.nr_samples;
+   cs->xrpm_first = true;
+}
+
+/* A pass ended with no stream: in a command buffer's head, one that resumed
+ * a suspended pass and ends it (a fix-up); anything else there refuses */
+void
+hk_xrpm_resume_end(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   if (!cmd->xrpm.open || cmd->xrpm.refused)
+      return;
+
+   if (!(render->flags & VK_RENDERING_RESUMING_BIT) ||
+       (render->flags & VK_RENDERING_SUSPENDING_BIT) || cmd->xrpm.resume_end) {
+      cmd->xrpm.refused = true;
+      return;
+   }
+
+   cmd->xrpm.resume_end = true;
+   cmd->xrpm.bars_at_resume =
+      util_dynarray_num_elements(&cmd->xrpm.bars, struct hk_rpm_bar);
+}
+
+/* At the command buffer's end: its last stream, if it ends a pass a later
+ * command buffer's first may continue (rpmerge's, with the barriers since,
+ * or a suspended one's) */
+void
+hk_xrpm_tail(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (HK_PERF(dev, NOXRPMERGE) || list_is_empty(&cmd->control_streams))
+      return;
+
+   struct hk_cs *last =
+      list_last_entry(&cmd->control_streams, struct hk_cs, node);
+
+   if (last == cmd->rpm.cs && !cmd->rpm.susp) {
+      hk_xrpm_keep(last, &cmd->rpm);
+      last->xrpm_tail = true;
+   } else if (last->type == HK_CS_VDM && last->xrpm_susp && last->suspends) {
+      last->xrpm.order = 0;
+      last->xrpm.release = 0;
+      last->xrpm.reach = HK_RPM_ATT_STAGES;
+      last->xrpm_tail = true;
+   }
+}
+
+/*
+ * At submission: whether b, a command buffer's first stream, continues the
+ * pass that a, an earlier command buffer's last, ends, with the command
+ * buffers between[] (no stream) between them. Their heads and b's must hold
+ * only barriers one render honours (as hk_rp_merge_barrier weighs them,
+ * after those recorded after a in its command buffer), and for a suspended
+ * a first a pass that resumes and ends it; b's pass must begin on the same
+ * attachments with no clear and store what a stored. order: what the
+ * barriers ask of the shaders (HK_RPM_ORDER_*), which the caller weighs with
+ * the passes' stores.
+ */
+bool
+hk_xrpm_joins(struct hk_device *dev, const struct hk_cs *a,
+              const struct hk_cs *b, struct vk_command_buffer *const *between,
+              unsigned nr_between, uint8_t *order)
+{
+   struct hk_rpm_state st = {
+      .cs = (struct hk_cs *)a,
+      .color_count = a->xrpm.color_count,
+      .layer_count = a->xrpm.layer_count,
+      .view_mask = a->xrpm.view_mask,
+      .samples = a->xrpm.samples,
+      .stored = a->xrpm.stored,
+      .order = a->xrpm.order,
+      .reach = a->xrpm.reach,
+      .release = a->xrpm.release,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(st.views); ++i)
+      st.views[i] = a->att_views[i];
+
+   hk_rp_merge_fill_mem(&st);
+
+   bool resumed = !a->xrpm_susp;
+
+   for (unsigned k = 0; k <= nr_between; ++k) {
+      const struct hk_cmd_buffer *cmd =
+         k < nr_between ? container_of(between[k], struct hk_cmd_buffer, vk)
+                        : b->cmd;
+
+      /* A command buffer between with a stream gone (a pass begun and
+       * dropped) recorded more than its head says */
+      if (cmd->xrpm.refused || (k < nr_between && !cmd->xrpm.open)) {
+         hk_rp_merge_count(dev, HK_RPM_XHEAD);
+         return false;
+      }
+
+      const struct hk_rpm_bar *bars = util_dynarray_begin(&cmd->xrpm.bars);
+      unsigned n = util_dynarray_num_elements(&cmd->xrpm.bars,
+                                              struct hk_rpm_bar);
+
+      /* A suspended pass resumes before anything else (Vulkan) */
+      if (cmd->xrpm.resume_end) {
+         if (resumed || cmd->xrpm.bars_at_resume) {
+            hk_rp_merge_count(dev, HK_RPM_XHEAD);
+            return false;
+         }
+
+         resumed = true;
+      }
+
+      if (n && !resumed) {
+         hk_rp_merge_count(dev, HK_RPM_XHEAD);
+         return false;
+      }
+
+      if (!hk_rp_merge_weigh(dev, &st, bars, n)) {
+         hk_rp_merge_count(dev, HK_RPM_XBARRIER);
+         return false;
+      }
+   }
+
+   if (!resumed) {
+      hk_rp_merge_count(dev, HK_RPM_XHEAD);
+      return false;
+   }
+
+   bool same = !b->xrpm_clear && !(b->xrpm_store_none & a->xrpm.stored) &&
+               b->xrpm.color_count == a->xrpm.color_count &&
+               b->xrpm.layer_count == a->xrpm.layer_count &&
+               b->xrpm.view_mask == a->xrpm.view_mask &&
+               b->xrpm.samples == a->xrpm.samples;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(st.views) && same; ++i)
+      same = hk_rp_merge_same_view(st.views[i], b->att_views[i]);
+
+   if (!same) {
+      hk_rp_merge_count(dev, HK_RPM_XPASS);
+      return false;
+   }
+
+   if (st.release & ~b->xrpm_writes) {
+      hk_rp_merge_count(dev, HK_RPM_XRELEASE);
+      return false;
+   }
+
+   *order = st.order;
+   return true;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1249,6 +1736,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       return;
 
    hk_rp_merge_barrier(cmd, pDependencyInfo);
+   hk_xrpm_barrier(cmd, pDependencyInfo);
    hk_cmd_buffer_dependency(cmd, pDependencyInfo);
 
    if (HK_PERF(dev, NOBARRIER)) {
