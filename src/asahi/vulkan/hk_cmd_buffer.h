@@ -840,8 +840,9 @@ struct hk_cmd_buffer {
       uint8_t stored;
       uint8_t order;
 
-      /* HK_PERFTEST=rpmerge2: the stages the attachments' accesses reach
-       * through the barriers recorded since (hk_rp_merge_dependency) */
+      /* rpmerge2 (unless HK_PERFTEST=norpmerge2): the stages the
+       * attachments' accesses reach through the barriers recorded since
+       * (hk_rp_merge_dependency) */
       VkPipelineStageFlags2 reach;
    } rpm;
 

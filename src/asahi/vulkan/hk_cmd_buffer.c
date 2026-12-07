@@ -628,8 +628,8 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
     VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR)
 
 /*
- * HK_PERFTEST=rpmerge2: a barrier between the passes concerns their
- * attachments' memory only through its first scope (its stages and those
+ * rpmerge2 (unless HK_PERFTEST=norpmerge2): a barrier between the passes
+ * concerns their attachments' memory only through its first scope (its stages and those
  * logically earlier), which must meet the stages their accesses reach: the
  * attachments' own (a depth write at the early tests, which a fragment-shader
  * source takes in), and the destination stages (and those logically later) of
@@ -927,7 +927,7 @@ hk_rp_merge_dependency(struct hk_cmd_buffer *cmd, const void *pNext,
    bool att = covers != HK_RPM_COVERS_NONE;
    bool inside = true;
 
-   if (HK_PERF(dev, RPMERGE2)) {
+   if (!HK_PERF(dev, NORPMERGE2)) {
       if (covers == HK_RPM_COVERS_ALL)
          att = hk_rpm_reaches(src, reach);
 
