@@ -52,13 +52,14 @@ hk_hwrt_pipe(bool hwrt)
    return pipe < 0 ? hwrt : pipe;
 }
 
-/* HK_HWRT_ELECT=1 (hk_nir_ray_tracing.h) */
+/* One lane a group writes the unit's words unless HK_HWRT_ELECT=0
+ * (hk_nir_ray_tracing.h) */
 bool
 hk_hwrt_elect(void)
 {
    static int elect = -1;
    if (elect < 0)
-      elect = os_get_option("HK_HWRT_ELECT") && atoi(os_get_option("HK_HWRT_ELECT"));
+      elect = !os_get_option("HK_HWRT_ELECT") || atoi(os_get_option("HK_HWRT_ELECT"));
    return elect;
 }
 
