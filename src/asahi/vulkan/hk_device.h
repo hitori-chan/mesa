@@ -79,7 +79,7 @@ struct hk_result_cache {
 #define HK_RAY_USER_FIRST 2
 
 /*
- * HK_PERFTEST=rpmerge's counts (hk_cmd_buffer.c, hk_queue.c): the render
+ * The render pass joins' counts (HK_PERFTEST=rpmstats) (hk_cmd_buffer.c, hk_queue.c): the render
  * passes that may continue the one before them as one render, the joins a
  * submission made, and why the others were refused.
  */
@@ -173,7 +173,7 @@ struct hk_device {
 
    uint32_t perftest;
 
-   /* HK_PERFTEST=rpmerge: the render passes joined and refused, by
+   /* HK_PERFTEST=rpmstats: the render passes joined and refused, by
     * enum hk_rpm (hk_cmd_buffer.h), and when they were last printed */
    struct {
       uint64_t count[HK_RPM_COUNT];
@@ -244,7 +244,8 @@ enum hk_perftest {
    HK_PERF_TRI1 = BITFIELD_BIT(26),
    HK_PERF_INSTCULL = BITFIELD_BIT(27),
    HK_PERF_NOVARCLAMP = BITFIELD_BIT(28),
-   HK_PERF_RPMERGE = BITFIELD_BIT(29),
+   HK_PERF_NORPMERGE = BITFIELD_BIT(29),
+   HK_PERF_RPMSTATS = BITFIELD_BIT(30),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

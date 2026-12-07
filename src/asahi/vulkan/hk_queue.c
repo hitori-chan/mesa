@@ -894,7 +894,7 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
 struct hk_chain_span {
    unsigned first, last;
 
-   /* A link joins two render pass instances (HK_PERFTEST=rpmerge) */
+   /* A link joins two render pass instances (rpmerge) */
    bool joins;
 
    /* A chain's arrays, the concatenation of its streams' */
@@ -941,7 +941,7 @@ hk_queue_free_chain_bos(struct hk_device *dev, struct hk_queue *queue)
 }
 
 /* A stream that a render chain may continue: one that suspends its pass, or
- * the last of a pass the next one continues (HK_PERFTEST=rpmerge) */
+ * the last of a pass the next one continues (rpmerge) */
 static bool
 hk_chain_links(struct hk_device *dev, const struct hk_cs *cs)
 {

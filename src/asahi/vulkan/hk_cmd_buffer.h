@@ -289,14 +289,14 @@ struct hk_rendering_state {
     * (depth and stencil are stored whatever theirs: hk_trim_zls) */
    uint8_t stored;
 
-   /* HK_PERFTEST=rpmerge: the pass may continue the one that ended before it
+   /* rpmerge: the pass may continue the one that ended before it
     * in this command buffer as one render (hk_rp_merge_begin), with what the
     * barriers between ask of the shaders (HK_RPM_ORDER_*) */
    bool merge;
    uint8_t merge_order;
 };
 
-/* HK_PERFTEST=rpmerge: what the barriers between two passes joined in one
+/* rpmerge: what the barriers between two passes joined in one
  * render ask of their shaders (hk_rp_merge_barrier). The later pass's
  * fragment stage, and its vertex stage, run before the earlier pass's
  * fragment stage has finished on every tile: a barrier whose destination
@@ -664,7 +664,7 @@ struct hk_cs {
     * stencil, which the streams of a render chain share */
    const void *att_views[HK_MAX_RTS + 2];
 
-   /* VDM, HK_PERFTEST=rpmerge: the stream is the last of a render pass
+   /* VDM, rpmerge: the stream is the last of a render pass
     * instance that the next one in this command buffer continues
     * (merge_next), or the first of that next one (merge_prev, with what the
     * barriers between ask: HK_RPM_ORDER_*): a submission runs them as a
@@ -822,7 +822,7 @@ struct hk_cmd_buffer {
     * (struct hk_render_registers) */
    bool vertex_dep, vertex_dep_image, vertex_dep_exec;
 
-   /* HK_PERFTEST=rpmerge: the render pass instance that ended last, which
+   /* rpmerge: the render pass instance that ended last, which
     * the next may continue as one render (hk_rp_merge_begin): its last
     * stream (NULL for none), its attachments' views and memory, the colour
     * attachments it stored, its shape, and what the barriers recorded since
