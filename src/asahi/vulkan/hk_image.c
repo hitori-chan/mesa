@@ -296,10 +296,26 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
          copy_destination = true;
       }
 
-      /* A copy reads a compressed image through its own format, and the
-       * minifloats' roundtrip through theirs is not exact (hk_cmd_meta.c) */
+      /* A copy reads a compressed image through its own format (hk_cmd_meta.c).
+       * B10G11R11 compresses, as Metal compresses every Direct3D render
+       * target of that format without the unordered-access flag (D3DMetal
+       * 4.0b3's CreateTextureDescriptorFromResourceDesc; Elden Ring's light
+       * targets: 43.07 to 50.63 fps). Its copies go through its own format:
+       * the texture unit's decode, the tile store's pack
+       * (nir_format_pack_11f11f10f, a NaN kept a NaN), a buffer's side
+       * converted exactly (hk_meta_pack_11f11f10f, vk_meta's unpack through
+       * nir_format_unpack_rgba). Every value comes back exact but a NaN's
+       * payload: G15's texture unit decodes every B10G11R11 NaN to
+       * 0x7fc00000, a texture of type Uint reads no raw field, and its
+       * f32-to-f16 conversion quiets them too, so such a NaN comes back the
+       * format's quiet NaN. HK_PERFTEST=nomfcomp leaves it uncompressed. The
+       * minifloat RGB9E5's roundtrip through its own format rounds: it stays
+       * uncompressed.
+       */
       enum pipe_format p = hk_format_to_pipe_format(format);
-      if (p == PIPE_FORMAT_R11G11B10_FLOAT || p == PIPE_FORMAT_R9G9B9E5_FLOAT) {
+      if (p == PIPE_FORMAT_R9G9B9E5_FLOAT ||
+          (p == PIPE_FORMAT_R11G11B10_FLOAT &&
+           (hk_perftest_env() & HK_PERF_NOMFCOMP))) {
          perf_debug_dev(dev, "No compression: G15 minifloat copies");
          return false;
       }

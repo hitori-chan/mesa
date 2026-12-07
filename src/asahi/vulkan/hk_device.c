@@ -75,10 +75,19 @@ static const struct debug_named_value hk_perf_options[] = {
    {"ahustats",  HK_PERF_AHUSTATS, "G15: each user slot's program on stderr as it is built (hk-exp: ahu:)"},
    {"norpmerge2", HK_PERF_NORPMERGE2, "G15: a barrier between two passes on the same attachments splits them into two renders whenever it concerns the attachments (rp-merge's rule only)"},
    {"headwait",  HK_PERF_HEADWAIT, "G15: a command buffer's first render waits for the renders before it, whatever the command buffers before left"},
+   {"nomfcomp",  HK_PERF_NOMFCOMP, "G15: leave B10G11R11 images uncompressed (Metal compresses a Direct3D render target of that format)"},
    {"keepvary",  HK_PERF_KEEPVARY, "A pipeline with no fragment shader keeps its last vertex stage's varyings, which nothing reads"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(hk_perftest_env, "HK_PERFTEST", hk_perf_options, 0)
+
+uint64_t
+hk_perftest_env(void)
+{
+   return debug_get_option_hk_perftest_env();
+}
 
 uint64_t
 hk_parse_perftest(const struct hk_physical_device *pdev)

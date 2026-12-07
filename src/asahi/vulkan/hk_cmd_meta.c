@@ -439,6 +439,48 @@ is_format_native(enum pipe_format format)
    }
 }
 
+/*
+ * A B10G11R11 texel's bits from its channels as the texture unit decoded them
+ * from a compressed image (hk_meta_bits): each a value of the format, so the
+ * bits are taken, not converted. nir_format_pack_11f11f10f converts through
+ * half floats, which leaves a NaN's payload to the hardware. A NaN keeps its
+ * mantissa's top bits (at least one set); a value under 2^-14 is a denormal,
+ * its mantissa the value in units of 2^-20 (the 10-bit channel: 2^-19), exact
+ * in a float.
+ */
+static nir_def *
+hk_meta_pack_11f11f10f(nir_builder *b, nir_def *rgb)
+{
+   static const unsigned mbits[3] = {6, 6, 5};
+   nir_def *packed = nir_imm_int(b, 0);
+   unsigned shift = 0;
+
+   for (unsigned c = 0; c < 3; ++c) {
+      unsigned m = mbits[c];
+      nir_def *f = nir_channel(b, rgb, c);
+      nir_def *x = nir_iand_imm(b, f, 0x7fffffff);
+      nir_def *e = nir_ushr_imm(b, x, 23);
+      nir_def *top = nir_ushr_imm(b, nir_iand_imm(b, x, 0x7fffff), 23 - m);
+
+      nir_def *normal =
+         nir_ior(b, nir_ishl_imm(b, nir_iadd_imm(b, e, -112), m), top);
+      nir_def *denorm =
+         nir_f2u32(b, nir_fmul_imm(b, x, (double)(1u << (m + 14))));
+      nir_def *nan = nir_ior_imm(b, nir_imax(b, top, nir_imm_int(b, 1)),
+                                 0x1f << m);
+      nir_def *inf = nir_imm_int(b, 0x1f << m);
+
+      nir_def *v = nir_bcsel(b, nir_ult_imm(b, e, 113), denorm, normal);
+      v = nir_bcsel(b, nir_ieq_imm(b, x, 0x7f800000), inf, v);
+      v = nir_bcsel(b, nir_ugt_imm(b, x, 0x7f800000), nan, v);
+
+      packed = nir_ior(b, packed, nir_ishl_imm(b, v, shift));
+      shift += m + 5;
+   }
+
+   return packed;
+}
+
 static nir_def *
 load_store_formatted(nir_builder *b, nir_def *base, nir_def *index,
                      nir_def *value, enum pipe_format format, bool g15)
@@ -464,7 +506,9 @@ load_store_formatted(nir_builder *b, nir_def *base, nir_def *index,
          nir_iadd(b, base, nir_imul_imm(b, nir_u2u64(b, index), blocksize_B));
 
       if (value) {
-         nir_def *raw = nir_format_pack_rgba(b, format, value);
+         nir_def *raw = format == PIPE_FORMAT_R11G11B10_FLOAT
+                           ? hk_meta_pack_11f11f10f(b, value)
+                           : nir_format_pack_rgba(b, format, value);
 
          if (blocksize_B <= 4) {
             assert(raw->num_components == 1);
@@ -606,7 +650,9 @@ build_image_copy_shader(const struct vk_meta_image_copy_key *key)
             /* Munge according to the implicit conversions so we get a bit copy */
             if (key->src_format != key->dst_format) {
                nir_def *packed =
-                  nir_format_pack_rgba(b, key->src_format, value1);
+                  key->src_format == PIPE_FORMAT_R11G11B10_FLOAT
+                     ? hk_meta_pack_11f11f10f(b, value1)
+                     : nir_format_pack_rgba(b, key->src_format, value1);
 
                value1 = nir_format_unpack_rgba(b, packed, key->dst_format);
             }
