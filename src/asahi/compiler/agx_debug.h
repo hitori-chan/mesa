@@ -93,6 +93,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_VEC8 = BITFIELD_BIT(22),
    AGX_G15_LAT_CR3D = BITFIELD_BIT(23),
    AGX_G15_LAT_TG = BITFIELD_BIT(24),
+   AGX_G15_LAT_MGAIN = BITFIELD_BIT(25),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
