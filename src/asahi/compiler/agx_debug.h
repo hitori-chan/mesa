@@ -91,6 +91,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_MLEVEL = BITFIELD_BIT(21),
    AGX_G15_LAT_VEC8 = BITFIELD_BIT(22),
    AGX_G15_LAT_CR3D = BITFIELD_BIT(23),
+   AGX_G15_LAT_MGAIN = BITFIELD_BIT(24),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
@@ -100,7 +101,8 @@ enum agx_g15_lat {
     AGX_G15_LAT_ADDR | AGX_G15_LAT_SHUF | AGX_G15_LAT_CRSHARE |                \
     AGX_G15_LAT_PCOMP | AGX_G15_LAT_PADDR | AGX_G15_LAT_LDFREE |               \
     AGX_G15_LAT_PLEVEL | AGX_G15_LAT_MLEVEL | AGX_G15_LAT_VEC8 |               \
-    AGX_G15_LAT_CR3D | AGX_G15_LAT_FENCE | AGX_G15_LAT_XFENCE)
+    AGX_G15_LAT_CR3D | AGX_G15_LAT_FENCE | AGX_G15_LAT_XFENCE |               \
+    AGX_G15_LAT_MGAIN)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
  * agx_nir_opt_preamble.c; default every arm) */

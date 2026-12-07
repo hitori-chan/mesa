@@ -685,7 +685,8 @@ agx_g15_tex_slack(void)
 }
 
 static signed
-early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
+early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
+                 signed *own)
 {
    BITSET_WORD *live = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
    signed max = 0;
@@ -715,11 +716,16 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
       /* AGX_G15_SPILL_BUDGET=N sets the target, past the registers too: the
        * spiller then pays for it. 0 keeps it within them. */
       signed n = agx_g15_spill_budget();
-      return (n > 0 ? n : AGX_G15_MAX_HALFREGS) - 16;
+      *own = (n > 0 ? n : AGX_G15_MAX_HALFREGS) - 16;
+      return *own;
    }
 
    signed regs =
       agx_occupancy_for_register_count(ALIGN_POT(MAX2(max, 1), 8)).max_registers;
+   signed slack = agx_g15_tex_slack();
+
+   /* The shader's own tier, which the threads it runs with do not change */
+   *own = MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 
    /* AGX_G15_TEX_BUDGET=N (default -2) trades occupancy for samples and
     * loads in flight: N > 0 lets the early issue take the shader's registers
@@ -741,7 +747,6 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx)
       }
    }
 
-   signed slack = agx_g15_tex_slack();
    return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 }
 
@@ -821,7 +826,7 @@ agx_pressure_schedule(agx_context *ctx)
    bool early_tex = ctx->key->dev.gpu_generation >= 15 &&
                     !(agx_compiler_debug & AGX_DBG_NOLATENCY);
    uint8_t *size = NULL;
-   signed budget = -1;
+   signed budget = -1, own = -1;
 
    if (early_tex) {
       size = rzalloc_array(memctx, uint8_t, ctx->alloc);
@@ -830,7 +835,7 @@ agx_pressure_schedule(agx_context *ctx)
             size[I->dest[d].value] = agx_index_size_16(I->dest[d]);
       }
 
-      budget = early_tex_budget(ctx, size, memctx);
+      budget = early_tex_budget(ctx, size, memctx, &own);
       early_tex = budget >= 0;
    }
 
@@ -865,6 +870,7 @@ agx_pressure_schedule(agx_context *ctx)
                  (agx_g15_latency() & AGX_G15_LAT_PLEVEL);
    bool mlevel = early_tex && !ctx->is_preamble &&
                  (agx_g15_latency() & AGX_G15_LAT_MLEVEL);
+   bool mgain = mlevel && (agx_g15_latency() & AGX_G15_LAT_MGAIN);
    uint32_t *ready = early_tex && !ctx->is_preamble
                         ? rzalloc_array(memctx, uint32_t, ctx->alloc)
                         : NULL;
@@ -931,8 +937,22 @@ agx_pressure_schedule(agx_context *ctx)
                                                        : budget - budget / 8;
          if (peak <= max) {
             sctx.nodes = &nodes;
-            schedule_by_level(ctx, block, &sctx, size, memctx, last_write, max,
-                              time - time / 4);
+
+            /* A level order that takes a quarter less time may take the
+             * budget's lower tiers. With AGX_G15_LAT=mgain one that takes less
+             * at all is kept within the shader's own tier, where it costs no
+             * threads: Grim Dawn's shadowed light (DXVK fea63194) then issues
+             * its G-buffer samples beside the depth that its shadow map's
+             * coordinates wait for, and reads its four shadow taps 43-52
+             * instructions after they issue, as Apple's program for the same
+             * draw (0x5f, 27.2.1's capture) does, not 7-13 */
+            if (!schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
+                                   max, time - time / 4) &&
+                mgain && peak <= MIN2(max, own)) {
+               schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
+                                 MIN2(max, own), time);
+            }
+
             sctx.nodes = NULL;
          }
       }
