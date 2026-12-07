@@ -68,6 +68,9 @@ static const struct debug_named_value hk_perf_options[] = {
    {"varclamp",  HK_PERF_VARCLAMP, "a descriptor index of a variable-count binding is clamped to the layout's count, an upper bound of the set's, as other bindings' are"},
    {"norpmerge", HK_PERF_NORPMERGE, "G15: a render pass and the next one on its attachments run as two renders, not one"},
    {"rpmstats",  HK_PERF_RPMSTATS, "G15: the render passes joined and refused on stderr (hk-exp: rpmerge:)"},
+   {"noclearfast", HK_PERF_NOCLEARFAST, "G15: a render pass with no draw whose stored clears are all on compressed levels runs as a render, not as Metal's fast clear (its tiles set solid by compute)"},
+   {"clearfill", HK_PERF_CLEARFILL, "G15: such a pass's clears on uncompressed levels are filled by compute too"},
+   {"cfstats",   HK_PERF_CFSTATS,  "G15: the passes cleared by compute and kept on stderr (hk-exp: clearfast:)"},
    {"ahuloop",   HK_PERF_AHULOOP,  "G15: a ray's non-opaque leaves tested and their any-hits run one after another on its first lane in the user slot's program, not a lane each, and a payload word written back as read stays a store"},
    {"ahustats",  HK_PERF_AHUSTATS, "G15: each user slot's program on stderr as it is built (hk-exp: ahu:)"},
    {"norpmerge2", HK_PERF_NORPMERGE2, "G15: a barrier between two passes on the same attachments splits them into two renders whenever it concerns the attachments (rp-merge's rule only)"},
@@ -76,12 +79,12 @@ static const struct debug_named_value hk_perf_options[] = {
 };
 /* clang-format on */
 
-uint32_t
+uint64_t
 hk_parse_perftest(const struct hk_physical_device *pdev)
 {
    const struct hk_instance *instance =
       hk_physical_device_instance((struct hk_physical_device *)pdev);
-   uint32_t perftest =
+   uint64_t perftest =
       debug_get_flags_option("HK_PERFTEST", hk_perf_options, 0);
 
    if (instance->drirc.misc.disable_border_emulation)
@@ -572,6 +575,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       return;
 
    hk_rp_merge_report(dev, true);
+   hk_clear_fast_report(dev, true);
 
    util_dynarray_fini(&dev->external_bos.counts);
    util_dynarray_fini(&dev->external_bos.list);
