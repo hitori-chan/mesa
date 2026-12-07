@@ -1151,6 +1151,8 @@ unsigned agx_num_slots(const agx_context *ctx);
 void agx_opt_empty_else(agx_context *ctx);
 void agx_opt_register_cache(agx_context *ctx);
 void agx_compute_postra_liveness(agx_context *ctx);
+void agx_opt_uniform_dest_g15(agx_context *ctx);
+unsigned agx3_packed_count(const agx_instr *I);
 void agx_opt_break_if(agx_context *ctx);
 void agx_opt_jmp_none(agx_context *ctx);
 void agx_pack_binary(agx_context *ctx, struct util_dynarray *emission);
