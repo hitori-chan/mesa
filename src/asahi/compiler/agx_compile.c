@@ -180,6 +180,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"ldfree",  AGX_G15_LAT_LDFREE, "G15: the scheduler may reorder loads that no store or barrier separates"},
    {"plevel",  AGX_G15_LAT_PLEVEL, "G15: the preamble issues its loads level by level: all that need no other first, then those that need those"},
    {"mlevel",  AGX_G15_LAT_MLEVEL, "G15: the main program's blocks in the same way, within the early loads' budget, where they wait less by the same model"},
+   {"mgain",   AGX_G15_LAT_MGAIN, "G15: with mlevel, a main block's level order kept where it waits less at all within the shader's own occupancy tier, not only a quarter less"},
    {"vec8",    AGX_G15_LAT_VEC8, "G15: a vector of bytes in one load"},
    {"cr3d",    AGX_G15_LAT_CR3D, "G15: a 3D read takes any free quad of coordinate registers, as Apple's, not cr0 alone"},
    {"tg",      AGX_G15_LAT_TG, "G15: threadgroup memory as Apple's: vector accesses, a constant offset in the instruction, loads issued early and waited for at their first reader"},
