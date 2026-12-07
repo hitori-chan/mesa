@@ -1984,13 +1984,52 @@ user_hit(nir_builder *b, void *data, const struct hk_ray_user_hit *h,
 
 /* The payload's shared memory in a slot's program (lower_payloads) to the
  * ray's SCS payload words, each 32-bit word w at hk_ray_payload_addr; the
- * words read or written (in) and written (out)
+ * words read or written (in) and written (out). A word every store of which
+ * writes back what a load of the same word read never changes, so its
+ * stores go (vkd3d-proton's any-hits copy the payload out as they read it):
+ * stored, the words whose stores stay (unless HK_PERFTEST=ahuloop, all).
  */
 struct user_payload {
    nir_def *ray;
-   uint8_t in, out;
+   uint8_t in, out, stored;
    const char *why;
 };
+
+/* The 32-bit word a shared access at constant offset reaches, or -1 */
+static int
+user_payload_word(nir_intrinsic_instr *intr, unsigned c)
+{
+   bool load = intr->intrinsic == nir_intrinsic_load_shared;
+   nir_src *off = &intr->src[load ? 0 : 1];
+   unsigned bits = load ? intr->def.bit_size : intr->src[0].ssa->bit_size;
+   if (bits != 32 || !nir_src_is_const(*off))
+      return -1;
+   unsigned at = nir_src_as_uint(*off) + nir_intrinsic_base(intr);
+   if (at % 4 || at / 4 + c >= HK_RAY_PAYLOAD_WORDS)
+      return -1;
+   return at / 4 + c;
+}
+
+static bool
+user_payload_stores(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   uint8_t *stored = data;
+   if (intr->intrinsic != nir_intrinsic_store_shared)
+      return false;
+
+   u_foreach_bit(c, nir_intrinsic_write_mask(intr)) {
+      int w = user_payload_word(intr, c);
+      if (w < 0)
+         continue;
+      nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(intr->src[0].ssa, c));
+      nir_instr *src = nir_def_instr(s.def);
+      if (src->type != nir_instr_type_intrinsic ||
+          nir_instr_as_intrinsic(src)->intrinsic != nir_intrinsic_load_shared ||
+          user_payload_word(nir_instr_as_intrinsic(src), s.comp) != w)
+         *stored |= BITFIELD_BIT(w);
+   }
+   return false;
+}
 
 static bool
 user_payload_scs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -2031,6 +2070,8 @@ user_payload_scs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    } else {
       unsigned mask = nir_intrinsic_write_mask(intr);
       u_foreach_bit(i, mask) {
+         if (!(u->stored & BITFIELD_BIT(at / 4 + i)))
+            continue;
          nir_store_scs_agx(b, nir_channel(b, intr->src[0].ssa, i),
                            hk_ray_payload_addr(b, u->ray, at / 4 + i), .base = 0,
                            .write_mask = 0x1);
@@ -2042,11 +2083,37 @@ user_payload_scs(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
-nir_shader *
-hk_nir_build_rt_user_program(const nir_shader_compiler_options *options,
-                             const struct hk_rt_kernel_info *info,
-                             uint8_t *payload_in, uint8_t *payload_out,
-                             const char **why)
+/* Whether a slot's program writes memory the ray's other lanes may read:
+ * the payload, or device memory and images
+ */
+static bool
+user_writes(nir_shader *s, uint8_t payload_out)
+{
+   if (payload_out)
+      return true;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (nir_intrinsic_writes_external_memory(intr) ||
+                intr->intrinsic == nir_intrinsic_store_agx ||
+                intr->intrinsic == nir_intrinsic_global_atomic_agx ||
+                intr->intrinsic == nir_intrinsic_global_atomic_swap_agx)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static nir_shader *
+build_user_program(const nir_shader_compiler_options *options,
+                   const struct hk_rt_kernel_info *info, bool lanes,
+                   uint8_t *payload_in, uint8_t *payload_out, bool *writes,
+                   const char **why)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
                                                   "hk-ray-user-quad");
@@ -2078,17 +2145,23 @@ hk_nir_build_rt_user_program(const nir_shader_compiler_options *options,
    };
    rt_vars_create(s, &c.vars);
 
-   hk_ray_user_quad(&b, user_hit, &c);
+   hk_ray_user_quad(&b, user_hit, &c, lanes);
 
    /* the payload's offsets constants (lower_payloads' casts at 0) */
    NIR_PASS(_, s, nir_opt_copy_prop);
    NIR_PASS(_, s, nir_opt_constant_folding);
-   struct user_payload u = {0};
+   struct user_payload u = {.stored = 0xff};
+   if (!info->ray_user_loop) {
+      u.stored = 0;
+      nir_shader_intrinsics_pass(s, user_payload_stores, nir_metadata_all,
+                                 &u.stored);
+   }
    NIR_PASS(_, s, nir_shader_intrinsics_pass, user_payload_scs,
             nir_metadata_control_flow, &u);
    *payload_in = u.in;
    *payload_out = u.out;
    *why = u.why;
+   *writes = user_writes(s, u.out);
 
    for (unsigned i = 0; i < ARRAY_SIZE(rb.by_stage); i++)
       util_dynarray_fini(&rb.by_stage[i]);
@@ -2108,6 +2181,29 @@ hk_nir_build_rt_user_program(const nir_shader_compiler_options *options,
    if (u.why) {
       ralloc_free(s);
       return NULL;
+   }
+   return s;
+}
+
+/* A lane a leaf, each running its leaf's any-hits (hk_ray_user_quad), when
+ * the any-hits write nothing another lane of the ray reads; else the first
+ * lane walks the leaves (HK_PERFTEST=ahuloop always)
+ */
+nir_shader *
+hk_nir_build_rt_user_program(const nir_shader_compiler_options *options,
+                             const struct hk_rt_kernel_info *info,
+                             uint8_t *payload_in, uint8_t *payload_out,
+                             bool *lanes, const char **why)
+{
+   bool writes;
+   *lanes = !info->ray_user_loop;
+   nir_shader *s = build_user_program(options, info, *lanes, payload_in,
+                                      payload_out, &writes, why);
+   if (s && writes && *lanes) {
+      ralloc_free(s);
+      *lanes = false;
+      s = build_user_program(options, info, false, payload_in, payload_out,
+                             &writes, why);
    }
    return s;
 }

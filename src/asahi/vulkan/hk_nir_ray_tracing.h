@@ -237,7 +237,8 @@ typedef void (*hk_ray_user_hit_fn)(nir_builder *b, void *data,
                                    const struct hk_ray_user_hit *hit,
                                    nir_def **accept, nir_def **terminate);
 
-void hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data);
+void hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data,
+                      bool lanes);
 
 /* The SCS address of word w of a ray's payload (HK_RAY_PAYLOAD), ray its
  * 12-bit ID: a program's sr105 & 0xfff, the issuing kernel's sr106
@@ -319,6 +320,11 @@ struct hk_rt_kernel_info {
     */
    bool ray_user;
 
+   /* HK_PERFTEST=ahuloop: the slot's program tests a ray's leaves and runs
+    * their any-hits on its first lane, one after another (hk_ray_user_quad)
+    */
+   bool ray_user_loop;
+
    /* With a program, the payload words its program reads or writes, which the
     * trace copies to the ray's SCS payload before the walk (in), and those
     * it writes, copied back after it (out): a bit a 32-bit word
@@ -343,7 +349,7 @@ nir_shader *hk_nir_build_rt_user_program(const nir_shader_compiler_options *opti
                                          const struct hk_rt_kernel_info *info,
                                          uint8_t *payload_in,
                                          uint8_t *payload_out,
-                                         const char **why);
+                                         bool *lanes, const char **why);
 
 /* Tier 1: every stage inlined where it is called */
 nir_shader *hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,
