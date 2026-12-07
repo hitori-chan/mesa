@@ -5398,6 +5398,26 @@ a3_takes_wait(const agx_instr *I, unsigned mask, unsigned scratch_B)
    return ok;
 }
 
+/* The instructions I packs into as it is, 0 if it does not pack
+ * (agx_opt_uniform_dest_g15's trial of a uniform destination) */
+unsigned
+agx3_packed_count(const agx_instr *I)
+{
+   struct util_dynarray emission, fixups;
+   jmp_buf trial;
+   volatile unsigned n = 0;
+
+   util_dynarray_init(&emission, NULL);
+   util_dynarray_init(&fixups, NULL);
+
+   if (!setjmp(trial))
+      n = a3_pack_hinted(&emission, &fixups, I, 0, &trial);
+
+   util_dynarray_fini(&emission);
+   util_dynarray_fini(&fixups);
+   return n;
+}
+
 /* The group a synchronous instruction waits for at once, or -1: ldcf, ldtg
  * and a tile load deliver in A3_SYNC_G, get_sr in group 0 */
 static int
