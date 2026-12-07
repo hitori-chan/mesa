@@ -166,7 +166,7 @@ enum agx_g15_spill {
 #define AGX_G15_SPILL_DEFAULT                                                  \
    (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP | AGX_G15_SPILL_PHI |               \
     AGX_G15_SPILL_WANT | AGX_G15_SPILL_PACK | AGX_G15_SPILL_IMMPHI |          \
-    AGX_G15_SPILL_FAR)
+    AGX_G15_SPILL_FAR | AGX_G15_SPILL_TOP)
 
 /* AGX_G15_PRE, the preamble's code beside Apple's constant programs (default
  * all four; none turns them off): scal, a uniform store of each element, not of a vector gathered into
