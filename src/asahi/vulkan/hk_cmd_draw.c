@@ -738,6 +738,12 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    hk_attachment_init(&render->stencil_att, pRenderingInfo->pStencilAttachment);
 
    for (uint32_t i = 0; i < render->color_att_count; i++) {
+      if (pRenderingInfo->pColorAttachments[i].storeOp ==
+          VK_ATTACHMENT_STORE_OP_STORE)
+         render->stored |= BITFIELD_BIT(i);
+   }
+
+   for (uint32_t i = 0; i < render->color_att_count; i++) {
       hk_merge_render_iview(render, render->color_att[i].iview, false);
    }
 
@@ -988,6 +994,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->state.gfx.descriptors.root.draw.view_index = 0;
    cmd->state.gfx.descriptors.root_dirty = true;
 
+   hk_rp_merge_begin(cmd, pRenderingInfo, incomplete_render_area);
+
    /* A resumed pass's stream comes after the compute recorded before it, as
     * a new pass's does: a later launch must not join that stream ahead of the
     * pass, and a render chain may move a stream of markers behind it
@@ -1009,6 +1017,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    cs->cr.bg.main = render->cr.bg.main;
    cs->cr.zls_control = render->cr.zls_control;
+   cs->zls_full = render->cr.zls_control;
 
    /* Reordering barrier for post-gfx, in case we had any. */
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
@@ -1183,9 +1192,12 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
  * for a pass in one control stream, begun and ended in this command buffer,
  * so that every stream that loaded it is the one patched here. As Gallium's
  * batches do (agx_pipe.c: z_store = batch->resolve & PIPE_CLEAR_DEPTH).
+ * hk_render_zs_use gives the accesses its loads and stores serve (HK_ZS_*),
+ * all of them but for such a pass; a render that joins passes (rpmerge)
+ * serves its passes' (hk_queue.c).
  */
-static void
-hk_trim_zls(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+static uint8_t
+hk_render_zs_use(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
@@ -1193,22 +1205,32 @@ hk_trim_zls(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (HK_PERF(dev, ZSSTORE) || render->nr_gfx_cs != 1 ||
        (render->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
-      return;
+      return HK_ZS_ALL;
 
-   if (!render->z_layout && !render->s_layout)
-      return;
-
-   struct agx_zls zls = render->zls_args;
    uint8_t a = render->zs_access;
    bool z_write = (a & HK_ZS_WRITE_Z) || render->depth_att.clear ||
                   render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE;
    bool s_write = (a & HK_ZS_WRITE_S) || render->stencil_att.clear ||
                   render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE;
 
-   zls.z_store &= z_write;
-   zls.z_load &= z_write || (a & HK_ZS_READ_Z);
-   zls.s_store &= s_write;
-   zls.s_load &= s_write || (a & HK_ZS_READ_S);
+   return (a & (HK_ZS_READ_Z | HK_ZS_READ_S)) | (z_write ? HK_ZS_WRITE_Z : 0) |
+          (s_write ? HK_ZS_WRITE_S : 0);
+}
+
+static void
+hk_trim_zls(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   uint8_t use = cs->zs_use;
+
+   if (use == HK_ZS_ALL || (!render->z_layout && !render->s_layout))
+      return;
+
+   struct agx_zls zls = render->zls_args;
+   zls.z_store &= !!(use & HK_ZS_WRITE_Z);
+   zls.z_load &= !!(use & (HK_ZS_WRITE_Z | HK_ZS_READ_Z));
+   zls.s_store &= !!(use & HK_ZS_WRITE_S);
+   zls.s_load &= !!(use & (HK_ZS_WRITE_S | HK_ZS_READ_S));
 
    agx_pack_zls_control(&cs->cr.zls_control, render->z_layout, render->s_layout,
                         &zls);
@@ -1227,12 +1249,17 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (cs) {
       cs->cr.eot.main = render->cr.eot.main;
+      cs->zls_full = cs->cr.zls_control;
+      cs->zs_use = hk_render_zs_use(cmd);
       hk_trim_zls(cmd, cs);
 
       /* The pass goes on in the stream of the one that resumes it, which a
        * submission may run with this one as one render (hk_queue.c) */
       cs->suspends = render->flags & VK_RENDERING_SUSPENDING_BIT;
    }
+
+   /* The next pass may continue this one (rpmerge) */
+   hk_rp_merge_end(cmd, cs);
 
    /* Only that control stream's end-of-tile program resolves, on every tile,
     * drawn or not: with no control stream (a resumed pass with no draws),
@@ -4721,6 +4748,9 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
    cs->cr.vertex_stores |=
       gfx->xfb_enabled || (hw_vs && hw_vs->b.info.writes_memory);
+
+   struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   cs->fs_stores |= fs && fs->info.fs.writes_memory;
 
    /* Only a plain vertex shader's accesses are followed */
    if (!cs->cr.vertex_images) {
