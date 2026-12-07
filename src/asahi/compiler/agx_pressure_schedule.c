@@ -39,7 +39,10 @@ struct sched_ctx {
     * the loads with ldfree; early only within the shader's own occupancy
     * tier (tg_budget), as their latency is a texture's fraction: with the
     * textures' two tiers, a reduction's kernel went from 1,024 threads to
-    * 640 (Cyberpunk 2077's 80ebb44f, 67 to 151 registers) */
+    * 640 (Cyberpunk 2077's 80ebb44f, 67 to 151 registers). The tier's
+    * allocator margin is doubled: the loads' vectors take aligned registers
+    * the model does not count (80ebb44f: a modelled peak of 65 halves took
+    * 79, the early loads' 90 took 111, past the tier's 104) */
    bool early_tg;
    signed tg_budget;
 
@@ -879,7 +882,7 @@ agx_pressure_schedule(agx_context *ctx)
       .early_load = early_tex && (agx_g15_latency() & AGX_G15_LAT_LOAD),
       .early_tg = early_tex && (agx_g15_latency() & AGX_G15_LAT_TG),
       .budget = budget,
-      .tg_budget = own,
+      .tg_budget = own - 16,
       .first_reader = first_reader,
    };
    util_dynarray_init(&sctx.readers, memctx);
