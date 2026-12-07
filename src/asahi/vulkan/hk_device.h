@@ -282,6 +282,7 @@ enum hk_perftest {
    HK_PERF_CLEARFILL = BITFIELD64_BIT(31),
    HK_PERF_NOCLEARFAST = BITFIELD64_BIT(32),
    HK_PERF_CFSTATS = BITFIELD64_BIT(33),
+   HK_PERF_NORPMERGE2 = BITFIELD64_BIT(34),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
