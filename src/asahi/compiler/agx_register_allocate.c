@@ -1934,8 +1934,10 @@ agx_g15_file_align(agx_context *ctx, unsigned max_ncomps)
 {
    bool top = ctx->key->dev.gpu_generation >= 15 &&
               (agx_g15_spill() & AGX_G15_SPILL_TOP);
-   return (top && max_ncomps == 8 && !agx_g15_any_low_only(ctx)) ? 4
-                                                                  : max_ncomps;
+   if (!top || max_ncomps != 8 || agx_g15_any_low_only(ctx))
+      return max_ncomps;
+
+   return 4;
 }
 
 static unsigned
