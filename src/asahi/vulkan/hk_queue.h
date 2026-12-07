@@ -13,6 +13,12 @@
 
 struct hk_device;
 
+/* G15: what a command buffer's first render takes from the command buffers
+ * submitted before it: a dependency, or one through images or of execution
+ * only (hk_queue_head) */
+#define HK_HEAD_DEP  (1 << 0)
+#define HK_HEAD_SOFT (1 << 1)
+
 struct hk_queue {
    struct vk_queue vk;
 
@@ -45,6 +51,16 @@ struct hk_queue {
     * fragment stages, and no render has waited since (asahi_fill_vdm_command)
     */
    bool vertex_dep_pending;
+
+   /* G15: what the command buffers submitted before leave for the next one's
+    * first render: a dependency (tail_dep), one through images or of
+    * execution only (tail_soft), and the stages that the writes they made
+    * available reach since a render last waited (avail); the next render's
+    * share of it (head_carry, HK_HEAD_*), set while it is submitted
+    * (hk_queue_head) */
+   bool tail_dep, tail_soft;
+   VkPipelineStageFlags2 avail;
+   uint8_t head_carry;
 
    /* G15: compute work no later render has waited for, a report behind a
     * render not counted */

@@ -244,14 +244,16 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    /* A render with no dependency on render work before it may run its vertex
     * stage under the earlier renders' fragment stages: one through images or
     * of execution only counts only if its vertex side accesses images or
-    * stores (hk_cmd_buffer_dependency). One that did not count stays pending
+    * stores (hk_cmd_buffer_dependency). A command buffer's first render adds
+    * what the command buffers before it left (head_carry, hk_queue_head). One that did not count stays pending
     * for the renders after it until a render waits, as the kernel may run a
     * vertex stage several renders ahead.
     */
    bool pending = cs->cr.vertex_dep_image || cs->cr.vertex_dep_exec ||
-                  queue->vertex_dep_pending;
+                  queue->vertex_dep_pending ||
+                  (queue->head_carry & HK_HEAD_SOFT);
    bool overlap =
-      !cs->cr.vertex_dep &&
+      !cs->cr.vertex_dep && !(queue->head_carry & HK_HEAD_DEP) &&
       !(pending && (cs->cr.vertex_images || cs->cr.vertex_stores)) &&
       !cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15 &&
       !HK_PERF(dev, NOOVERLAP);
@@ -1313,6 +1315,43 @@ hk_join_zls(struct agx_zls_control_packed *out, struct hk_cs **all,
 
 /* A chain's render command, as one stream's: the first's, which links to the
  * others */
+/*
+ * G15: what the command buffers submitted before leave for a command buffer's
+ * first render, and what it leaves for the next. A dependency that the
+ * barriers after their last render recorded stands; so does a chain from the
+ * writes they made available (avail) into the barriers this one records
+ * before a render waits, which may chain to each other's (their destination
+ * stages taken whole). A chain into those that reach the vertex stage as
+ * memory is a dependency, through an image one through images.
+ * A render that waited at recording follows every render before it, so the
+ * writes made available before it end there; one that waits only for the
+ * carried dependency leaves them, which is no less safe.
+ */
+static uint8_t
+hk_queue_head(struct hk_queue *queue, const struct hk_cmd_buffer *cmd)
+{
+   VkPipelineStageFlags2 avail = queue->avail;
+
+   if (avail & cmd->head_src)
+      avail |= cmd->head_dst;
+
+   bool dep = queue->tail_dep || (avail & cmd->head_mem);
+   bool soft = queue->tail_soft || (avail & cmd->head_img);
+
+   if (cmd->rendered) {
+      queue->avail = (cmd->head_live ? avail : 0) | cmd->tail_avail;
+      queue->tail_dep = cmd->tail_dep;
+      queue->tail_soft = cmd->tail_soft;
+   } else {
+      /* No render: what it leaves adds to what was left before it */
+      queue->avail = avail | cmd->tail_avail;
+      queue->tail_dep = dep || cmd->tail_dep;
+      queue->tail_soft = soft || cmd->tail_soft;
+   }
+
+   return (dep ? HK_HEAD_DEP : 0) | (soft ? HK_HEAD_SOFT : 0);
+}
+
 static void
 hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
                struct hk_cs *merged)
@@ -1604,19 +1643,27 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
    struct hk_cs **all = malloc(sizeof(*all) * command_count);
    struct hk_chain_span *spans = malloc(sizeof(*spans) * command_count);
-   if (!all || !spans) {
+   uint8_t *heads = calloc(command_count, 1);
+   if (!all || !spans || !heads) {
       free(all);
       free(spans);
+      free(heads);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   /* G15: each command buffer's first render takes what the ones before it
+    * left (hk_queue_head) */
    unsigned n = 0;
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmdbuf =
          (struct hk_cmd_buffer *)submit->command_buffers[i];
+      uint8_t head = hk_queue_head(queue, cmdbuf);
 
-      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node)
+      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         if (cs->type == HK_CS_VDM && cs->cr.vertex_dep_head)
+            heads[n] = head;
          all[n++] = cs;
+      }
    }
    assert(n == command_count);
 
@@ -1624,6 +1671,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    if (!hk_patch_chains(dev, queue, all, n, spans, nr_spans)) {
       free(all);
       free(spans);
+      free(heads);
       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 
@@ -1631,17 +1679,23 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       struct hk_chain_span *span = &spans[s];
 
       if (span->first == span->last) {
+         queue->head_carry = heads[span->first];
          hk_submit_cs(dev, queue, &payload, all[span->first], &nr_vdm, &nr_cdm);
+         queue->head_carry = 0;
          continue;
       }
 
-      /* The chain's render, then what ran between its streams */
+      /* The chain's render, then what ran between its streams; the render
+       * takes what its streams' command buffers took */
       struct hk_cs merged;
       hk_merge_chain(all, span, &merged);
       perf_debug_dev(&dev->dev, "Render chain: %u streams as one render%s",
                      merged.stats.merged + 1,
                      span->joins ? ", joining passes (rpmerge)" : "");
+      for (unsigned j = span->first; j <= span->last; ++j)
+         queue->head_carry |= heads[j];
       hk_submit_cs(dev, queue, &payload, &merged, &nr_vdm, &nr_cdm);
+      queue->head_carry = 0;
 
       for (unsigned j = span->first + 1; j < span->last; ++j) {
          if (all[j]->type == HK_CS_CDM)
@@ -1651,6 +1705,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
    free(all);
    free(spans);
+   free(heads);
    hk_rp_merge_report(dev, false);
 
    /* Fewer commands than streams when render chains merged */
