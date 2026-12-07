@@ -171,3 +171,155 @@ agx_opt_register_cache(agx_context *ctx)
       }
    }
 }
+
+/* The opcodes Apple's constant programs write uniforms with (the 8,027 of
+ * Cyberpunk 2077's D3DMetal shader cache, macOS 27.2.1, G15C: besides the
+ * movs, fmul, fadd, rcp, bfeil, ffma, convert, the bitops, iadd, fmin and
+ * fmax, cmpsel, imadd, floor, bfi, exp2, hfma, rsqrt, rint, log2) */
+static bool
+uniform_dest_op(enum agx_opcode op)
+{
+   switch (op) {
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_HFMA:
+   case AGX_OPCODE_RCP:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_EXP2:
+   case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_CONVERT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+overlaps(agx_index x, enum agx_index_type type, unsigned base, unsigned n)
+{
+   return x.type == type && x.value < base + n &&
+          base < x.value + agx_index_size_16(x);
+}
+
+/* Whether I reads or writes the uniform halves [base, base + n) */
+static bool
+touches_uniform(const agx_instr *I, unsigned base, unsigned n)
+{
+   if (I->op == AGX_OPCODE_UNIFORM_STORE) {
+      unsigned at = I->src[1].value;
+      unsigned len = agx_index_size_16(I->src[0]) * util_last_bit(I->mask);
+
+      if (at < base + n && base < at + len)
+         return true;
+   }
+
+   agx_foreach_src(I, s) {
+      if (overlaps(I->src[s], AGX_INDEX_UNIFORM, base, n))
+         return true;
+   }
+
+   agx_foreach_dest(I, d) {
+      if (overlaps(I->dest[d], AGX_INDEX_UNIFORM, base, n))
+         return true;
+   }
+
+   return false;
+}
+
+/* The instruction of S's block that sets the register r S stores, if nothing
+ * between reads r or reads or writes the uniform */
+static agx_instr *
+stored_def(agx_block *block, agx_instr *S, agx_index r)
+{
+   unsigned n = agx_index_size_16(r);
+
+   if (S->link.prev == &block->instructions)
+      return NULL;
+
+   agx_foreach_instr_in_block_from_rev(block, J, agx_prev_op(S)) {
+      bool writes = false, reads = false;
+
+      agx_foreach_dest(J, d)
+         writes |= overlaps(J->dest[d], AGX_INDEX_REGISTER, r.value, n);
+
+      agx_foreach_src(J, s)
+         reads |= overlaps(J->src[s], AGX_INDEX_REGISTER, r.value, n);
+
+      if (writes)
+         return J;
+
+      if (reads || touches_uniform(J, S->src[1].value, n))
+         return NULL;
+   }
+
+   return NULL;
+}
+
+/*
+ * G15's preamble: an ALU result that only a uniform store reads is written to
+ * the uniform by its own instruction, and the store (a mov) is gone, as in
+ * Apple's constant programs (fmul u109, fadd u115, rcp u142, cmpsel u255l in
+ * Cyberpunk 2077's D3DMetal shader cache, macOS 27.2.1). A store of one 16 or
+ * 32-bit value whose register is dead after it, set by an instruction of the
+ * same block that nothing between reads, with no read or write of the uniform
+ * between; the instruction must pack as it did, one instruction. After RA and
+ * the pseudo-ops' lowering, before the register cache's hints.
+ */
+void
+agx_opt_uniform_dest_g15(agx_context *ctx)
+{
+   agx_compute_postra_liveness(ctx);
+
+   agx_foreach_block(ctx, block) {
+      BITSET_DECLARE(live, AGX_NUM_REGS);
+      memcpy(live, block->reg_live_out, sizeof(live));
+
+      agx_foreach_instr_in_block_safe_rev(block, S) {
+         if (S->op != AGX_OPCODE_UNIFORM_STORE) {
+            postra_liveness_ins(live, S);
+            continue;
+         }
+
+         agx_index r = S->src[0];
+         agx_instr *D = NULL;
+
+         if (S->mask == 1 && r.type == AGX_INDEX_REGISTER &&
+             (r.size == AGX_SIZE_16 || r.size == AGX_SIZE_32) &&
+             S->src[1].type == AGX_INDEX_IMMEDIATE &&
+             !BITSET_TEST_COUNT(live, r.value, agx_index_size_16(r)))
+            D = stored_def(block, S, r);
+
+         if (D && D->nr_dests == 1 && uniform_dest_op(D->op) &&
+             agx_is_equiv(D->dest[0], r) && D->dest[0].size == r.size &&
+             !D->g15_cr_dst) {
+            agx_index old = D->dest[0];
+            unsigned before = agx3_packed_count(D);
+
+            D->dest[0] = agx_uniform(S->src[1].value, r.size);
+
+            if (before >= 1 && agx3_packed_count(D) == before) {
+               agx_remove_instruction(S);
+               continue;
+            }
+
+            D->dest[0] = old;
+         }
+
+         postra_liveness_ins(live, S);
+      }
+   }
+}
