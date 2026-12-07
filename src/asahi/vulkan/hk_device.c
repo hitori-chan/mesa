@@ -71,6 +71,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"noclearfast", HK_PERF_NOCLEARFAST, "G15: a render pass with no draw whose stored clears are all on compressed levels runs as a render, not as Metal's fast clear (its tiles set solid by compute)"},
    {"clearfill", HK_PERF_CLEARFILL, "G15: such a pass's clears on uncompressed levels are filled by compute too"},
    {"cfstats",   HK_PERF_CFSTATS,  "G15: the passes cleared by compute and kept on stderr (hk-exp: clearfast:)"},
+   {"rpmerge2",  HK_PERF_RPMERGE2, "G15: a barrier between two passes on the same attachments keeps them in one render unless its scopes meet the attachments' accesses and the render's stages"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -388,6 +389,11 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    dev->perftest = pdev->perftest;
+
+   if (HK_PERF(dev, RPMERGE2) && pdev->dev.params.gpu_generation >= 15)
+      fprintf(stderr, "hk-exp: rpmerge2: a barrier keeps two passes in one "
+                      "render unless its scopes meet the attachments' "
+                      "accesses and the render's stages\n");
 
    if (HK_PERF(dev, NOROBUST)) {
       dev->vk.enabled_features.robustBufferAccess = false;
