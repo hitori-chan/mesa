@@ -12,6 +12,8 @@
  * and library, and replays.
  */
 
+#include <stdio.h>
+
 #include "agx_esl.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -427,6 +429,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
                : hwrt         ? HK_RT_TRACE_MISS
                               : HK_RT_TRACE_WALK,
       .g15 = hwrt,
+      .ray_user_loop = HK_PERF(dev, AHULOOP),
    };
 
    /* The any-hits in a user slot's program, run where the unit meets the
@@ -439,9 +442,10 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
    if (hwrt && hk_ray_user_enabled(dev)) {
       const char *why = hk_nir_rt_user_refusal(&kernel_info);
       nir_shader *p = NULL;
+      bool lanes = false;
       if (!why) {
          p = hk_nir_build_rt_user_program(options, &kernel_info, &payload_in,
-                                          &payload_out, &why);
+                                          &payload_out, &lanes, &why);
       }
       if (p) {
          hk_preprocess_nir_internal(vk_dev->physical, p);
@@ -453,6 +457,14 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
 
          struct agx_shader_part bin = {0};
          why = hk_ray_user_compile(dev, p, &bin);
+         if (HK_PERF(dev, AHUSTATS)) {
+            fprintf(stderr,
+                    "hk-exp: ahu: %s, %u B, %u registers, payload in 0x%x out "
+                    "0x%x%s%s\n",
+                    lanes ? "a lane a leaf" : "the first lane's loop",
+                    bin.info.binary_size, bin.info.nr_gprs / 2, payload_in,
+                    payload_out, why ? ", refused: " : "", why ? why : "");
+         }
          if (!why) {
             user.code = bin.binary;
             user.code_size = bin.info.binary_size;
