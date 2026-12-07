@@ -434,8 +434,17 @@ nir_format_unpack_11f11f10f(nir_builder *b, nir_def *packed)
 nir_def *
 nir_format_pack_11f11f10f(nir_builder *b, nir_def *color)
 {
-   /* 10 and 11-bit floats are unsigned.  Clamp to non-negative */
-   nir_def *clamped = nir_fmax(b, color, nir_imm_float(b, 0));
+   assert(color->bit_size == 32);
+
+   /* 10 and 11-bit floats are unsigned.  Clamp to non-negative, in integers:
+    * a NaN of either sign is a positive NaN (GL_EXT_packed_float, Vulkan's
+    * "Unsigned 11-Bit Floating-Point Numbers"), where a max returning the
+    * other operand made it 0. A float below 0xff800001 as an integer is
+    * negative and not a NaN, -0 to -infinity; a negative NaN keeps its sign,
+    * which the masks below drop.
+    */
+   nir_def *clamped = nir_bcsel(b, nir_ilt_imm(b, color, (int32_t)0xff800001),
+                                nir_imm_int(b, 0), color);
 
    nir_def *undef = nir_undef(b, 1, color->bit_size);
    nir_def *p1 = nir_pack_half_2x16_split(b, nir_channel(b, clamped, 0),
@@ -535,6 +544,38 @@ nir_format_pack_r9g9b9e5(nir_builder *b, nir_def *color)
    return packed;
 }
 
+/*
+ * The 32-bit float of each channel, its bits built in integers so that a NaN
+ * keeps its payload: nir_format_unpack_11f11f10f's conversion through half
+ * floats leaves a NaN's to the hardware. For the format conversions of copies,
+ * which move bits (vk_meta's convert_texel): a normal's exponent rebiased from
+ * 15 to 127 under its mantissa, a NaN or infinity's set to all ones, a denormal
+ * its mantissa in units of 2^-20 (the 10-bit channel's 2^-19), exact.
+ */
+static nir_def *
+unpack_11f11f10f_exact(nir_builder *b, nir_def *packed)
+{
+   static const unsigned shift[3] = {0, 11, 22}, mbits[3] = {6, 6, 5};
+   nir_def *chans[3];
+
+   for (unsigned i = 0; i < 3; i++) {
+      unsigned m = mbits[i];
+      nir_def *v = nir_ubitfield_extract_imm(b, packed, shift[i], m + 5);
+      nir_def *e = nir_ushr_imm(b, v, m);
+      nir_def *top = nir_ishl_imm(b, v, 23 - m);
+
+      nir_def *bits = nir_bcsel(b, nir_ieq_imm(b, e, 31),
+                                nir_ior_imm(b, top, 0x7f800000),
+                                nir_iadd_imm(b, top, 112u << 23));
+      nir_def *denorm =
+         nir_fmul_imm(b, nir_u2f32(b, v), 1.0 / (double)(1u << (14 + m)));
+
+      chans[i] = nir_bcsel(b, nir_ieq_imm(b, e, 0), denorm, bits);
+   }
+
+   return nir_vec(b, chans, 3);
+}
+
 nir_def *
 nir_format_unpack_rgba(nir_builder *b, nir_def *packed,
                        enum pipe_format format)
@@ -549,7 +590,7 @@ nir_format_unpack_rgba(nir_builder *b, nir_def *packed,
    }
 
    case PIPE_FORMAT_R11G11B10_FLOAT: {
-      nir_def *rgb = nir_format_unpack_11f11f10f(b, packed);
+      nir_def *rgb = unpack_11f11f10f_exact(b, packed);
       return nir_vec4(b, nir_channel(b, rgb, 0),
                       nir_channel(b, rgb, 1),
                       nir_channel(b, rgb, 2),
