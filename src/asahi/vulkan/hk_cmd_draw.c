@@ -1191,13 +1191,19 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
  * An aspect no draw of the pass writes holds in memory what its tiles hold, so
  * no stream needs to store it, whatever the store op (DXVK's tiler path gives
  * STORE_OP_NONE to a read-only depth, dxvk_context.cpp adjustAttachmentLoad
- * StoreOps); an aspect no draw reads or writes needs no load either. Done only
- * for a pass in one control stream, begun and ended in this command buffer,
- * so that every stream that loaded it is the one patched here. As Gallium's
- * batches do (agx_pipe.c: z_store = batch->resolve & PIPE_CLEAR_DEPTH).
- * hk_render_zs_use gives the accesses its loads and stores serve (HK_ZS_*),
- * all of them but for such a pass; a render that joins passes (rpmerge)
- * serves its passes' (hk_queue.c).
+ * StoreOps); an aspect no draw reads or writes needs no load either. Done for
+ * a pass in one control stream in this command buffer, so that the stream
+ * patched here is the one that loaded it. A suspended or resumed pass's part
+ * too: each part is a stream of its own, and the draws' accesses are that
+ * part's (hk_CmdBeginRendering starts them anew); a part that writes no
+ * aspect leaves in memory what it loaded or what an earlier part stored, so
+ * only a part that writes stores it (vkd3d-proton begins every pass
+ * suspended: Elden Ring's light passes, which test depth without writing it,
+ * stored depth and stencil every time). As Gallium's batches do (agx_pipe.c:
+ * z_store = batch->resolve & PIPE_CLEAR_DEPTH). hk_render_zs_use gives the
+ * accesses its loads and stores serve (HK_ZS_*), all of them but for such a
+ * pass; a render that joins passes (rpmerge, render chains) serves its
+ * passes' (hk_queue.c).
  */
 static uint8_t
 hk_render_zs_use(struct hk_cmd_buffer *cmd)
@@ -1205,9 +1211,7 @@ hk_render_zs_use(struct hk_cmd_buffer *cmd)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
 
-   if (HK_PERF(dev, ZSSTORE) || render->nr_gfx_cs != 1 ||
-       (render->flags &
-        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
+   if (HK_PERF(dev, ZSSTORE) || render->nr_gfx_cs != 1)
       return HK_ZS_ALL;
 
    uint8_t a = render->zs_access;
