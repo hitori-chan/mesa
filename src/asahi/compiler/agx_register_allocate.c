@@ -2128,10 +2128,20 @@ agx_ra(agx_context *ctx)
    bool spilling = (effective_demand > max_possible_regs);
    bool remat = false;
 
+   /* AGX_G15_PRE=regs: a G15 preamble takes the whole register file. No
+    * launch field declares a G15 program's registers (compute-program.md, The
+    * GPR count) and Apple's fragment constant programs reach r93, where a
+    * bound at the demand's occupancy step only splits the preamble's live
+    * ranges (copies its 64-bit addresses and vector loads move through) and
+    * rematerializing its constants saves no wave.
+    */
+   bool pre_regs = g15 && ctx->is_preamble && !ctx->key->is_helper &&
+                   (agx_g15_pre() & AGX_G15_PRE_REGS);
+
    /* If we need multiple waves, see if we can rematerialize constants to save
     * waves. If we only have a single wave regardless, this is pointless.
     */
-   if (effective_demand > agx_round_registers(1) && !spilling) {
+   if (effective_demand > agx_round_registers(1) && !spilling && !pre_regs) {
       unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
 
       /* Worst-case assume we need 6 16-bit registers for constants, for a
@@ -2276,7 +2286,7 @@ agx_ra(agx_context *ctx)
     * affecting occupancy. This reduces live range splitting.
     */
    unsigned max_regs = agx_occupancy_for_register_count(demand).max_registers;
-   if (ctx->key->is_helper || force_spilling)
+   if (ctx->key->is_helper || force_spilling || pre_regs)
       max_regs = max_possible_regs;
 
    /* ...within the register file */
