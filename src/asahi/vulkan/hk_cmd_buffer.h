@@ -177,6 +177,9 @@ struct hk_attachment {
 
    bool clear;
    uint32_t clear_colour[4];
+
+   /* The pass keeps what it wrote: a store op of STORE, or a resolve */
+   bool store;
 };
 
 struct hk_bg_eot {
@@ -1141,6 +1144,8 @@ hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 }
 
 void hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd);
+bool hk_clear_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_clear_fast_report(struct hk_device *dev, bool final);
 void hk_robust_batch_flush(struct hk_cmd_buffer *cmd);
 struct hk_robust_batch *hk_robust_batch_begin(struct hk_cmd_buffer *cmd);
 void hk_robust_batch_end(struct hk_cmd_buffer *cmd, struct hk_robust_batch *b);
@@ -1153,6 +1158,11 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.gfx;
    bool g15 = hk_cmd_buffer_device(cmd)->dev.params.gpu_generation >= 15;
+
+   /* clearfast: an empty pass's clears by compute, the pass
+    * dropped (hk_cmd_buffer.c) */
+   if (cs && cs->stats.cmds == 0 && g15 && hk_clear_fast(cmd, cs))
+      cs = NULL;
 
    /* G15 keeps an empty pass and clears through its background program. A
     * pass with nothing to clear only loads and stores its tiles back: it is

@@ -7,6 +7,9 @@
 #include "hk_cmd_buffer.h"
 #include "hk_video.h"
 
+#include <inttypes.h>
+#include <stdio.h>
+
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_device.h"
@@ -2000,4 +2003,180 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
     */
    list_del(&cs->node);
    hk_cs_destroy(cs);
+}
+
+/*
+ * clearfast (G15, unless HK_PERFTEST=noclearfast): a render pass with no draw
+ * whose stored clears are all on compressed levels clears them by compute and
+ * is dropped. Metal
+ * does so: endRenderPassCommon turns an empty render whose attachments are
+ * all compressed (FramebufferGen3::isFastClearConversionAllowedForEmptyRender)
+ * into a fast clear that sets their tiles solid (AGXMetalG15X_M1_272
+ * 0x24c3ebf0c, 0x24bf36280), where the render ran the background and
+ * end-of-tile programs on every tile: 28 us for a 2560x1600 one-target clear
+ * whatever its format, 343 us for Cyberpunk 2077's 4096x4096 Z16 shadow map.
+ * libagx_fast_clear writes a 16x16 tile's 8 B of metadata and 8 copies of the
+ * colour, as vkCmdClearColorImage does (hk_clear_image). With
+ * HK_PERFTEST=clearfill an uncompressed level is filled by compute too
+ * (libagx_fill_uint4), as G13's hk_optimize_empty_vdm does; Metal keeps the
+ * render for one.
+ *
+ * Only a pass begun and ended in this command buffer as one stream with no
+ * compute of its own: the clears' compute stream takes the render's place,
+ * and a render after it waits for it (hk_queue.c, compute_pending).
+ */
+static enum hk_cf
+hk_clear_fast_kind(const struct hk_attachment *att, VkImageAspectFlags aspect,
+                   bool fill)
+{
+   const struct hk_image_view *view = att->iview;
+
+   /* Nothing to clear: not cleared, or not kept */
+   if (!att->clear || !att->store || !view || !(view->vk.aspects & aspect))
+      return HK_CF_COUNT;
+
+   const struct hk_image *image =
+      container_of(view->vk.image, struct hk_image, vk);
+
+   if (image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.samples > 1 ||
+       (aspect == VK_IMAGE_ASPECT_COLOR_BIT && image->plane_count > 1))
+      return HK_CF_SHAPE;
+
+   const struct ail_layout *layout =
+      &image->planes[hk_image_aspects_to_plane(image, aspect)].layout;
+
+   if (layout->tiling == AIL_TILING_LINEAR ||
+       layout->tiling == AIL_TILING_INTERCHANGE)
+      return HK_CF_SHAPE;
+
+   if (ail_is_level_logically_compressed(layout, view->vk.base_mip_level))
+      return HK_CF_FAST;
+
+   return fill ? HK_CF_FILL : HK_CF_UNCOMPRESSED;
+}
+
+static inline void
+hk_clear_fast_count(struct hk_device *dev, uint64_t *count)
+{
+   if (HK_PERF(dev, CFSTATS))
+      p_atomic_inc(count);
+}
+
+bool
+hk_clear_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   if (HK_PERF(dev, NOCLEARFAST))
+      return false;
+
+   bool clears = render->depth_att.clear || render->stencil_att.clear;
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      clears |= render->color_att[i].clear;
+
+   /* A pass with no clear only loads and stores: dropped as it was */
+   if (!clears)
+      return false;
+
+   struct hk_attachment *atts[HK_MAX_RTS + 2];
+   VkImageAspectFlags aspects[HK_MAX_RTS + 2];
+   unsigned n = 0;
+
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      atts[n] = &render->color_att[i];
+      aspects[n++] = VK_IMAGE_ASPECT_COLOR_BIT;
+   }
+
+   atts[n] = &render->depth_att;
+   aspects[n++] = VK_IMAGE_ASPECT_DEPTH_BIT;
+   atts[n] = &render->stencil_att;
+   aspects[n++] = VK_IMAGE_ASPECT_STENCIL_BIT;
+
+   enum hk_cf why = HK_CF_PASSES;
+
+   /* An image clear covers the attachment's every texel and the pass's
+    * layers 0 to the last view: a smaller render area, or views with a gap,
+    * clear less (hk_CmdBeginRendering clears those by a draw anyway) */
+   bool incomplete =
+      render->area.offset.x > 0 || render->area.offset.y > 0 ||
+      render->area.extent.width < render->cr.width ||
+      render->area.extent.height < render->cr.height ||
+      (render->view_mask &&
+       render->view_mask != BITFIELD64_MASK(render->cr.layers));
+
+   if (incomplete || (render->flags & (VK_RENDERING_SUSPENDING_BIT |
+                         VK_RENDERING_RESUMING_BIT |
+                         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
+       render->nr_gfx_cs != 1 || render->eot_resolve ||
+       cs->timestamp.end.handle ||
+       agx_tilebuffer_spills(&render->tilebuffer) ||
+       cmd->current_cs.pre_gfx || cmd->current_cs.post_gfx)
+      why = HK_CF_PASS;
+
+   enum hk_cf kind[HK_MAX_RTS + 2] = {0};
+   bool fill = HK_PERF(dev, CLEARFILL);
+
+   for (unsigned i = 0; i < n && why == HK_CF_PASSES; ++i) {
+      kind[i] = hk_clear_fast_kind(atts[i], aspects[i], fill);
+
+      if (kind[i] == HK_CF_SHAPE || kind[i] == HK_CF_UNCOMPRESSED)
+         why = kind[i];
+   }
+
+   if (why != HK_CF_PASSES) {
+      hk_clear_fast_count(dev, &dev->cf.count[why]);
+      return false;
+   }
+
+   perf_debug(cmd, "Empty render pass cleared by compute");
+
+   for (unsigned i = 0; i < n; ++i) {
+      if (kind[i] != HK_CF_FAST && kind[i] != HK_CF_FILL)
+         continue;
+
+      clear_attachment_as_image(
+         cmd, render, atts[i],
+         aspects[i] == VK_IMAGE_ASPECT_COLOR_BIT ? ~0 : aspects[i]);
+      hk_clear_fast_count(dev, &dev->cf.count[kind[i]]);
+   }
+
+   /* The stream is replaced by the clears' */
+   list_del(&cs->node);
+   hk_cs_destroy(cs);
+   hk_clear_fast_count(dev, &dev->cf.count[HK_CF_PASSES]);
+   return true;
+}
+
+void
+hk_clear_fast_report(struct hk_device *dev, bool final)
+{
+   if (!HK_PERF(dev, CFSTATS) || dev->dev.params.gpu_generation < 15)
+      return;
+
+   uint64_t now = os_time_get_nano();
+   uint64_t then = p_atomic_read(&dev->cf.printed_ns);
+
+   if (!final && now < then + 5000000000ull)
+      return;
+
+   if (p_atomic_cmpxchg(&dev->cf.printed_ns, then, now) != then && !final)
+      return;
+
+   uint64_t c[HK_CF_COUNT], any = 0;
+   for (unsigned i = 0; i < HK_CF_COUNT; ++i) {
+      c[i] = p_atomic_read(&dev->cf.count[i]);
+      any |= c[i];
+   }
+
+   if (!any)
+      return;
+
+   fprintf(stderr,
+           "hk-exp: clearfast: %" PRIu64 " passes by compute (%" PRIu64
+           " attachments set solid, %" PRIu64 " filled); kept: uncompressed %"
+           PRIu64 " shape %" PRIu64 " pass %" PRIu64 "%s\n",
+           c[HK_CF_PASSES], c[HK_CF_FAST], c[HK_CF_FILL],
+           c[HK_CF_UNCOMPRESSED], c[HK_CF_SHAPE], c[HK_CF_PASS],
+           final ? " (end)" : "");
 }
