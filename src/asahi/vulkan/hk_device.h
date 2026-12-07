@@ -86,6 +86,9 @@ struct hk_result_cache {
 enum hk_rpm {
    /* A pass whose recording allows it to continue the pass before */
    HK_RPM_CANDIDATE,
+   /* Of those, ones whose pass before suspended and was resumed with no
+    * stream (xrpm: vkd3d-proton ends every pass so) */
+   HK_RPM_RESUMED,
    /* A submission ran it with the pass before as one render */
    HK_RPM_JOINED,
    /* Refused at the next pass's start: a barrier between needs memory (the
@@ -104,6 +107,17 @@ enum hk_rpm {
     * order */
    HK_RPM_STREAM,
    HK_RPM_STORES,
+   /* xrpm, across command buffers: a command buffer's last pass and a later
+    * one's first, with no stream between, weighed at submission; joined, or
+    * refused for the heads' commands (an event, a stream-less pass that does
+    * not end the first, too many barriers), a barrier, the second pass's
+    * attachments, shape or ops, or the render shape and shader stores */
+   HK_RPM_XCANDIDATE,
+   HK_RPM_XJOINED,
+   HK_RPM_XHEAD,
+   HK_RPM_XBARRIER,
+   HK_RPM_XPASS,
+   HK_RPM_XSTREAM,
    HK_RPM_COUNT,
 };
 
@@ -283,6 +297,7 @@ enum hk_perftest {
    HK_PERF_NOCLEARFAST = BITFIELD64_BIT(32),
    HK_PERF_CFSTATS = BITFIELD64_BIT(33),
    HK_PERF_NORPMERGE2 = BITFIELD64_BIT(34),
+   HK_PERF_NOXRPMERGE = BITFIELD64_BIT(35),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
