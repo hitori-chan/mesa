@@ -98,6 +98,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    }
 
    perf_debug(cmd, "Set event");
+   hk_rp_merge_refuse(cmd, HK_RPM_EVENT);
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_graphics(cmd);
    hk_queue_write(cmd, event->bo->va->addr, VK_EVENT_SET, false);
@@ -116,6 +117,7 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    }
 
    perf_debug(cmd, "Reset event");
+   hk_rp_merge_refuse(cmd, HK_RPM_EVENT);
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_graphics(cmd);
    hk_queue_write(cmd, event->bo->va->addr, VK_EVENT_RESET, false);
@@ -134,6 +136,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       return;
 
    perf_debug(cmd, "Wait events");
+   hk_rp_merge_refuse(cmd, HK_RPM_EVENT);
 
    for (uint32_t i = 0; i < eventCount; ++i)
       hk_cmd_buffer_dependency(cmd, &pDependencyInfos[i]);
