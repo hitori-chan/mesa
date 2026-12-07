@@ -143,6 +143,23 @@ agx_g15_pre(void)
 }
 
 /* clang-format off */
+static const struct debug_named_value agx_g15_cf_options[] = {
+   {"jmp", AGX_G15_CF_JMP, "G15: a jmp_exec_none over every if and else side of 5 instructions or more without a barrier or pixel fence, as Apple's code has, not Mesa's cost estimate (agx_opt_jmp_none)"},
+   {"tgbar", AGX_G15_CF_TGBAR, "G15: a threadgroup barrier at threadgroup scope (0x961), as Apple's threadgroup_barrier(mem_threadgroup), not 0x361 (a3_barrier)"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_cf_opt, "AGX_G15_CF", agx_g15_cf_options,
+                            AGX_G15_CF_DEFAULT)
+
+uint32_t
+agx_g15_cf(void)
+{
+   return debug_get_option_agx_g15_cf_opt();
+}
+
+/* clang-format off */
 static const struct debug_named_value agx_g15_lat_options[] = {
    {"load",   AGX_G15_LAT_LOAD,   "G15: issue device loads early as textures (agx_pressure_schedule)"},
    {"xblock", AGX_G15_LAT_XBLOCK, "G15: wait for a load or texture at its first reader in any block, not at each block's end (agx_insert_waits)"},
@@ -295,6 +312,9 @@ agx_g15_latency_key(void)
 
    if (agx_g15_pre() != AGX_G15_PRE_DEFAULT)
       key ^= 0x94d049bb133111ebull * (1 + (uint64_t)agx_g15_pre());
+
+   if (agx_g15_cf() != AGX_G15_CF_DEFAULT)
+      key ^= 0xd6e8feb86659fd93ull * (1 + (uint64_t)agx_g15_cf());
 
    return key;
 }
