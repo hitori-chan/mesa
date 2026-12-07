@@ -627,6 +627,150 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
     VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR |                                 \
     VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR)
 
+/*
+ * rpmerge2 (unless HK_PERFTEST=norpmerge2): a barrier between the passes
+ * concerns their attachments' memory only through its first scope (its stages and those
+ * logically earlier), which must meet the stages their accesses reach: the
+ * attachments' own (a depth write at the early tests, which a fragment-shader
+ * source takes in), and the destination stages (and those logically later) of
+ * the barriers recorded since whose first scope met them. A barrier naming
+ * the attachments' memory (an image barrier on a view's subresources or
+ * aliasing them, a buffer barrier on it) concerns it whatever its stages. And
+ * one that concerns it orders a non-attachment access only at a stage the
+ * render runs: work outside a render (compute, copies, the host) is recorded
+ * after the later pass, as no stream sits between the two, and waits for the
+ * whole render (each command waits on those before it, hk_queue.c).
+ *
+ * Metal on G15 keeps the same in one render: AGXMetalG15X 27.2's render
+ * encoder emits a VDM barrier word for a barrier from the vertex stage to the
+ * vertex stage, nothing from it to the fragment stage, and ends the render
+ * (restartRenderPass) only for one from the fragment stage; D3DMetal 4.0b3
+ * tracks a barrier per resource and ends a render encoder only when the
+ * resource's producer is that encoder (MPLCommandList::
+ * CheckBarrierDependencies). rp-merge2.md.
+ */
+#define HK_RPM_ATT_STAGES                                                      \
+   (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |                             \
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |                                  \
+    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |                              \
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT)
+
+/* Destination stages of work outside a render (the end of the pipe: none) */
+#define HK_RPM_OUTSIDE_STAGES                                                  \
+   (VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |    \
+    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |      \
+    VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |           \
+    VK_PIPELINE_STAGE_2_CLEAR_BIT |                                            \
+    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |                 \
+    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |                  \
+    VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |                           \
+    VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR |                                 \
+    VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR |                                 \
+    VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)
+
+/* The graphics pipelines' stages in logical order, the mesh pipeline's beside
+ * the primitive one's (a stage is then taken as later than some it is not,
+ * which only widens the scopes) */
+static const VkPipelineStageFlags2 hk_rpm_order[] = {
+   VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT,
+   VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT,
+   VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
+   VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
+   VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT,
+   VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT,
+   VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
+   VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT,
+   VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+};
+
+static VkPipelineStageFlags2
+hk_rpm_graphics(void)
+{
+   VkPipelineStageFlags2 all = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(hk_rpm_order); ++i)
+      all |= hk_rpm_order[i];
+
+   return all;
+}
+
+/* A stage mask with its aggregate bits spelt out */
+static VkPipelineStageFlags2
+hk_rpm_expand(VkPipelineStageFlags2 s)
+{
+   if (s & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)
+      s |= hk_rpm_graphics();
+
+   if (s & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT)
+      s |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+           VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+           VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+           VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+           VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+           VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+
+   if (s & VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT)
+      s |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+           VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+
+   return s;
+}
+
+/* Whether a first scope (src: its stages and those logically earlier) meets
+ * stages reached */
+static bool
+hk_rpm_reaches(VkPipelineStageFlags2 src, VkPipelineStageFlags2 reach)
+{
+   if (src & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+              VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
+      return reach != 0;
+
+   src = hk_rpm_expand(src);
+
+   int last = -1;
+   for (unsigned i = 0; i < ARRAY_SIZE(hk_rpm_order); ++i) {
+      if (src & hk_rpm_order[i])
+         last = i;
+   }
+
+   for (int i = 0; i <= last; ++i) {
+      if (reach & hk_rpm_order[i])
+         return true;
+   }
+
+   /* Other pipelines' stages, and the indirect read before a dispatch */
+   return (src & reach & ~hk_rpm_graphics()) ||
+          ((src & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) &&
+           (reach & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT));
+}
+
+/* A second scope: its stages and those logically later */
+static VkPipelineStageFlags2
+hk_rpm_later(VkPipelineStageFlags2 dst)
+{
+   if (dst & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+              VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
+      return ~(VkPipelineStageFlags2)0;
+
+   dst = hk_rpm_expand(dst);
+
+   VkPipelineStageFlags2 out = dst & ~hk_rpm_graphics();
+   bool on = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(hk_rpm_order); ++i) {
+      on |= !!(dst & hk_rpm_order[i]);
+      if (on)
+         out |= hk_rpm_order[i];
+   }
+
+   return out;
+}
+
 void
 hk_rp_merge_count(struct hk_device *dev, enum hk_rpm what)
 {
@@ -756,20 +900,42 @@ hk_rp_merge_covers_buffer(const struct hk_cmd_buffer *cmd,
    return size && hk_rp_merge_overlaps(cmd, addr, addr + size, NULL);
 }
 
+/* What a barrier names: no attachment, an attachment's memory, or all memory
+ * (a memory barrier) */
+enum hk_rpm_covers {
+   HK_RPM_COVERS_NONE,
+   HK_RPM_COVERS_NAMED,
+   HK_RPM_COVERS_ALL,
+};
+
 /* One barrier between the passes: whether one render honours it, and what it
- * asks of the passes' shaders then */
+ * asks of the passes' shaders then. reach: the stages the attachments'
+ * accesses reached before its command (rpmerge2) */
 static bool
 hk_rp_merge_dependency(struct hk_cmd_buffer *cmd, const void *pNext,
-                       VkPipelineStageFlags2 dst, VkAccessFlags2 src_access,
-                       VkAccessFlags2 dst_access, bool covers)
+                       VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
+                       VkAccessFlags2 src_access, VkAccessFlags2 dst_access,
+                       enum hk_rpm_covers covers, VkPipelineStageFlags2 reach)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
    const VkMemoryBarrierAccessFlags3KHR *access3 =
       vk_find_struct_const(pNext, MEMORY_BARRIER_ACCESS_FLAGS_3_KHR);
    if (access3 && (access3->srcAccessMask3 || access3->dstAccessMask3))
       return false;
 
+   bool att = covers != HK_RPM_COVERS_NONE;
+   bool inside = true;
+
+   if (!HK_PERF(dev, NORPMERGE2)) {
+      if (covers == HK_RPM_COVERS_ALL)
+         att = hk_rpm_reaches(src, reach);
+
+      inside = hk_rpm_expand(dst) & ~HK_RPM_OUTSIDE_STAGES;
+   }
+
    /* The attachments read through memory: sampled, as input attachments */
-   if (covers && (dst_access & ~HK_RPM_ATT_ACCESS))
+   if (att && inside && (dst_access & ~HK_RPM_ATT_ACCESS))
       return false;
 
    if (src_access & ~(HK_RPM_ATT_ACCESS | HK_READ_ACCESSES))
@@ -790,39 +956,63 @@ hk_rp_merge_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
    if (!cmd->rpm.cs)
       return;
 
+   /* The barriers of one command take effect together: each meets the stages
+    * reached before it, and those it reaches count from the next command */
+   VkPipelineStageFlags2 reach = cmd->rpm.reach, reached = 0;
+
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
 
-      if (!hk_rp_merge_dependency(cmd, b->pNext, b->dstStageMask,
-                                  b->srcAccessMask, b->dstAccessMask, true)) {
+      if (!hk_rp_merge_dependency(cmd, b->pNext, b->srcStageMask,
+                                  b->dstStageMask, b->srcAccessMask,
+                                  b->dstAccessMask, HK_RPM_COVERS_ALL, reach)) {
          hk_rp_merge_refuse(cmd, HK_RPM_BARRIER);
          return;
       }
+
+      if (hk_rpm_reaches(b->srcStageMask, reach))
+         reached |= hk_rpm_later(b->dstStageMask);
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
 
       if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
-          !hk_rp_merge_dependency(cmd, b->pNext, b->dstStageMask,
-                                  b->srcAccessMask, b->dstAccessMask,
-                                  hk_rp_merge_covers_buffer(cmd, b))) {
+          !hk_rp_merge_dependency(cmd, b->pNext, b->srcStageMask,
+                                  b->dstStageMask, b->srcAccessMask,
+                                  b->dstAccessMask,
+                                  hk_rp_merge_covers_buffer(cmd, b)
+                                     ? HK_RPM_COVERS_NAMED
+                                     : HK_RPM_COVERS_NONE,
+                                  reach)) {
          hk_rp_merge_refuse(cmd, HK_RPM_BARRIER);
          return;
       }
+
+      if (hk_rpm_reaches(b->srcStageMask, reach))
+         reached |= hk_rpm_later(b->dstStageMask);
    }
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
 
       if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
-          !hk_rp_merge_dependency(cmd, b->pNext, b->dstStageMask,
-                                  b->srcAccessMask, b->dstAccessMask,
-                                  hk_rp_merge_covers_image(cmd, b))) {
+          !hk_rp_merge_dependency(cmd, b->pNext, b->srcStageMask,
+                                  b->dstStageMask, b->srcAccessMask,
+                                  b->dstAccessMask,
+                                  hk_rp_merge_covers_image(cmd, b)
+                                     ? HK_RPM_COVERS_NAMED
+                                     : HK_RPM_COVERS_NONE,
+                                  reach)) {
          hk_rp_merge_refuse(cmd, HK_RPM_BARRIER);
          return;
       }
+
+      if (hk_rpm_reaches(b->srcStageMask, reach))
+         reached |= hk_rpm_later(b->dstStageMask);
    }
+
+   cmd->rpm.reach |= reached;
 }
 
 static bool
@@ -898,6 +1088,7 @@ hk_rp_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cmd->rpm.samples = render->tilebuffer.nr_samples;
    cmd->rpm.stored = render->stored;
    cmd->rpm.order = 0;
+   cmd->rpm.reach = HK_RPM_ATT_STAGES;
    cmd->rpm.cs = cs;
 }
 

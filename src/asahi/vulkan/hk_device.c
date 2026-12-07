@@ -71,6 +71,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"noclearfast", HK_PERF_NOCLEARFAST, "G15: a render pass with no draw whose stored clears are all on compressed levels runs as a render, not as Metal's fast clear (its tiles set solid by compute)"},
    {"clearfill", HK_PERF_CLEARFILL, "G15: such a pass's clears on uncompressed levels are filled by compute too"},
    {"cfstats",   HK_PERF_CFSTATS,  "G15: the passes cleared by compute and kept on stderr (hk-exp: clearfast:)"},
+   {"norpmerge2", HK_PERF_NORPMERGE2, "G15: a barrier between two passes on the same attachments splits them into two renders whenever it concerns the attachments (rp-merge's rule only)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
