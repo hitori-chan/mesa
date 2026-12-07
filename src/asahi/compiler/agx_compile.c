@@ -3755,6 +3755,19 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
          agx_threadgroup_barrier(b);
       }
 
+      /* AGX_G15_LAT=tg: a fence on shared memory alone emits nothing, but the
+       * threadgroup loads, freed from their order and waited for at their
+       * reader, must not cross it: the message-passing guard read before its
+       * payload (dEQP-VK memory_model.message_passing's workgroup payloads) */
+      nir_variable_mode tg_modes = nir_intrinsic_memory_modes(instr);
+      if (b->shader->key->dev.gpu_generation >= 15 &&
+          (agx_g15_latency() & AGX_G15_LAT_TG) &&
+          nir_intrinsic_memory_scope(instr) > SCOPE_INVOCATION &&
+          (tg_modes & nir_var_mem_shared) &&
+          !(tg_modes & (nir_var_mem_global | nir_var_image)) &&
+          nir_intrinsic_execution_scope(instr) < SCOPE_WORKGROUP)
+         agx_tg_fence(b);
+
       if (needs_image_barriers) {
          agx_image_barrier_3(b);
          agx_image_barrier_4(b);

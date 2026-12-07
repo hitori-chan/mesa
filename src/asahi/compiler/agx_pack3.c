@@ -5479,7 +5479,9 @@ a3_touches(const agx_instr *I, const BITSET_WORD *regs)
  * Apple's compute code waits for its ldtg at the first reader (Cyberpunk
  * 2077's kernels, 27.2: a median 16 instructions on), with a wait before a
  * threadgroup store or atomic and a barrier as well, which order threadgroup
- * memory against the loads.
+ * memory against the loads. A fence on threadgroup memory alone has no
+ * instruction: the IR's tg_fence stands for it (agx_compile.c), a barrier to
+ * the scheduler, waited for here when loads are pending, then removed.
  */
 static bool
 a3_tg_order(const agx_instr *I)
@@ -5503,7 +5505,7 @@ agx3_wait_tile_loads(agx_context *ctx)
       bool any = false, any_tg = false;
       BITSET_ZERO(pending);
 
-      agx_foreach_instr_in_block(block, I) {
+      agx_foreach_instr_in_block_safe(block, I) {
          if (instr_after_logical_end(I))
             break;
 
@@ -5514,6 +5516,11 @@ agx3_wait_tile_loads(agx_context *ctx)
             agx_wait(&b, A3_SYNC_G);
             BITSET_ZERO(pending);
             any = any_tg = false;
+         }
+
+         if (I->op == AGX_OPCODE_TG_FENCE) {
+            agx_remove_instruction(I);
+            continue;
          }
 
          bool tile = frag && I->op == AGX_OPCODE_LD_TILE;
@@ -6105,7 +6112,9 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       return;
 
    case AGX_OPCODE_EXPORT:
-      /* A zero-byte pseudo-op, as on G13 */
+   case AGX_OPCODE_TG_FENCE:
+      /* A zero-byte pseudo-op, as on G13; a tg_fence only when
+       * agx3_wait_tile_loads did not run (AGX_MESA_DEBUG=wait) */
       return;
 
    default:
