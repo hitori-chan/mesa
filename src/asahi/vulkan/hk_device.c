@@ -68,16 +68,19 @@ static const struct debug_named_value hk_perf_options[] = {
    {"novarclamp", HK_PERF_NOVARCLAMP, "a descriptor index of a variable-count binding is not clamped to the layout's count, an upper bound of the set's"},
    {"norpmerge", HK_PERF_NORPMERGE, "G15: a render pass and the next one on its attachments run as two renders, not one"},
    {"rpmstats",  HK_PERF_RPMSTATS, "G15: the render passes joined and refused on stderr (hk-exp: rpmerge:)"},
+   {"noclearfast", HK_PERF_NOCLEARFAST, "G15: a render pass with no draw whose stored clears are all on compressed levels runs as a render, not as Metal's fast clear (its tiles set solid by compute)"},
+   {"clearfill", HK_PERF_CLEARFILL, "G15: such a pass's clears on uncompressed levels are filled by compute too"},
+   {"cfstats",   HK_PERF_CFSTATS,  "G15: the passes cleared by compute and kept on stderr (hk-exp: clearfast:)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
 
-uint32_t
+uint64_t
 hk_parse_perftest(const struct hk_physical_device *pdev)
 {
    const struct hk_instance *instance =
       hk_physical_device_instance((struct hk_physical_device *)pdev);
-   uint32_t perftest =
+   uint64_t perftest =
       debug_get_flags_option("HK_PERFTEST", hk_perf_options, 0);
 
    if (instance->drirc.misc.disable_border_emulation)
@@ -568,6 +571,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       return;
 
    hk_rp_merge_report(dev, true);
+   hk_clear_fast_report(dev, true);
 
    util_dynarray_fini(&dev->external_bos.counts);
    util_dynarray_fini(&dev->external_bos.list);
