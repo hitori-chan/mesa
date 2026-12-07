@@ -679,6 +679,28 @@ struct hk_cs {
    bool merge_next, merge_prev;
    uint8_t merge_order;
 
+   /* VDM, xrpm (rpmerge across command buffers, unless
+    * HK_PERFTEST=noxrpmerge): the stream is its command buffer's last and
+    * ends a render pass instance the first pass of a later command buffer
+    * may continue (xrpm_tail; xrpm_susp: it suspends, and a pass that
+    * resumes it with no stream of its own ends it), or its command buffer's
+    * first and begins a pass that may continue the one before
+    * (xrpm_first; xrpm_clear: a clear in its background program,
+    * xrpm_store_none: colour attachments it does not store). The pass's
+    * shape, and for a tail what it stored and what the barriers after it in
+    * its command buffer ask (as struct hk_rpm_state's) */
+   bool xrpm_tail, xrpm_susp, xrpm_first, xrpm_clear;
+   uint8_t xrpm_store_none;
+
+   /* xrpm: for a first, the attachments its ops write (hk_rp_merge_writes) */
+   uint16_t xrpm_writes;
+   struct {
+      uint32_t color_count, layer_count, view_mask, samples;
+      uint8_t stored, order;
+      uint16_t release;
+      VkPipelineStageFlags2 reach;
+   } xrpm;
+
    /* VDM: a draw's fragment shader writes memory */
    bool fs_stores;
 
@@ -793,6 +815,55 @@ struct hk_uploader {
    uint32_t offset;
 };
 
+/* rpmerge: a render pass instance that ended, which the next may continue
+ * as one render: its last stream (NULL for none), its attachments' views and
+ * memory, the colour attachments it stored, its shape, and what the barriers
+ * recorded since ask (HK_RPM_ORDER_*) */
+struct hk_rpm_state {
+   struct hk_cs *cs;
+   const struct hk_image_view *views[HK_MAX_RTS + 2];
+   struct {
+      uint64_t lo, hi;
+   } mem[HK_MAX_RTS + 2];
+   uint32_t color_count, layer_count, view_mask, samples;
+   uint8_t stored;
+   uint8_t order;
+
+   /* rpmerge2 (unless HK_PERFTEST=norpmerge2): the stages the
+    * attachments' accesses reach through the barriers recorded since
+    * (hk_rp_merge_dependency) */
+   VkPipelineStageFlags2 reach;
+
+   /* xrpm (unless HK_PERFTEST=noxrpmerge): the pass suspended with cs, and
+    * no pass has resumed it yet (susp), or one resumed it and ended with no
+    * stream of its own, so that it ended with cs (resumed) */
+   bool susp, resumed;
+
+   /* xrpm: the attachments (by slot, views[]'s) whose memory a barrier
+    * between made available to accesses other than as attachments inside a
+    * render, which the next pass must write by its ops
+    * (hk_rp_merge_dependency) */
+   uint16_t release;
+};
+
+/* xrpm: a barrier recorded before a command buffer's first control stream,
+ * as hk_rp_merge_dependency weighs it: its stages and accesses, and what it
+ * names (an image's subresources, a buffer's range, or all memory); first: the
+ * first of its command's; refuse: one no render honours (a queue family
+ * transfer, accesses of VK_KHR_maintenance8's) */
+struct hk_rpm_bar {
+   VkPipelineStageFlags2 src, dst;
+   VkAccessFlags2 src_access, dst_access;
+   const struct hk_image *image;
+   VkImageSubresourceRange range;
+   uint64_t lo, hi;
+   bool memory, first, refuse;
+};
+
+/* The most barriers a command buffer's head keeps for xrpm, past which its
+ * first pass continues none */
+#define HK_XRPM_MAX_BARS 64
+
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -848,25 +919,20 @@ struct hk_cmd_buffer {
    VkPipelineStageFlags2 tail_avail;
 
    /* rpmerge: the render pass instance that ended last, which
-    * the next may continue as one render (hk_rp_merge_begin): its last
-    * stream (NULL for none), its attachments' views and memory, the colour
-    * attachments it stored, its shape, and what the barriers recorded since
-    * ask (HK_RPM_ORDER_*) */
-   struct {
-      struct hk_cs *cs;
-      const struct hk_image_view *views[HK_MAX_RTS + 2];
-      struct {
-         uint64_t lo, hi;
-      } mem[HK_MAX_RTS + 2];
-      uint32_t color_count, layer_count, view_mask, samples;
-      uint8_t stored;
-      uint8_t order;
+    * the next may continue as one render (hk_rp_merge_begin) */
+   struct hk_rpm_state rpm;
 
-      /* rpmerge2 (unless HK_PERFTEST=norpmerge2): the stages the
-       * attachments' accesses reach through the barriers recorded since
-       * (hk_rp_merge_dependency) */
-      VkPipelineStageFlags2 reach;
-   } rpm;
+   /* xrpm: what the command buffer recorded before its first control
+    * stream, which a submission weighs to join the last pass of a command
+    * buffer before it to its first pass (hk_queue.c): the barriers (struct
+    * hk_rpm_bar, by command), a render pass that resumed and ended with no
+    * stream (resume_end, after bars_at_resume of them), and whether
+    * something else that orders work came (refused) */
+   struct {
+      bool open, refused, resume_end;
+      unsigned bars_at_resume, commands;
+      struct util_dynarray bars;
+   } xrpm;
 
    /* G15: the stages that writes from render work reach through barriers
     * that left the next render's vertex stage free, as memory (avail_mem)
@@ -1023,6 +1089,15 @@ void hk_rp_merge_barrier(struct hk_cmd_buffer *cmd,
 void hk_rp_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_rp_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                        bool incomplete_render_area);
+void hk_xrpm_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info);
+void hk_xrpm_first(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                   const VkRenderingInfo *info, bool incomplete_render_area);
+void hk_xrpm_resume_end(struct hk_cmd_buffer *cmd);
+void hk_xrpm_tail(struct hk_cmd_buffer *cmd);
+bool hk_xrpm_joins(struct hk_device *dev, const struct hk_cs *a,
+                   const struct hk_cs *b,
+                   struct vk_command_buffer *const *between,
+                   unsigned nr_between, uint8_t *order);
 uint32_t hk_default_sample_positions(unsigned nr_samples);
 
 static inline struct hk_cs *
@@ -1050,6 +1125,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       };
 
       list_inithead(&cs->node);
+
+      /* xrpm: the command buffer's head ends at its first stream */
+      cmd->xrpm.open = false;
 
       bool before_gfx = (ptr == &cmd->current_cs.pre_gfx);
 
@@ -1188,8 +1266,17 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 
    /* clearfast: an empty pass's clears by compute, the pass
     * dropped (hk_cmd_buffer.c) */
-   if (cs && cs->stats.cmds == 0 && g15 && hk_clear_fast(cmd, cs))
-      cs = NULL;
+   if (cs && cs->stats.cmds == 0 && g15) {
+      bool kept = cmd->rpm.cs == cs;
+
+      if (hk_clear_fast(cmd, cs)) {
+         /* rpmerge: the pass is gone, its clears by compute */
+         if (kept)
+            cmd->rpm.cs = NULL;
+
+         cs = NULL;
+      }
+   }
 
    /* G15 keeps an empty pass and clears through its background program. A
     * pass with nothing to clear only loads and stores its tiles back: it is

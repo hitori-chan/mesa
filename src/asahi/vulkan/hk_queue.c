@@ -947,7 +947,8 @@ hk_queue_free_chain_bos(struct hk_device *dev, struct hk_queue *queue)
 static bool
 hk_chain_links(struct hk_device *dev, const struct hk_cs *cs)
 {
-   return (cs->suspends && !HK_PERF(dev, NOCHAIN)) || cs->merge_next;
+   return (cs->suspends && !HK_PERF(dev, NOCHAIN)) || cs->merge_next ||
+          cs->xrpm_tail;
 }
 
 static bool
@@ -991,6 +992,45 @@ hk_chain_resumes(const struct hk_cs *first, struct hk_cs *cs,
            dbias == b->dbias_is_int);
 }
 
+/* Whether cs may run in the render of the chain that starts at head, of
+ * which dbias is the depth bias kind so far: the same render shape */
+static bool
+hk_chain_same_render(const struct hk_cs *head, struct hk_cs *cs,
+                     enum u_tristate dbias)
+{
+   const struct hk_render_registers *a = &head->cr, *b = &cs->cr;
+
+   return !agx_tilebuffer_spills(&cs->tib) &&
+          !memcmp(&head->tib, &cs->tib, sizeof(cs->tib)) &&
+          a->width == b->width && a->height == b->height &&
+          a->layers == b->layers && a->zls_width == b->zls_width &&
+          a->zls_height == b->zls_height &&
+          a->depth.buffer == b->depth.buffer &&
+          a->stencil.buffer == b->stencil.buffer &&
+          head->ppp_multisamplectl == cs->ppp_multisamplectl &&
+          (dbias == U_TRISTATE_UNSET || b->dbias_is_int == U_TRISTATE_UNSET ||
+           dbias == b->dbias_is_int);
+}
+
+/* Whether the barriers between the chain's all[first..last] and cs, the
+ * first stream of the pass that continues it, order shader stores that one
+ * render would run out of that order (HK_RPM_ORDER_*) */
+static bool
+hk_chain_ordered_stores(struct hk_cs **all, unsigned first, unsigned last,
+                        const struct hk_cs *cs, uint8_t order)
+{
+   bool stores = false;
+   for (unsigned j = first; j <= last; ++j) {
+      if (all[j]->type == HK_CS_VDM)
+         stores |= all[j]->fs_stores || all[j]->cr.vertex_stores;
+   }
+
+   return ((order & HK_RPM_ORDER_A) && stores) ||
+          ((order & (HK_RPM_ORDER_B_FS | HK_RPM_ORDER_B_ALL)) &&
+           cs->fs_stores) ||
+          ((order & HK_RPM_ORDER_B_ALL) && cs->cr.vertex_stores);
+}
+
 /* Whether all[next], the stream after the chain's all[first..last] whose last
  * is a pass's last that the next pass continues (rpmerge), is that pass's
  * first and may run in the chain's render: with no stream between, the same
@@ -1011,31 +1051,13 @@ hk_chain_merges(struct hk_device *dev, struct hk_cs **all, unsigned n,
       return false;
 
    struct hk_cs *cs = all[next];
-   const struct hk_render_registers *a = &head->cr, *b = &cs->cr;
 
-   if (next != last + 1 || agx_tilebuffer_spills(&cs->tib) ||
-       memcmp(&head->tib, &cs->tib, sizeof(cs->tib)) || a->width != b->width ||
-       a->height != b->height || a->layers != b->layers ||
-       a->zls_width != b->zls_width || a->zls_height != b->zls_height ||
-       a->depth.buffer != b->depth.buffer ||
-       a->stencil.buffer != b->stencil.buffer ||
-       head->ppp_multisamplectl != cs->ppp_multisamplectl ||
-       (dbias != U_TRISTATE_UNSET && b->dbias_is_int != U_TRISTATE_UNSET &&
-        dbias != b->dbias_is_int)) {
+   if (next != last + 1 || !hk_chain_same_render(head, cs, dbias)) {
       hk_rp_merge_count(dev, HK_RPM_STREAM);
       return false;
    }
 
-   bool stores = false;
-   for (unsigned j = first; j <= last; ++j) {
-      if (all[j]->type == HK_CS_VDM)
-         stores |= all[j]->fs_stores || all[j]->cr.vertex_stores;
-   }
-
-   uint8_t order = cs->merge_order;
-   if (((order & HK_RPM_ORDER_A) && stores) ||
-       ((order & (HK_RPM_ORDER_B_FS | HK_RPM_ORDER_B_ALL)) && cs->fs_stores) ||
-       ((order & HK_RPM_ORDER_B_ALL) && b->vertex_stores)) {
+   if (hk_chain_ordered_stores(all, first, last, cs, cs->merge_order)) {
       hk_rp_merge_count(dev, HK_RPM_STORES);
       return false;
    }
@@ -1043,9 +1065,51 @@ hk_chain_merges(struct hk_device *dev, struct hk_cs **all, unsigned n,
    return true;
 }
 
+/* xrpm: whether all[last + 1], the first stream of a later command buffer
+ * (cbi: the streams' command buffers' indices in cmds), continues the pass
+ * that all[last] ends as its command buffer's last stream, with only
+ * stream-less command buffers between (hk_xrpm_joins), in the chain's
+ * render */
+static bool
+hk_chain_xmerges(struct hk_device *dev, struct hk_cs **all, unsigned n,
+                 struct vk_command_buffer *const *cmds, const unsigned *cbi,
+                 unsigned first, unsigned last, enum u_tristate dbias)
+{
+   const struct hk_cs *a = all[last];
+   unsigned next = last + 1;
+
+   if (!a->xrpm_tail || next == n || all[next]->type != HK_CS_VDM ||
+       !all[next]->xrpm_first || cbi[next] <= cbi[last])
+      return false;
+
+   struct hk_cs *b = all[next];
+   hk_rp_merge_count(dev, HK_RPM_XCANDIDATE);
+
+   /* A stream patched for the chain is submitted once at a time */
+   if (a->cmd->simultaneous || b->cmd->simultaneous) {
+      hk_rp_merge_count(dev, HK_RPM_XSTREAM);
+      return false;
+   }
+
+   uint8_t order;
+   if (!hk_xrpm_joins(dev, a, b, &cmds[cbi[last] + 1],
+                      cbi[next] - cbi[last] - 1, &order))
+      return false;
+
+   if (!hk_chain_same_render(all[first], b, dbias) ||
+       hk_chain_ordered_stores(all, first, last, b, order)) {
+      hk_rp_merge_count(dev, HK_RPM_XSTREAM);
+      return false;
+   }
+
+   hk_rp_merge_count(dev, HK_RPM_XJOINED);
+   return true;
+}
+
 /* The submission's streams in spans: each stream alone, or a render chain */
 static unsigned
 hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
+               struct vk_command_buffer *const *cmds, const unsigned *cbi,
                struct hk_chain_span *spans)
 {
    unsigned nr = 0;
@@ -1066,15 +1130,35 @@ hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
             unsigned k = last + 1;
             bool merge = !all[last]->suspends;
 
-            if (merge) {
+            /* A suspended stream that the next pass continues was ended by
+             * a stream-less resumption (xrpm): a join */
+            if (all[last]->merge_next) {
                if (!hk_chain_merges(dev, all, n, i, last, dbias))
                   break;
-            } else {
-               while (k < n && hk_chain_movable(all[k]))
-                  ++k;
 
-               if (k == n || !hk_chain_resumes(first, all[k], dbias))
-                  break;
+               merge = true;
+            } else {
+               bool resumed = false;
+
+               if (all[last]->suspends && !HK_PERF(dev, NOCHAIN)) {
+                  while (k < n && hk_chain_movable(all[k]))
+                     ++k;
+
+                  resumed = k < n && hk_chain_resumes(first, all[k], dbias);
+               }
+
+               /* Else the next command buffer's first pass may continue
+                * it (xrpm) */
+               if (!resumed) {
+                  k = last + 1;
+                  merge = true;
+
+                  if (!hk_chain_xmerges(dev, all, n, cmds, cbi, i, last,
+                                        dbias))
+                     break;
+               } else {
+                  merge = false;
+               }
             }
 
             /* The indices are 16 bits */
@@ -1086,7 +1170,7 @@ hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
                break;
             }
 
-            if (merge)
+            if (merge && all[last]->merge_next)
                hk_rp_merge_count(dev, HK_RPM_JOINED);
 
             joins |= merge;
@@ -1395,8 +1479,9 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
       merged->cr.vertex_images |= cs->cr.vertex_images;
 
       /* A joined pass's vertex stage waited for the renders before it, but
-       * for the passes it joins: the render waits for those (rpmerge) */
-      if (cs->merge_prev) {
+       * for the passes it joins: the render waits for those (rpmerge; a
+       * command buffer's first pass in a chain joins one, xrpm) */
+      if (cs->merge_prev || cs->xrpm_first) {
          merged->cr.vertex_dep |= cs->cr.vertex_dep;
          merged->cr.vertex_dep_image |= cs->cr.vertex_dep_image;
          merged->cr.vertex_dep_exec |= cs->cr.vertex_dep_exec;
@@ -1651,6 +1736,15 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
+   /* Each stream's command buffer, for xrpm's joins across them */
+   unsigned *cbi = malloc(sizeof(*cbi) * MAX2(command_count, 1));
+   if (!cbi) {
+      free(all);
+      free(spans);
+      free(heads);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    /* G15: each command buffer's first render takes what the ones before it
     * left (hk_queue_head) */
    unsigned n = 0;
@@ -1662,12 +1756,16 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
          if (cs->type == HK_CS_VDM && cs->cr.vertex_dep_head)
             heads[n] = head;
+         cbi[n] = i;
          all[n++] = cs;
       }
    }
    assert(n == command_count);
 
-   unsigned nr_spans = hk_plan_chains(dev, all, n, spans);
+   unsigned nr_spans =
+      hk_plan_chains(dev, all, n, submit->command_buffers, cbi, spans);
+   free(cbi);
+
    if (!hk_patch_chains(dev, queue, all, n, spans, nr_spans)) {
       free(all);
       free(spans);
