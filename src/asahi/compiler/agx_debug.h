@@ -165,7 +165,7 @@ enum agx_g15_spill {
     AGX_G15_SPILL_FAR | AGX_G15_SPILL_TOP)
 
 /* AGX_G15_PRE, the preamble's code beside Apple's constant programs (default
- * regs): scal, a uniform store of each element, not of a vector gathered into
+ * all four; none turns them off): scal, a uniform store of each element, not of a vector gathered into
  * registers first (G15 moves each element anyway); udst, an ALU result that
  * only a uniform store reads is written to the uniform by its own instruction
  * (agx_opt_uniform_dest_g15); heap32, a uniform texture handle's descriptor
@@ -179,7 +179,9 @@ enum agx_g15_pre {
    AGX_G15_PRE_REGS = BITFIELD_BIT(3),
 };
 
-#define AGX_G15_PRE_DEFAULT AGX_G15_PRE_REGS
+#define AGX_G15_PRE_DEFAULT                                                    \
+   (AGX_G15_PRE_SCAL | AGX_G15_PRE_UDST | AGX_G15_PRE_HEAP32 |                 \
+    AGX_G15_PRE_REGS)
 
 uint32_t agx_g15_pre(void);
 
