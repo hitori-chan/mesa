@@ -1258,7 +1258,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cs->suspends = render->flags & VK_RENDERING_SUSPENDING_BIT;
    }
 
-   /* The next pass may continue this one (HK_PERFTEST=rpmerge) */
+   /* The next pass may continue this one (rpmerge) */
    hk_rp_merge_end(cmd, cs);
 
    /* Only that control stream's end-of-tile program resolves, on every tile,

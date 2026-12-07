@@ -564,8 +564,8 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
 }
 
 /*
- * HK_PERFTEST=rpmerge: a render pass instance and the next one on the same
- * attachments run as one render, when only barriers the render honours sit
+ * rpmerge (unless HK_PERFTEST=norpmerge): a render pass instance and the next
+ * one on the same attachments run as one render, when only barriers the render honours sit
  * between them. vkd3d-proton ends each pass with a barrier from the
  * attachments' writes to their next accesses (its tiler path,
  * d3d12_command_list_sync_tiler_renderpass_writes) and clears a render
@@ -627,7 +627,8 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
 void
 hk_rp_merge_count(struct hk_device *dev, enum hk_rpm what)
 {
-   p_atomic_inc(&dev->rpm.count[what]);
+   if (HK_PERF(dev, RPMSTATS))
+      p_atomic_inc(&dev->rpm.count[what]);
 }
 
 /*
@@ -637,7 +638,7 @@ hk_rp_merge_count(struct hk_device *dev, enum hk_rpm what)
 void
 hk_rp_merge_report(struct hk_device *dev, bool final)
 {
-   if (!HK_PERF(dev, RPMERGE) || dev->dev.params.gpu_generation < 15)
+   if (!HK_PERF(dev, RPMSTATS) || dev->dev.params.gpu_generation < 15)
       return;
 
    uint64_t now = os_time_get_nano();
@@ -854,7 +855,7 @@ hk_rp_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    cmd->rpm.cs = NULL;
 
-   if (!HK_PERF(dev, RPMERGE) || dev->dev.params.gpu_generation < 15 || !cs ||
+   if (HK_PERF(dev, NORPMERGE) || dev->dev.params.gpu_generation < 15 || !cs ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd->in_meta ||
        cmd->resolving ||
        (render->flags &

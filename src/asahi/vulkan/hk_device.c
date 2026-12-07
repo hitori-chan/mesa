@@ -66,7 +66,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"noahunit",  HK_PERF_NOAHUNIT, "G15: a non-opaque triangle's any-hit runs in the issuing kernel after a hand-back, not in the ray unit's program"},
    {"instcull",  HK_PERF_INSTCULL, "G15: a ray tested against an instance's box before it enters the instance"},
    {"novarclamp", HK_PERF_NOVARCLAMP, "a descriptor index of a variable-count binding is not clamped to the layout's count, an upper bound of the set's"},
-   {"rpmerge",   HK_PERF_RPMERGE,  "G15: a render pass and the next one on its attachments run as one render when only barriers the tiles honour sit between them"},
+   {"norpmerge", HK_PERF_NORPMERGE, "G15: a render pass and the next one on its attachments run as two renders, not one"},
+   {"rpmstats",  HK_PERF_RPMSTATS, "G15: the render passes joined and refused on stderr (hk-exp: rpmerge:)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -384,10 +385,6 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    dev->perftest = pdev->perftest;
-
-   if (HK_PERF(dev, RPMERGE) && pdev->dev.params.gpu_generation >= 15)
-      fprintf(stderr, "hk-exp: rpmerge: a render pass and the next one on "
-                      "its attachments run as one render\n");
 
    if (HK_PERF(dev, NOROBUST)) {
       dev->vk.enabled_features.robustBufferAccess = false;
