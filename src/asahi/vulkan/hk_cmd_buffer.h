@@ -714,6 +714,21 @@ struct hk_cs {
    /* VDM: a draw's fragment shader writes memory */
    bool fs_stores;
 
+   /* [tr] HK_PERFTEST=rpmstats: as a pass's last stream, why the next pass
+    * did not continue it (tr_why: rpmerge's state dropped or refused, with
+    * the refusing barrier in tr_bar; tr_xwhy: xrpm's refusal); as a pass's
+    * first (tr_pass_first), why it is not xrpm's first (tr_first_why) and
+    * the planner's verdict on it against the pass before on the same images
+    * (tr_rj, the pass log's rj=) */
+   const char *tr_why, *tr_xwhy, *tr_first_why, *tr_rj;
+   bool tr_pass_first, tr_has_bar;
+   struct {
+      uint64_t src, dst, sa, da;
+      const void *image;
+      uint32_t aspect, mip, nmip, layer, nlayer;
+      bool memory;
+   } tr_bar;
+
    /* VDM: the ZLS word before hk_trim_zls, and the depth and stencil
     * accesses of its pass's draws (HK_ZS_*; all of its attachments' for a
     * stream that is not its pass's last): a render chain that joins passes
@@ -1002,6 +1017,9 @@ struct hk_cmd_buffer {
     * something else that orders work came (refused) */
    struct {
       bool open, refused, resume_end;
+
+      /* [tr] rpmstats: what refused the head */
+      const char *tr_refused;
       unsigned bars_at_resume, commands;
       struct util_dynarray bars;
    } xrpm;
@@ -1155,6 +1173,13 @@ void hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
 
 void hk_rp_merge_count(struct hk_device *dev, enum hk_rpm what);
 void hk_rp_merge_report(struct hk_device *dev, bool final);
+
+/* [tr] HK_PERFTEST=rpmstats: a refusal (or join) of rpmerge's or xrpm's by
+ * KEY (a static string), the first few printed with FMT's detail */
+void hk_tr_rpm(struct hk_device *dev, const char *key, const char *fmt, ...)
+   PRINTFLIKE(3, 4);
+void hk_tr_rpm_bar(struct hk_cs *cs, const struct hk_rpm_bar *b);
+void hk_tr_rpm_bar_str(const struct hk_cs *cs, char *buf, size_t size);
 void hk_rp_merge_refuse(struct hk_cmd_buffer *cmd, enum hk_rpm why);
 void hk_rp_merge_barrier(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info);

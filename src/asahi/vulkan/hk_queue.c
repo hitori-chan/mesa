@@ -18,6 +18,8 @@
 #include <string.h>
 #include "hk_video.h"
 #include "hk_buffer.h"
+#include "hk_image_view.h" /* [tr] */
+#include "util/simple_mtx.h" /* [tr] */
 
 #include "agx_bg_eot.h"
 #include "agx_bo.h"
@@ -1019,6 +1021,36 @@ hk_chain_same_render(const struct hk_cs *head, struct hk_cs *cs,
            dbias == b->dbias_is_int);
 }
 
+/* [tr] the first field of hk_chain_same_render that differs */
+static const char *
+hk_tr_shape_why(const char *pre, const struct hk_cs *head, const struct hk_cs *cs,
+                enum u_tristate dbias)
+{
+   const struct hk_render_registers *a = &head->cr, *b = &cs->cr;
+   static const char *const k[2][8] = {
+      {"in.shape.spills", "in.shape.tib", "in.shape.size", "in.shape.layers",
+       "in.shape.zls-size", "in.shape.zs-buffer", "in.shape.msaa",
+       "in.shape.dbias"},
+      {"x.shape.spills", "x.shape.tib", "x.shape.size", "x.shape.layers",
+       "x.shape.zls-size", "x.shape.zs-buffer", "x.shape.msaa",
+       "x.shape.dbias"},
+   };
+   const char *const *t = k[pre[0] == 'x'];
+
+   if (agx_tilebuffer_spills((struct agx_tilebuffer_layout *)&cs->tib)) return t[0];
+   if (memcmp(&head->tib, &cs->tib, sizeof(cs->tib))) return t[1];
+   if (a->width != b->width || a->height != b->height) return t[2];
+   if (a->layers != b->layers) return t[3];
+   if (a->zls_width != b->zls_width || a->zls_height != b->zls_height)
+      return t[4];
+   if (a->depth.buffer != b->depth.buffer ||
+       a->stencil.buffer != b->stencil.buffer)
+      return t[5];
+   if (head->ppp_multisamplectl != cs->ppp_multisamplectl) return t[6];
+   (void)dbias;
+   return t[7];
+}
+
 /* Whether the barriers between the chain's all[first..last] and cs, the
  * first stream of the pass that continues it, order shader stores that one
  * render would run out of that order (HK_RPM_ORDER_*) */
@@ -1060,11 +1092,33 @@ hk_chain_merges(struct hk_device *dev, struct hk_cs **all, unsigned n,
    struct hk_cs *cs = all[next];
 
    if (next != last + 1 || !hk_chain_same_render(head, cs, dbias)) {
+      /* [tr] */
+      struct hk_cs *trp = (struct hk_cs *)prev;
+      if (next != last + 1) {
+         const struct hk_cs *m = all[last + 1];
+         trp->tr_why = m->post_gfx ? "in.btw.post" : "in.btw.stream";
+         hk_tr_rpm(dev, trp->tr_why, "%u streams, first: %s cmds %u calls %u movable %u ts %d",
+                   next - last - 1, m->type == HK_CS_VDM ? "VDM" : "CDM",
+                   m->stats.cmds, m->stats.calls, m->movable_cmds,
+                   m->timestamp.end.handle != 0);
+      } else {
+         trp->tr_why = hk_tr_shape_why("in", head, cs, dbias);
+         hk_tr_rpm(dev, trp->tr_why,
+                   "%ux%u/%ux%u layers %u/%u zls %ux%u/%ux%u z %" PRIx64 "/%" PRIx64
+                   " msaa %x/%x dbias %d/%d",
+                   head->cr.width, head->cr.height, cs->cr.width, cs->cr.height,
+                   head->cr.layers, cs->cr.layers, head->cr.zls_width,
+                   head->cr.zls_height, cs->cr.zls_width, cs->cr.zls_height,
+                   (uint64_t)head->cr.depth.buffer, (uint64_t)cs->cr.depth.buffer,
+                   head->ppp_multisamplectl, cs->ppp_multisamplectl, dbias,
+                   cs->cr.dbias_is_int);
+      }
       hk_rp_merge_count(dev, HK_RPM_STREAM);
       return false;
    }
 
    if (hk_chain_ordered_stores(all, first, last, cs, cs->merge_order)) {
+      ((struct hk_cs *)prev)->tr_why = "in.stores";
       hk_rp_merge_count(dev, HK_RPM_STORES);
       return false;
    }
@@ -1094,6 +1148,7 @@ hk_chain_xmerges(struct hk_device *dev, struct hk_cs **all, unsigned n,
 
    /* A stream patched for the chain is submitted once at a time */
    if (a->cmd->simultaneous || b->cmd->simultaneous) {
+      ((struct hk_cs *)a)->tr_xwhy = "x.simultaneous";
       hk_rp_merge_count(dev, HK_RPM_XSTREAM);
       return false;
    }
@@ -1105,12 +1160,128 @@ hk_chain_xmerges(struct hk_device *dev, struct hk_cs **all, unsigned n,
 
    if (!hk_chain_same_render(all[first], b, dbias) ||
        hk_chain_ordered_stores(all, first, last, b, order)) {
+      ((struct hk_cs *)a)->tr_xwhy =
+         !hk_chain_same_render(all[first], b, dbias)
+            ? hk_tr_shape_why("x", all[first], b, dbias)
+            : "x.stores";
       hk_rp_merge_count(dev, HK_RPM_XSTREAM);
       return false;
    }
 
    hk_rp_merge_count(dev, HK_RPM_XJOINED);
    return true;
+}
+
+/* [tr] rpmstats: KEY under a context prefix, interned (hk_tr_rpm keeps the
+ * pointer) */
+static const char *
+hk_tr_intern(const char *pre, const char *key)
+{
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   static char pool[96][48];
+   static unsigned used;
+   char buf[48];
+   const char *r = key;
+
+   snprintf(buf, sizeof(buf), "%s%s", pre, key);
+   simple_mtx_lock(&lock);
+   unsigned i = 0;
+   while (i < used && strcmp(pool[i], buf))
+      ++i;
+   if (i == used && used < ARRAY_SIZE(pool))
+      memcpy(pool[used++], buf, sizeof(buf));
+   if (i < used)
+      r = pool[i];
+   simple_mtx_unlock(&lock);
+   return r;
+}
+
+static bool
+hk_tr_same_view(const struct hk_image_view *a, const struct hk_image_view *b)
+{
+   if (a == b)
+      return true;
+
+   return a && b && a->vk.image == b->vk.image &&
+          a->vk.view_type == b->vk.view_type && a->vk.format == b->vk.format &&
+          a->vk.base_mip_level == b->vk.base_mip_level &&
+          a->vk.base_array_layer == b->vk.base_array_layer &&
+          a->vk.layer_count == b->vk.layer_count;
+}
+
+/* [tr] rpmstats: each pass's first stream against the pass before it on the
+ * same images, the nearest render before it in the submission: joined
+ * ("ok.in", "ok.x") or the first reason it was not (in: the same command
+ * buffer, x: across), counted by hk_tr_rpm and named in the pass log (rj=) */
+static void
+hk_tr_rpm_pairs(struct hk_device *dev, struct hk_cs **all, unsigned n,
+                const unsigned *cbi, const struct hk_chain_span *spans,
+                unsigned nr_spans)
+{
+   if (!HK_PERF(dev, RPMSTATS))
+      return;
+
+   for (unsigned i = 0; i < n; ++i) {
+      struct hk_cs *cs = all[i];
+      if (cs->type != HK_CS_VDM || !cs->tr_pass_first)
+         continue;
+
+      int j = (int)i - 1;
+      while (j >= 0 && all[j]->type != HK_CS_VDM)
+         --j;
+      if (j < 0)
+         continue;
+
+      struct hk_cs *p = all[j];
+      bool same = true;
+      for (unsigned v = 0; v < ARRAY_SIZE(cs->att_views) && same; ++v)
+         same = hk_tr_same_view(p->att_views[v], cs->att_views[v]);
+      if (!same)
+         continue;
+
+      bool joined = false;
+      for (unsigned k = 0; k < nr_spans; ++k) {
+         if (spans[k].first <= (unsigned)j && (unsigned)j <= spans[k].last) {
+            joined = spans[k].last >= i;
+            break;
+         }
+      }
+
+      bool in = cbi[j] == cbi[i];
+      const char *pre = in ? "in:" : "x:", *key;
+      if (joined) {
+         key = in ? "ok.in" : "ok.x";
+         pre = "";
+      } else if ((unsigned)j + 1 < i) {
+         key = all[j + 1]->post_gfx ? "btw.post" : "btw.stream";
+      } else if (in) {
+         key = p->tr_why ? p->tr_why : p->merge_next ? "unplanned" : "unknown";
+      } else if (!cs->xrpm_first) {
+         key = cs->tr_first_why ? cs->tr_first_why : "first.unknown";
+      } else if (!p->xrpm_tail) {
+         key = p->tr_why ? p->tr_why : "tail.unknown";
+      } else {
+         key = p->tr_xwhy                 ? p->tr_xwhy
+               : p->timestamp.end.handle ? "timestamp"
+                                         : "unplanned";
+      }
+
+      key = hk_tr_intern(pre, key);
+      cs->tr_rj = key;
+
+      char bar[192];
+      hk_tr_rpm_bar_str(p, bar, sizeof(bar));
+      hk_tr_rpm(dev, key,
+                "%ux%u z %d colours %u, cb %u->%u, stream %d->%u, p: suspends "
+                "%d susp %d tail %d merge_next %d ts %d why %s xwhy %s; cs: "
+                "first %d first-why %s merge_prev %d; bar %s",
+                cs->cr.width, cs->cr.height, cs->att_views[HK_MAX_RTS] != NULL,
+                cs->xrpm.color_count, cbi[j], cbi[i], j, i, p->suspends,
+                p->xrpm_susp, p->xrpm_tail, p->merge_next,
+                p->timestamp.end.handle != 0, p->tr_why ? p->tr_why : "-",
+                p->tr_xwhy ? p->tr_xwhy : "-", cs->xrpm_first,
+                cs->tr_first_why ? cs->tr_first_why : "-", cs->merge_prev, bar);
+   }
 }
 
 /* The submission's streams in spans: each stream alone, or a render chain */
@@ -1755,6 +1926,10 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs,
     */
    if (cs->type == HK_CS_VDM && cs->stats.merged)
       fprintf(tr_passlog, " chain=%u", cs->stats.merged + 1);
+   /* [tr] rpmstats: against the render before on the same images, joined or
+    * why not (hk_tr_rpm_pairs) */
+   if (cs->type == HK_CS_VDM && cs->tr_rj)
+      fprintf(tr_passlog, " rj=%s", cs->tr_rj);
    /* [tr] what holds the render's vertex stage back, asahi_fill_vdm_command's
     * inputs: b the command buffer's start set its dependency (no barrier
     * did), d a dependency, i and e one through images or of execution only,
@@ -2088,6 +2263,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
    unsigned nr_spans =
       hk_plan_chains(dev, all, n, submit->command_buffers, cbi, spans);
+   hk_tr_rpm_pairs(dev, all, n, cbi, spans, nr_spans);
    free(cbi);
 
    if (!hk_patch_chains(dev, queue, all, n, spans, nr_spans)) {

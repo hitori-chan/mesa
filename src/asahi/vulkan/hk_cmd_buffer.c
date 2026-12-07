@@ -8,6 +8,8 @@
 #include "hk_video.h"
 
 #include <inttypes.h>
+#include <stdarg.h> /* [tr] */
+#include "util/simple_mtx.h" /* [tr] */
 #include <stdio.h>
 
 #include "agx_abi.h"
@@ -792,6 +794,105 @@ hk_rp_merge_count(struct hk_device *dev, enum hk_rpm what)
  * The counts on stderr: every 5 s from a submission and at the device's end,
  * cumulative, so that a run's last line is its whole.
  */
+/* [tr] HK_PERFTEST=rpmstats: refusals by reason, process-wide */
+static simple_mtx_t tr_rpm_lock = SIMPLE_MTX_INITIALIZER;
+static struct {
+   const char *key;
+   uint64_t n;
+} tr_rpm[128];
+
+void
+hk_tr_rpm(struct hk_device *dev, const char *key, const char *fmt, ...)
+{
+   if (!HK_PERF(dev, RPMSTATS) || !key)
+      return;
+
+   uint64_t n = 0;
+   simple_mtx_lock(&tr_rpm_lock);
+   unsigned i = 0;
+   while (i < ARRAY_SIZE(tr_rpm) && tr_rpm[i].key && strcmp(tr_rpm[i].key, key))
+      ++i;
+   if (i < ARRAY_SIZE(tr_rpm)) {
+      tr_rpm[i].key = key;
+      n = ++tr_rpm[i].n;
+   }
+   simple_mtx_unlock(&tr_rpm_lock);
+
+   if (fmt && n && n <= 8) {
+      va_list ap;
+      fprintf(stderr, "hk-tr: rpm %s #%" PRIu64 ": ", key, n);
+      va_start(ap, fmt);
+      vfprintf(stderr, fmt, ap);
+      va_end(ap);
+      fputc('\n', stderr);
+   }
+}
+
+static void
+hk_tr_rpm_print(bool final)
+{
+   simple_mtx_lock(&tr_rpm_lock);
+   fprintf(stderr, "hk-tr: rpm-why:");
+   for (unsigned i = 0; i < ARRAY_SIZE(tr_rpm) && tr_rpm[i].key; ++i)
+      fprintf(stderr, " %s=%" PRIu64, tr_rpm[i].key, tr_rpm[i].n);
+   fprintf(stderr, "%s\n", final ? " (end)" : "");
+   simple_mtx_unlock(&tr_rpm_lock);
+}
+
+/* [tr] the barrier that refused a pass's continuation, kept on its stream */
+void
+hk_tr_rpm_bar(struct hk_cs *cs, const struct hk_rpm_bar *b)
+{
+   if (!cs)
+      return;
+
+   cs->tr_has_bar = true;
+   cs->tr_bar.src = b->src;
+   cs->tr_bar.dst = b->dst;
+   cs->tr_bar.sa = b->src_access;
+   cs->tr_bar.da = b->dst_access;
+   cs->tr_bar.image = b->image;
+   cs->tr_bar.aspect = b->range.aspectMask;
+   cs->tr_bar.mip = b->range.baseMipLevel;
+   cs->tr_bar.nmip = b->range.levelCount;
+   cs->tr_bar.layer = b->range.baseArrayLayer;
+   cs->tr_bar.nlayer = b->range.layerCount;
+   cs->tr_bar.memory = b->memory;
+}
+
+void
+hk_tr_rpm_bar_str(const struct hk_cs *cs, char *buf, size_t size)
+{
+   if (!cs->tr_has_bar) {
+      snprintf(buf, size, "-");
+      return;
+   }
+
+   snprintf(buf, size,
+            "%s src=%" PRIx64 ":%" PRIx64 " dst=%" PRIx64 ":%" PRIx64
+            " img=%p asp=%x mip=%u+%u layer=%u+%u",
+            cs->tr_bar.memory ? "mem" : cs->tr_bar.image ? "image" : "buffer",
+            cs->tr_bar.src, cs->tr_bar.sa, cs->tr_bar.dst, cs->tr_bar.da,
+            cs->tr_bar.image, cs->tr_bar.aspect, cs->tr_bar.mip, cs->tr_bar.nmip,
+            cs->tr_bar.layer, cs->tr_bar.nlayer);
+}
+
+/* [tr] a refusal's name */
+static const char *
+hk_tr_rpm_name(enum hk_rpm why)
+{
+   switch (why) {
+   case HK_RPM_BARRIER: return "refuse.barrier";
+   case HK_RPM_EVENT: return "refuse.event";
+   case HK_RPM_PASS: return "refuse.pass";
+   case HK_RPM_TARGETS: return "refuse.targets";
+   case HK_RPM_CLEAR: return "refuse.clear";
+   case HK_RPM_STORE_NONE: return "refuse.store-none";
+   case HK_RPM_RELEASE: return "refuse.release";
+   default: return "refuse.other";
+   }
+}
+
 void
 hk_rp_merge_report(struct hk_device *dev, bool final)
 {
@@ -833,6 +934,7 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
            c[HK_RPM_XHEAD], c[HK_RPM_XBARRIER], c[HK_RPM_XPASS],
            c[HK_RPM_XSTREAM], c[HK_RPM_XRELEASE],
            final ? " (end)" : "");
+   hk_tr_rpm_print(final);
 }
 
 /* The pass that ended last is not continued by the next one */
@@ -841,12 +943,15 @@ hk_rp_merge_refuse(struct hk_cmd_buffer *cmd, enum hk_rpm why)
 {
    /* xrpm: nor, before the command buffer's first stream (an event there),
     * the last pass of a command buffer before */
-   if (cmd->xrpm.open)
+   if (cmd->xrpm.open) {
       cmd->xrpm.refused = true;
+      cmd->xrpm.tr_refused = hk_tr_rpm_name(why);
+   }
 
    if (!cmd->rpm.cs)
       return;
 
+   cmd->rpm.cs->tr_why = hk_tr_rpm_name(why);
    cmd->rpm.cs = NULL;
    hk_rp_merge_count(hk_cmd_buffer_device(cmd), why);
 }
@@ -1080,6 +1185,7 @@ hk_rp_merge_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
       struct hk_rpm_bar b = hk_rpm_bar_get(info, i);
 
       if (!hk_rp_merge_dependency(dev, &cmd->rpm, &b, reach)) {
+         hk_tr_rpm_bar(cmd->rpm.cs, &b);
          hk_rp_merge_refuse(cmd, HK_RPM_BARRIER);
          return;
       }
@@ -1105,6 +1211,7 @@ hk_xrpm_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 
    if (have + n > HK_XRPM_MAX_BARS) {
       cmd->xrpm.refused = true;
+      cmd->xrpm.tr_refused = "head.bars64";
       return;
    }
 
@@ -1201,6 +1308,32 @@ hk_rp_merge_ends(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
+/* [tr] the first condition of hk_rp_merge_ends that fails */
+static const char *
+hk_tr_ends_why(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   if (HK_PERF(dev, NORPMERGE)) return "end.off";
+   if (!cs) return "end.nostream";
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) return "end.secondary";
+   if (cmd->in_meta) return "end.meta";
+   if (cmd->resolving) return "end.resolving";
+   if (render->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)
+      return "end.contents";
+   if (render->eot_resolve) return "end.eot-resolve";
+   if (agx_tilebuffer_spills(&render->tilebuffer)) return "end.spills";
+   if (hk_rp_merge_has_flags(render)) return "end.att-flags";
+   if (render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE ||
+       render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE)
+      return "end.zs-resolve";
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      if (render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE)
+         return "end.c-resolve";
+   return "end.no-views";
+}
+
 /* xrpm: a stream's pass shape, and as a tail what it stored and what the
  * barriers after it ask */
 static void
@@ -1247,19 +1380,42 @@ hk_rp_merge_resumed(struct hk_cmd_buffer *cmd, const struct hk_rpm_state *prev)
       return;
    }
 
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rpm_state now;
-   if (sr != VK_RENDERING_RESUMING_BIT ||
-       list_is_empty(&cmd->control_streams) ||
-       prev->cs != list_last_entry(&cmd->control_streams, struct hk_cs, node) ||
-       !hk_rp_merge_ends(cmd, prev->cs, &now) ||
-       now.stored != prev->stored || now.color_count != prev->color_count ||
-       now.layer_count != prev->layer_count ||
-       now.view_mask != prev->view_mask || now.samples != prev->samples)
+   struct hk_cs *pcs = prev->cs;
+   if (sr != VK_RENDERING_RESUMING_BIT) {
+      pcs->tr_why = "susp.not-resume";
       return;
+   }
+   if (list_is_empty(&cmd->control_streams) ||
+       prev->cs != list_last_entry(&cmd->control_streams, struct hk_cs, node)) {
+      pcs->tr_why = "susp.not-last";
+      return;
+   }
+   if (!hk_rp_merge_ends(cmd, prev->cs, &now)) {
+      pcs->tr_why = "susp.ends";
+      hk_tr_rpm(dev, "rec.susp.ends", "%s", hk_tr_ends_why(cmd, pcs));
+      return;
+   }
+   if (now.stored != prev->stored || now.color_count != prev->color_count ||
+       now.layer_count != prev->layer_count ||
+       now.view_mask != prev->view_mask || now.samples != prev->samples) {
+      pcs->tr_why = "susp.shape";
+      hk_tr_rpm(dev, "rec.susp.shape",
+                "stored %x/%x colours %u/%u layers %u/%u mask %x/%x samples %u/%u",
+                prev->stored, now.stored, prev->color_count, now.color_count,
+                prev->layer_count, now.layer_count, prev->view_mask,
+                now.view_mask, prev->samples, now.samples);
+      return;
+   }
 
    for (unsigned i = 0; i < ARRAY_SIZE(now.views); ++i) {
-      if (!hk_rp_merge_same_view(now.views[i], prev->views[i]))
+      if (!hk_rp_merge_same_view(now.views[i], prev->views[i])) {
+         pcs->tr_why = "susp.view";
+         hk_tr_rpm(dev, "rec.susp.view", "slot %u %p/%p", i, prev->views[i],
+                   now.views[i]);
          return;
+      }
    }
 
    cmd->rpm = *prev;
@@ -1290,8 +1446,14 @@ hk_rp_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
    }
 
-   if (!hk_rp_merge_ends(cmd, cs, &st))
+   /* [tr] a suspended pass resumed with draws: a chain */
+   if (prev.cs && prev.susp && prev.cs != cs)
+      prev.cs->tr_why = "susp.resumed-drawn";
+
+   if (!hk_rp_merge_ends(cmd, cs, &st)) {
+      cs->tr_why = hk_tr_ends_why(cmd, cs);
       return;
+   }
 
    /* xrpm: a suspended pass goes on where it resumes. A pass that resumes it
     * with no stream ends it: in this command buffer (vkd3d-proton's end of a
@@ -1305,6 +1467,8 @@ hk_rp_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          cs->xrpm_susp = true;
          st.susp = true;
          cmd->rpm = st;
+      } else {
+         cs->tr_why = "end.susp-off";
       }
 
       return;
@@ -1420,8 +1584,10 @@ hk_rp_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    /* A suspended pass: only its resumption may follow (Vulkan), which ends
     * it with no stream or goes on in a chain (hk_rp_merge_end) */
    if (cmd->rpm.susp) {
-      if (!(render->flags & VK_RENDERING_RESUMING_BIT))
+      if (!(render->flags & VK_RENDERING_RESUMING_BIT)) {
+         cmd->rpm.cs->tr_why = "susp.no-resume";
          cmd->rpm.cs = NULL;
+      }
 
       return;
    }
@@ -1460,6 +1626,9 @@ hk_rp_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    }
 
    if (cmd->rpm.release & ~hk_rp_merge_writes(info)) {
+      hk_tr_rpm(hk_cmd_buffer_device(cmd), "rec.in.release",
+                "release %x writes %x", cmd->rpm.release,
+                hk_rp_merge_writes(info));
       hk_rp_merge_refuse(cmd, HK_RPM_RELEASE);
       return;
    }
@@ -1504,8 +1673,21 @@ hk_xrpm_first(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (HK_PERF(dev, NOXRPMERGE) || HK_PERF(dev, NORPMERGE) ||
        dev->dev.params.gpu_generation < 15 || cmd->xrpm.refused ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
-       hk_rp_merge_alone(cmd))
+       hk_rp_merge_alone(cmd)) {
+      /* [tr] */
+      if (cmd->xrpm.refused)
+         cs->tr_first_why = cmd->xrpm.tr_refused ? cmd->xrpm.tr_refused
+                                                 : "first.refused";
+      else if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+         cs->tr_first_why = "first.secondary";
+      else if (render->flags & VK_RENDERING_RESUMING_BIT)
+         cs->tr_first_why = "first.resuming";
+      else if (hk_rp_merge_alone(cmd))
+         cs->tr_first_why = "first.alone";
+      else
+         cs->tr_first_why = "first.off";
       return;
+   }
 
    bool clear;
    hk_rp_merge_ops(info, incomplete_render_area, &clear,
@@ -1532,6 +1714,10 @@ hk_xrpm_resume_end(struct hk_cmd_buffer *cmd)
    if (!(render->flags & VK_RENDERING_RESUMING_BIT) ||
        (render->flags & VK_RENDERING_SUSPENDING_BIT) || cmd->xrpm.resume_end) {
       cmd->xrpm.refused = true;
+      cmd->xrpm.tr_refused =
+         !(render->flags & VK_RENDERING_RESUMING_BIT) ? "head.empty-pass"
+         : (render->flags & VK_RENDERING_SUSPENDING_BIT) ? "head.resume-suspends"
+                                                         : "head.resume-twice";
       return;
    }
 
@@ -1599,6 +1785,7 @@ hk_xrpm_joins(struct hk_device *dev, const struct hk_cs *a,
    hk_rp_merge_fill_mem(&st);
 
    bool resumed = !a->xrpm_susp;
+   struct hk_cs *tra = (struct hk_cs *)a;
 
    for (unsigned k = 0; k <= nr_between; ++k) {
       const struct hk_cmd_buffer *cmd =
@@ -1608,6 +1795,11 @@ hk_xrpm_joins(struct hk_device *dev, const struct hk_cs *a,
       /* A command buffer between with a stream gone (a pass begun and
        * dropped) recorded more than its head says */
       if (cmd->xrpm.refused || (k < nr_between && !cmd->xrpm.open)) {
+         tra->tr_xwhy = cmd->xrpm.refused ? "x.head.refused" : "x.head.btw-stream";
+         hk_tr_rpm(dev, "rec.x.head", "cb %u of %u: refused %d (%s) open %d",
+                   k, nr_between, cmd->xrpm.refused,
+                   cmd->xrpm.tr_refused ? cmd->xrpm.tr_refused : "-",
+                   cmd->xrpm.open);
          hk_rp_merge_count(dev, HK_RPM_XHEAD);
          return false;
       }
@@ -1619,6 +1811,7 @@ hk_xrpm_joins(struct hk_device *dev, const struct hk_cs *a,
       /* A suspended pass resumes before anything else (Vulkan) */
       if (cmd->xrpm.resume_end) {
          if (resumed || cmd->xrpm.bars_at_resume) {
+            tra->tr_xwhy = resumed ? "x.head.resumed-twice" : "x.head.bars-before-resume";
             hk_rp_merge_count(dev, HK_RPM_XHEAD);
             return false;
          }
@@ -1627,17 +1820,28 @@ hk_xrpm_joins(struct hk_device *dev, const struct hk_cs *a,
       }
 
       if (n && !resumed) {
+         tra->tr_xwhy = "x.head.bars-unresumed";
          hk_rp_merge_count(dev, HK_RPM_XHEAD);
          return false;
       }
 
       if (!hk_rp_merge_weigh(dev, &st, bars, n)) {
+         /* [tr] the barrier that refused */
+         struct hk_rpm_state t = st;
+         for (unsigned i = 0; i < n; ++i) {
+            if (!hk_rp_merge_dependency(dev, &t, &bars[i], t.reach)) {
+               hk_tr_rpm_bar(tra, &bars[i]);
+               break;
+            }
+         }
+         tra->tr_xwhy = "x.barrier";
          hk_rp_merge_count(dev, HK_RPM_XBARRIER);
          return false;
       }
    }
 
    if (!resumed) {
+      tra->tr_xwhy = "x.head.not-resumed";
       hk_rp_merge_count(dev, HK_RPM_XHEAD);
       return false;
    }
@@ -1648,15 +1852,46 @@ hk_xrpm_joins(struct hk_device *dev, const struct hk_cs *a,
                b->xrpm.view_mask == a->xrpm.view_mask &&
                b->xrpm.samples == a->xrpm.samples;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(st.views) && same; ++i)
+   unsigned tr_slot = ~0u;
+   for (unsigned i = 0; i < ARRAY_SIZE(st.views) && same; ++i) {
       same = hk_rp_merge_same_view(st.views[i], b->att_views[i]);
+      if (!same)
+         tr_slot = i;
+   }
 
    if (!same) {
+      /* [tr] what differs, a's then b's */
+      tra->tr_xwhy = b->xrpm_clear ? "x.pass.clear"
+                     : (b->xrpm_store_none & a->xrpm.stored) ? "x.pass.store-none"
+                     : b->xrpm.color_count != a->xrpm.color_count ? "x.pass.colours"
+                     : b->xrpm.layer_count != a->xrpm.layer_count ? "x.pass.layers"
+                     : b->xrpm.view_mask != a->xrpm.view_mask ? "x.pass.view-mask"
+                     : b->xrpm.samples != a->xrpm.samples ? "x.pass.samples"
+                                                          : "x.pass.view";
+      const struct hk_image_view *va = tr_slot < ARRAY_SIZE(st.views) ? st.views[tr_slot] : NULL;
+      const struct hk_image_view *vb = tr_slot < ARRAY_SIZE(st.views) ? b->att_views[tr_slot] : NULL;
+      hk_tr_rpm(dev, tra->tr_xwhy,
+                "clear %d store-none %x stored %x colours %u/%u layers %u/%u "
+                "mask %x/%x samples %u/%u slot %d view %p/%p image %p/%p "
+                "type %d/%d format %d/%d mip %u/%u layer %u+%u/%u+%u",
+                b->xrpm_clear, b->xrpm_store_none, a->xrpm.stored,
+                a->xrpm.color_count, b->xrpm.color_count, a->xrpm.layer_count,
+                b->xrpm.layer_count, a->xrpm.view_mask, b->xrpm.view_mask,
+                a->xrpm.samples, b->xrpm.samples, (int)tr_slot, va, vb,
+                va ? (void *)va->vk.image : NULL, vb ? (void *)vb->vk.image : NULL,
+                va ? va->vk.view_type : -1, vb ? vb->vk.view_type : -1,
+                va ? va->vk.format : -1, vb ? vb->vk.format : -1,
+                va ? va->vk.base_mip_level : 0, vb ? vb->vk.base_mip_level : 0,
+                va ? va->vk.base_array_layer : 0, va ? va->vk.layer_count : 0,
+                vb ? vb->vk.base_array_layer : 0, vb ? vb->vk.layer_count : 0);
       hk_rp_merge_count(dev, HK_RPM_XPASS);
       return false;
    }
 
    if (st.release & ~b->xrpm_writes) {
+      tra->tr_xwhy = "x.release";
+      hk_tr_rpm(dev, "rec.x.release", "release %x writes %x", st.release,
+                b->xrpm_writes);
       hk_rp_merge_count(dev, HK_RPM_XRELEASE);
       return false;
    }
@@ -2543,6 +2778,9 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                  render->nr_gfx_cs == 0;
    cs->merge_prev = render->merge && render->nr_gfx_cs == 0;
    cs->merge_order = render->merge_order;
+   /* [tr] */
+   cs->tr_pass_first = render->nr_gfx_cs == 0 &&
+                       !(render->flags & VK_RENDERING_RESUMING_BIT);
    render->nr_gfx_cs++;
 
    for (unsigned i = 0; i < render->color_att_count; ++i)

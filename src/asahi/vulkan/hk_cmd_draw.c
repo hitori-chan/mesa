@@ -1043,6 +1043,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * of a command buffer before (xrpm, hk_cmd_buffer.c) */
    if (xrpm_head)
       hk_xrpm_first(cmd, cs, pRenderingInfo, incomplete_render_area);
+   else
+      cs->tr_first_why = "first.not-head"; /* [tr] */
 
    cs->cr.bg.main = render->cr.bg.main;
    cs->cr.zls_control = render->cr.zls_control;
