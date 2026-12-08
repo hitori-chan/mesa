@@ -376,9 +376,12 @@ libagx_texture_load_rgb32(constant struct agx_texture_packed *ptr, uint coord,
     * still use the free 64-bit add-extend-shift for the rest.
     */
    uint64_t addr = d.address + ((uint64_t)(coord * 3)) * 4;
-   constant uint3 *data = (constant uint3 *)addr;
 
-   return (uint4)(*data, is_float ? as_uint(1.0f) : 1);
+   /* vload3: the texel's three words. A uint3 has a uint4's size, so *(uint3 *)
+    * may read the word past the texel, past the buffer at its end. */
+   uint3 data = vload3(0, (constant uint *)addr);
+
+   return (uint4)(data, is_float ? as_uint(1.0f) : 1);
 }
 
 uint
