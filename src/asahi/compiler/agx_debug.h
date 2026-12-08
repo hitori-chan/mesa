@@ -111,7 +111,8 @@ enum agx_g15_lat {
     AGX_G15_LAT_LOOPTHRU | AGX_G15_LAT_SRED)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
- * agx_nir_opt_preamble.c; default every arm) */
+ * agx_nir_opt_preamble.c; default every arm but uidx, which hangs Cyberpunk
+ * 2077's vertex jobs) */
 enum agx_g15_texops {
    AGX_G15_TEXOPS_DIRECT    = BITFIELD_BIT(0),
    AGX_G15_TEXOPS_NOCOLLECT = BITFIELD_BIT(1),
@@ -122,6 +123,7 @@ enum agx_g15_texops {
    AGX_G15_TEXOPS_LAYER0    = BITFIELD_BIT(6),
    AGX_G15_TEXOPS_MASKED    = BITFIELD_BIT(7),
    AGX_G15_TEXOPS_GRADS     = BITFIELD_BIT(8),
+   AGX_G15_TEXOPS_UIDX      = BITFIELD_BIT(9),
 };
 
 #define AGX_G15_TEXOPS_DEFAULT                                                 \
