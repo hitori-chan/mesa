@@ -226,6 +226,7 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"fwdbase",   AGX_G15_TEXOPS_FWDBASE,   "G15: a register table base read by one texture alone is computed into its reserved pair (agx_lower_g15_tex_base)"},
    {"layer0",    AGX_G15_TEXOPS_LAYER0,    "G15: a 2D array's layer 0 by construction is the sample's immediate, an explicit level F42's (a constant or a uniform), as Apple's"},
    {"masked",    AGX_G15_TEXOPS_MASKED,    "G15: a read of some channels takes registers for those alone, as Apple's (G13's reads write four whatever the mask)"},
+   {"grads",     AGX_G15_TEXOPS_GRADS,     "G15, with nocollect and direct: a gradient read's gradient words and minimum LOD as its coordinates, and a coordinate or gradient vector's copy that several textures read dropped for all of them (agx3_assign_crs)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -285,9 +286,13 @@ agx_g15_latency_key(void)
 {
    uint64_t key = (agx_g15_latency() & 0xff) |
                   ((uint64_t)agx_g15_spill() << 8) |
-                  ((uint64_t)agx_g15_texops() << 16) |
+                  ((uint64_t)(agx_g15_texops() & 0xff) << 16) |
                   ((uint64_t)agx_g15_minlod() << 24) |
                   ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
+
+   /* AGX_G15_TEXOPS past its 8 bits */
+   if (agx_g15_texops() >> 8)
+      key ^= 0x8cb92ba72f3d8dd7ull * (1 + (uint64_t)(agx_g15_texops() >> 8));
 
    /* AGX_G15_LAT past its 8 bits */
    if (agx_g15_latency() >> 8)
