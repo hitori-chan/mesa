@@ -232,6 +232,22 @@ enum agx_g15_unpack {
 
 uint32_t agx_g15_unpack(void);
 
+/* AGX_G15_FS, a fragment shader's inputs (default centre): centre, a
+ * Honeykrisp main shader built for its pipeline's one sample
+ * (hk_fs_key::one_sample) iterates its centroid and interpolateAtSample
+ * inputs at the pixel centre, which is the one sample's place, and projects
+ * them with W's flagged iteration and the multiplies naming the coefficient
+ * registers (agx_emit_load_vary), not by loading each input's coefficients,
+ * testing its plane and selecting (agx_nir_lower_interpolation), as GL's
+ * one-sample programs already do (agx_nir_lower_monolithic_msaa) */
+enum agx_g15_fs {
+   AGX_G15_FS_CENTRE = BITFIELD_BIT(0),
+};
+
+#define AGX_G15_FS_DEFAULT AGX_G15_FS_CENTRE
+
+uint32_t agx_g15_fs(void);
+
 uint64_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
 int32_t agx_g15_cs_tex_budget(void);
