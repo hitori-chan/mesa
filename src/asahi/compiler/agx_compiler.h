@@ -454,7 +454,7 @@ typedef struct agx_instr_s {
    bool g15_nosync   : 1;
 
    /* G15: a texture's first coordinate register (agx3_assign_crs) */
-   unsigned g15_cr : 5;
+   unsigned g15_cr : 6;
 
    /* G15: the texture whose coordinates this one reads too (agx3_share_crs),
     * and whether a later one reads this one's */
@@ -465,7 +465,7 @@ typedef struct agx_instr_s {
     * op) that writes a texture's coordinate register itself, that cr plus
     * one, and the texture's slots so written, whose movs are dropped
     * (agx3_direct_crs) */
-   unsigned g15_cr_dst    : 6;
+   unsigned g15_cr_dst    : 7;
    unsigned g15_cr_direct : AGX_G15_CR_SLOTS;
 
    /* G15: a texture's coordinate slots whose movs to their crs read another
