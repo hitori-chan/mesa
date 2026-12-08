@@ -4,14 +4,18 @@ hk_bvh_include_dir = dir_source_root + '/src/asahi/vulkan/bvh'
 
 hk_bvh_spv = []
 # [name, source, defines]: encode_g15_group is encode_g15.comp encoding a
-# build in one workgroup, refit_init refit.comp's preparation (refit_g15's
+# build in one workgroup, the _chain ones its reads issued together
+# (HK_PERFTEST=bvhchain), refit_init refit.comp's preparation (refit_g15's
 # too)
 foreach s : [['copy', 'copy', []], ['copy_g15', 'copy_g15', []],
              ['encode', 'encode', []], ['encode_g15', 'encode_g15', []],
              ['refit', 'refit', []],
              ['refit_init', 'refit', ['-DHK_REFIT_INIT=1']],
              ['refit_g15', 'refit_g15', []],
-             ['encode_g15_group', 'encode_g15', ['-DHK_G15_ONE_GROUP=1']]]
+             ['encode_g15_group', 'encode_g15', ['-DHK_G15_ONE_GROUP=1']],
+             ['encode_g15_chain', 'encode_g15', ['-DHK_G15_CHAIN=1']],
+             ['encode_g15_group_chain', 'encode_g15',
+              ['-DHK_G15_ONE_GROUP=1', '-DHK_G15_CHAIN=1']]]
   hk_bvh_spv += custom_target(
     s[0] + '.spv.h',
     input : s[1] + '.comp',

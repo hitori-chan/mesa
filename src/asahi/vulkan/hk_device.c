@@ -77,6 +77,9 @@ static const struct debug_named_value hk_perf_options[] = {
    {"headwait",  HK_PERF_HEADWAIT, "G15: a command buffer's first render waits for the renders before it, whatever the command buffers before left"},
    {"nomfcomp",  HK_PERF_NOMFCOMP, "G15: leave B10G11R11 images uncompressed (Metal compresses a Direct3D render target of that format)"},
    {"noxrpmerge", HK_PERF_NOXRPMERGE, "G15: rpmerge neither continues a suspended pass that a pass resumed with no draws ended (vkd3d-proton ends each so) nor joins a command buffer's last pass to a later one's first"},
+   {"bvhconc",   HK_PERF_BVHCONC,  "G15: an acceleration-structure build's dispatches between its barriers run together, not each after the one before (hk-exp: bvh:)"},
+   {"bvhstream", HK_PERF_BVHSTREAM, "G15: an acceleration-structure build's barriers between its compute passes stay in the compute stream, not ending it (hk-exp: bvh:)"},
+   {"bvhchain",  HK_PERF_BVHCHAIN, "G15: the structure encoder's node reads issued together, not one after another (hk-exp: bvh:)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

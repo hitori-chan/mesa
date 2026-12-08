@@ -41,6 +41,14 @@ static const uint32_t encode_g15_group_spv[] = {
 #include "bvh/encode_g15_group.spv.h"
 };
 
+static const uint32_t encode_g15_chain_spv[] = {
+#include "bvh/encode_g15_chain.spv.h"
+};
+
+static const uint32_t encode_g15_group_chain_spv[] = {
+#include "bvh/encode_g15_group_chain.spv.h"
+};
+
 static const uint32_t copy_g15_spv[] = {
 #include "bvh/copy_g15.spv.h"
 };
@@ -443,6 +451,16 @@ hk_get_pipeline(struct hk_device *dev, const char *name, const uint32_t *spv,
                                           strlen(name), pipeline);
 }
 
+/* A structure build's own fills and copies keep their order (the builder's
+ * barrier after them orders what reads them), unless bvhconc runs them beside
+ * the pass's other launches
+ */
+static enum agx_barrier
+hk_bvh_fill_barrier(const struct hk_cmd_buffer *cmd)
+{
+   return cmd->bvh_conc ? AGX_BARRIER_NONE : AGX_BARRIER_ALL;
+}
+
 /* The levels a tree of n leaves can take (encode_g15.comp): a node opens the
  * binary tree until it has eight children or only leaves, so one over at most
  * eight leaves holds them all, and one over more has eight children, each
@@ -512,10 +530,17 @@ hk_encode_g15_group(VkCommandBuffer commandBuffer,
    VkPipeline pipeline;
    VkPipelineLayout layout;
 
-   VkResult result = hk_get_pipeline(
-      dev, "hk-bvh-encode-g15-group", encode_g15_group_spv,
-      sizeof(encode_g15_group_spv), sizeof(struct hk_encode_g15_group_args),
-      &pipeline, &layout);
+   bool chain = HK_PERF(dev, BVHCHAIN);
+   VkResult result =
+      chain ? hk_get_pipeline(dev, "hk-bvh-encode-g15-group-chain",
+                              encode_g15_group_chain_spv,
+                              sizeof(encode_g15_group_chain_spv),
+                              sizeof(struct hk_encode_g15_group_args),
+                              &pipeline, &layout)
+            : hk_get_pipeline(dev, "hk-bvh-encode-g15-group",
+                              encode_g15_group_spv, sizeof(encode_g15_group_spv),
+                              sizeof(struct hk_encode_g15_group_args),
+                              &pipeline, &layout);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -545,6 +570,8 @@ hk_encode_g15_group(VkCommandBuffer commandBuffer,
    disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
                           0, sizeof(push), &push);
    disp->CmdDispatch(commandBuffer, n, 1, 1);
+   if (chain)
+      hk_bvh_report(dev, HK_PERF_BVHCHAIN);
 }
 
 static void
@@ -575,13 +602,20 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
          continue;
       uint64_t scratch = states[i].build_info->scratchData.deviceAddress;
       hk_cmd_fill(cmd, scratch + hk_g15_state_offset(&states[i]),
-                  sizeof(struct hk_g15_encode_state), 0, AGX_BARRIER_ALL);
+                  sizeof(struct hk_g15_encode_state), 0, hk_bvh_fill_barrier(cmd));
    }
    vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 
-   VkResult result = hk_get_pipeline(
-      dev, "hk-bvh-encode-g15", encode_g15_spv, sizeof(encode_g15_spv),
-      sizeof(struct hk_encode_g15_args), &pipeline, &layout);
+   bool chain = HK_PERF(dev, BVHCHAIN);
+   VkResult result =
+      chain ? hk_get_pipeline(dev, "hk-bvh-encode-g15-chain",
+                              encode_g15_chain_spv, sizeof(encode_g15_chain_spv),
+                              sizeof(struct hk_encode_g15_args), &pipeline,
+                              &layout)
+            : hk_get_pipeline(dev, "hk-bvh-encode-g15", encode_g15_spv,
+                              sizeof(encode_g15_spv),
+                              sizeof(struct hk_encode_g15_args), &pipeline,
+                              &layout);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -624,6 +658,9 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
 
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, true);
    }
+
+   if (chain)
+      hk_bvh_report(dev, HK_PERF_BVHCHAIN);
 }
 
 /* G15's preparation: each update's counters cleared in one dispatch
@@ -1133,7 +1170,7 @@ hk_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
    hk_cmd_copy(cmd, addr, hk_pool_upload(cmd, data, size, 4), size,
-               AGX_BARRIER_ALL);
+               hk_bvh_fill_barrier(cmd));
 }
 
 /* hk_cmd_copy's dispatch is a compute one: the pipeline barrier the builder
@@ -1150,7 +1187,7 @@ hk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   hk_cmd_fill(cmd, addr, size, data, AGX_BARRIER_ALL);
+   hk_cmd_fill(cmd, addr, size, data, hk_bvh_fill_barrier(cmd));
 }
 
 static const struct vk_acceleration_structure_build_ops hk_build_ops = {
@@ -1537,9 +1574,14 @@ hk_CmdBuildAccelerationStructuresKHR(
    struct hk_meta_save save;
 
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   cmd->bvh_conc = HK_PERF(dev, BVHCONC) && hk_hwrt(dev);
+   cmd->bvh_stream = HK_PERF(dev, BVHSTREAM) && hk_hwrt(dev);
    vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta,
                                         infoCount, pInfos, ppBuildRangeInfos,
                                         hk_get_build_args(dev));
+   if (cmd->bvh_conc)
+      hk_bvh_report(dev, HK_PERF_BVHCONC);
+   cmd->bvh_conc = cmd->bvh_stream = false;
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 }
 
