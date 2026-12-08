@@ -1723,6 +1723,44 @@ hk_xrpm_joins(struct hk_device *dev, const struct hk_cs *a,
    return true;
 }
 
+/* G15's ray unit: inside a structure build, a barrier between
+ * its passes (vk_bvh_build_barrier_compute_to_compute and the builder's own,
+ * from compute or a transfer to compute or an indirect launch) keeps the
+ * compute stream: the CDM barrier after the pass's launches (hk_cdm_order)
+ * makes the next launch wait for their writes, as Metal's builder orders its
+ * passes inside one encoder (encodeBarrier between them, AGXMetalG15X_M1_272
+ * encodeBuildMediumBVHs 0x24c009e44, encodeTopDownBuilds 0x24c00cac0). Every
+ * launch of a build is a compute one of this stream, hk's fills and copies
+ * too; one with an image or a buffer barrier, or a render open, ends it.
+ */
+static bool
+hk_bvh_barrier_in_stream(struct hk_cmd_buffer *cmd, const VkDependencyInfo *dep)
+{
+   const VkPipelineStageFlags2 src_ok =
+      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+      VK_PIPELINE_STAGE_2_CLEAR_BIT |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+   const VkPipelineStageFlags2 dst_ok =
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+
+   if (!cmd->bvh_stream || cmd->current_cs.gfx || !dep->memoryBarrierCount ||
+       dep->bufferMemoryBarrierCount || dep->imageMemoryBarrierCount)
+      return false;
+
+   for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
+      if ((b->srcStageMask & ~src_ok) || (b->dstStageMask & ~dst_ok) ||
+          !b->dstStageMask)
+         return false;
+   }
+
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                        const VkDependencyInfo *pDependencyInfo)
@@ -1745,6 +1783,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    }
 
    perf_debug(cmd, "Pipeline barrier");
+
+   if (hk_bvh_barrier_in_stream(cmd, pDependencyInfo)) {
+      if (cmd->current_cs.cs)
+         hk_cdm_order(cmd, cmd->current_cs.cs);
+      return;
+   }
 
    /* The big hammer. We end both compute and graphics batches. Ending compute
     * here is necessary to properly handle graphics->compute dependencies.
