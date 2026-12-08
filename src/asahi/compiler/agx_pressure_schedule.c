@@ -28,6 +28,9 @@ struct sched_ctx {
    /* AGX_G15_LAT=ldfree in this schedule */
    bool ldfree;
 
+   /* AGX_G15_LAT=spaces (mem_space) */
+   bool spaces;
+
    /* G15: issue the textures early (agx_pressure_schedule), while the live
     * registers (pressure, in 16-bit halves) stay within budget; the device
     * loads too with AGX_G15_LAT=load */
@@ -104,6 +107,44 @@ serialize(struct sched_node *a, struct sched_node **b)
    *b = a;
 }
 
+/*
+ * AGX_G15_LAT=spaces: the memory a plain read or write orders in, 0 for device
+ * memory, images and textures and 1 for threadgroup memory, which none of them
+ * can alias; NUM_SPACES for an access that orders in both: an atomic, a
+ * barrier, a coherent access and the rest (block_image_store reads threadgroup
+ * memory into an image, ld_tile and st_tile the tile memory that threadgroup
+ * memory shares in a fragment shader). The other memory's stores no longer
+ * hold a read back: Cyberpunk 2077's denoisers (1374 and 1629 of its RT
+ * Ultra frame) fill a tile of threadgroup memory from two or three texture
+ * loads a branch, and each load waited for the one before it, its result's
+ * store between them. An acquire or release is a barrier or an atomic, so
+ * message passing between the two keeps its order.
+ */
+#define NUM_SPACES 2
+
+static unsigned
+mem_space(const struct sched_ctx *s, const agx_instr *I)
+{
+   if (!s->spaces)
+      return 0;
+
+   switch (I->op) {
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_LOCAL_STORE:
+      return 1;
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_DEVICE_STORE:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_IMAGE_WRITE:
+      return I->coherent ? NUM_SPACES : 0;
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+      return 0;
+   default:
+      return NUM_SPACES;
+   }
+}
+
 /* last_write is all NULL on entry and on return */
 static struct dag *
 create_dag(agx_context *ctx, agx_block *block, void *memctx,
@@ -117,14 +158,16 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
    /* Last memory load, to serialize stores against */
    struct sched_node *memory_load = NULL;
 
-   /* Last memory store, to serialize loads and stores against */
-   struct sched_node *memory_store = NULL;
+   /* Last memory store, to serialize loads and stores against, in each
+    * memory (mem_space) */
+   struct sched_node *memory_store[NUM_SPACES] = {NULL};
 
    /* AGX_G15_LAT=ldfree: the loads since that store, which the next one follows
     * while they keep no order among themselves */
    bool ldfree = s->ldfree;
-   struct util_dynarray loads;
-   util_dynarray_init(&loads, memctx);
+   struct util_dynarray loads[NUM_SPACES];
+   for (unsigned i = 0; i < NUM_SPACES; ++i)
+      util_dynarray_init(&loads[i], memctx);
 
    agx_foreach_instr_in_block(block, I) {
       /* Don't touch control flow */
@@ -177,17 +220,26 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
       else if (dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier)
          serialize(node, &memory_load);
 
+      /* The memories it orders in: its own, or both */
+      unsigned space = mem_space(s, I);
+      unsigned first = space < NUM_SPACES ? space : 0;
+      unsigned end = space < NUM_SPACES ? space + 1 : NUM_SPACES;
+
       if (ldfree && dep == AGX_SCHEDULE_CLASS_LOAD && !I->coherent &&
           (I->op != AGX_OPCODE_LOCAL_LOAD || s->early_tg)) {
-         add_dep(node, memory_store);
-         util_dynarray_append(&loads, node);
+         for (unsigned i = first; i < end; ++i) {
+            add_dep(node, memory_store[i]);
+            util_dynarray_append(&loads[i], node);
+         }
       } else if (dep == AGX_SCHEDULE_CLASS_LOAD ||
                  dep == AGX_SCHEDULE_CLASS_STORE ||
                  dep == AGX_SCHEDULE_CLASS_ATOMIC || barrier) {
-         util_dynarray_foreach(&loads, struct sched_node *, l)
-            add_dep(node, *l);
-         util_dynarray_clear(&loads);
-         serialize(node, &memory_store);
+         for (unsigned i = first; i < end; ++i) {
+            util_dynarray_foreach(&loads[i], struct sched_node *, l)
+               add_dep(node, *l);
+            util_dynarray_clear(&loads[i]);
+            serialize(node, &memory_store[i]);
+         }
       }
 
       if (dep == AGX_SCHEDULE_CLASS_COVERAGE || barrier)
@@ -195,9 +247,11 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
 
       /* Make sure side effects happen before a discard */
       if (discards) {
-         add_dep(node, memory_store);
-         util_dynarray_foreach(&loads, struct sched_node *, l)
-            add_dep(node, *l);
+         for (unsigned i = 0; i < NUM_SPACES; ++i) {
+            add_dep(node, memory_store[i]);
+            util_dynarray_foreach(&loads[i], struct sched_node *, l)
+               add_dep(node, *l);
+         }
       }
 
       if (dep == AGX_SCHEDULE_CLASS_PRELOAD)
@@ -1026,6 +1080,7 @@ agx_pressure_schedule(agx_context *ctx)
       .early_tex = early_tex,
       .early_load = early_tex && (agx_g15_latency() & AGX_G15_LAT_LOAD),
       .early_tg = early_tex && (agx_g15_latency() & AGX_G15_LAT_TG),
+      .spaces = early_tex && (agx_g15_latency() & AGX_G15_LAT_SPACES),
       .budget = budget,
       .tg_budget = own - 16,
       .first_reader = first_reader,
