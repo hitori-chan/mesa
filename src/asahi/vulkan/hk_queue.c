@@ -1448,25 +1448,50 @@ static uint32_t tr_ts_handle, tr_ts_w, tr_ts_r;
  */
 static uint8_t tr_ts_open[TR_TS_SLOTS];
 static FILE *tr_tslog;
-/* [tr] HK_TR_LADDER: a slot's selected pass's occlusion counts to print when
- * it finishes, its ring entry + 1 | its first draw << 5 | its end << 14, and
- * FILE.oq: SLOT FIRST and a count a draw from FIRST
+/* [tr] HK_TR_LADDER: the selected passes' slots whose occlusion counts are
+ * to print, each read once its own slot finishes, apart from the in-order
+ * drain: a slot that never finishes holds that back by half the timestamp
+ * ring (Cyberpunk's one compute stream a frame: 30,000 slots, 6 s), while the
+ * occlusion ring turns over in hk_tr_oq_rings passes. FILE.oq: SLOT FIRST and
+ * a count a draw from FIRST; "# lost SLOT" when a later pass took its ring
+ * entry before the read, or its slot was passed over unfinished
  */
-static uint32_t tr_ts_oq[TR_TS_SLOTS];
+enum { TR_OQ_PEND = 1024 };
+static struct {
+   uint32_t slot, seq;
+   uint16_t ring, first, end;
+} tr_oq_pend[TR_OQ_PEND];
+static unsigned tr_oq_npend;
 static FILE *tr_oqlog;
 
 static void
-hk_tr_oq_print(struct hk_device *dev, uint32_t slot, uint32_t oq)
+hk_tr_oq_print(struct hk_device *dev, unsigned i)
 {
-   unsigned ring = (oq & 31) - 1, first = (oq >> 5) & 511,
-            end = (oq >> 14) & 511;
-   uint64_t *q = agx_bo_map(dev->occlusion_queries.bo);
-   fprintf(tr_oqlog, "%u %u", slot, first);
-   for (unsigned d = first; d < end && d < TR_OQ_DRAWS; ++d) {
-      fprintf(tr_oqlog, " %" PRIu64, q[hk_tr_oq_index[ring][d]]);
-      q[hk_tr_oq_index[ring][d]] = 0;
+   unsigned ring = tr_oq_pend[i].ring;
+   if (p_atomic_read(&hk_tr_oq_gen[ring]) != tr_oq_pend[i].seq) {
+      fprintf(tr_oqlog, "# lost %u\n", tr_oq_pend[i].slot);
+      return;
    }
+   uint64_t *q = agx_bo_map(dev->occlusion_queries.bo);
+   fprintf(tr_oqlog, "%u %u", tr_oq_pend[i].slot, tr_oq_pend[i].first);
+   for (unsigned d = tr_oq_pend[i].first; d < tr_oq_pend[i].end; ++d)
+      fprintf(tr_oqlog, " %" PRIu64, q[hk_tr_oq_index[ring][d]]);
    fputc('\n', tr_oqlog);
+}
+
+/* A finished slot the in-order drain is about to zero: its counts, if
+ * pending
+ */
+static void
+hk_tr_oq_done(struct hk_device *dev, uint32_t slot)
+{
+   for (unsigned i = 0; i < tr_oq_npend; ++i) {
+      if (tr_oq_pend[i].slot == slot) {
+         hk_tr_oq_print(dev, i);
+         tr_oq_pend[i] = tr_oq_pend[--tr_oq_npend];
+         return;
+      }
+   }
 }
 
 /* One submission's: its number and the next command's index */
@@ -1547,6 +1572,22 @@ hk_tr_submit_begin(struct hk_device *dev, struct hk_queue *queue,
    if (unlikely(tr_ts_bo)) {
       simple_mtx_lock(&tr_mtx);
       uint32_t w = p_atomic_read(&tr_ts_w);
+      /* the counts first: each pending pass whose slot has finished, or that
+       * the drain below will pass over unfinished (then zeroed)
+       */
+      for (unsigned i = 0; i < tr_oq_npend;) {
+         uint32_t slot = tr_oq_pend[i].slot;
+         uint64_t *t = tr_ts_map + (slot % TR_TS_SLOTS) * 4;
+         if (t[3]) {
+            hk_tr_oq_print(dev, i);
+         } else if (w - slot >= TR_TS_SLOTS / 2) {
+            fprintf(tr_oqlog, "# lost %u\n", slot);
+         } else {
+            ++i;
+            continue;
+         }
+         tr_oq_pend[i] = tr_oq_pend[--tr_oq_npend];
+      }
       while (tr_ts_r != w) {
          uint64_t *t = tr_ts_map + (tr_ts_r % TR_TS_SLOTS) * 4;
          bool open = tr_ts_open[tr_ts_r % TR_TS_SLOTS];
@@ -1557,10 +1598,8 @@ hk_tr_submit_begin(struct hk_device *dev, struct hk_queue *queue,
                     t[1] ? agx_gpu_timestamp_to_ns(&dev->dev, t[1]) : 0,
                     agx_gpu_timestamp_to_ns(&dev->dev, t[2]),
                     t[3] ? agx_gpu_timestamp_to_ns(&dev->dev, t[3]) : 0);
-            /* the counts are whole at the render's end, not when an open
-             * slot is passed at its start */
-            if (tr_oqlog && tr_ts_oq[tr_ts_r % TR_TS_SLOTS] && t[3])
-               hk_tr_oq_print(dev, tr_ts_r, tr_ts_oq[tr_ts_r % TR_TS_SLOTS]);
+            if (tr_oq_npend && t[3])
+               hk_tr_oq_done(dev, tr_ts_r);
          } else if (w - tr_ts_r < TR_TS_SLOTS / 2) {
             break;
          }
@@ -1569,7 +1608,6 @@ hk_tr_submit_begin(struct hk_device *dev, struct hk_queue *queue,
           */
          memset(t, 0, 4 * sizeof(uint64_t));
          tr_ts_open[tr_ts_r % TR_TS_SLOTS] = 0;
-         tr_ts_oq[tr_ts_r % TR_TS_SLOTS] = 0;
          p_atomic_set(&tr_ts_r, tr_ts_r + 1);
       }
       fflush(tr_tslog);
@@ -1614,13 +1652,22 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
    r.slot = r.ts ? p_atomic_inc_return(&tr_ts_w) - 1 : 0;
    if (r.open)
       tr_ts_open[r.slot % TR_TS_SLOTS] = 1;
-   /* [tr] HK_TR_LADDER: the selected pass's counts, read at the drain */
-   if (r.ts && cs->stats.tr_lad_ring &&
-       cs->stats.tr_lad_end > cs->stats.tr_lad_first)
-      tr_ts_oq[r.slot % TR_TS_SLOTS] = cs->stats.tr_lad_ring |
-                                       (cs->stats.tr_lad_first << 5) |
-                                       (MIN2(cs->stats.tr_lad_end, TR_OQ_DRAWS)
-                                        << 14);
+   /* [tr] HK_TR_LADDER: the selected pass's counts, read at a later drain;
+    * none for an open slot (whole only at the render's end)
+    */
+   if (r.ts && !r.open && tr_oqlog && cs->stats.tr_lad_ring &&
+       cs->stats.tr_lad_first < MIN2(cs->stats.tr_lad_end, TR_OQ_DRAWS)) {
+      simple_mtx_lock(&tr_mtx);
+      if (tr_oq_npend < TR_OQ_PEND) {
+         unsigned i = tr_oq_npend++;
+         tr_oq_pend[i].slot = r.slot;
+         tr_oq_pend[i].seq = cs->stats.tr_lad;
+         tr_oq_pend[i].ring = cs->stats.tr_lad_ring - 1;
+         tr_oq_pend[i].first = cs->stats.tr_lad_first;
+         tr_oq_pend[i].end = MIN2(cs->stats.tr_lad_end, TR_OQ_DRAWS);
+      }
+      simple_mtx_unlock(&tr_mtx);
+   }
 
    if (likely(!tr_passlog))
       return r;
@@ -1661,6 +1708,8 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
       fprintf(tr_passlog, " lad=%u/", cs->stats.tr_lad - 1);
       if (cs->stats.tr_lad_keep >= 0)
          fprintf(tr_passlog, "%d", cs->stats.tr_lad_keep);
+      else if (cs->stats.tr_lad_xi)
+         fprintf(tr_passlog, "x%u", cs->stats.tr_lad_xi);
       else
          fputc(cs->stats.tr_lad_count ? 'a' : 'n', tr_passlog);
       fprintf(tr_passlog, "/%u-%u/%u", cs->stats.tr_lad_first,

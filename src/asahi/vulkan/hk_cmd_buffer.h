@@ -312,9 +312,10 @@ struct hk_rendering_state {
     * (0: not selected), the draws its arm keeps (-1: all) and whether it
     * counts their samples, its next draw's index, the draws dropped, its
     * occlusion ring entry + 1, and whether the occlusion state is the
-    * ladder's (cleared when the application begins or ends a query)
+    * ladder's (cleared when the application begins or ends a query); an xN
+    * arm keeps them all but those of a fragment program of N instructions
     */
-   uint32_t tr_lad, tr_lad_draw, tr_lad_skip;
+   uint32_t tr_lad, tr_lad_draw, tr_lad_skip, tr_lad_xi;
    int32_t tr_lad_keep;
    uint16_t tr_lad_ring;
    bool tr_lad_count, tr_lad_oq;
@@ -758,7 +759,7 @@ struct hk_cs {
        * render's draw indices this stream ran [first, end), the draws the
        * arm dropped (in the pass's last stream), its occlusion ring entry + 1
        */
-      uint32_t tr_lad, tr_lad_first, tr_lad_end, tr_lad_skip;
+      uint32_t tr_lad, tr_lad_first, tr_lad_end, tr_lad_skip, tr_lad_xi;
       int32_t tr_lad_keep;
       uint16_t tr_lad_ring;
       bool tr_lad_count;
@@ -1519,9 +1520,12 @@ struct agx_robustness hk_prolog_robustness(struct hk_device *dev);
 
 /* [tr] HK_TR_LADDER (hk_cmd_draw.c): the occlusion ring the selected passes'
  * draws count their samples in, TR_OQ_RING passes of TR_OQ_DRAWS draws, by
- * the device's occlusion table indices; hk_queue.c's timestamp drain reads a
- * pass's counts once its slot finishes (FILE.oq)
+ * the device's occlusion table indices (hk_tr_oq_rings of them taken, 0: no
+ * counting); hk_queue.c reads a pass's counts once its own slot finishes
+ * (FILE.oq), unless a later pass has taken its entry: hk_tr_oq_gen, the
+ * sequence + 1 of the pass that last zeroed each
  */
-enum { TR_OQ_RING = 16, TR_OQ_DRAWS = 256 };
+enum { TR_OQ_RING = 32, TR_OQ_DRAWS = 256 };
 extern uint16_t hk_tr_oq_index[TR_OQ_RING][TR_OQ_DRAWS];
-extern bool hk_tr_oq_ok;
+extern unsigned hk_tr_oq_rings;
+extern uint32_t hk_tr_oq_gen[TR_OQ_RING];

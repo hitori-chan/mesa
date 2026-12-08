@@ -714,7 +714,8 @@ hk_add_slc_range(struct hk_render_registers *cr, uint64_t va,
  * prints them (util_format_short_name; by default r16g16b16a16_float,r8_unorm:
  * Cyberpunk 2077's blended pass). Each such render takes the next of ARMS, a
  * comma-separated list, in turn: N keeps its first N draws and drops the rest
- * (a wrong picture by design), a keeps them all; both count each kept draw's
+ * (a wrong picture by design), a keeps them all, xN all but those whose
+ * fragment program has N instructions; these count each kept draw's
  * samples that pass the depth and stencil tests in an occlusion counter of its
  * own (its first TR_OQ_DRAWS draws, none under an application's occlusion
  * query); n keeps them all and counts nothing (the counting's control). The
@@ -727,13 +728,15 @@ hk_add_slc_range(struct hk_render_registers *cr, uint64_t va,
 static simple_mtx_t tr_lad_mtx = SIMPLE_MTX_INITIALIZER;
 static int tr_lad_n = -1; /* the arms; 0: off */
 static int32_t tr_lad_keep[TR_LAD_MAX];
+static uint32_t tr_lad_xi[TR_LAD_MAX];
 static bool tr_lad_cnt[TR_LAD_MAX];
 static char tr_lad_rt[HK_MAX_RTS][32];
 static unsigned tr_lad_nrt;
 static uint32_t tr_lad_seq;
 static FILE *tr_lad_log;
 uint16_t hk_tr_oq_index[TR_OQ_RING][TR_OQ_DRAWS];
-bool hk_tr_oq_ok;
+unsigned hk_tr_oq_rings;
+uint32_t hk_tr_oq_gen[TR_OQ_RING];
 
 static void
 hk_tr_lad_init(struct hk_device *dev)
@@ -752,7 +755,9 @@ hk_tr_lad_init(struct hk_device *dev)
       snprintf(buf, sizeof(buf), "%s", arms);
       for (char *save = NULL, *t = strtok_r(buf, ",", &save);
            t && n < TR_LAD_MAX; t = strtok_r(NULL, ",", &save)) {
-         tr_lad_keep[n] = (t[0] == 'a' || t[0] == 'n') ? -1 : atoi(t);
+         bool all = t[0] == 'a' || t[0] == 'n' || t[0] == 'x';
+         tr_lad_keep[n] = all ? -1 : atoi(t);
+         tr_lad_xi[n] = t[0] == 'x' ? atoi(t + 1) : 0;
          tr_lad_cnt[n] = t[0] != 'n';
          n++;
       }
@@ -784,23 +789,33 @@ hk_tr_lad_init(struct hk_device *dev)
                  "stencil count instances indirect indexed oq sx sy sw sh\n");
       }
 
-      hk_tr_oq_ok = true;
-      for (unsigned r = 0; r < TR_OQ_RING && hk_tr_oq_ok; ++r) {
+      /* as many ring entries as the table gives, up to TR_OQ_RING; under 8
+       * a pass's counts would be zeroed by the passes recorded before it
+       * finishes (2-3 selected passes a frame, frames recorded ahead)
+       */
+      bool full = false;
+      for (unsigned r = 0; r < TR_OQ_RING && !full; ++r) {
          for (unsigned d = 0; d < TR_OQ_DRAWS; ++d) {
             uint64_t zero = 0;
             uint32_t index;
             if (hk_descriptor_table_add(dev, &dev->occlusion_queries, &zero,
                                         sizeof(uint64_t),
                                         &index) != VK_SUCCESS) {
-               hk_tr_oq_ok = false;
+               full = true;
                break;
             }
             hk_tr_oq_index[r][d] = index;
          }
+         if (!full)
+            hk_tr_oq_rings = r + 1;
       }
-      fprintf(stderr, "agx: [tr] ladder %s on %s, %d arms, counting %s\n",
+      if (hk_tr_oq_rings < 8)
+         hk_tr_oq_rings = 0;
+      fprintf(stderr,
+              "agx: [tr] ladder %s on %s, %d arms, counting %s, %u passes\n",
               arms, rt ? rt : "r16g16b16a16_float,r8_unorm", n,
-              hk_tr_oq_ok ? "on" : "off (no occlusion slots)");
+              hk_tr_oq_rings ? "on" : "off (no occlusion slots)",
+              hk_tr_oq_rings);
    }
 
    p_atomic_set(&tr_lad_n, n);
@@ -842,11 +857,16 @@ hk_tr_lad_begin(struct hk_cmd_buffer *cmd, struct hk_rendering_state *render)
    uint32_t seq = p_atomic_inc_return(&tr_lad_seq) - 1;
    render->tr_lad = seq + 1;
    render->tr_lad_keep = tr_lad_keep[seq % n];
-   render->tr_lad_count = tr_lad_cnt[seq % n] && hk_tr_oq_ok;
+   render->tr_lad_xi = tr_lad_xi[seq % n];
+   render->tr_lad_count = tr_lad_cnt[seq % n] && hk_tr_oq_rings;
    if (render->tr_lad_count) {
-      unsigned ring = seq % TR_OQ_RING;
+      /* zeroed here only: the hardware adds to them, and the readout
+       * (hk_queue.c) checks that no later pass took the entry since
+       */
+      unsigned ring = seq % hk_tr_oq_rings;
       uint64_t *q = agx_bo_map(dev->occlusion_queries.bo);
       render->tr_lad_ring = ring + 1;
+      p_atomic_set(&hk_tr_oq_gen[ring], seq + 1);
       for (unsigned d = 0; d < TR_OQ_DRAWS; ++d)
          q[hk_tr_oq_index[ring][d]] = 0;
    }
@@ -904,6 +924,11 @@ hk_tr_lad_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    uint32_t idx = render->tr_lad_draw++;
    bool kept = render->tr_lad_keep < 0 || idx < (uint32_t)render->tr_lad_keep;
+   if (render->tr_lad_xi) {
+      struct hk_shader *fs =
+         hk_only_variant(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]);
+      kept &= !fs || fs->b.info.stats.instrs != render->tr_lad_xi;
+   }
 
    if (!kept) {
       render->tr_lad_skip++;
@@ -5505,6 +5530,7 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
          if (cs->stats.tr_lad != render->tr_lad) {
             cs->stats.tr_lad = render->tr_lad;
             cs->stats.tr_lad_keep = render->tr_lad_keep;
+            cs->stats.tr_lad_xi = render->tr_lad_xi;
             cs->stats.tr_lad_count = render->tr_lad_count;
             cs->stats.tr_lad_ring = render->tr_lad_ring;
             cs->stats.tr_lad_first = tr_lad_idx;
