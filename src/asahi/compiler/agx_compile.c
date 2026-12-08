@@ -176,6 +176,22 @@ agx_g15_unpack(void)
 }
 
 /* clang-format off */
+static const struct debug_named_value agx_g15_eot_options[] = {
+   {"tail", AGX_G15_EOT_TAIL, "G15: a block write that only the program's stop follows is not waited for, as Apple's end-of-tile program waits for none of its block writes (agx3_eot_tail)"},
+   DEBUG_NAMED_VALUE_END
+};
+/* clang-format on */
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_eot_opt, "AGX_G15_EOT", agx_g15_eot_options,
+                            AGX_G15_EOT_DEFAULT)
+
+uint32_t
+agx_g15_eot(void)
+{
+   return debug_get_option_agx_g15_eot_opt();
+}
+
+/* clang-format off */
 static const struct debug_named_value agx_g15_lat_options[] = {
    {"load",   AGX_G15_LAT_LOAD,   "G15: issue device loads early as textures (agx_pressure_schedule)"},
    {"xblock", AGX_G15_LAT_XBLOCK, "G15: wait for a load or texture at its first reader in any block, not at each block's end (agx_insert_waits)"},
@@ -355,6 +371,9 @@ agx_g15_latency_key(void)
 
    if (agx_g15_unpack() != AGX_G15_UNPACK_DEFAULT)
       key ^= 0x5851f42d4c957f2dull * (1 + (uint64_t)agx_g15_unpack());
+
+   if (agx_g15_eot() != AGX_G15_EOT_DEFAULT)
+      key ^= 0x14057b7ef767814full * (1 + (uint64_t)agx_g15_eot());
 
    return key;
 }

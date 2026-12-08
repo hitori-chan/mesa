@@ -1176,6 +1176,7 @@ void agx3_fold_waits(agx_context *ctx);
 void agx3_wait_spills(agx_context *ctx);
 void agx3_end_helpers(agx_context *ctx);
 void agx3_batch_reads(agx_context *ctx);
+void agx3_eot_tail(agx_context *ctx);
 
 #ifndef NDEBUG
 void agx_validate(agx_context *ctx, const char *after_str);

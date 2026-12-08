@@ -5296,7 +5296,32 @@ a3_block_image_store(struct a3 *a, const agx_instr *I,
    a3_set(a, IMGWBLK_WAIT, BITFIELD_BIT(0));
    a3_emit(a, emission);
 
-   a3_wait(a, I, 0, emission);
+   /* the program's last, which no block write follows (agx3_eot_tail) */
+   if (!I->g15_nosync)
+      a3_wait(a, I, 0, emission);
+}
+
+/* AGX_G15_EOT=tail: a block write that only the program's stop follows is
+ * not waited for. Its wait keeps the coordinate registers a later block
+ * write overwrites (a3_block_image_store), and the thread's end holds no
+ * register a later instruction reads. Apple's end-of-tile program waits for
+ * none of its block writes: its generic program (27.2, agxcap `big`) has 220
+ * imgwblk, each with its own crs and no wait, before its stop. */
+void
+agx3_eot_tail(agx_context *ctx)
+{
+   if (!(agx_g15_eot() & AGX_G15_EOT_TAIL))
+      return;
+
+   agx_foreach_instr_in_block_rev(agx_exit_block(ctx), I) {
+      if (I->op == AGX_OPCODE_STOP)
+         continue;
+
+      if (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE)
+         I->g15_nosync = true;
+
+      break;
+   }
 }
 
 /* image_write (imgwci): the PBE descriptor is entry index of the 32 B array

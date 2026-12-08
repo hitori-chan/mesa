@@ -226,6 +226,17 @@ enum agx_g15_unpack {
 
 uint32_t agx_g15_unpack(void);
 
+/* AGX_G15_EOT, the end-of-tile program's block writes as Apple's (default
+ * none): tail, a block write that only the program's stop follows is not
+ * waited for (agx3_eot_tail; Apple's end-of-tile program waits for none) */
+enum agx_g15_eot {
+   AGX_G15_EOT_TAIL = BITFIELD_BIT(0),
+};
+
+#define AGX_G15_EOT_DEFAULT 0
+
+uint32_t agx_g15_eot(void);
+
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
 int32_t agx_g15_cs_tex_budget(void);
