@@ -2996,7 +2996,17 @@
    textures have no level). The 2D forms are Apple's; the others are the
    tree's (not verified on the hardware but where texture.md says so).
   -->
-  <!-- before the sample groups: a gather is a sample with bit 26 (their cr field) set -->
+  <!-- before the sample groups: a gather is a sample with bit 26 set. A
+   sample's or a fetch's cr is 8:10 24:25 and bit 128, the 20-byte form's,
+   its high bit (cr32-cr63): in 1,200 of D3DMetal's Cyberpunk 2077 programs,
+   of the reads (gathers aside) with bit 128 set, 833 of 869 read the field
+   + 32 that ALU writes before them wrote last, linearly (164 of 164
+   samples), and of the 20-byte fetches without it 6,534 of 6,995 the field.
+   Bit 26 is not the cr's: 490 of 504 fetches with it read the field (what
+   it does is not known); a gather's high bit not seen (6 with bit 128). The
+   sample and fetch forms show bit 26 as b26: Apple's samples with a z or w
+   mask set it too, and a gather of a form the gather groups leave out (a
+   cube's) disassembles as its sample form with it. -->
   <group name="texture_gather" length="14/20">
     <exact bit="0:2">101</exact>
     <exact bit="48:63">mode</exact>
@@ -3066,7 +3076,7 @@
     <modifier name="mask" bit="27:28 37 86" kind="texture_sample_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
     <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
-    <src kind="cr" bit="8:10 24:26"/>
+    <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
@@ -3077,6 +3087,7 @@
     <modifier name="sparse" bit="81" display="sparse"/>
     <modifier name="rtex" bit="83" display="rtex"/>
     <modifier name="rsmp" bit="82" display="rsmp"/>
+    <modifier name="b26" bit="26" display="b26"/>
     <ins name="texture_sample" display="texture_sample" mode="00000001001"/>
     <ins name="texture_sample_2d_array" display="texture_sample_2d_array" mode="00100001001"/>
     <ins name="texture_sample_3d" display="texture_sample_3d" mode="00000111001"/>
@@ -3094,7 +3105,7 @@
     <modifier name="mask" bit="27:28 37 86" kind="texture_sample_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
     <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
-    <src kind="cr" bit="8:10 24:26"/>
+    <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
@@ -3106,6 +3117,7 @@
     <modifier name="sparse" bit="81" display="sparse"/>
     <modifier name="rtex" bit="83" display="rtex"/>
     <modifier name="rsmp" bit="82" display="rsmp"/>
+    <modifier name="b26" bit="26" display="b26"/>
     <ins name="texture_sample_auto" display="texture_sample" mode="0000000000000000"/>
     <ins name="texture_sample_auto_1d" display="texture_sample_1d" mode="0000000010000000"/>
     <ins name="texture_sample_auto_1d_array" display="texture_sample_1d_array" mode="0000000010100000"/>
@@ -3127,7 +3139,7 @@
     <modifier name="mask" bit="27:28 37 86" kind="texture_load_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
     <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
-    <src kind="cr" bit="8:10 24:26"/>
+    <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
@@ -3139,6 +3151,7 @@
     <modifier name="sparse" bit="81" display="sparse"/>
     <modifier name="rtex" bit="83" display="rtex"/>
     <modifier name="rsmp" bit="82" display="rsmp"/>
+    <modifier name="b26" bit="26" display="b26"/>
     <ins name="texture_load" display="texture_load" mode="00100010111"/>
     <ins name="texture_load_2d_array" display="texture_load_2d_array" mode="00110010111"/>
     <ins name="texture_load_3d" display="texture_load_3d" mode="00001111001"/>
@@ -3156,7 +3169,7 @@
     <modifier name="mask" bit="27:28 37 86" kind="texture_load_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
     <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
-    <src kind="cr" bit="8:10 24:26"/>
+    <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
@@ -3167,6 +3180,7 @@
     <modifier name="sparse" bit="81" display="sparse"/>
     <modifier name="rtex" bit="83" display="rtex"/>
     <modifier name="rsmp" bit="82" display="rsmp"/>
+    <modifier name="b26" bit="26" display="b26"/>
     <ins name="texture_load_nolod" display="texture_load" mode="0000010010000000"/>
     <ins name="texture_load_nolod_1d" display="texture_load_1d" mode="0000110010000000"/>
     <ins name="texture_load_nolod_1d_array" display="texture_load_1d_array" mode="0000110010100000"/>
@@ -3196,7 +3210,7 @@
     <modifier name="mask" bit="27:28 37 86" kind="texture_sample_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
     <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
-    <src kind="cr" bit="8:10 24:26"/>
+    <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
@@ -3209,6 +3223,7 @@
     <modifier name="sparse" bit="81" display="sparse"/>
     <modifier name="rtex" bit="83" display="rtex"/>
     <modifier name="rsmp" bit="82" display="rsmp"/>
+    <modifier name="b26" bit="26" display="b26"/>
     <ins name="texture_sample_offset" display="texture_sample" mode="0000001000000001"/>
     <ins name="texture_sample_offset_2d_array" display="texture_sample_2d_array" mode="0000001100000001"/>
     <ins name="texture_sample_offset_3d" display="texture_sample_3d" mode="0000001010010001"/>
@@ -3224,7 +3239,7 @@
     <modifier name="mask" bit="27:28 37 86" kind="texture_sample_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
     <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
-    <src kind="cr" bit="8:10 24:26"/>
+    <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
@@ -3237,6 +3252,7 @@
     <modifier name="sparse" bit="81" display="sparse"/>
     <modifier name="rtex" bit="83" display="rtex"/>
     <modifier name="rsmp" bit="82" display="rsmp"/>
+    <modifier name="b26" bit="26" display="b26"/>
     <ins name="texture_sample_l0_offset" display="texture_sample" mode="01000011011"/>
     <ins name="texture_sample_l0_offset_2d_array" display="texture_sample_2d_array" mode="01001011011"/>
     <ins name="texture_sample_l0_offset_3d" display="texture_sample_3d" mode="01110010101"/>
@@ -3252,7 +3268,7 @@
     <modifier name="mask" bit="27:28 37 86" kind="texture_load_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
     <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
-    <src kind="cr" bit="8:10 24:26"/>
+    <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
@@ -3265,6 +3281,7 @@
     <modifier name="sparse" bit="81" display="sparse"/>
     <modifier name="rtex" bit="83" display="rtex"/>
     <modifier name="rsmp" bit="82" display="rsmp"/>
+    <modifier name="b26" bit="26" display="b26"/>
     <ins name="texture_load_offset" display="texture_load" mode="01000000011"/>
     <ins name="texture_load_offset_2d_array" display="texture_load_2d_array" mode="01001000011"/>
     <ins name="texture_load_offset_3d" display="texture_load_3d" mode="01110000011"/>
@@ -3314,7 +3331,7 @@
     <modifier name="mask" bit="27:28 37 86" kind="texture_sample_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
     <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
-    <src kind="cr" bit="8:10 24:26"/>
+    <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
@@ -3332,6 +3349,7 @@
          89:92, an immediate's 89:94 and 20 -->
     <immediate name="lodh" bit="89:94 20"/>
     <modifier name="uoff" bit="74" display="uoff"/>
+    <modifier name="b26" bit="26" display="b26"/>
   </ins>
 
   <!-- A fetch with its mode code (bits 48:63), as texture_sample_mode: the
@@ -3345,7 +3363,7 @@
     <modifier name="mask" bit="27:28 37 86" kind="texture_load_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
     <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
-    <src kind="cr" bit="8:10 24:26"/>
+    <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
@@ -3359,6 +3377,7 @@
     <modifier name="sparse" bit="81" display="sparse"/>
     <modifier name="rtex" bit="83" display="rtex"/>
     <modifier name="rsmp" bit="82" display="rsmp"/>
+    <modifier name="b26" bit="26" display="b26"/>
   </ins>
 
   <!-- bitop_unary, op 1 -->
