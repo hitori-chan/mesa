@@ -130,13 +130,16 @@ enum agx_g15_texops {
    AGX_G15_TEXOPS_MASKED    = BITFIELD_BIT(7),
    AGX_G15_TEXOPS_GRADS     = BITFIELD_BIT(8),
    AGX_G15_TEXOPS_UIDX      = BITFIELD_BIT(9),
+   AGX_G15_TEXOPS_F42HI     = BITFIELD_BIT(10),
+   AGX_G15_TEXOPS_GATHER0   = BITFIELD_BIT(11),
 };
 
 #define AGX_G15_TEXOPS_DEFAULT                                                 \
    (AGX_G15_TEXOPS_DIRECT | AGX_G15_TEXOPS_NOCOLLECT |                         \
     AGX_G15_TEXOPS_HOLDBASE | AGX_G15_TEXOPS_LOWPAIRS |                        \
     AGX_G15_TEXOPS_TXFSS | AGX_G15_TEXOPS_FWDBASE | AGX_G15_TEXOPS_LAYER0 |    \
-    AGX_G15_TEXOPS_MASKED | AGX_G15_TEXOPS_GRADS)
+    AGX_G15_TEXOPS_MASKED | AGX_G15_TEXOPS_GRADS | AGX_G15_TEXOPS_F42HI |      \
+    AGX_G15_TEXOPS_GATHER0)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
  * (lower_tex_min_lod_g15; default word,imm,txf; hw names word,imm): word, a
@@ -235,6 +238,17 @@ int32_t agx_g15_cs_tex_budget(void);
 int32_t agx_g15_spill_budget(void);
 uint32_t agx_g15_texops(void);
 uint32_t agx_g15_spill(void);
+
+/* G15: the end, in 16-bit units, of the uniforms a q5.6 level or bias reaches.
+ * F42's (a read beside an immediate layer, AGX_G15_TEXOPS=layer0) is a 9-bit
+ * index: Apple's Cyberpunk 2077 programs read one at u145 (denoiser
+ * aa822c6c1f3fe4be, 0xa24); F28's stays below 256, as Mesa has only run it. */
+static inline unsigned
+agx_g15_q56_reach(bool layer0)
+{
+   return layer0 && (agx_g15_texops() & AGX_G15_TEXOPS_F42HI) ? 512 : 256;
+}
+
 unsigned agx_g15_max_reg(void);
 int agx_g15_tex_slack(void);
 unsigned agx_g15_if_limit(void);
