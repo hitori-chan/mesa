@@ -358,6 +358,7 @@ agx_get_precompiled_locked(struct agx_bg_eot_cache *cache, unsigned program)
    p->b.workgroup =
       agx_workgroup(info->workgroup_size[0], info->workgroup_size[1],
                     info->workgroup_size[2]);
+   p->g15_complexity = info->g15_complexity;
 
    p->ptr = agx_pool_upload_aligned_with_bo(&cache->pool, binary,
                                             info->binary_size, 128, &p->bo);

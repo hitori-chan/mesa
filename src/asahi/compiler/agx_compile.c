@@ -153,6 +153,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"otflag", AGX_G15_CF_OTFLAG, "G15: with onetrip, also the one-trip loops whose breaks need the flag (a break inside an if whose side does not always leave); without it those stay loops"},
    {"otundef", AGX_G15_CF_OTUNDEF, "G15: with otflag, in a loop, the one-trip body's variables are undefined on the side of an if (flag) that a lane which broke takes, so that none is carried round the loop around for that lane (agx_nir_opt_one_trip_loops)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
+   {"cplx", AGX_G15_CF_CPLX, "G15: the program's complexity, which sets its compute launch's word 0 bit 23 when not 0, as Apple's ShaderInfo.shader_complexity does (agx_g15_complexity)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -5308,6 +5309,31 @@ agx_calc_stats(agx_context *ctx, unsigned size, struct agx2_stats *stats)
 }
 
 /*
+ * G15: the main program's complexity as Apple's compiler reports it
+ * (ShaderInfo.shader_complexity, the compile reply's common_info field 32),
+ * whose value not 0 sets the compute launch's word 0 bit 23
+ * (AGXMetalG15X_M1_272: the variant constructor 0x24bf728f8 keeps it at
+ * +0xF00, finalize 0x24bf77f18 shifts it into the templates). The hardware's
+ * use of the bit is not traced. Over D3DMetal's 1,897 compute binaries for
+ * Cyberpunk 2077 (macOS 27.2): 3 for 550, 528 of them with a loop; 2 for 621,
+ * 117 to 22,945 instructions; 1 for 379, 26 to 303; 0 for 347, at most 33,
+ * all but 6 of them under 31. So: a loop 3, else 2 from 117 instructions, 1
+ * from 31, 0 below.
+ */
+static uint8_t
+agx_g15_complexity(const struct agx2_stats *stats)
+{
+   if (stats->loops)
+      return 3;
+   else if (stats->instrs >= 117)
+      return 2;
+   else if (stats->instrs >= 31)
+      return 1;
+   else
+      return 0;
+}
+
+/*
  * Sine and cosine are implemented via the sin_pt_1 and sin_pt_2 opcodes for
  * heavy lifting. sin_pt_2 implements sinc in the first quadrant, expressed in
  * turns (sin (tau x) / x), while sin_pt_1 implements a piecewise sign/offset
@@ -6716,6 +6742,9 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       ctx->out->stats.preamble_inst = instrs;
    } else {
       agx_calc_stats(ctx, binary->size, &ctx->out->stats);
+
+      if (key->dev.gpu_generation >= 15 && (agx_g15_cf() & AGX_G15_CF_CPLX))
+         out->g15_complexity = agx_g15_complexity(&ctx->out->stats);
    }
 
    /*

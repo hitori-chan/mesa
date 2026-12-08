@@ -240,6 +240,11 @@ struct agx_shader_info {
     */
    bool uses_ray_unit;
 
+   /* G15: the main program's complexity, 0 to 3 as Apple's compiler reports
+    * it; not 0 sets the compute launch's complexity bit (AGX_G15_CF=cplx)
+    */
+   uint8_t g15_complexity;
+
    /* Number of texture/sampler state registers pushed by the preamble. */
    uint8_t texture_state_count, sampler_state_count;
 
@@ -283,6 +288,9 @@ struct agx_precompiled_kernel_info {
    /* G15's entry program (lib/agx_esl.c) */
    uint32_t stack_size;
    uint32_t cr_count;
+
+   /* G15's launch: agx_shader_info's */
+   uint8_t g15_complexity;
 };
 
 static inline struct agx_precompiled_kernel_info
@@ -308,6 +316,7 @@ agx_compact_kernel_info(struct agx_shader_info *info)
       .uses_txf = info->uses_txf,
       .stack_size = info->stack_size,
       .cr_count = info->cr_count,
+      .g15_complexity = info->g15_complexity,
    };
 }
 

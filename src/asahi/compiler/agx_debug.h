@@ -241,7 +241,9 @@ uint32_t agx_g15_pre(void);
  * otflag in a loop, the body's variables undefined where the flag says a
  * break was taken, not carried round the loop around; selhoist (on), a min,
  * max, and or or of two selects on one condition that pick one value on the
- * same side is one select of the op (agx_nir_hoist_selects) */
+ * same side is one select of the op (agx_nir_hoist_selects); cplx (off), the
+ * program's complexity for its compute launch, whose word 0 bit 23 Apple sets
+ * when it is not 0 (agx_g15_complexity) */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
@@ -251,6 +253,7 @@ enum agx_g15_cf {
    AGX_G15_CF_OTFLAG = BITFIELD_BIT(5),
    AGX_G15_CF_OTUNDEF = BITFIELD_BIT(6),
    AGX_G15_CF_SELHOIST = BITFIELD_BIT(7),
+   AGX_G15_CF_CPLX = BITFIELD_BIT(8),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
