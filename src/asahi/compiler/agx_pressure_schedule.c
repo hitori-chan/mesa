@@ -828,8 +828,14 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
     * up to N halves, N < 0 up to -N occupancy tiers past its own (agx_ra then
     * allocates in the lower tier), not past the last tier within G15's
     * registers (past 184, Cyberpunk's indirect pair spilled), and 0 keeps it
-    * in the shader's own tier; never under that tier, the margin kept */
-   signed n = agx_g15_tex_budget();
+    * in the shader's own tier; never under that tier, the margin kept.
+    * AGX_G15_CS_TEX_BUDGET (default -8) is a compute program's: Cyberpunk
+    * 2077's ray-traced denoisers (671 to 1623) issue their samples back to
+    * back at -8, as Apple's programs for them do, where -8 for every stage
+    * took its vertex shaders' spills from 21 to 85 (r338) */
+   signed n = mesa_shader_stage_is_compute(ctx->stage)
+                 ? agx_g15_cs_tex_budget()
+                 : agx_g15_tex_budget();
    if (n > 0) {
       regs = MAX2(regs, MIN2(n, AGX_G15_MAX_HALFREGS));
    } else {
