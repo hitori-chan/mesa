@@ -209,6 +209,12 @@ agx_optimizer_inline_imm(agx_instr **defs, agx_instr *I, bool g15)
       if (I->op == AGX_OPCODE_SPLIT)
          continue;
 
+      /* G15's reductions take a register or a uniform (AGX3.xml's redsrc) */
+      if (g15 &&
+          (I->op == AGX_OPCODE_SIMD_REDUCE || I->op == AGX_OPCODE_QUAD_REDUCE ||
+           I->op == AGX_OPCODE_SIMD_PREFIX || I->op == AGX_OPCODE_QUAD_PREFIX))
+         continue;
+
       /* G15's ray instructions: registers for an SCS store's value, the BVH
        * heap and the control registers' values (a3_mov_cr)
        */
