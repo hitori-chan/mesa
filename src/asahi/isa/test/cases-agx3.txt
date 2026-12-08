@@ -1639,3 +1639,9 @@ df125446000000006402084c0000 stscs    i32, xy, r35_r36, 0, 0, 24640, 0, 1, wait 
 5f02540f0a100000403d00016100 scs_release 15, i32, ^r5, r4l, lsl 4, 512, 1, 1, 1
 5f02540f00100000402d00036100 scs_release 15, i32, r0, r4l, lsl 4, 1536, 1, 1, 1
 5f02540300108000403d00046900 scs_release 3, i32, ^r0, ^r4l, lsl 3, 2048, 1, 1, 1
+bf00543803281403     simd_or  $r28, ^r10
+bf01540a03001609     simd_iadd $r5, $r0, exclusive
+bf01560203001403     simd_iadd $r1, ^r0, wait 5
+bf02541403081407     simd_smax $r10, ^r2, flag
+bf07540a03140812     simd_fmax $r5, ^r5
+3f06540002001412     simd_fadd r0, ^r0

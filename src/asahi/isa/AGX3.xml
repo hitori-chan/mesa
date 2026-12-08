@@ -967,6 +967,19 @@
     <value value="15">15</value>
   </enum>
 
+  <!-- The subgroup reductions' scan bit: 1 is the exclusive prefix (Elden
+   Ring's compute code adds the lane's own value to lane 31's for the total) -->
+  <enum kind="red_scan" name="Reduction or exclusive prefix">
+    <value value="0" default="true">none</value>
+    <value value="1">exclusive</value>
+  </enum>
+
+  <!-- A bit of the reductions the trees name without saying what it does -->
+  <enum kind="red_flag" name="Unknown reduction flag">
+    <value value="0" default="true">none</value>
+    <value value="1">flag</value>
+  </enum>
+
   <enum kind="shufflemod" name="Shuffle modulus">
     <value value="0">mod 16</value>
     <value value="1">mod 2</value>
@@ -1993,6 +2006,66 @@
       <immediate name="reg" bit="1:7" shift="1"/>
       <modifier name="cache" bit="8"/>
       <modifier name="lu" bit="9"/>
+      <property name="size32"/>
+      <carry bit="0"/>
+    </case>
+  </encoding>
+
+  <!--
+   The source of the subgroup reductions (libLLVM 32023's sRed and qRed
+   trees): 0 l, 1:7 reg, 8 c (cache; a uniform's bit 8), 9 r (register,
+   else a uniform), 10 d (discard), 11 size (32-bit). redsrc_inv's size bit
+   is set for 16 bits (fmin and fmax, whose size bit is the destination's).
+  -->
+  <encoding name="redsrc">
+    <case>
+      <exact bit="9 11">00</exact>
+      <immediate name="uniform" bit="0:8"/>
+    </case>
+    <case>
+      <exact bit="9 11">10</exact>
+      <immediate name="uniform" bit="1:8" shift="1"/>
+      <property name="size32"/>
+      <carry bit="0"/>
+    </case>
+    <case>
+      <exact bit="9 11">01</exact>
+      <immediate name="reg" bit="0:7"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
+    </case>
+    <case>
+      <exact bit="9 11">11</exact>
+      <immediate name="reg" bit="1:7" shift="1"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
+      <property name="size32"/>
+      <carry bit="0"/>
+    </case>
+  </encoding>
+
+  <encoding name="redsrc_inv">
+    <case>
+      <exact bit="9 11">10</exact>
+      <immediate name="uniform" bit="0:8"/>
+    </case>
+    <case>
+      <exact bit="9 11">00</exact>
+      <immediate name="uniform" bit="1:8" shift="1"/>
+      <property name="size32"/>
+      <carry bit="0"/>
+    </case>
+    <case>
+      <exact bit="9 11">11</exact>
+      <immediate name="reg" bit="0:7"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
+    </case>
+    <case>
+      <exact bit="9 11">01</exact>
+      <immediate name="reg" bit="1:7" shift="1"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
       <property name="size32"/>
       <carry bit="0"/>
     </case>
@@ -4963,6 +5036,111 @@
     <modifier name="wait" bit="12:17" kind="wait"/>
     <modifier name="unk" bit="18 20 22" kind="expect3"/>
   </ins>
+
+  <!--
+   The SIMD-group and quad reductions (libLLVM 32023's sRed* and qRed* trees,
+   8 B): bits 0:6 0x3F for the SIMD group, 0x37 for the quad, 7:10 the
+   operation. The result, in every active lane, is the operation over the
+   active lanes of the SIMD group or quad, or with exclusive the lane's
+   exclusive prefix (the lanes below it). Apple's code: Cyberpunk 2077's
+   WaveActiveBitOr (simd_or $r28, ^r10 = bf00543803281403), its compute
+   sums and maxima, Elden Ring's prefix sums. Five layouts by operation;
+   the destination is a register or a uniform here (the form bit, 52 or 51,
+   set): the trees' stack and coordinate-register forms are not described.
+   flag is a bit the trees name without a known use (Apple's smax sets it).
+  -->
+  <group name="red_bitwise" length="8">
+    <exact bit="0:6">fam</exact>
+    <exact bit="7:10">op</exact>
+    <exact bit="11 52">10</exact>
+    <dest kind="fdst" bit="24 25:31 32 33 52 50 =0 =0 =0"/>
+    <src kind="redsrc" bit="41 42:48 49 56 57 50"/>
+    <modifier name="scan" bit="58" kind="red_scan"/>
+    <modifier name="wait" bit="12:17" kind="wait"/>
+    <modifier name="unk" bit="18 20 22" kind="expect3"/>
+    <ins name="simd_and" display="simd_and" fam="0111111" op="0000"/>
+    <ins name="simd_or" display="simd_or" fam="0111111" op="0001"/>
+    <ins name="simd_xor" display="simd_xor" fam="0111111" op="0010"/>
+    <ins name="simd_umin" display="simd_umin" fam="0111111" op="0110"/>
+    <ins name="simd_umax" display="simd_umax" fam="0111111" op="0111"/>
+    <ins name="quad_and" display="quad_and" fam="0110111" op="0000"/>
+    <ins name="quad_or" display="quad_or" fam="0110111" op="0001"/>
+    <ins name="quad_xor" display="quad_xor" fam="0110111" op="0010"/>
+    <ins name="quad_umin" display="quad_umin" fam="0110111" op="0110"/>
+    <ins name="quad_umax" display="quad_umax" fam="0110111" op="0111"/>
+  </group>
+
+  <group name="red_signed" length="8">
+    <exact bit="0:6">fam</exact>
+    <exact bit="7:10">op</exact>
+    <exact bit="11 52">10</exact>
+    <dest kind="fdst" bit="24 25:31 32 33 52 50 =0 =0 =0"/>
+    <src kind="redsrc" bit="41 42:48 49 56 57 50"/>
+    <modifier name="flag" bit="58" kind="red_flag"/>
+    <modifier name="scan" bit="59" kind="red_scan"/>
+    <modifier name="wait" bit="12:17" kind="wait"/>
+    <modifier name="unk" bit="18 20 22" kind="expect3"/>
+    <ins name="simd_iadd" display="simd_iadd" fam="0111111" op="0011"/>
+    <ins name="simd_smin" display="simd_smin" fam="0111111" op="0100"/>
+    <ins name="simd_smax" display="simd_smax" fam="0111111" op="0101"/>
+    <ins name="quad_iadd" display="quad_iadd" fam="0110111" op="0011"/>
+    <ins name="quad_smin" display="quad_smin" fam="0110111" op="0100"/>
+    <ins name="quad_smax" display="quad_smax" fam="0110111" op="0101"/>
+  </group>
+
+  <!-- 56 set: 16-bit; 50 clear with 56 clear: a 16-bit source into F32 -->
+  <group name="red_f32" length="8">
+    <exact bit="0:6">fam</exact>
+    <exact bit="7:10">op</exact>
+    <exact bit="11 52">10</exact>
+    <dest kind="fdst_inv" bit="24 25:31 32 33 52 56 =0 =0 =0"/>
+    <src kind="redsrc" bit="41 42:48 49 57 60 50"/>
+    <modifier name="flag58" bit="58" kind="red_flag"/>
+    <modifier name="flag59" bit="59" kind="red_flag"/>
+    <modifier name="scan" bit="61" kind="red_scan"/>
+    <modifier name="wait" bit="12:17" kind="wait"/>
+    <modifier name="unk" bit="18 20 22" kind="expect3"/>
+    <ins name="simd_fadd" display="simd_fadd" fam="0111111" op="1100"/>
+    <ins name="simd_fmul" display="simd_fmul" fam="0111111" op="1101"/>
+    <ins name="quad_fadd" display="quad_fadd" fam="0110111" op="1100"/>
+    <ins name="quad_fmul" display="quad_fmul" fam="0110111" op="1101"/>
+  </group>
+
+  <!-- 56 set: 16-bit, 55 a flag of the 16-bit form -->
+  <group name="red_fminmax" length="8">
+    <exact bit="0:6">fam</exact>
+    <exact bit="7:10">op</exact>
+    <exact bit="11 51 55">010</exact>
+    <dest kind="fdst_inv" bit="24 25:31 32 33 51 56 =0 =0 =0"/>
+    <src kind="redsrc_inv" bit="41 42:48 49 57 60 56"/>
+    <modifier name="flag58" bit="58" kind="red_flag"/>
+    <modifier name="flag59" bit="59" kind="red_flag"/>
+    <modifier name="scan" bit="61" kind="red_scan"/>
+    <modifier name="wait" bit="12:17" kind="wait"/>
+    <modifier name="unk" bit="18 20 22" kind="expect3"/>
+    <ins name="simd_fmin" display="simd_fmin" fam="0111111" op="1011"/>
+    <ins name="simd_fmax" display="simd_fmax" fam="0111111" op="1111"/>
+    <ins name="quad_fmin" display="quad_fmin" fam="0110111" op="1011"/>
+    <ins name="quad_fmax" display="quad_fmax" fam="0110111" op="1111"/>
+  </group>
+
+  <group name="red_f16" length="8">
+    <exact bit="0:6">fam</exact>
+    <exact bit="7:10">op</exact>
+    <exact bit="11 51">10</exact>
+    <dest kind="fdst" bit="24 25:31 32 33 51 =0 =0 =0 =0"/>
+    <src kind="redsrc" bit="41 42:48 49 55 59 =0"/>
+    <modifier name="flag56" bit="56" kind="red_flag"/>
+    <modifier name="flag57" bit="57" kind="red_flag"/>
+    <modifier name="flag58" bit="58" kind="red_flag"/>
+    <modifier name="scan" bit="60" kind="red_scan"/>
+    <modifier name="wait" bit="12:17" kind="wait"/>
+    <modifier name="unk" bit="18 20 22" kind="expect3"/>
+    <ins name="simd_hadd" display="simd_hadd" fam="0111111" op="1000"/>
+    <ins name="simd_hmul" display="simd_hmul" fam="0111111" op="1001"/>
+    <ins name="quad_hadd" display="quad_hadd" fam="0110111" op="1000"/>
+    <ins name="quad_hmul" display="quad_hmul" fam="0110111" op="1001"/>
+  </group>
 
   <!--
    Threadgroup memory, atomics and the barrier, from libLLVM 32023's

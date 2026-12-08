@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/list.h"
@@ -18,6 +19,38 @@ static nir_def *
 nir_udiv_round_up(nir_builder *b, nir_def *n, nir_def *d)
 {
    return nir_udiv(b, nir_iadd(b, n, nir_iadd_imm(b, d, -1)), d);
+}
+
+/* Whether each use of exclusive scan INTR applies OP again to the lane's own
+ * value (an inclusive scan, lowered below to the exclusive one) or to OP's
+ * identity ID (a fix-up already made: the pass runs more than once). Either
+ * leaves no lane reading the hardware's first-lane identity alone.
+ */
+static bool
+scan_is_applied(nir_intrinsic_instr *intr, nir_op op, double id)
+{
+   nir_foreach_use_including_if(src, &intr->def) {
+      if (nir_src_is_if(src))
+         return false;
+
+      nir_instr *instr = nir_src_use_instr(src);
+      if (instr->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op != op)
+         return false;
+
+      unsigned other = alu->src[0].src.ssa == &intr->def ? 1 : 0;
+      nir_scalar s = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), other);
+      bool own = s.def == intr->src[0].ssa;
+      bool ident = nir_scalar_is_const(s) && nir_scalar_as_float(s) == id &&
+                   signbit(nir_scalar_as_float(s)) == signbit(id);
+      if (!own && !ident)
+         return false;
+   }
+
+   return true;
 }
 
 static bool
@@ -129,6 +162,38 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    }
 
+   case nir_intrinsic_exclusive_scan: {
+      /* G15's sRed (AGX_G15_LAT=sred) gives the first active lane its own
+       * identity: -0.0 for fadd and NaN for fmin and fmax (vkred on G15C, 16
+       * and 32 bits), where Vulkan's is +0.0, +inf and -inf. One exact
+       * operation with Vulkan's identity gives that lane its value and leaves
+       * the others' as they are. An inclusive scan (below) needs none: it
+       * applies its operation to the lane's own value.
+       */
+      const bool *g15 = data;
+      nir_op op = nir_intrinsic_reduction_op(intr);
+      if (!*g15 || (op != nir_op_fadd && op != nir_op_fmin && op != nir_op_fmax))
+         return false;
+
+      unsigned bits = intr->def.bit_size;
+      double id = op == nir_op_fadd ? 0.0 : op == nir_op_fmin ? INFINITY : -INFINITY;
+      if (scan_is_applied(intr, op, id))
+         return false;
+
+      /* fadd keeps its signed zero (-0.0 + 0.0 is the fix); a min or max with
+       * an infinity orders no zeros, and one kept signed would reach the
+       * backend unlowered at 16 bits (agx_fminmax_to)
+       */
+      b->cursor = nir_after_instr(&intr->instr);
+      uint32_t ctrl = b->fp_math_ctrl;
+      b->fp_math_ctrl = op == nir_op_fadd ? nir_fp_no_fast_math
+                                          : nir_fp_preserve_inf | nir_fp_preserve_nan;
+      nir_def *fixed = nir_build_alu2(b, op, &intr->def, nir_imm_floatN_t(b, id, bits));
+      b->fp_math_ctrl = ctrl;
+      nir_def_rewrite_uses_after(&intr->def, fixed);
+      return true;
+   }
+
    case nir_intrinsic_inclusive_scan: {
       /* If we got here, we support the corresponding exclusive scan in
        * hardware, so just handle the last element.
@@ -190,10 +255,14 @@ lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
        intr->intrinsic != nir_intrinsic_reduce)
       return true;
 
-   /* G15's reductions write a stack, coordinate or uniform register (libLLVM
-    * 32023's sRed and qRed trees), its scans are not known: shuffles instead
-    */
-   if (*g15)
+   /* G15: AGX_G15_LAT=sred keeps what sRed and qRed do in one instruction
+    * (AGX3.xml's red_* groups): a reduction of the SIMD group or a quad and
+    * the SIMD group's exclusive prefix, of 16- and 32-bit values, with fmin
+    * and fmax but no imul. Apple's code writes their result to a register
+    * (Cyberpunk 2077's WaveActiveBitOr: simd_or $r28, ^r10). Otherwise
+    * shuffles. */
+   const bool sred = agx_g15_latency() & AGX_G15_LAT_SRED;
+   if (*g15 && !sred)
       return true;
 
    if (intr->def.num_components > 1 || intr->def.bit_size == 1)
@@ -208,10 +277,14 @@ lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
 
    switch (nir_intrinsic_reduction_op(intr)) {
    case nir_op_imul:
-   case nir_op_fmin:
-   case nir_op_fmax:
       /* no hardware scan for this opcode, always lower it */
       return true;
+
+   case nir_op_fmin:
+   case nir_op_fmax:
+      /* G13 has no scan for these, G15 has: the generic pass (g15 false)
+       * keeps them for G15's when sred is on */
+      return !sred || intr->def.bit_size == 64;
 
    case nir_op_iadd:
    case nir_op_iand:
@@ -252,7 +325,7 @@ agx_nir_lower_subgroups(nir_shader *s, bool g15)
 
    /* Then do AGX-only lowerings on top */
    progress |=
-      nir_shader_intrinsics_pass(s, lower, nir_metadata_control_flow, NULL);
+      nir_shader_intrinsics_pass(s, lower, nir_metadata_control_flow, &g15);
 
    return progress;
 }
