@@ -99,6 +99,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_LOOPTHRU = BITFIELD_BIT(27),
    AGX_G15_LAT_SRED = BITFIELD_BIT(28),
    AGX_G15_LAT_SPACES = BITFIELD_BIT(29),
+   AGX_G15_LAT_FITSPILL = BITFIELD_BIT(30),
    AGX_G15_LAT_CR64 = BITFIELD_BIT(31),
 };
 
@@ -112,7 +113,7 @@ enum agx_g15_lat {
     AGX_G15_LAT_CR3D | AGX_G15_LAT_FENCE | AGX_G15_LAT_XFENCE |                \
     AGX_G15_LAT_TG | AGX_G15_LAT_CRGRAD |                                      \
     AGX_G15_LAT_LOOPTHRU | AGX_G15_LAT_SRED | AGX_G15_LAT_SPACES |           \
-    AGX_G15_LAT_CR64)
+    AGX_G15_LAT_FITSPILL | AGX_G15_LAT_CR64)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
  * agx_nir_opt_preamble.c; default every arm but uidx, which hangs Cyberpunk
