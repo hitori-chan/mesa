@@ -165,11 +165,28 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
           rq_knobs;
 }
 
+/* agx_nir_options keeping unpack_unorm_4x8 for G15's hardware unpack
+ * (AGX_G15_UNPACK; agx_emit_alu, which lowers it as NIR would on G13) */
+static nir_shader_compiler_options hk_unpack_options;
+
+static void
+hk_unpack_options_init(void)
+{
+   hk_unpack_options = agx_nir_options;
+   hk_unpack_options.lower_unpack_unorm_4x8 = false;
+}
+
 const nir_shader_compiler_options *
 hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs)
 {
-   return &agx_nir_options;
+   static util_once_flag once = UTIL_ONCE_FLAG_INIT;
+
+   if (!agx_g15_unpack())
+      return &agx_nir_options;
+
+   util_call_once(&once, hk_unpack_options_init);
+   return &hk_unpack_options;
 }
 
 static struct spirv_to_nir_options
@@ -1318,6 +1335,7 @@ hk_rob_options_init(void)
 {
    hk_rob_options = agx_nir_options;
    hk_rob_options.has_load_global_bounded_vectors = true;
+   hk_rob_options.lower_unpack_unorm_4x8 = !agx_g15_unpack();
 }
 
 static const nir_shader_compiler_options *

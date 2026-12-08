@@ -212,6 +212,19 @@ enum agx_g15_cf {
 
 uint32_t agx_g15_cf(void);
 
+/* AGX_G15_UNPACK, NIR's unpack_unorm_4x8 in the hardware's unpack (Apple's
+ * normflt), not four extracts, conversions and multiplies (agx_emit_alu;
+ * Honeykrisp keeps the op past NIR's lowering, hk_get_nir_options; default
+ * f32, none turns it off): f32, two unpack rg8unorm to 32-bit pairs, as
+ * Apple's G15 code has */
+enum agx_g15_unpack {
+   AGX_G15_UNPACK_F32 = BITFIELD_BIT(0),
+};
+
+#define AGX_G15_UNPACK_DEFAULT AGX_G15_UNPACK_F32
+
+uint32_t agx_g15_unpack(void);
+
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
 int32_t agx_g15_cs_tex_budget(void);
