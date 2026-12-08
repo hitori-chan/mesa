@@ -158,8 +158,13 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
       grid.count[2] *= local_size.z;
    }
 
-   /* vk_meta's dispatches keep their order: its operations are hk's own */
-   hk_dispatch_with_local_size(cmd, cs, s, grid, local_size, cmd->in_meta);
+   /* vk_meta's dispatches keep their order: its operations are hk's own. A
+    * structure build's on G15's ray unit do not: the builder puts a barrier
+    * between its dependent passes, and a pass's dispatches (one a build or a
+    * geometry) touch apart, as Metal's concurrent encoder runs them
+    */
+   hk_dispatch_with_local_size(cmd, cs, s, grid, local_size,
+                               cmd->in_meta && !cmd->bvh_conc);
    cs->stats.calls++;
 }
 
