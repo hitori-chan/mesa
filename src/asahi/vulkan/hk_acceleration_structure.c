@@ -443,6 +443,16 @@ hk_get_pipeline(struct hk_device *dev, const char *name, const uint32_t *spv,
                                           strlen(name), pipeline);
 }
 
+/* A structure build's own fills and copies keep their order (the builder's
+ * barrier after them orders what reads them), except on G15's ray unit, which
+ * runs them beside the pass's other launches
+ */
+static enum agx_barrier
+hk_bvh_fill_barrier(const struct hk_cmd_buffer *cmd)
+{
+   return cmd->bvh_conc ? AGX_BARRIER_NONE : AGX_BARRIER_ALL;
+}
+
 /* The levels a tree of n leaves can take (encode_g15.comp): a node opens the
  * binary tree until it has eight children or only leaves, so one over at most
  * eight leaves holds them all, and one over more has eight children, each
@@ -575,7 +585,7 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
          continue;
       uint64_t scratch = states[i].build_info->scratchData.deviceAddress;
       hk_cmd_fill(cmd, scratch + hk_g15_state_offset(&states[i]),
-                  sizeof(struct hk_g15_encode_state), 0, AGX_BARRIER_ALL);
+                  sizeof(struct hk_g15_encode_state), 0, hk_bvh_fill_barrier(cmd));
    }
    vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 
@@ -1133,7 +1143,7 @@ hk_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
    hk_cmd_copy(cmd, addr, hk_pool_upload(cmd, data, size, 4), size,
-               AGX_BARRIER_ALL);
+               hk_bvh_fill_barrier(cmd));
 }
 
 /* hk_cmd_copy's dispatch is a compute one: the pipeline barrier the builder
@@ -1150,7 +1160,7 @@ hk_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   hk_cmd_fill(cmd, addr, size, data, AGX_BARRIER_ALL);
+   hk_cmd_fill(cmd, addr, size, data, hk_bvh_fill_barrier(cmd));
 }
 
 static const struct vk_acceleration_structure_build_ops hk_build_ops = {
@@ -1537,9 +1547,11 @@ hk_CmdBuildAccelerationStructuresKHR(
    struct hk_meta_save save;
 
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   cmd->bvh_conc = cmd->bvh_stream = hk_hwrt(dev);
    vk_cmd_build_acceleration_structures(commandBuffer, &dev->vk, &dev->meta,
                                         infoCount, pInfos, ppBuildRangeInfos,
                                         hk_get_build_args(dev));
+   cmd->bvh_conc = cmd->bvh_stream = false;
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 }
 
