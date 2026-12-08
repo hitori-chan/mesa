@@ -565,6 +565,14 @@ typedef struct {
     */
    bool ra_failed;
 
+   /* G15, AGX_G15_LAT=fitspill: early_own_tier keeps the early issue within
+    * the program's own occupancy tier (agx_pressure_schedule), which sets
+    * early_past_own when its budget went past that tier in a program whose
+    * pressure fits the registers.
+    */
+   bool early_own_tier;
+   bool early_past_own;
+
    struct list_head blocks; /* list of agx_block */
    struct agx_shader_info *out;
    struct agx_shader_key *key;
