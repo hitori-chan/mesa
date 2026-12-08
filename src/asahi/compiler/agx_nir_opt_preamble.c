@@ -784,6 +784,9 @@ struct g15_pair_use {
     * pair */
    bool ml;
    nir_scalar x;
+   /* MINLOD=pair: the key this use had before its texture's keys were
+    * merged (g15_ml_merge), or -1 */
+   int ml_key;
 };
 
 /* MINLOD=pair: the null textures' dimension for tex's instruction
@@ -1351,6 +1354,65 @@ g15_minlod_pair(nir_builder *b, const struct g15_pair_key *k, nir_def *v,
    return flip ? nir_bcsel(b, keep, n, a) : nir_bcsel(b, keep, a, n);
 }
 
+/* Each key's weight (its uses' but those of a sampler riding it) and whether
+ * a sampler rides it, from the uses */
+static void
+g15_key_sums(struct g15_pair_key *K, unsigned nkeys, struct util_dynarray *uses)
+{
+   for (unsigned k = 0; k < nkeys; ++k) {
+      K[k].weight = 0;
+      K[k].next = false;
+   }
+
+   util_dynarray_foreach(uses, struct g15_pair_use, u) {
+      if (u->imm == 1)
+         K[u->key].next = true;
+      else
+         K[u->key].weight += 1.0f + 8.0f * g15_loop_depth(&u->tex->instr);
+   }
+}
+
+/* MINLOD=pair: the key of k's texture without a minimum, or -1 (a key
+ * merged into another for good has ml_base -2 and no uses) */
+static int
+g15_ml_sibling(const struct g15_pair_key *K, unsigned nkeys, int k)
+{
+   for (unsigned o = 0; o < nkeys; ++o) {
+      if ((int)o != k && K[o].ml_base == -1 && K[o].wide == K[k].wide &&
+          K[o].table == K[k].table && K[o].index == K[k].index)
+         return o;
+   }
+
+   return -1;
+}
+
+/* MINLOD=pair: key k's uses ride its texture's key without a minimum (made
+ * of k where there is none), its fetches keeping their selects. For good:
+ * k is left empty (ml_base -2); else the uses remember k (ml_key) for a
+ * split. */
+static int
+g15_ml_merge(struct g15_pair_key *K, unsigned nkeys, struct util_dynarray *uses,
+             int k, bool for_good)
+{
+   int p = g15_ml_sibling(K, nkeys, k);
+   if (p < 0) {
+      K[k].ml_base = -1;
+      return k;
+   }
+
+   util_dynarray_foreach(uses, struct g15_pair_use, u) {
+      if (u->key == k) {
+         u->key = p;
+         u->ml_key = for_good ? -1 : k;
+      }
+   }
+
+   if (for_good)
+      K[k].ml_base = -2;
+
+   return p;
+}
+
 static bool
 agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
 {
@@ -1418,7 +1480,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
             }
 
             util_dynarray_element(&keys, struct g15_pair_key, key)->weight += w;
-            struct g15_pair_use u = {tex, i, key, 0, is_ml, ml.x};
+            struct g15_pair_use u = {tex, i, key, 0, is_ml, ml.x, -1};
             util_dynarray_append(&uses, u);
          }
       }
@@ -1460,27 +1522,8 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
                   u->imm == 1;
       }
 
-      if (rides)
-         continue;
-
-      int bad = t->key, plain = -1;
-      for (unsigned k = 0; k < nkeys; ++k) {
-         if (K[k].ml_base < 0 && K[k].wide == K[bad].wide &&
-             K[k].table == K[bad].table && K[k].index == K[bad].index)
-            plain = k;
-      }
-
-      K[bad].ml_base = -1;
-      if (plain >= 0) {
-         util_dynarray_foreach(&uses, struct g15_pair_use, u) {
-            if (u->key == bad)
-               u->key = plain;
-         }
-
-         K[plain].weight += K[bad].weight;
-         K[plain].next |= K[bad].next;
-         K[bad].weight = 0;
-      }
+      if (!rides)
+         g15_ml_merge(K, nkeys, &uses, t->key, true);
    }
 
    /* each key's table and index in the preamble, where they reach its end */
@@ -1489,25 +1532,57 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
    nir_def **table = calloc(MAX2(nkeys, 1), sizeof(nir_def *));
    nir_def **index = calloc(MAX2(nkeys, 1), sizeof(nir_def *));
    nir_def **mlv = calloc(MAX2(nkeys, 1), sizeof(nir_def *));
+   int *split = malloc(MAX2(nkeys, 1) * sizeof(int));
    bool *chosen = calloc(MAX2(nkeys, 1), sizeof(bool));
    unsigned *order = calloc(MAX2(nkeys, 1), sizeof(unsigned));
    unsigned ncand = 0;
+
+   /* MINLOD=pair: a key whose selects read no value the preamble's end holds
+    * is its texture's plain key */
+   for (unsigned k = 0; k < nkeys; ++k) {
+      split[k] = -1;
+      if (K[k].ml_base < 0)
+         continue;
+
+      mlv[k] = g15_pair_value(preamble, K[k].ml_base, MAX2(K[k].ml_bits, 16),
+                              reserved);
+      if (!(mlv[k] && mlv[k]->num_components == 1 &&
+            mlv[k]->bit_size == K[k].ml_bits &&
+            nir_block_dominates(nir_def_block(mlv[k]), end)))
+         g15_ml_merge(K, nkeys, &uses, k, true);
+   }
+
+   /* MINLOD=pair: a texture also read otherwise is one key, chosen as it is
+    * without the switch; its fetches take a pair of their own only where one
+    * more fits (below), never in place of another texture's (Cyberpunk's RT
+    * kernel 455 lost a tier when they did: the textures whose pairs they took
+    * read their descriptors through registers). Where every key of a texture
+    * has a minimum, the first is the plain one. */
+   for (unsigned k = 0; k < nkeys; ++k) {
+      if (K[k].ml_base < 0)
+         continue;
+
+      bool alone = true;
+      for (unsigned o = 0; o < nkeys; ++o) {
+         alone &= o == k || K[o].ml_base == -2 || K[o].wide != K[k].wide ||
+                  K[o].table != K[k].table || K[o].index != K[k].index;
+      }
+
+      if (alone)
+         continue;
+
+      int p = g15_ml_merge(K, nkeys, &uses, k, false);
+      if (p != (int)k)
+         split[k] = p;
+   }
+
+   g15_key_sums(K, nkeys, &uses);
 
    for (unsigned k = 0; k < nkeys; ++k) {
       table[k] = g15_pair_value(preamble, K[k].table, 64, reserved);
       index[k] = g15_pair_value(preamble, K[k].index, 32, reserved);
 
-      /* MINLOD=pair: the value the selects read */
-      bool ml_ok = true;
-      if (K[k].ml_base >= 0) {
-         mlv[k] = g15_pair_value(preamble, K[k].ml_base,
-                                 MAX2(K[k].ml_bits, 16), reserved);
-         ml_ok = mlv[k] && mlv[k]->num_components == 1 &&
-                 mlv[k]->bit_size == K[k].ml_bits &&
-                 nir_block_dominates(nir_def_block(mlv[k]), end);
-      }
-
-      if (K[k].weight > 0.5f && table[k] && index[k] && ml_ok &&
+      if (K[k].weight > 0.5f && table[k] && index[k] &&
           table[k]->bit_size == 64 && table[k]->num_components == 1 &&
           index[k]->num_components == 1 &&
           nir_block_dominates(nir_def_block(table[k]), end) &&
@@ -1618,6 +1693,63 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
          break;
    }
 
+   /* MINLOD=pair: a texture's fetches split from its pair into one of their
+    * own while one more fits below u32 and in the uniforms' budget, the most
+    * used texture first */
+   if (!uidx && npairs > 0) {
+      unsigned room = (64 - first) / 4, n0 = npairs;
+      bool full = false;
+
+      for (unsigned i = 0; i < n0 && !full; ++i) {
+         for (unsigned k = 0; k < nkeys && !full; ++k) {
+            if (split[k] != (int)order[i])
+               continue;
+
+            if (npairs >= room) {
+               full = true;
+               break;
+            }
+
+            util_dynarray_foreach(&uses, struct g15_pair_use, u) {
+               if (u->ml_key == (int)k)
+                  u->key = k;
+            }
+
+            g15_key_sums(K, nkeys, &uses);
+            order[npairs] = k;
+            memset(chosen, 0, nkeys * sizeof(bool));
+            for (unsigned j = 0; j <= npairs; ++j)
+               chosen[order[j]] = true;
+
+            unsigned s = g15_layout(impl, R, nr, first, npairs + 1, reserved,
+                                    &uses, chosen, K);
+            if (s && s <= AGX_NUM_UNIFORMS && (s <= *size || s <= 448)) {
+               npairs++;
+               new_size = s;
+               continue;
+            }
+
+            util_dynarray_foreach(&uses, struct g15_pair_use, u) {
+               if (u->ml_key == (int)k)
+                  u->key = order[i];
+            }
+
+            g15_key_sums(K, nkeys, &uses);
+            full = true;
+         }
+      }
+
+      /* the layout of the pairs taken */
+      if (npairs > n0 || full) {
+         memset(chosen, 0, nkeys * sizeof(bool));
+         for (unsigned j = 0; j < npairs; ++j)
+            chosen[order[j]] = true;
+
+         new_size =
+            g15_layout(impl, R, nr, first, npairs, reserved, &uses, chosen, K);
+      }
+   }
+
    if (npairs > 0) {
       for (unsigned i = 0; i < npairs; ++i)
          K[order[i]].slot = i;
@@ -1711,6 +1843,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
    free(table);
    free(index);
    free(mlv);
+   free(split);
    free(chosen);
    free(order);
    util_dynarray_fini(&keys);
