@@ -205,6 +205,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"loopthru", AGX_G15_LAT_LOOPTHRU, "G15: in a shader over the registers, a loop's blocks issue reads early within the budget without the values the loop carries through unread, which the spiller stores on the way in (agx_pressure_schedule)"},
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"spaces", AGX_G15_LAT_SPACES, "G15: a read or write of threadgroup memory keeps no order with one of device memory, images or textures, which it cannot alias, as the barriers, atomics and coherent accesses still keep (agx_pressure_schedule)"},
+   {"cr64", AGX_G15_LAT_CR64, "G15: a texture read (not a gather) whose coordinates find cr0-cr31 held by reads in flight takes crs up to cr63, as Apple's, not a wait (agx3_assign_crs)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
