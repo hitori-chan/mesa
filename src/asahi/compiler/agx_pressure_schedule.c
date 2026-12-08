@@ -1067,6 +1067,16 @@ agx_pressure_schedule(agx_context *ctx)
 
       budget = early_tex_budget(ctx, size, memctx, &own, &over);
       early_tex = budget >= 0;
+
+      /* AGX_G15_LAT=fitspill: a budget past the program's own tier made it
+       * spill (agx_compile_function_nir), so it is scheduled within that tier
+       */
+      if (early_tex && !over && budget > own) {
+         if (ctx->early_own_tier)
+            budget = own;
+         else
+            ctx->early_past_own = true;
+      }
    }
 
    BITSET_WORD **thru = early_tex && over && !ctx->is_preamble &&
