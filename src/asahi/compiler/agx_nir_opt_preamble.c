@@ -551,8 +551,16 @@ g15_q56_src(nir_tex_instr *tex)
    return i >= 0 && (level || g15_bias_in_f28(tex)) ? &tex->src[i].src : NULL;
 }
 
+/* The end of the uniforms tex's q5.6 level or bias can name: F42's beside an
+ * immediate layer, else F28's (agx_g15_q56_reach) */
+static unsigned
+g15_q56_reach(const nir_tex_instr *tex)
+{
+   return agx_g15_q56_reach(tex->backend_flags & AGX_TEXTURE_FLAG_LAYER_IMM);
+}
+
 /* Whether the preamble's value at base is read as such a level or bias alone,
- * and not yet converted */
+ * not yet converted, by reads that can all name it where it is */
 static bool
 g15_only_q56_uses(nir_shader *nir, unsigned base)
 {
@@ -584,7 +592,8 @@ g15_only_q56_uses(nir_shader *nir, unsigned base)
 
                nir_tex_instr *tex = nir_instr_as_tex(nir_src_use_instr(src));
                if (g15_q56_src(tex) != src ||
-                   (tex->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56))
+                   (tex->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56) ||
+                   base >= g15_q56_reach(tex))
                   return false;
             }
          }
@@ -644,13 +653,14 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
             nir_def *v;
 
             /* Converted where it is, when nothing else reads it (layer0) */
-            bool in_place = store && base < 256 &&
+            bool in_place = store &&
                             (agx_g15_texops() & AGX_G15_TEXOPS_LAYER0) &&
                             g15_only_q56_uses(nir, base);
 
-            /* the F28 uniform is 9 bits in 16-bit units, but a texture takes
-             * uniforms below 256 (agx_instr_accepts_uniform) */
-            if (!in_place && *size >= 256)
+            /* F28's and F42's uniforms are 9 bits in 16-bit units, but a
+             * texture took uniforms below 256 (agx_instr_accepts_uniform):
+             * F42's reaches past it with f42hi */
+            if (!in_place && *size >= g15_q56_reach(tex))
                continue;
 
             if (store) {
@@ -680,6 +690,10 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
                q56[base] = (*size)++;
             }
          }
+
+         /* converted past this read's reach for another's (F42's) */
+         if (q56[base] >= (int)g15_q56_reach(tex))
+            continue;
 
          nir_builder b = nir_builder_at(nir_before_instr(&tex->instr));
          nir_def *q =
@@ -712,8 +726,8 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
  * preamble's other stores that the main program still reads follow,
  * compacted, the ones only the replaced indices and bases needed dropped.
  * None where the pushed uniforms reach u30, the layout would grow past the
- * old one and 448 halves, or a q5.6 bias (F28's uniform, below 256) would
- * leave its reach.
+ * old one and 448 halves, or a q5.6 bias would leave its reach (F28's
+ * uniform below 256, F42's below 512 with f42hi).
  *
  * txfss: a fetch's sampler that is the entry after its texture
  * (hk's sampler_after_texture_g15: the txf sampler of a storage image or texel
@@ -1029,7 +1043,7 @@ g15_layout(nir_function_impl *impl, struct g15_urange *R, unsigned nr,
          for (unsigned i = 0; i < nr; ++i) {
             unsigned b = nir_intrinsic_base(l);
             if (b >= R[i].base && b < R[i].base + R[i].size &&
-                R[i].to + (b - R[i].base) + 1 > 256)
+                R[i].to + (b - R[i].base) + 1 > g15_q56_reach(tex))
                return 0;
          }
       }
