@@ -4,6 +4,7 @@
  */
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 
 /*
  * Not all instructions can take uniforms. Memory instructions can take
@@ -229,6 +230,17 @@ agx_lower_uniform_sources(agx_context *ctx)
                 (s == 3 || s == 4) && I->src[s].type == AGX_INDEX_UNIFORM &&
                 I->src[s].size == AGX_SIZE_64 && !(I->src[s].value & 3) &&
                 I->src[s].value + 4 <= 128)
+               continue;
+
+            /* G15: a q5.6 level or bias in F42 names a uniform up to its
+             * reach (agx_g15_q56_reach), past the 256 other operands take */
+            if (ctx->key->dev.gpu_generation >= 15 && !ctx->is_preamble &&
+                (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                 I->op == AGX_OPCODE_TEXTURE_LOAD) &&
+                s == 1 && I->g15_bias_q56 &&
+                I->src[s].type == AGX_INDEX_UNIFORM &&
+                I->src[s].size == AGX_SIZE_16 &&
+                I->src[s].value < agx_g15_q56_reach(I->g15_layer0))
                continue;
 
             /* G15's block write takes its descriptor's address in a uniform
