@@ -59,8 +59,8 @@ uint64_t agx_get_compiler_debug(void);
  * drivers' cache keys.
  *
  * AGX_G15_LAT, hiding load and sample latency (default every arm but check,
- * uniload, gcm and sred), and AGX_G15_TEX_BUDGET, the occupancy tiers the early
- * issue may take (agx_pressure_schedule; default -2). check, debug builds
+ * uniload, gcm and mgain), and AGX_G15_TEX_BUDGET, the occupancy tiers the
+ * early issue may take (agx_pressure_schedule; default -2). check, debug builds
  * only, verifies every wait (agx_check_waits) and is off by default. fence and
  * xfence undo a cost of xblock: a shader that waits for the texture fence
  * before each texture inside an if had its reads waited for one at a time, as
@@ -121,13 +121,14 @@ enum agx_g15_texops {
    AGX_G15_TEXOPS_FWDBASE   = BITFIELD_BIT(5),
    AGX_G15_TEXOPS_LAYER0    = BITFIELD_BIT(6),
    AGX_G15_TEXOPS_MASKED    = BITFIELD_BIT(7),
+   AGX_G15_TEXOPS_GRADS     = BITFIELD_BIT(8),
 };
 
 #define AGX_G15_TEXOPS_DEFAULT                                                 \
    (AGX_G15_TEXOPS_DIRECT | AGX_G15_TEXOPS_NOCOLLECT |                         \
     AGX_G15_TEXOPS_HOLDBASE | AGX_G15_TEXOPS_LOWPAIRS |                        \
     AGX_G15_TEXOPS_TXFSS | AGX_G15_TEXOPS_FWDBASE | AGX_G15_TEXOPS_LAYER0 |    \
-    AGX_G15_TEXOPS_MASKED)
+    AGX_G15_TEXOPS_MASKED | AGX_G15_TEXOPS_GRADS)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
  * (lower_tex_min_lod_g15; default word,imm,txf; hw names word,imm): word, a
