@@ -31,6 +31,11 @@ extern "C" {
  * instruction, which names pairs below r32 or u32 (halfregs) */
 #define AGX_G15_TEX_BASE_REG (8)
 
+/* G15: a texture's operand slots agx3_assign_crs may source from elsewhere
+ * (agx_instr's g15_cr_src) */
+#define AGX_G15_CR_SLOTS (11)
+#define AGX_G15_CR_MIN   (10)
+
 /* Semi-arbitrary limit for spill slot allocation */
 #define AGX_NUM_MODELED_REGS_LOG2 (11)
 #define AGX_NUM_MODELED_REGS      (1 << AGX_NUM_MODELED_REGS_LOG2)
@@ -461,13 +466,14 @@ typedef struct agx_instr_s {
     * one, and the texture's slots so written, whose movs are dropped
     * (agx3_direct_crs) */
    unsigned g15_cr_dst    : 6;
-   unsigned g15_cr_direct : 4;
+   unsigned g15_cr_direct : AGX_G15_CR_SLOTS;
 
    /* G15: a texture's coordinate slots whose movs to their crs read another
     * register or a uniform, the one their copy into the coordinate vector
     * read (AGX_G15_TEXOPS=nocollect, agx3_assign_crs); null for the vector's
-    * own */
-   agx_index g15_cr_src[4];
+    * own. Slots 0-3 the coordinates, 4-9 the gradients, AGX_G15_CR_MIN a
+    * gradient read's minimum LOD, which pack_smpir reads (AGX_G15_TEXOPS=grads) */
+   agx_index g15_cr_src[AGX_G15_CR_SLOTS];
 
    /* G15: a fragment shader's last sample, which ends the quad's helper lanes
     * (agx3_end_helpers) */
