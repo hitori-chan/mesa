@@ -4109,12 +4109,21 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
           * such read waited for the one before it, as Honeykrisp biases
           * every sample by its sampler's LOD bias (Apple's compiler takes a
           * uniform bias as F28 instead). The others keep cr0 (Apple's 3D
-          * samples all read from cr0; other firsts not verified) */
+          * samples all read from cr0; other firsts not verified).
+          *
+          * With AGX_G15_LAT=crgrad a 1D or 2D read with gradients (eight
+          * crs: the coordinates, the LOD word at cr3, the gradients from
+          * cr4) takes the lowest free eight but the last's, as Apple's:
+          * Cyberpunk 2077's G-buffer shader (fc060c36) reads its gradient
+          * samples at cr0, cr8, cr16 and cr24 in turn, four in flight, where
+          * at cr0 each waited for the one before it */
          unsigned span = a3_tex_crs(I);
          bool flat = a3_tex_flat(I) ||
                      (I->dim == AGX_DIM_3D &&
                       (agx_g15_latency() & AGX_G15_LAT_CR3D));
-         unsigned step = span == 2 ? 2 : 4;
+         bool octet = a3_tex_flat(I) && span > 4 && span <= 8 &&
+                      (agx_g15_latency() & AGX_G15_LAT_CRGRAD);
+         unsigned step = span == 2 ? 2 : octet ? 8 : 4;
          I->g15_cr = 0;
          if (I->g15_cr_from) {
             I->g15_cr = I->g15_cr_from->g15_cr;
@@ -4133,10 +4142,24 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
             assert(cr != ~0u && "at most A3_SHARE_MAX quads, or twice the pairs");
             I->g15_cr = cr;
             c->last_tex = cr;
-         } else if (span == 2 || (flat && span <= 4 &&
-                           !(agx_compiler_debug & AGX_DBG_CRQUAD0))) {
-            /* None free: the lowest but the last, after a wait */
+         } else if (span == 2 || octet ||
+                    (flat && span <= 4 &&
+                     !(agx_compiler_debug & AGX_DBG_CRQUAD0))) {
+            /* None free: the lowest but the last, after a wait. Eight crs
+             * from cr8 up may hold a shared coordinate a later read takes
+             * (share_lo), which no wait frees: the lowest eight none
+             * reserves, cr0 at the least */
             unsigned cr = c->last_tex == 0 ? step : 0;
+            if (octet) {
+               cr = 0;
+               for (unsigned k = 0; k < A3_TEX_CRS; k += step) {
+                  if (k != c->last_tex &&
+                      !(reserved & BITFIELD64_RANGE(k, step))) {
+                     cr = k;
+                     break;
+                  }
+               }
+            }
             for (unsigned k = 0; k < A3_TEX_CRS; k += step) {
                if (k != c->last_tex && !(all & BITFIELD64_RANGE(k, span))) {
                   cr = k;
