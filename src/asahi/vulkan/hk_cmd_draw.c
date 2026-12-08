@@ -821,16 +821,23 @@ hk_tr_lad_begin(struct hk_cmd_buffer *cmd, struct hk_rendering_state *render)
       n = p_atomic_read(&tr_lad_n);
    }
 
-   if (n <= 0 || render->color_att_count != tr_lad_nrt ||
-       (render->flags & VK_RENDERING_RESUMING_BIT))
+   if (n <= 0 || (render->flags & VK_RENDERING_RESUMING_BIT))
       return;
 
-   for (unsigned i = 0; i < tr_lad_nrt; ++i) {
+   /* The targets bound, in order: vkd3d-proton leaves unbound slots
+    * VK_FORMAT_UNDEFINED within color_att_count, as the pass log skips them */
+   unsigned bound = 0;
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].vk_format == VK_FORMAT_UNDEFINED)
+         continue;
       const char *f = util_format_short_name(
          vk_format_to_pipe_format(render->color_att[i].vk_format));
-      if (strcmp(f, tr_lad_rt[i]))
+      if (bound >= tr_lad_nrt || strcmp(f, tr_lad_rt[bound]))
          return;
+      bound++;
    }
+   if (bound != tr_lad_nrt)
+      return;
 
    uint32_t seq = p_atomic_inc_return(&tr_lad_seq) - 1;
    render->tr_lad = seq + 1;
