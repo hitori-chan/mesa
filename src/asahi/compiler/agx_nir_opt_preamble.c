@@ -770,7 +770,7 @@ struct g15_pair_key {
     * (or the comparison's result) where the descriptor is kept; whether the
     * fetches read integers */
    int ml_base;
-   unsigned ml_bits;
+   unsigned ml_bits, ml_dim;
    bool ml_cmp, ml_keep, ml_int;
 };
 
@@ -785,6 +785,21 @@ struct g15_pair_use {
    bool ml;
    nir_scalar x;
 };
+
+/* MINLOD=pair: the null textures' dimension for tex's instruction
+ * (agx_abi.h): 1D, 1D array, 2D, 2D array, 3D */
+static unsigned
+g15_null_dim(const nir_tex_instr *tex)
+{
+   switch (tex->sampler_dim) {
+   case GLSL_SAMPLER_DIM_1D:
+      return tex->is_array ? 1 : 0;
+   case GLSL_SAMPLER_DIM_3D:
+      return 4;
+   default:
+      return tex->is_array ? 3 : 2;
+   }
+}
 
 /* MINLOD=pair: a fetch's select past the edge (AGX_TEXTURE_FLAG_MINLOD_TXF)
  * as backend1's component 0, bcsel(c, x, 0xfff0) or bcsel(c, 0xfff0, x), c a
@@ -1324,6 +1339,7 @@ g15_minlod_pair(nir_builder *b, const struct g15_pair_key *k, nir_def *v,
       ones |= AGX_NULL_TEXTURES_G15_ONE(c);
 
    uint64_t null = AGX_NULL_TEXTURES_G15_ADDRESS +
+                   AGX_NULL_TEXTURES_G15_DIM(k->ml_dim) +
                    (k->ml_int ? AGX_NULL_TEXTURES_G15_UINT : 0);
    nir_def *n = nir_pack_64_2x32_split(
       b, nir_iadd_imm(b, nir_iand_imm(b, off, ones), (uint32_t)null),
@@ -1383,6 +1399,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
                k.ml_keep = ml.keep;
                k.ml_int = nir_alu_type_get_base_type(tex->dest_type) !=
                           nir_type_float;
+               k.ml_dim = g15_null_dim(tex);
             }
 
             int key = -1;
@@ -1391,7 +1408,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
                    o->index == k.index && o->ml_base == k.ml_base &&
                    (k.ml_base < 0 ||
                     (o->ml_cmp == k.ml_cmp && o->ml_keep == k.ml_keep &&
-                     o->ml_int == k.ml_int)))
+                     o->ml_int == k.ml_int && o->ml_dim == k.ml_dim)))
                   key = o - (struct g15_pair_key *)keys.data;
             }
 

@@ -69,11 +69,17 @@
  * entry after it, as a sampled image's. Channel c reads 1 where the entry's
  * offset has bit 6 + 3c (AGX_NULL_TEXTURES_G15_ONE), the bit a descriptor's
  * swizzle field for c has at 18 + 3c once moved 12 down; an unsigned integer
- * texture at AGX_NULL_TEXTURES_G15_UINT further, a unorm one at no offset. A
- * fetch from one reads, wherever it fetches, the value a fetch past the edge
- * of a texture with that swizzle reads (robustImageAccess2's 0 and 1 through
- * the swizzle: agx_nir_g15_tex_pairs). */
+ * texture at AGX_NULL_TEXTURES_G15_UINT further, a unorm one at no offset;
+ * the dimension the instruction's (AGX_NULL_TEXTURES_G15_DIM: 1D, 1D array,
+ * 2D, 2D array, 3D), as G15 reads a texture otherwise when the two disagree on
+ * being an array (hk_shader.c's lower_2d_as_array). A fetch from one reads,
+ * wherever it fetches, the value a fetch past the edge of a texture with that
+ * swizzle reads (robustImageAccess2's 0 and 1 through the swizzle:
+ * agx_nir_g15_tex_pairs). */
 #define AGX_NULL_TEXTURES_G15_ADDRESS (((uint64_t)1 << 36) + 16384)
 #define AGX_NULL_TEXTURES_G15_SIZE    (3 * 16384)
 #define AGX_NULL_TEXTURES_G15_ONE(c)  (0x40u << (3 * (c)))
 #define AGX_NULL_TEXTURES_G15_UINT    (0x80u)
+#define AGX_NULL_TEXTURES_G15_NR_DIMS (5)
+#define AGX_NULL_TEXTURES_G15_DIM(i)                                           \
+   ((((i) & 1u) << 8) | (((i) & 2u) << 9) | (((i) & 4u) << 9))

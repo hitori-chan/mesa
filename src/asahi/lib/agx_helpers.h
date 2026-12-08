@@ -501,15 +501,25 @@ agx_set_null_texture(struct agx_texture_packed *tex, bool g15)
 }
 
 /* G15's null textures (agx_abi.h): for each set of channels that read 1,
- * unorm and unsigned integer */
+ * unorm and unsigned integer, in each dimension */
 static inline void
 agx_pack_null_textures_g15(uint8_t *map)
 {
+   static const enum agx_texture_dimension dims[] = {
+      AGX_TEXTURE_DIMENSION_1D, AGX_TEXTURE_DIMENSION_1D_ARRAY,
+      AGX_TEXTURE_DIMENSION_2D, AGX_TEXTURE_DIMENSION_2D_ARRAY,
+      AGX_TEXTURE_DIMENSION_3D,
+   };
+   static_assert(ARRAY_SIZE(dims) == AGX_NULL_TEXTURES_G15_NR_DIMS,
+                 "agx_abi.h's dimensions");
+
    memset(map, 0, AGX_NULL_TEXTURES_G15_SIZE);
 
-   for (unsigned i = 0; i < 32; ++i) {
+   for (unsigned i = 0; i < 32 * AGX_NULL_TEXTURES_G15_NR_DIMS; ++i) {
       bool is_uint = i & 16;
-      unsigned offset = is_uint ? AGX_NULL_TEXTURES_G15_UINT : 0;
+      unsigned d = i / 32;
+      unsigned offset = AGX_NULL_TEXTURES_G15_DIM(d) +
+                        (is_uint ? AGX_NULL_TEXTURES_G15_UINT : 0);
       enum agx_channel s[4];
 
       for (unsigned c = 0; c < 4; ++c) {
@@ -519,6 +529,7 @@ agx_pack_null_textures_g15(uint8_t *map)
 
       assert(offset + 64 <= AGX_NULL_TEXTURES_G15_SIZE);
       agx_pack(map + offset, TEXTURE_G15, cfg) {
+         cfg.dimension = dims[d];
          cfg.layout = AGX_LAYOUT_TWIDDLED;
          cfg.channels = AGX_CHANNELS_R8;
          cfg.type = is_uint ? AGX_TEXTURE_TYPE_UINT : AGX_TEXTURE_TYPE_UNORM;
