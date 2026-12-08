@@ -2262,6 +2262,18 @@ a3_tex_index(struct a3 *a, unsigned op, enum a3_kind kind, agx_index idx)
       return a3_kind_value(a, op, kind, idx.value, 0);
    }
 
+   /* AGX_G15_TEXOPS=uidx: a 64-bit preamble slot below u64 whose high word is
+    * zero, read as its low word, the 32-bit uniform form Apple's heap
+    * indices take (AGX3.xml's ts: the size bit is in the 20-byte form; the
+    * 14-byte form's 16-bit read dropped a wide index's high bits) */
+   if (idx.type == AGX_INDEX_UNIFORM) {
+      if (idx.size != AGX_SIZE_64 || (idx.value & 3) || idx.value + 4 > 128)
+         a3_fail(a, "texture or sampler index uniform not a 64-bit slot below u64");
+
+      idx.size = AGX_SIZE_32;
+      return a3_reg(a, op, idx, 0, 0, 0);
+   }
+
    if (idx.type != AGX_INDEX_REGISTER || idx.size > AGX_SIZE_32 ||
        idx.value >= 128)
       a3_fail(a, "texture or sampler index is not a register below r64");

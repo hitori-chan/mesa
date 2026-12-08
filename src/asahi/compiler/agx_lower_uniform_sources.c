@@ -219,6 +219,18 @@ agx_lower_uniform_sources(agx_context *ctx)
                 I->src[s].size == AGX_SIZE_64)
                continue;
 
+            /* G15, AGX_G15_TEXOPS=uidx: a texture or sampler index in a
+             * 64-bit preamble slot below u64, which the instruction reads in
+             * place (agx_translate_bindless_index) */
+            if (ctx->key->dev.gpu_generation >= 15 && !ctx->is_preamble &&
+                (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                 I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                 I->op == AGX_OPCODE_IMAGE_LOAD) &&
+                (s == 3 || s == 4) && I->src[s].type == AGX_INDEX_UNIFORM &&
+                I->src[s].size == AGX_SIZE_64 && !(I->src[s].value & 3) &&
+                I->src[s].value + 4 <= 128)
+               continue;
+
             /* G15's block write takes its descriptor's address in a uniform
              * pair (its 7-bit field reaches the low half only) */
             if (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE && s == 0 &&
