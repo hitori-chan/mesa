@@ -312,14 +312,26 @@ lower_regular_texture(nir_builder *b, nir_tex_instr *tex, void *data)
 
    /* G15: the layer as the read's immediate (agx_pack3.c's
     * a3_tex_code_layer0): no offset beside a level, which takes F42, and none
-    * that would share the LOD word with the layer */
+    * that would share the LOD word with the layer. A gather too with
+    * AGX_G15_TEXOPS=gather0, at the automatic LOD, without a compare, an
+    * offset a constant (F42's immediate): Apple's codes 13 and 795, bit 84
+    * clear (a compare's 45 there is not in Apple's code) */
+   int gather_off = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   bool gather_imm =
+      tex->op == nir_texop_tg4 &&
+      (agx_g15_texops() & AGX_G15_TEXOPS_GATHER0) && !tex->is_shadow &&
+      !tex->is_gather_implicit_lod &&
+      nir_tex_instr_src_index(tex, nir_tex_src_lod) < 0 &&
+      nir_tex_instr_src_index(tex, nir_tex_src_bias) < 0 &&
+      (gather_off < 0 || nir_src_is_const(tex->src[gather_off].src));
    bool layer_imm =
       g15 && layer_zero && (agx_g15_texops() & AGX_G15_TEXOPS_LAYER0) &&
       tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
-      (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
-       tex->op == nir_texop_txl || tex->op == nir_texop_txd ||
-       tex->op == nir_texop_txf) &&
-      nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0;
+      (gather_imm ||
+       ((tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+         tex->op == nir_texop_txl || tex->op == nir_texop_txd ||
+         tex->op == nir_texop_txf) &&
+        nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0));
    nir_def *txf_valid = NULL;
 
    if (is_txf &&
