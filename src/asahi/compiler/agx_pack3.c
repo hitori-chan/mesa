@@ -2515,6 +2515,12 @@ static const uint16_t a3_tex_code_layer0[7][2] = {
 /* A fetch's: its level in F42 (771, most of Apple's fetches) or in the LOD word */
 #define A3_TEX_CODE_LOAD_LAYER0      771
 #define A3_TEX_CODE_LOAD_LAYER0_WORD 183
+
+/* A gather's takes its sample form's code, 13, and with F42's constant
+ * offset 795: Apple's, in D3DMetal's Cyberpunk 2077 cache (macOS 27.2.1),
+ * 2,462 gathers with 13 and 191 with 795, all with bit 84 clear
+ * (texture_gather_layer0_mode); none with a compare */
+#define A3_TEX_CODE_GATHER_LAYER0_OFFSET 795
 #undef N
 
 /* Whether I has a minimum LOD (AGX_G15_MINLOD=hw: lower_tex_min_lod_g15
@@ -2813,10 +2819,15 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    bool f42u = I->g15_bias_q56 && I->g15_layer0;
 
    if (f42u && (lod.type != AGX_INDEX_UNIFORM || lod.size != AGX_SIZE_16 ||
-                lod.value >= 256))
+                lod.value >= agx_g15_q56_reach(true)))
       a3_fail(a, "q5.6 level not in a 16-bit uniform");
-   if (I->g15_layer0 && (I->dim != AGX_DIM_2D_ARRAY || gather || I->offset))
-      a3_fail(a, "an immediate layer beside an offset, or not a 2D read's");
+   /* A gather beside an immediate layer (AGX_G15_TEXOPS=gather0) has no
+    * compare and may take a constant offset in F42 */
+   if (I->g15_layer0 &&
+       (I->dim != AGX_DIM_2D_ARRAY || (gather && I->shadow) ||
+        (I->offset && (!gather || off_word))))
+      a3_fail(a, "an immediate layer beside an offset or a gather's compare, "
+                 "or not a 2D read's");
    if (!auto_lod && !imm_level && !level0 && !lodw && !grad && !f28u && !f42u)
       a3_fail(a, "texture LOD other than automatic, a level, a bias or "
                  "gradients");
@@ -2863,6 +2874,8 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 
       if (I->g15_layer0 && load) {
          code = lodw ? A3_TEX_CODE_LOAD_LAYER0_WORD : A3_TEX_CODE_LOAD_LAYER0;
+      } else if (I->g15_layer0 && gather && I->offset) {
+         code = A3_TEX_CODE_GATHER_LAYER0_OFFSET;
       } else if (I->g15_layer0) {
          code = minlod ? (grad ? a3_tex_code_layer0[6][I->shadow]
                                : a3_tex_code_minlod_imm[0][I->shadow])
@@ -2890,9 +2903,10 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
          break;
       }
 
-      instr = gather ? AGX3_TEXTURE_GATHER_MODE
-              : load ? AGX3_TEXTURE_LOAD_MODE
-                     : AGX3_TEXTURE_SAMPLE_MODE;
+      instr = (gather && I->g15_layer0) ? AGX3_TEXTURE_GATHER_LAYER0_MODE
+              : gather                     ? AGX3_TEXTURE_GATHER_MODE
+              : load                       ? AGX3_TEXTURE_LOAD_MODE
+                                           : AGX3_TEXTURE_SAMPLE_MODE;
       if (gather || (auto_lod && !load))
          tmpl = T_TEX_AUTO;
       else if (grad || (lodw && !bias && !load))
