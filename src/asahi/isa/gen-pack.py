@@ -664,7 +664,7 @@ for k, instr in isa.instrs.items():
 
 # The instructions whose fixed bits allow each first byte, in table order:
 # agx3_instr_length tries only these
-assert len(isa.instrs) <= 256
+assert len(isa.instrs) <= 65536
 byte0 = [[i for i, instr in enumerate(isa.instrs.values())
           if b & instr.exact.mask & 0xff == instr.exact.value & 0xff]
          for b in range(256)]
@@ -680,7 +680,7 @@ static const uint16_t agx3_byte0_start[257] = {{
    {", ".join(str(x) for x in byte0_start)}
 }};
 
-static const uint8_t agx3_byte0_instrs[] = {{
+static const uint16_t agx3_byte0_instrs[] = {{
    {", ".join(str(i) for ins in byte0 for i in ins)}
 }};
 
