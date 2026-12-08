@@ -1233,6 +1233,39 @@ hk_rob_vectorize_cb(unsigned align_mul, unsigned align_offset,
    return true;
 }
 
+/* The vectorizer's test for hk_vectorize_constant_loads: load_global_constant
+ * only, as agx_optimize_nir merges it */
+static bool
+hk_const_vectorize_cb(unsigned align_mul, unsigned align_offset,
+                      unsigned bit_size, unsigned num_components,
+                      int64_t hole_size, nir_intrinsic_instr *low,
+                      nir_intrinsic_instr *high, void *data)
+{
+   if (low->intrinsic != nir_intrinsic_load_global_constant ||
+       high->intrinsic != nir_intrinsic_load_global_constant)
+      return false;
+
+   return agx_mem_vectorize_cb(align_mul, align_offset, bit_size,
+                               num_components, hole_size, low, high, data);
+}
+
+/* nir_opt_sink moves load_global_constant with nir_move_load_ubo, and two
+ * sinks run before agx_optimize_nir's vectorizer: hk_lower_nir's and
+ * agx_preprocess_nir's. The constant loads are merged before each, as that
+ * vectorizer merged them where they stood: sunk one by one into the blocks of
+ * their uses, they no longer merge, and the preamble loads them apart (a vec3
+ * as a vec2 and a scalar). */
+static void
+hk_vectorize_constant_loads(nir_shader *nir, bool g15)
+{
+   NIR_PASS(_, nir, nir_opt_load_store_vectorize,
+            &(const nir_load_store_vectorize_options){
+               .modes = nir_var_mem_global,
+               .callback = hk_const_vectorize_cb,
+               .cb_data = &g15,
+            });
+}
+
 /* HK_G15_ROBUST=addr: the robust storage loads the shader made as vectors,
  * before any merge */
 static void
@@ -2136,6 +2169,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       hk_rob_gather_whole(nir, rob_vec.whole);
    }
 
+   hk_vectorize_constant_loads(nir, g15);
+
    nir_move_options opts = nir_move_load_ssbo | nir_move_load_ubo;
    NIR_PASS(progress, nir, nir_opt_sink, opts);
    NIR_PASS(progress, nir, nir_opt_move, opts);
@@ -2258,6 +2293,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, agx_nir_lower_multisampled_image_store,
             dev->dev.params.gpu_generation >= 15);
 
+   hk_vectorize_constant_loads(nir, g15);
    agx_preprocess_nir(nir);
 
    nir_opt_peephole_select_options peephole_select_options = {
