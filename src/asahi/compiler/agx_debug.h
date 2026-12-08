@@ -141,15 +141,20 @@ enum agx_g15_texops {
  * construction (a plain view read as an array of one:
  * hk_sampled_views_as_arrays), as F28's immediate layer and a 2D's LOD word
  * (Apple's Cyberpunk form). txf: a fetch of level 0 under a view's minimum
- * goes past the edge, not to a replaced result (agx_nir_lower_texture). */
+ * goes past the edge, not to a replaced result (agx_nir_lower_texture). pair,
+ * with txf and AGX_G15_TEXOPS=lowpairs: such a fetch keeps its coordinate and
+ * names a pair the preamble points at the null texture that reads the same
+ * where the minimum is not 0 (agx_nir_g15_tex_pairs). */
 enum agx_g15_minlod {
    AGX_G15_MINLOD_WORD    = BITFIELD_BIT(0),
    AGX_G15_MINLOD_ARR_IMM = BITFIELD_BIT(1),
    AGX_G15_MINLOD_TXF     = BITFIELD_BIT(2),
+   AGX_G15_MINLOD_PAIR    = BITFIELD_BIT(3),
 };
 
 #define AGX_G15_MINLOD_DEFAULT                                                 \
-   (AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM | AGX_G15_MINLOD_TXF)
+   (AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM | AGX_G15_MINLOD_TXF |       \
+    AGX_G15_MINLOD_PAIR)
 
 uint32_t agx_g15_minlod(void);
 

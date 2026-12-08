@@ -22,6 +22,11 @@
  * (AGX_G15_TEXOPS=layer0) */
 #define AGX_TEXTURE_FLAG_LAYER_IMM (1 << 4)
 
+/* G15: backend1's x is a fetch's select past the edge under a view's minimum
+ * LOD (AGX_G15_MINLOD=txf), which agx_nir_g15_tex_pairs may move into the
+ * texture's pair (AGX_G15_MINLOD=pair) */
+#define AGX_TEXTURE_FLAG_MINLOD_TXF (1 << 5)
+
 /* Texel buffers lowered to (at most) 16384x16384 2D textures */
 #define AGX_TEXTURE_BUFFER_WIDTH      16384
 #define AGX_TEXTURE_BUFFER_MAX_HEIGHT 16384

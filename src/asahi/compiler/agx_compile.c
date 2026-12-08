@@ -109,6 +109,7 @@ static const struct debug_named_value agx_g15_minlod_options[] = {
    {"imm",  AGX_G15_MINLOD_ARR_IMM, "G15: an array's bias and minimum LOD with a layer 0 by construction: F28's immediate layer and the LOD word"},
    {"hw",   AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM, "G15: both"},
    {"txf",  AGX_G15_MINLOD_TXF, "G15: a fetch of level 0 under a view's minimum goes past the edge, not to a replaced result"},
+   {"pair", AGX_G15_MINLOD_PAIR, "G15, with txf and lowpairs: such a fetch reads a pair the preamble points at a null texture where the minimum is not 0, its coordinate kept (agx_nir_g15_tex_pairs)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

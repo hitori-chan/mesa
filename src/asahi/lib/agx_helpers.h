@@ -500,6 +500,39 @@ agx_set_null_texture(struct agx_texture_packed *tex, bool g15)
    }
 }
 
+/* G15's null textures (agx_abi.h): for each set of channels that read 1,
+ * unorm and unsigned integer */
+static inline void
+agx_pack_null_textures_g15(uint8_t *map)
+{
+   memset(map, 0, AGX_NULL_TEXTURES_G15_SIZE);
+
+   for (unsigned i = 0; i < 32; ++i) {
+      bool is_uint = i & 16;
+      unsigned offset = is_uint ? AGX_NULL_TEXTURES_G15_UINT : 0;
+      enum agx_channel s[4];
+
+      for (unsigned c = 0; c < 4; ++c) {
+         s[c] = (i & BITFIELD_BIT(c)) ? AGX_CHANNEL_1 : AGX_CHANNEL_0;
+         offset += (i & BITFIELD_BIT(c)) ? AGX_NULL_TEXTURES_G15_ONE(c) : 0;
+      }
+
+      assert(offset + 64 <= AGX_NULL_TEXTURES_G15_SIZE);
+      agx_pack(map + offset, TEXTURE_G15, cfg) {
+         cfg.layout = AGX_LAYOUT_TWIDDLED;
+         cfg.channels = AGX_CHANNELS_R8;
+         cfg.type = is_uint ? AGX_TEXTURE_TYPE_UINT : AGX_TEXTURE_TYPE_UNORM;
+         cfg.swizzle_r = s[0];
+         cfg.swizzle_g = s[1];
+         cfg.swizzle_b = s[2];
+         cfg.swizzle_a = s[3];
+         cfg.address = AGX_ZERO_PAGE_ADDRESS;
+      }
+
+      agx_pack_txf_sampler((struct agx_sampler_packed *)(map + offset + 32));
+   }
+}
+
 /* G15's (cmdbuf.xml's "PBE G15") writes land in the scratch page, as G13's
  * (not verified on the hardware) */
 static void

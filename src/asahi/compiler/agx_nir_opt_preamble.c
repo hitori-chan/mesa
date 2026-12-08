@@ -10,6 +10,7 @@
 #include "util/macros.h"
 #include "util/set.h"
 #include "util/u_dynarray.h"
+#include "asahi/lib/agx_abi.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
 #include "agx_nir_texture.h"
@@ -736,6 +737,21 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
  * textures' indices from uniforms its constant program wrote (macprof), and
  * dEQP-VK's texture, image, descriptor and robustness groups pass with the
  * pairs (a stale pair would read another descriptor).
+ *
+ * AGX_G15_MINLOD=pair: a fetch of level 0 under a view's minimum LOD selects
+ * its x past the edge where the view's integer minimum is not 0
+ * (agx_nir_lower_texture's AGX_TEXTURE_FLAG_MINLOD_TXF), each on a coordinate
+ * of its own. Where that choice is a preamble value and the fetch's sampler
+ * rides its texture's pair (txfss), the texture takes a pair of its own (a
+ * key apart from the same texture's samples and other fetches) that the
+ * preamble points at the descriptor where the fetch keeps its coordinate and
+ * at a null texture (agx_abi.h) otherwise: the one whose swizzle makes the
+ * same channels 1 as the descriptor's, unsigned integer for an integer fetch,
+ * the txf sampler after it. A fetch from it reads, at any coordinate, the
+ * value one past the edge of the texture reads (0 where the swizzle reads a
+ * channel or 0, 1 where it reads 1: robustImageAccess2's, the hardware's
+ * border through the swizzle), and the fetch keeps x, so fetches at one
+ * coordinate share it.
  */
 struct g15_pair_key {
    bool wide;
@@ -749,6 +765,13 @@ struct g15_pair_key {
    unsigned utable;
    bool next;
    bool uidx;
+   /* MINLOD=pair: the preamble uniform the fetches' selects read, or -1;
+    * whether it is the minimum, compared with 0 (else a boolean); the value
+    * (or the comparison's result) where the descriptor is kept; whether the
+    * fetches read integers */
+   int ml_base;
+   unsigned ml_bits;
+   bool ml_cmp, ml_keep, ml_int;
 };
 
 struct g15_pair_use {
@@ -757,7 +780,134 @@ struct g15_pair_use {
    int key;
    /* the index the instruction names: 0, or 1 for a txfss sampler */
    unsigned imm;
+   /* MINLOD=pair: a texture source whose fetch keeps x where its key has a
+    * pair */
+   bool ml;
+   nir_scalar x;
 };
+
+/* MINLOD=pair: a fetch's select past the edge (AGX_TEXTURE_FLAG_MINLOD_TXF)
+ * as backend1's component 0, bcsel(c, x, 0xfff0) or bcsel(c, 0xfff0, x), c a
+ * preamble boolean or a preamble value compared with 0 (through inot), as
+ * the optimizer left it */
+struct g15_minlod {
+   nir_scalar x;
+   unsigned base, bits;
+   bool cmp, keep;
+};
+
+static bool
+g15_minlod_select(nir_tex_instr *tex, struct g15_minlod *m)
+{
+   if (!(tex->backend_flags & AGX_TEXTURE_FLAG_MINLOD_TXF))
+      return false;
+
+   int ci = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
+   if (ci < 0)
+      return false;
+
+   nir_scalar s = nir_scalar_resolved(tex->src[ci].src.ssa, 0);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_bcsel)
+      return false;
+
+   nir_scalar c = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar t = nir_scalar_chase_alu_src(s, 1);
+   nir_scalar f = nir_scalar_chase_alu_src(s, 2);
+
+   /* where c is keep, x is kept */
+   bool keep;
+   if (nir_scalar_is_const(f) && nir_scalar_as_uint(f) == 0xfff0) {
+      m->x = t;
+      keep = true;
+   } else if (nir_scalar_is_const(t) && nir_scalar_as_uint(t) == 0xfff0) {
+      m->x = f;
+      keep = false;
+   } else {
+      return false;
+   }
+
+   while (nir_scalar_is_alu(c) && nir_scalar_alu_op(c) == nir_op_inot) {
+      c = nir_scalar_chase_alu_src(c, 0);
+      keep = !keep;
+   }
+
+   /* a value compared with 0: x is kept where (v == 0) is keep */
+   m->cmp = false;
+   if (nir_scalar_is_alu(c) && (nir_scalar_alu_op(c) == nir_op_ieq ||
+                                nir_scalar_alu_op(c) == nir_op_ine)) {
+      nir_scalar l = nir_scalar_chase_alu_src(c, 0);
+      nir_scalar r = nir_scalar_chase_alu_src(c, 1);
+      if (nir_scalar_alu_op(c) == nir_op_ine)
+         keep = !keep;
+
+      if (nir_scalar_is_const(r) && nir_scalar_as_uint(r) == 0)
+         c = l;
+      else if (nir_scalar_is_const(l) && nir_scalar_as_uint(l) == 0)
+         c = r;
+      else
+         return false;
+
+      m->cmp = true;
+   }
+
+   if (!nir_scalar_is_intrinsic(c) ||
+       nir_scalar_intrinsic_op(c) != nir_intrinsic_load_preamble)
+      return false;
+
+   nir_intrinsic_instr *l = nir_def_as_intrinsic(c.def);
+   if (l->def.num_components != 1 ||
+       nir_intrinsic_preamble_class(l) != nir_preamble_class_general ||
+       (!m->cmp && l->def.bit_size != 1))
+      return false;
+
+   m->base = nir_intrinsic_base(l);
+   m->bits = l->def.bit_size;
+   m->keep = keep;
+   return true;
+}
+
+/* MINLOD=pair: whether def goes once the chosen keys' fetches keep their x:
+ * its every use the backend1 of such a fetch, or ALU whose result goes */
+static bool
+g15_select_dies(nir_def *def, struct util_dynarray *uses, const bool *chosen,
+                const struct g15_pair_key *K, unsigned depth)
+{
+   if (depth > 4)
+      return false;
+
+   nir_foreach_use_including_if(u, def) {
+      if (nir_src_is_if(u))
+         return false;
+
+      nir_instr *p = nir_src_use_instr(u);
+      if (p->type == nir_instr_type_alu) {
+         if (!g15_select_dies(&nir_instr_as_alu(p)->def, uses, chosen, K,
+                              depth + 1))
+            return false;
+
+         continue;
+      }
+
+      if (p->type != nir_instr_type_tex)
+         return false;
+
+      nir_tex_instr *tex = nir_instr_as_tex(p);
+      nir_tex_src *ts = container_of(u, nir_tex_src, src);
+      if (ts->src_type != nir_tex_src_backend1)
+         return false;
+
+      bool gone = false;
+      util_dynarray_foreach(uses, struct g15_pair_use, x) {
+         gone |= x->tex == tex && x->ml && chosen[x->key] &&
+                 K[x->key].ml_base >= 0;
+      }
+
+      if (!gone)
+         return false;
+   }
+
+   return true;
+}
 
 static unsigned
 g15_loop_depth(nir_instr *instr)
@@ -940,8 +1090,11 @@ g15_handle_dies(nir_intrinsic_instr *h, struct util_dynarray *uses,
  * name their pairs: each of its uses a source of such a handle */
 static bool
 g15_load_dies(nir_intrinsic_instr *l, struct util_dynarray *uses,
-              const bool *chosen)
+              const bool *chosen, const struct g15_pair_key *K)
 {
+   if (g15_select_dies(&l->def, uses, chosen, K, 0))
+      return true;
+
    nir_foreach_use_including_if(u, &l->def) {
       if (nir_src_is_if(u))
          return false;
@@ -970,7 +1123,8 @@ g15_halfs(nir_def *d, unsigned *align)
 static unsigned
 g15_layout(nir_function_impl *impl, struct g15_urange *R, unsigned nr,
            unsigned first, unsigned npairs, unsigned reserved,
-           struct util_dynarray *uses, const bool *chosen)
+           struct util_dynarray *uses, const bool *chosen,
+           const struct g15_pair_key *K)
 {
    for (unsigned i = 0; i < nr; ++i)
       R[i].live = false;
@@ -983,7 +1137,8 @@ g15_layout(nir_function_impl *impl, struct g15_urange *R, unsigned nr,
          nir_intrinsic_instr *l = nir_instr_as_intrinsic(instr);
          if (l->intrinsic != nir_intrinsic_load_preamble ||
              nir_intrinsic_preamble_class(l) != nir_preamble_class_general ||
-             nir_intrinsic_base(l) < reserved || g15_load_dies(l, uses, chosen))
+             nir_intrinsic_base(l) < reserved ||
+             g15_load_dies(l, uses, chosen, K))
             continue;
 
          unsigned a, b = nir_intrinsic_base(l), n = g15_halfs(&l->def, &a);
@@ -1148,6 +1303,38 @@ g15_pair_address(nir_builder *b, nir_def *table, nir_def *index)
    return nir_iadd(b, table, nir_u2u64(b, nir_ishl_imm(b, x, 5)));
 }
 
+/* MINLOD=pair: a key's pair, the descriptor at a where the fetches keep x,
+ * else the null texture (agx_abi.h) whose channels read 1 where the
+ * descriptor's swizzle (bits 16-27, 3 bits a channel) reads 1, as a fetch past
+ * its edge reads them: AGX_CHANNEL_1 is 4, the only value with bit 2 set and
+ * bit 0 clear (5 is AGX_CHANNEL_0, 0-3 a channel), which bits 6 + 3c of
+ * (word >> 12) & ~(word >> 10) give, the null textures' offsets */
+static nir_def *
+g15_minlod_pair(nir_builder *b, const struct g15_pair_key *k, nir_def *v,
+                nir_def *a)
+{
+   nir_def *word = nir_load_constant_agx(
+      b, 1, 32, a, nir_imm_int(b, 0), .access = ACCESS_CAN_SPECULATE,
+      .base = 2, .format = PIPE_FORMAT_R32_UINT, .sign_extend = false);
+
+   nir_def *off = nir_iand(b, nir_ushr_imm(b, word, 12),
+                           nir_inot(b, nir_ushr_imm(b, word, 10)));
+   uint32_t ones = 0;
+   for (unsigned c = 0; c < 4; ++c)
+      ones |= AGX_NULL_TEXTURES_G15_ONE(c);
+
+   uint64_t null = AGX_NULL_TEXTURES_G15_ADDRESS +
+                   (k->ml_int ? AGX_NULL_TEXTURES_G15_UINT : 0);
+   nir_def *n = nir_pack_64_2x32_split(
+      b, nir_iadd_imm(b, nir_iand_imm(b, off, ones), (uint32_t)null),
+      nir_imm_int(b, null >> 32));
+
+   /* where the select kept x */
+   nir_def *keep = k->ml_cmp ? nir_ieq_imm(b, v, 0) : v;
+   bool flip = !k->ml_keep;
+   return flip ? nir_bcsel(b, keep, n, a) : nir_bcsel(b, keep, a, n);
+}
+
 static bool
 agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
 {
@@ -1164,6 +1351,8 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
    util_dynarray_init(&uses, NULL);
    util_dynarray_init(&ranges, NULL);
    bool txfss = lowpairs && (agx_g15_texops() & AGX_G15_TEXOPS_TXFSS);
+   bool minlod = txfss && (agx_g15_minlod() & AGX_G15_MINLOD_TXF) &&
+                 (agx_g15_minlod() & AGX_G15_MINLOD_PAIR);
    bool progress = false;
 
    nir_foreach_block(block, impl) {
@@ -1173,20 +1362,36 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
 
          nir_tex_instr *tex = nir_instr_as_tex(instr);
          float w = 1.0f + 8.0f * g15_loop_depth(instr);
+         struct g15_minlod ml = {0};
+         bool has_ml = minlod && g15_minlod_select(tex, &ml);
 
          for (unsigned i = 0; i < tex->num_srcs; ++i) {
             if (tex->src[i].src_type != nir_tex_src_texture_handle &&
                 tex->src[i].src_type != nir_tex_src_sampler_handle)
                continue;
 
-            struct g15_pair_key k = {.slot = -1};
+            struct g15_pair_key k = {.slot = -1, .ml_base = -1};
             if (!g15_pair_handle(tex->src[i].src.ssa, reserved, &k))
                continue;
+
+            bool is_ml =
+               has_ml && tex->src[i].src_type == nir_tex_src_texture_handle;
+            if (is_ml) {
+               k.ml_base = ml.base;
+               k.ml_bits = ml.bits;
+               k.ml_cmp = ml.cmp;
+               k.ml_keep = ml.keep;
+               k.ml_int = nir_alu_type_get_base_type(tex->dest_type) !=
+                          nir_type_float;
+            }
 
             int key = -1;
             util_dynarray_foreach(&keys, struct g15_pair_key, o) {
                if (o->wide == k.wide && o->table == k.table &&
-                   o->index == k.index)
+                   o->index == k.index && o->ml_base == k.ml_base &&
+                   (k.ml_base < 0 ||
+                    (o->ml_cmp == k.ml_cmp && o->ml_keep == k.ml_keep &&
+                     o->ml_int == k.ml_int)))
                   key = o - (struct g15_pair_key *)keys.data;
             }
 
@@ -1196,7 +1401,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
             }
 
             util_dynarray_element(&keys, struct g15_pair_key, key)->weight += w;
-            struct g15_pair_use u = {tex, i, key, 0};
+            struct g15_pair_use u = {tex, i, key, 0, is_ml, ml.x};
             util_dynarray_append(&uses, u);
          }
       }
@@ -1225,11 +1430,48 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
       }
    }
 
+   /* MINLOD=pair: a texture key a fetch's sampler does not ride (the null
+    * texture's txf sampler is its pair's index 1) is the texture's plain key */
+   util_dynarray_foreach(&uses, struct g15_pair_use, t) {
+      if (!t->ml || K[t->key].ml_base < 0)
+         continue;
+
+      bool rides = false;
+      int si = nir_tex_instr_src_index(t->tex, nir_tex_src_sampler_handle);
+      util_dynarray_foreach(&uses, struct g15_pair_use, u) {
+         rides |= u->tex == t->tex && (int)u->src == si && u->key == t->key &&
+                  u->imm == 1;
+      }
+
+      if (rides)
+         continue;
+
+      int bad = t->key, plain = -1;
+      for (unsigned k = 0; k < nkeys; ++k) {
+         if (K[k].ml_base < 0 && K[k].wide == K[bad].wide &&
+             K[k].table == K[bad].table && K[k].index == K[bad].index)
+            plain = k;
+      }
+
+      K[bad].ml_base = -1;
+      if (plain >= 0) {
+         util_dynarray_foreach(&uses, struct g15_pair_use, u) {
+            if (u->key == bad)
+               u->key = plain;
+         }
+
+         K[plain].weight += K[bad].weight;
+         K[plain].next |= K[bad].next;
+         K[bad].weight = 0;
+      }
+   }
+
    /* each key's table and index in the preamble, where they reach its end */
    nir_metadata_require(preamble, nir_metadata_dominance);
    nir_block *end = nir_impl_last_block(preamble);
    nir_def **table = calloc(MAX2(nkeys, 1), sizeof(nir_def *));
    nir_def **index = calloc(MAX2(nkeys, 1), sizeof(nir_def *));
+   nir_def **mlv = calloc(MAX2(nkeys, 1), sizeof(nir_def *));
    bool *chosen = calloc(MAX2(nkeys, 1), sizeof(bool));
    unsigned *order = calloc(MAX2(nkeys, 1), sizeof(unsigned));
    unsigned ncand = 0;
@@ -1238,16 +1480,27 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
       table[k] = g15_pair_value(preamble, K[k].table, 64, reserved);
       index[k] = g15_pair_value(preamble, K[k].index, 32, reserved);
 
-      if (K[k].weight > 0.5f && table[k] && index[k] &&
+      /* MINLOD=pair: the value the selects read */
+      bool ml_ok = true;
+      if (K[k].ml_base >= 0) {
+         mlv[k] = g15_pair_value(preamble, K[k].ml_base,
+                                 MAX2(K[k].ml_bits, 16), reserved);
+         ml_ok = mlv[k] && mlv[k]->num_components == 1 &&
+                 mlv[k]->bit_size == K[k].ml_bits &&
+                 nir_block_dominates(nir_def_block(mlv[k]), end);
+      }
+
+      if (K[k].weight > 0.5f && table[k] && index[k] && ml_ok &&
           table[k]->bit_size == 64 && table[k]->num_components == 1 &&
           index[k]->num_components == 1 &&
           nir_block_dominates(nir_def_block(table[k]), end) &&
           nir_block_dominates(nir_def_block(index[k]), end))
          order[ncand++] = k;
 
-      /* uidx: the pushed table below u32 the index reads whole */
+      /* uidx: the pushed table below u32 the index reads whole; not a
+       * MINLOD=pair key, whose pair is an address the preamble picks */
       K[k].utable = ~0;
-      if (uidx && !K[k].next) {
+      if (uidx && !K[k].next && K[k].ml_base < 0) {
          unsigned t = K[k].table;
          if (K[k].wide) {
             nir_intrinsic_instr *st = find_store_preamble(preamble, t);
@@ -1341,7 +1594,8 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
          chosen[order[i]] = true;
 
       new_size =
-         g15_layout(impl, R, nr, first, npairs, reserved, &uses, chosen);
+         g15_layout(impl, R, nr, first, npairs, reserved, &uses, chosen,
+                    K);
       if (new_size && new_size <= AGX_NUM_UNIFORMS &&
           (new_size <= *size || new_size <= 448))
          break;
@@ -1387,6 +1641,10 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
          nir_builder b = nir_builder_at(nir_after_impl(preamble));
          nir_def *a = K[k].uidx ? nir_u2u64(&b, index[k])
                                 : g15_pair_address(&b, table[k], index[k]);
+
+         if (K[k].ml_base >= 0)
+            a = g15_minlod_pair(&b, &K[k], mlv[k], a);
+
          nir_store_preamble(&b, a, .base = first + 4 * i,
                             .preamble_class = nir_preamble_class_general);
       }
@@ -1414,6 +1672,19 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
          nir_src_rewrite(&u->tex->src[u->src].src,
                          nir_bindless_image_base_agx(
                             &b, nir_imm_int(&b, u->imm), a));
+
+         /* MINLOD=pair: the fetch keeps x */
+         if (u->ml && K[u->key].ml_base >= 0) {
+            int ci = nir_tex_instr_src_index(u->tex, nir_tex_src_backend1);
+            nir_def *coord = u->tex->src[ci].src.ssa;
+            nir_scalar c[NIR_MAX_VEC_COMPONENTS];
+
+            for (unsigned j = 0; j < coord->num_components; ++j)
+               c[j] = j == 0 ? u->x : nir_scalar_resolved(coord, j);
+
+            nir_src_rewrite(&u->tex->src[ci].src,
+                            nir_vec_scalars(&b, c, coord->num_components));
+         }
       }
 
       *size = new_size;
@@ -1422,6 +1693,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
 
    free(table);
    free(index);
+   free(mlv);
    free(chosen);
    free(order);
    util_dynarray_fini(&keys);

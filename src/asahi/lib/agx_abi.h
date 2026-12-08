@@ -62,3 +62,18 @@
 #define AGX_ZERO_PAGE_SIZE    (16384)
 
 #define AGX_SCRATCH_PAGE_ADDRESS (AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE)
+
+/* G15: read-only null textures past the printf buffer (agx_device.c,
+ * agx_pack_null_textures_g15), each a 1x1 texture at the zero page whose
+ * swizzle makes some channels 1 and the others 0, the txf sampler in the 32 B
+ * entry after it, as a sampled image's. Channel c reads 1 where the entry's
+ * offset has bit 6 + 3c (AGX_NULL_TEXTURES_G15_ONE), the bit a descriptor's
+ * swizzle field for c has at 18 + 3c once moved 12 down; an unsigned integer
+ * texture at AGX_NULL_TEXTURES_G15_UINT further, a unorm one at no offset. A
+ * fetch from one reads, wherever it fetches, the value a fetch past the edge
+ * of a texture with that swizzle reads (robustImageAccess2's 0 and 1 through
+ * the swizzle: agx_nir_g15_tex_pairs). */
+#define AGX_NULL_TEXTURES_G15_ADDRESS (((uint64_t)1 << 36) + 16384)
+#define AGX_NULL_TEXTURES_G15_SIZE    (3 * 16384)
+#define AGX_NULL_TEXTURES_G15_ONE(c)  (0x40u << (3 * (c)))
+#define AGX_NULL_TEXTURES_G15_UINT    (0x80u)

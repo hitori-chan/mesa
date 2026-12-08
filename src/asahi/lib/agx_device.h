@@ -160,6 +160,9 @@ struct agx_device {
 
    struct agx_bo *zero_bo, *scratch_bo;
 
+   /* G15: the null textures at AGX_NULL_TEXTURES_G15_ADDRESS */
+   struct agx_bo *null_textures_bo;
+
    struct renderonly *ro;
 
    pthread_mutex_t bo_map_lock;

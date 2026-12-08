@@ -373,6 +373,9 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
             nir_def *safe = nir_bcsel(b, nir_ieq_imm(b, min_lod, 0), x,
                                       nir_imm_intN_t(b, 0xFFF0, x->bit_size));
             coord = nir_vector_insert_imm(b, coord, safe, 0);
+
+            if (agx_g15_minlod() & AGX_G15_MINLOD_PAIR)
+               tex->backend_flags |= AGX_TEXTURE_FLAG_MINLOD_TXF;
          }
       } else if (!tex->is_sparse) {
          nir_def *valid = libagx_txf_in_bounds_g15(

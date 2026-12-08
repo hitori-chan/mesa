@@ -18,6 +18,7 @@
 #include "agx_bo.h"
 #include "agx_compile.h"
 #include "agx_device_virtio.h"
+#include "agx_helpers.h"
 #include "agx_scratch.h"
 #include "decode.h"
 #include "glsl_types.h"
@@ -620,6 +621,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
    assert(reservation == LIBAGX_PRINTF_BUFFER_ADDRESS);
    reservation += LIBAGX_PRINTF_BUFFER_SIZE;
 
+   /* G15's null textures after it (agx_abi.h) */
+   assert(reservation == AGX_NULL_TEXTURES_G15_ADDRESS);
+   reservation += AGX_NULL_TEXTURES_G15_SIZE;
+
    dev->guard_size = AIL_PAGESIZE;
    // Put the USC heap at the bottom of the user address space, 4GiB aligned
    dev->shader_base =
@@ -790,6 +795,24 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
 
    u_printf_init(&dev->printf, bo, agx_bo_map(bo));
+
+   /* G15: the null textures a fetch under a view's minimum LOD reads
+    * (agx_nir_g15_tex_pairs) */
+   if (dev->params.gpu_generation >= 15) {
+      bo = agx_bo_create(dev, AGX_NULL_TEXTURES_G15_SIZE, 0, 0,
+                         "Null textures");
+      agx_pack_null_textures_g15(agx_bo_map(bo));
+
+      ret = agx_bo_bind(dev, bo, AGX_NULL_TEXTURES_G15_ADDRESS,
+                        AGX_NULL_TEXTURES_G15_SIZE, 0, DRM_ASAHI_BIND_READ);
+      if (ret) {
+         fprintf(stderr, "Failed to bind the null textures");
+         return false;
+      }
+
+      dev->null_textures_bo = bo;
+   }
+
    return true;
 }
 
@@ -799,6 +822,8 @@ agx_close_device(struct agx_device *dev)
    agx_bo_unreference(dev, dev->printf.bo);
    agx_bo_unreference(dev, dev->zero_bo);
    agx_bo_unreference(dev, dev->scratch_bo);
+   if (dev->null_textures_bo)
+      agx_bo_unreference(dev, dev->null_textures_bo);
    u_printf_destroy(&dev->printf);
    agx_bo_cache_evict_all(dev);
    util_sparse_array_finish(&dev->bo_map);
