@@ -205,6 +205,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"loopthru", AGX_G15_LAT_LOOPTHRU, "G15: in a shader over the registers, a loop's blocks issue reads early within the budget without the values the loop carries through unread, which the spiller stores on the way in (agx_pressure_schedule)"},
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"spaces", AGX_G15_LAT_SPACES, "G15: a read or write of threadgroup memory keeps no order with one of device memory, images or textures, which it cannot alias, as the barriers, atomics and coherent accesses still keep (agx_pressure_schedule)"},
+   {"fitspill", AGX_G15_LAT_FITSPILL, "G15: a main program that spills where its early issue went past its own occupancy tier is compiled again within that tier (agx_compile_function_nir)"},
    {"cr64", AGX_G15_LAT_CR64, "G15: a texture read (not a gather) whose coordinates find cr0-cr31 held by reads in flight takes crs up to cr63, as Apple's, not a wait (agx3_assign_crs)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
@@ -6458,15 +6459,17 @@ agx_should_dump(nir_shader *nir, unsigned agx_dbg_bit)
    } while (0)
 
 static unsigned
-agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
-                         struct agx_shader_key *key,
-                         struct util_dynarray *binary,
-                         struct agx_shader_info *out)
+agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
+                              struct agx_shader_key *key,
+                              struct util_dynarray *binary,
+                              struct agx_shader_info *out, bool own_tier,
+                              bool *again)
 {
    nir_index_blocks(impl);
    nir_index_ssa_defs(impl);
 
    agx_context *ctx = rzalloc(NULL, agx_context);
+   ctx->early_own_tier = own_tier;
    ctx->nir = nir;
    ctx->is_preamble = impl->function->is_preamble;
    ctx->out = out;
@@ -6563,6 +6566,21 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    agx_ra(ctx);
    if (ctx->ra_failed) {
       out->preamble_too_big = true;
+      ralloc_free(ctx);
+      return 0;
+   }
+
+   /* AGX_G15_LAT=fitspill: the early issue may take a program a tier or two
+    * down (AGX_G15_TEX_BUDGET), but the allocator needs more than the
+    * scheduler's estimate, and a program whose own pressure fits can then
+    * spill: Cyberpunk 2077's G-buffer shader (8677a4a3) went to 175 halves
+    * with 11 spills and 11 fills, 692 instructions, where within its tier it
+    * takes 159 halves, no spill, 616 instructions (Apple's fc060c36: 156
+    * halves, none). Such a program is compiled again within its own tier.
+    */
+   if (again && ctx->early_past_own && ctx->scratch_size_B > ctx->spill_base_B &&
+       (agx_g15_latency() & AGX_G15_LAT_FITSPILL)) {
+      *again = true;
       ralloc_free(ctx);
       return 0;
    }
@@ -6859,6 +6877,30 @@ lower_printf_buffer(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
    b->cursor = nir_before_instr(&intr->instr);
    nir_def_replace(&intr->def, nir_imm_intN_t(b, value, intr->def.bit_size));
    return true;
+}
+
+/* A function's code appended to BINARY, its offset returned. A main program
+ * that AGX_G15_LAT=fitspill compiles again starts from the same NIR and the
+ * info as it was, so the first attempt leaves nothing behind.
+ */
+static unsigned
+agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
+                         struct agx_shader_key *key,
+                         struct util_dynarray *binary,
+                         struct agx_shader_info *out)
+{
+   bool again = false;
+   bool g15 = key->dev.gpu_generation >= 15 && !impl->function->is_preamble;
+   struct agx_shader_info before = *out;
+
+   unsigned offset = agx_compile_function_nir_impl(
+      nir, impl, key, binary, out, false, g15 ? &again : NULL);
+   if (!again)
+      return offset;
+
+   *out = before;
+   return agx_compile_function_nir_impl(nir, impl, key, binary, out, true,
+                                        NULL);
 }
 
 static void
