@@ -60,7 +60,8 @@ uint64_t agx_get_compiler_debug(void);
  *
  * AGX_G15_LAT, hiding load and sample latency (default every arm but check,
  * uniload, gcm and mgain), and AGX_G15_TEX_BUDGET, the occupancy tiers the
- * early issue may take (agx_pressure_schedule; default -2). check, debug builds
+ * early issue may take (agx_pressure_schedule; default -2), and
+ * AGX_G15_CS_TEX_BUDGET, the same for compute programs (default -8). check, debug builds
  * only, verifies every wait (agx_check_waits) and is off by default. fence and
  * xfence undo a cost of xblock: a shader that waits for the texture fence
  * before each texture inside an if had its reads waited for one at a time, as
@@ -213,6 +214,7 @@ uint32_t agx_g15_cf(void);
 
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
+int32_t agx_g15_cs_tex_budget(void);
 int32_t agx_g15_spill_budget(void);
 uint32_t agx_g15_texops(void);
 uint32_t agx_g15_spill(void);
