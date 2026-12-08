@@ -144,6 +144,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"mlevel",  AGX_G15_LAT_MLEVEL, "G15: the main program's blocks in the same way, within the early loads' budget, where they wait less by the same model"},
    {"vec8",    AGX_G15_LAT_VEC8, "G15: a vector of bytes in one load"},
    {"cr3d",    AGX_G15_LAT_CR3D, "G15: a 3D read takes any free quad of coordinate registers, as Apple's, not cr0 alone"},
+   {"crgrad",  AGX_G15_LAT_CRGRAD, "G15: a 1D or 2D read with gradients takes any free eight coordinate registers (cr0, cr8, cr16, cr24), as Apple's, not cr0 alone, so it does not wait for the one before it (agx3_assign_crs)"},
    {"tg",      AGX_G15_LAT_TG, "G15: threadgroup memory as Apple's: vector accesses, a constant offset in the instruction, loads issued early and waited for at their first reader"},
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
