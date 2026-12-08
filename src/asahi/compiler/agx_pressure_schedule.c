@@ -57,6 +57,11 @@ struct sched_ctx {
 
    /* schedule_preamble_block: the block's nodes in its order, or NULL */
    struct util_dynarray *nodes;
+
+   /* AGX_G15_LAT=loopthru: the values the current block's innermost loop
+    * carries through unread (loop_through), left out of its pressure, or
+    * NULL */
+   const BITSET_WORD *thru;
 };
 
 struct sched_node {
@@ -358,6 +363,18 @@ live_init(BITSET_WORD *live, unsigned alloc, struct u_sparse_bitset *live_out)
       BITSET_SET(live, v);
 }
 
+/* The live set at a block's end without the values its loop carries through
+ * unread (AGX_G15_LAT=loopthru): none is read or written in the block, so they
+ * stay out of the live set and the pressure as the schedule walks it */
+static void
+live_init_block(const struct sched_ctx *s, BITSET_WORD *live, agx_block *block)
+{
+   live_init(live, s->alloc, &block->live_out);
+
+   if (s->thru)
+      __bitset_andnot(live, live, s->thru, BITSET_WORDS(s->alloc));
+}
+
 /* The live set before I from the one after it, as agx_liveness_ins_update */
 static void
 live_update(BITSET_WORD *live, agx_instr *I)
@@ -447,6 +464,9 @@ schedule_preamble_block(agx_context *ctx, agx_block *block,
    memcpy(s->live, live_out, BITSET_WORDS(s->alloc) * sizeof(BITSET_WORD));
    agx_foreach_instr_in_block_rev(block, I)
       live_update(s->live, I);
+
+   if (s->thru)
+      __bitset_andnot(s->live, s->live, s->thru, BITSET_WORDS(s->alloc));
 
    signed pressure = live_size(s->live, s->alloc, size);
 
@@ -587,7 +607,7 @@ block_time(agx_block *block, struct sched_ctx *s, const uint8_t *size,
          ready[I->dest[d].value] = 0;
    }
 
-   live_init(s->live, s->alloc, &block->live_out);
+   live_init_block(s, s->live, block);
    signed pressure = live_size(s->live, s->alloc, size);
    *peak = pressure;
    agx_foreach_instr_in_block_rev(block, I) {
@@ -611,7 +631,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    unsigned nr_ins = 0;
    bool textures = false;
 
-   live_init(s->live, s->alloc, &block->live_out);
+   live_init_block(s, s->live, block);
 
    agx_foreach_instr_in_block_rev(block, I) {
       pressure += calculate_pressure_delta(I, s->live);
@@ -621,7 +641,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       nr_ins++;
    }
 
-   live_init(s->live, s->alloc, &block->live_out);
+   live_init_block(s, s->live, block);
    signed base = s->early_tex ? live_size(s->live, s->alloc, size) : 0;
    s->pressure = base;
 
@@ -705,7 +725,7 @@ agx_g15_tex_slack(void)
 
 static signed
 early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
-                 signed *own)
+                 signed *own, bool *over)
 {
    BITSET_WORD *live = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
    signed max = 0;
@@ -731,6 +751,8 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
    if (max > AGX_G15_MAX_HALFREGS) {
       if (!(agx_g15_latency() & AGX_G15_LAT_SPILLED))
          return -1;
+
+      *over = true;
 
       /* AGX_G15_SPILL_BUDGET=N sets the target, past the registers too: the
        * spiller then pays for it. 0 keeps it within them. */
@@ -768,6 +790,122 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
    }
 
    return MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
+}
+
+/*
+ * AGX_G15_LAT=loopthru: for each block, the values its innermost loop has live
+ * into its header and reads nowhere in it, or NULL outside loops. In a shader
+ * over the registers the spiller stores such values once on the way into the
+ * loop where the loop's own values need their registers, and fills them after
+ * it (compute_w_entry_loop_header), so in the loop they take no register. Left
+ * in the pressure they kept the loop's reads one at a time: Cyberpunk 2077's
+ * lighting shader (0a7811a5, 183 halves, 141 spills) carries 31 values through
+ * its light loop, and each of its 20 loads a light was waited for before the
+ * next issued, where Apple's program for it (44cbed4c) issues each block's 5
+ * to 10 loads together. The loop is its header and the blocks up to the last
+ * one branching back to it, as the spiller takes it.
+ */
+static BITSET_WORD **
+loop_through(agx_context *ctx, void *memctx)
+{
+   BITSET_WORD **thru = rzalloc_array(memctx, BITSET_WORD *, ctx->num_blocks);
+
+   agx_foreach_block(ctx, header) {
+      if (!header->loop_header)
+         continue;
+
+      unsigned latch = header->index;
+      agx_foreach_predecessor(header, pred) {
+         latch = MAX2(latch, (*pred)->index);
+      }
+
+      BITSET_WORD *set =
+         rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
+      U_SPARSE_BITSET_FOREACH_SET(&header->live_in, v)
+         BITSET_SET(set, v);
+
+      list_for_each_entry_from(agx_block, b, header, &ctx->blocks, link) {
+         if (b->index > latch)
+            break;
+
+         agx_foreach_instr_in_block(b, I) {
+            agx_foreach_ssa_src(I, src)
+               BITSET_CLEAR(set, I->src[src].value);
+         }
+      }
+
+      /* Headers come in order, an inner loop's after its outer one's. An outer
+       * loop's set is within its inner loops', so an empty one is theirs too */
+      if (__bitset_is_empty(set, BITSET_WORDS(ctx->alloc)))
+         continue;
+
+      list_for_each_entry_from(agx_block, b, header, &ctx->blocks, link) {
+         if (b->index > latch)
+            break;
+
+         thru[b->index] = set;
+      }
+   }
+
+   return thru;
+}
+
+/*
+ * AGX_G15_LAT=loopthru: keeps a loop's set only where the loop, as scheduled
+ * with what it carries counted, is still over the registers, so the spiller
+ * stores some of it on the way in anyway. A loop the schedule brought within
+ * them keeps those values in registers: freeing them there spilled a program
+ * that fitted (vkthru's seed 10: 183 halves and no spill, then 185 halves and
+ * 17 spills, 576 threads to 512).
+ */
+static bool
+loop_through_over(agx_context *ctx, BITSET_WORD **thru, const uint8_t *size,
+                  BITSET_WORD *live)
+{
+   bool any = false;
+
+   agx_foreach_block(ctx, header) {
+      BITSET_WORD *set = thru[header->index];
+      if (!header->loop_header || !set)
+         continue;
+
+      unsigned latch = header->index;
+      agx_foreach_predecessor(header, pred) {
+         latch = MAX2(latch, (*pred)->index);
+      }
+
+      signed max = 0;
+      list_for_each_entry_from(agx_block, b, header, &ctx->blocks, link) {
+         if (b->index > latch)
+            break;
+
+         live_init(live, ctx->alloc, &b->live_out);
+         signed pressure = live_size(live, ctx->alloc, size);
+         max = MAX2(max, pressure);
+
+         agx_foreach_instr_in_block_rev(b, I) {
+            pressure += calculate_pressure_delta(I, live);
+            max = MAX2(max, pressure);
+            live_update(live, I);
+         }
+      }
+
+      bool over = max > AGX_G15_MAX_HALFREGS;
+      any |= over;
+
+      if (over)
+         continue;
+
+      list_for_each_entry_from(agx_block, b, header, &ctx->blocks, link) {
+         if (b->index > latch)
+            break;
+
+         if (thru[b->index] == set)
+            thru[b->index] = NULL;
+      }
+   }
+
+   return any;
 }
 
 /* The block by schedule_preamble_block where that takes less than time: the
@@ -847,6 +985,7 @@ agx_pressure_schedule(agx_context *ctx)
                     !(agx_compiler_debug & AGX_DBG_NOLATENCY);
    uint8_t *size = NULL;
    signed budget = -1, own = -1;
+   bool over = false;
 
    if (early_tex) {
       /* AGX_G15_LAT=tg: a local load's vector counted at the registers the
@@ -866,9 +1005,14 @@ agx_pressure_schedule(agx_context *ctx)
          }
       }
 
-      budget = early_tex_budget(ctx, size, memctx, &own);
+      budget = early_tex_budget(ctx, size, memctx, &own, &over);
       early_tex = budget >= 0;
    }
+
+   BITSET_WORD **thru = early_tex && over && !ctx->is_preamble &&
+                              (agx_g15_latency() & AGX_G15_LAT_LOOPTHRU)
+                           ? loop_through(ctx, memctx)
+                           : NULL;
 
    BITSET_WORD *live = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
    struct sched_node **last_write =
@@ -910,83 +1054,94 @@ agx_pressure_schedule(agx_context *ctx)
 
    bool ldfree = early_tex && (agx_g15_latency() & AGX_G15_LAT_LDFREE);
 
-   agx_foreach_block(ctx, block) {
-      sctx.target = budget;
-      sctx.nodes = plevel ? &nodes : NULL;
-      sctx.ldfree = ldfree && ctx->is_preamble;
+   /* With AGX_G15_LAT=loopthru, a second pass over the loops still over the
+    * registers with what they carry, without it (loop_through_over) */
+   for (unsigned pass = 0; pass < (thru ? 2 : 1); ++pass) {
+      if (pass && !loop_through_over(ctx, thru, size, live))
+         break;
 
-      if (plevel) {
-         if (schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
-                               PREAMBLE_HALFREGS, UINT32_MAX))
+      agx_foreach_block(ctx, block) {
+         if (pass && !thru[block->index])
             continue;
 
          sctx.target = budget;
-         sctx.nodes = NULL;
-      }
+         sctx.nodes = plevel ? &nodes : NULL;
+         sctx.thru = pass ? thru[block->index] : NULL;
+         sctx.ldfree = ldfree && ctx->is_preamble;
 
-      schedule_by_pressure(ctx, block, &sctx, size, memctx, last_write, fit);
+         if (plevel) {
+            if (schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
+                                  PREAMBLE_HALFREGS, UINT32_MAX))
+               continue;
 
-      /* Then again with the loads in any order, kept where the block waits less
-       * for it, or as long with no more registers: the choice of a load by the
-       * registers alone may also pull it next to its reader (the RT kernels'
-       * any-hits, a tier lower and no faster) */
-      if (ldfree && !ctx->is_preamble) {
-         struct util_dynarray first;
-         util_dynarray_init(&first, memctx);
-         agx_foreach_instr_in_block(block, I)
-            util_dynarray_append(&first, I);
-
-         signed peak, free_peak;
-         uint32_t time = block_time(block, &sctx, size, ready, &peak);
-
-         sctx.ldfree = true;
-         sctx.target = budget;
-         schedule_by_pressure(ctx, block, &sctx, size, memctx, last_write,
-                              fit);
-         uint32_t free_time = block_time(block, &sctx, size, ready, &free_peak);
-
-         /* Near the budget it may spill: the registers come first there */
-         bool better = peak > budget - budget / 8 && free_peak != peak
-                          ? free_peak < peak
-                          : free_time < time - time / 16 ||
-                               (free_time <= time && free_peak <= peak);
-
-         if (!better) {
-            agx_foreach_instr_in_block_safe(block, I)
-               list_del(&I->link);
-            util_dynarray_foreach(&first, agx_instr *, I)
-               list_addtail(&(*I)->link, &block->instructions);
-         }
-      }
-
-      if (mlevel) {
-         signed peak;
-         uint32_t time = block_time(block, &sctx, size, ready, &peak);
-
-         /* Vectors leave holes. A fragment or a compute shader that takes the
-          * last eighth of the budget spills more than its waits save
-          * (Cyberpunk's); a vertex shader does not come near spilling. */
-         signed max = ctx->stage == MESA_SHADER_VERTEX ? budget
-                                                       : budget - budget / 8;
-         if (peak <= max) {
-            sctx.nodes = &nodes;
-
-            /* A level order that takes a quarter less time may take the
-             * budget's lower tiers. With AGX_G15_LAT=mgain one that takes less
-             * at all is kept within the shader's own tier, where it costs no
-             * threads: Grim Dawn's shadowed light (DXVK fea63194) then issues
-             * its G-buffer samples beside the depth that its shadow map's
-             * coordinates wait for, and reads its four shadow taps 43-52
-             * instructions after they issue, as Apple's program for the same
-             * draw (0x5f, 27.2.1's capture) does, not 7-13 */
-            if (!schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
-                                   max, time - time / 4) &&
-                mgain && peak <= MIN2(max, own)) {
-               schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
-                                 MIN2(max, own), time);
-            }
-
+            sctx.target = budget;
             sctx.nodes = NULL;
+         }
+
+         schedule_by_pressure(ctx, block, &sctx, size, memctx, last_write, fit);
+
+         /* Then again with the loads in any order, kept where the block waits less
+          * for it, or as long with no more registers: the choice of a load by the
+          * registers alone may also pull it next to its reader (the RT kernels'
+          * any-hits, a tier lower and no faster) */
+         if (ldfree && !ctx->is_preamble) {
+            struct util_dynarray first;
+            util_dynarray_init(&first, memctx);
+            agx_foreach_instr_in_block(block, I)
+               util_dynarray_append(&first, I);
+
+            signed peak, free_peak;
+            uint32_t time = block_time(block, &sctx, size, ready, &peak);
+
+            sctx.ldfree = true;
+            sctx.target = budget;
+            schedule_by_pressure(ctx, block, &sctx, size, memctx, last_write,
+                                 fit);
+            uint32_t free_time = block_time(block, &sctx, size, ready, &free_peak);
+
+            /* Near the budget it may spill: the registers come first there */
+            bool better = peak > budget - budget / 8 && free_peak != peak
+                             ? free_peak < peak
+                             : free_time < time - time / 16 ||
+                                  (free_time <= time && free_peak <= peak);
+
+            if (!better) {
+               agx_foreach_instr_in_block_safe(block, I)
+                  list_del(&I->link);
+               util_dynarray_foreach(&first, agx_instr *, I)
+                  list_addtail(&(*I)->link, &block->instructions);
+            }
+         }
+
+         if (mlevel) {
+            signed peak;
+            uint32_t time = block_time(block, &sctx, size, ready, &peak);
+
+            /* Vectors leave holes. A fragment or a compute shader that takes the
+             * last eighth of the budget spills more than its waits save
+             * (Cyberpunk's); a vertex shader does not come near spilling. */
+            signed max = ctx->stage == MESA_SHADER_VERTEX ? budget
+                                                          : budget - budget / 8;
+            if (peak <= max) {
+               sctx.nodes = &nodes;
+
+               /* A level order that takes a quarter less time may take the
+                * budget's lower tiers. With AGX_G15_LAT=mgain one that takes less
+                * at all is kept within the shader's own tier, where it costs no
+                * threads: Grim Dawn's shadowed light (DXVK fea63194) then issues
+                * its G-buffer samples beside the depth that its shadow map's
+                * coordinates wait for, and reads its four shadow taps 43-52
+                * instructions after they issue, as Apple's program for the same
+                * draw (0x5f, 27.2.1's capture) does, not 7-13 */
+               if (!schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
+                                      max, time - time / 4) &&
+                   mgain && peak <= MIN2(max, own)) {
+                  schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
+                                    MIN2(max, own), time);
+               }
+
+               sctx.nodes = NULL;
+            }
          }
       }
    }
