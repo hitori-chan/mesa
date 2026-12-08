@@ -1220,7 +1220,6 @@ agx_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       agx3_wait_spills(ctx);
       agx3_end_helpers(ctx);
       agx3_batch_reads(ctx);
-      agx3_eot_tail(ctx);
    }
 
    agx_foreach_block(ctx, block) {

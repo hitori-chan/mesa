@@ -161,7 +161,6 @@ agx_g15_cf(void)
 /* clang-format off */
 static const struct debug_named_value agx_g15_unpack_options[] = {
    {"f32", AGX_G15_UNPACK_F32, "G15: unpackUnorm4x8 as two hardware unpacks to 32-bit pairs (unpack rg8unorm, Apple's normflt), not four extracts, conversions and multiplies"},
-   {"h16", AGX_G15_UNPACK_H16, "G15: unpackUnorm4x8 as two hardware unpacks to 16-bit pairs, each half moved to 32 bits (16-bit precision; f32 wins)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -173,22 +172,6 @@ uint32_t
 agx_g15_unpack(void)
 {
    return debug_get_option_agx_g15_unpack_opt();
-}
-
-/* clang-format off */
-static const struct debug_named_value agx_g15_eot_options[] = {
-   {"tail", AGX_G15_EOT_TAIL, "G15: a block write that only the program's stop follows is not waited for, as Apple's end-of-tile program waits for none of its block writes (agx3_eot_tail)"},
-   DEBUG_NAMED_VALUE_END
-};
-/* clang-format on */
-
-DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_eot_opt, "AGX_G15_EOT", agx_g15_eot_options,
-                            AGX_G15_EOT_DEFAULT)
-
-uint32_t
-agx_g15_eot(void)
-{
-   return debug_get_option_agx_g15_eot_opt();
 }
 
 /* clang-format off */
@@ -371,9 +354,6 @@ agx_g15_latency_key(void)
 
    if (agx_g15_unpack() != AGX_G15_UNPACK_DEFAULT)
       key ^= 0x5851f42d4c957f2dull * (1 + (uint64_t)agx_g15_unpack());
-
-   if (agx_g15_eot() != AGX_G15_EOT_DEFAULT)
-      key ^= 0x14057b7ef767814full * (1 + (uint64_t)agx_g15_eot());
 
    return key;
 }
@@ -4615,11 +4595,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
 
    case nir_op_unpack_unorm_4x8: {
       /* G15 (AGX_G15_UNPACK; else lower_unpack_unorm_4x8): the hardware's
-       * unpack, two channels from each 16-bit half, as Apple's normflt; to
-       * 32-bit pairs (f32) or to 16-bit pairs whose halves are moved to 32
-       * bits (h16) */
+       * unpack, two channels from each 16-bit half to a 32-bit pair, as
+       * Apple's normflt */
       assert(b->shader->key->dev.gpu_generation >= 15 && agx_g15_unpack());
-      bool f32 = agx_g15_unpack() & AGX_G15_UNPACK_F32;
       agx_index halves[2], c[4];
 
       for (unsigned i = 0; i < 2; i++)
@@ -4630,25 +4608,15 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       split->dest[1] = halves[1];
 
       for (unsigned i = 0; i < 2; i++) {
-         agx_index pair =
-            agx_temp(b->shader, f32 ? AGX_SIZE_64 : AGX_SIZE_32);
+         agx_index pair = agx_temp(b->shader, AGX_SIZE_64);
          agx_unpack_unorm_to(b, pair, halves[i], AGX_PACK_MODE_RG8UNORM);
 
-         agx_index p[2];
          for (unsigned j = 0; j < 2; j++)
-            p[j] = agx_temp(b->shader, f32 ? AGX_SIZE_32 : AGX_SIZE_16);
+            c[2 * i + j] = agx_temp(b->shader, AGX_SIZE_32);
 
          agx_instr *ps = agx_split(b, 2, pair);
-         ps->dest[0] = p[0];
-         ps->dest[1] = p[1];
-
-         for (unsigned j = 0; j < 2; j++) {
-            c[2 * i + j] = p[j];
-            if (!f32) {
-               c[2 * i + j] = agx_temp(b->shader, AGX_SIZE_32);
-               agx_fmov_to(b, c[2 * i + j], p[j]);
-            }
-         }
+         ps->dest[0] = c[2 * i];
+         ps->dest[1] = c[2 * i + 1];
       }
 
       return agx_emit_collect_to(b, dst, 4, c);

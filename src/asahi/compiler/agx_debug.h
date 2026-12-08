@@ -214,28 +214,16 @@ uint32_t agx_g15_cf(void);
 
 /* AGX_G15_UNPACK, NIR's unpack_unorm_4x8 in the hardware's unpack (Apple's
  * normflt), not four extracts, conversions and multiplies (agx_emit_alu;
- * Honeykrisp keeps the op past NIR's lowering, hk_get_nir_options): f32, two
- * unpack rg8unorm to 32-bit pairs; h16, two to 16-bit pairs, each half moved
- * to 32 bits (the tile loads' form; 16-bit precision) */
+ * Honeykrisp keeps the op past NIR's lowering, hk_get_nir_options; default
+ * f32, none turns it off): f32, two unpack rg8unorm to 32-bit pairs, as
+ * Apple's G15 code has */
 enum agx_g15_unpack {
    AGX_G15_UNPACK_F32 = BITFIELD_BIT(0),
-   AGX_G15_UNPACK_H16 = BITFIELD_BIT(1),
 };
 
-#define AGX_G15_UNPACK_DEFAULT 0
+#define AGX_G15_UNPACK_DEFAULT AGX_G15_UNPACK_F32
 
 uint32_t agx_g15_unpack(void);
-
-/* AGX_G15_EOT, the end-of-tile program's block writes as Apple's (default
- * none): tail, a block write that only the program's stop follows is not
- * waited for (agx3_eot_tail; Apple's end-of-tile program waits for none) */
-enum agx_g15_eot {
-   AGX_G15_EOT_TAIL = BITFIELD_BIT(0),
-};
-
-#define AGX_G15_EOT_DEFAULT 0
-
-uint32_t agx_g15_eot(void);
 
 uint32_t agx_g15_latency(void);
 int32_t agx_g15_tex_budget(void);
