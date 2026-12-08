@@ -197,6 +197,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
 DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
                             AGX_G15_LAT_DEFAULT)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_cs_tex_budget, "AGX_G15_CS_TEX_BUDGET", -8)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_spill_budget, "AGX_G15_SPILL_BUDGET", 0)
 
 /* clang-format off */
@@ -254,6 +255,12 @@ agx_g15_tex_budget(void)
 }
 
 int32_t
+agx_g15_cs_tex_budget(void)
+{
+   return debug_get_option_agx_g15_cs_tex_budget();
+}
+
+int32_t
 agx_g15_spill_budget(void)
 {
    return debug_get_option_agx_g15_spill_budget();
@@ -290,6 +297,9 @@ agx_g15_latency_key(void)
                   ((uint64_t)(agx_g15_texops() & 0xff) << 16) |
                   ((uint64_t)agx_g15_minlod() << 24) |
                   ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
+
+   /* AGX_G15_CS_TEX_BUDGET */
+   key ^= 0x9e3779b97f4a7c15ull * (uint64_t)(uint32_t)agx_g15_cs_tex_budget();
 
    /* AGX_G15_TEXOPS past its 8 bits */
    if (agx_g15_texops() >> 8)
