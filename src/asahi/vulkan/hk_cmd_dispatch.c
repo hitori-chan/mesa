@@ -81,7 +81,7 @@ void
 hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
                             struct agx_cdm_launch_word_0_packed launch,
                             uint32_t usc, struct agx_grid grid,
-                            struct agx_workgroup wg, bool ordered)
+                            struct agx_workgroup wg, bool ordered, bool complex)
 {
    hk_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
    cs->stats.cmds++;
@@ -97,7 +97,7 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
       hk_cdm_cache_flush(dev, cs);
 
    cs->current = agx_cdm_launch(cs->current, dev->dev.chip, grid, wg, launch,
-                                dev->dev.shader_base, usc);
+                                dev->dev.shader_base, usc, complex);
 
    if (ordered)
       hk_cdm_cache_flush(dev, cs);
@@ -120,7 +120,8 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
       cfg.preshader_register_count = info->nr_preamble_gprs;
    }
 
-   hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size, ordered);
+   hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size, ordered,
+                               info->g15_complexity != 0);
 }
 
 /* A direct grid counts workgroups, unless in_threads: invocations, the last

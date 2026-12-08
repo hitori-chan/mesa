@@ -12,6 +12,7 @@
 
 #include "agx_abi.h"
 #include "agx_bo.h"
+#include "agx_debug.h"
 #include "agx_device.h"
 #include "agx_esl.h"
 #include "bvh/hk_bvh_g15.h"
@@ -2558,7 +2559,9 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
     * render after the stream reads (the robust index draws)
     */
    hk_dispatch_with_usc_launch(dev, cs, prog->b.launch, usc, grid,
-                               prog->b.workgroup, barrier & AGX_BARRIER_ALL);
+                               prog->b.workgroup, barrier & AGX_BARRIER_ALL,
+                               prog->g15_complexity &&
+                                  (agx_g15_cf() & AGX_G15_CF_CPLX));
 }
 
 void

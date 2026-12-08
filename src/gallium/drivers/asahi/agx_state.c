@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include "asahi/compiler/agx_compile.h"
+#include "asahi/compiler/agx_debug.h"
 #include "asahi/compiler/agx_nir.h"
 #include "asahi/genxml/agx_pack.h"
 #include "asahi/layout/layout.h"
@@ -3399,7 +3400,7 @@ static void
 agx_launch_internal(struct agx_batch *batch, struct agx_grid grid,
                     struct agx_workgroup wg,
                     struct agx_cdm_launch_word_0_packed launch,
-                    mesa_shader_stage stage, uint32_t usc)
+                    mesa_shader_stage stage, uint32_t usc, bool complex)
 {
    struct agx_context *ctx = batch->ctx;
    struct agx_device *dev = agx_device(ctx->base.screen);
@@ -3410,7 +3411,7 @@ agx_launch_internal(struct agx_batch *batch, struct agx_grid grid,
       fprintf(stderr, "G15: dispatch skipped (no entry program)\n");
    } else {
       out = agx_cdm_launch(out, dev->chip, grid, wg, launch, dev->shader_base,
-                           usc);
+                           usc, complex);
       out = agx_cdm_barrier(out, dev->chip);
    }
 
@@ -3473,7 +3474,8 @@ agx_launch_precomp(struct agx_batch *batch, struct agx_grid grid,
 
    agx_batch_add_bo(batch, cs->bo);
    agx_launch_internal(batch, grid, cs->b.workgroup, cs->b.launch,
-                       MESA_SHADER_COMPUTE, usc);
+                       MESA_SHADER_COMPUTE, usc,
+                       cs->g15_complexity && (agx_g15_cf() & AGX_G15_CF_CPLX));
 }
 
 struct asahi_bg_eot
@@ -5905,7 +5907,8 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
          agx_sampler_state_count(batch, cs, stage);
    }
 
-   agx_launch_internal(batch, grid, wg, launch, stage, usc);
+   agx_launch_internal(batch, grid, wg, launch, stage, usc,
+                       cs->b.info.g15_complexity != 0);
 }
 
 static void

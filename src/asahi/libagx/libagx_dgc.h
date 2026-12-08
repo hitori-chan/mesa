@@ -247,19 +247,21 @@ agx_g15_pipeline_va(uint32_t hi, uint32_t lo)
 
 /* G15: the launch points at the entry program, a full VA, which loads what
  * G13's launch word counts (metal-compute.md). Indirect launches have not run
- * on the hardware.
+ * on the hardware. complex is the program's complexity hint, Apple's bit 23
+ * (agx_shader_info's g15_complexity not 0).
  */
 static inline GLOBAL uint32_t *
 agx_cdm_launch(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_grid grid,
                struct agx_workgroup wg,
                struct agx_cdm_launch_word_0_packed launch, uint64_t shader_base,
-               uint32_t usc)
+               uint32_t usc, bool complex)
 {
    if (chip >= AGX_CHIP_G15G) {
       agx_push(out, CDM_LAUNCH_G15, cfg) {
          cfg.mode = grid.mode;
          cfg.multidimensional =
             agx_is_indirect(grid) || grid.count[1] > 1 || grid.count[2] > 1;
+         cfg.complex = complex;
          cfg.pipeline_hi = agx_g15_pipeline_hi(shader_base + usc);
          cfg.pipeline_lo = agx_g15_pipeline_lo(shader_base + usc);
       }

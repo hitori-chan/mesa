@@ -18,6 +18,11 @@ struct agx_precompiled_shader {
    struct agx_bo *bo;
    uint64_t ptr;
 
+   /* G15: the kernel's complexity as asahi_clc compiled it, its launch's bit
+    * 23 when not 0 and AGX_G15_CF has cplx at run time
+    */
+   uint8_t g15_complexity;
+
    /* G15: the entry programs built for the kernel */
    struct agx_esl_cache esl;
 };
