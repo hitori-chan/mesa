@@ -203,6 +203,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"crgrad",  AGX_G15_LAT_CRGRAD, "G15: a 1D or 2D read with gradients takes any free eight coordinate registers (cr0, cr8, cr16, cr24), as Apple's, not cr0 alone, so it does not wait for the one before it (agx3_assign_crs)"},
    {"tg",      AGX_G15_LAT_TG, "G15: threadgroup memory as Apple's: vector accesses, a constant offset in the instruction, loads issued early and waited for at their first reader"},
    {"loopthru", AGX_G15_LAT_LOOPTHRU, "G15: in a shader over the registers, a loop's blocks issue reads early within the budget without the values the loop carries through unread, which the spiller stores on the way in (agx_pressure_schedule)"},
+   {"xthru", AGX_G15_LAT_XTHRU, "G15: in a shader over the registers, a block outside loops whose reads the budget held back is scheduled again without the values live through it unread, which the spiller stores before it (agx_pressure_schedule)"},
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"spaces", AGX_G15_LAT_SPACES, "G15: a read or write of threadgroup memory keeps no order with one of device memory, images or textures, which it cannot alias, as the barriers, atomics and coherent accesses still keep (agx_pressure_schedule)"},
    {"fitspill", AGX_G15_LAT_FITSPILL, "G15: a main program that spills where its early issue went past its own occupancy tier is compiled again within that tier (agx_compile_function_nir)"},
@@ -260,7 +261,7 @@ agx_g15_texops(void)
    return debug_get_option_agx_g15_texops_opt();
 }
 
-uint32_t
+uint64_t
 agx_g15_latency(void)
 {
    return debug_get_option_agx_g15_lat();
