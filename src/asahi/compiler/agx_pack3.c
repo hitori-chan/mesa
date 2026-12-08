@@ -4356,6 +4356,18 @@ agx3_share_crs(agx_block *block)
    free(busy);
 }
 
+/* The crs a texture read may name: 64 with AGX_G15_LAT=cr64 (its cr field's
+ * high bit is bit 128, the 20-byte form's: AGX3.xml), 32 otherwise and for a
+ * gather (not seen past cr31 in Apple's) */
+static unsigned
+a3_tex_cr_limit(const agx_instr *I)
+{
+   bool gather =
+      I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->gather != AGX_GATHER_NONE;
+
+   return !gather && (agx_g15_latency() & AGX_G15_LAT_CR64) ? 64 : A3_TEX_CRS;
+}
+
 /* One block's crs: pending holds the crs still being read per group on entry
  * and on return. With emit, the waits are inserted and the direct crs set;
  * the crs are assigned either way. */
@@ -4469,7 +4481,13 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
                   }
                }
             }
-            for (unsigned k = 0; k < A3_TEX_CRS; k += step) {
+            /* AGX_G15_LAT=cr64: where cr0-cr31 are all held by reads in
+             * flight, a free quad up to cr63 rather than a wait for one
+             * (a3_tex_cr_limit), as Apple's: Cyberpunk 2077's r8g8 pass
+             * (0a576c6b) writes ten fetches' coordinates to cr8-cr47, then
+             * issues them together */
+            unsigned lim = a3_tex_cr_limit(I);
+            for (unsigned k = 0; k < lim; k += step) {
                if (k != c->last_tex && !(all & BITFIELD64_RANGE(k, span))) {
                   cr = k;
                   break;
