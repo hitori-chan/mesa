@@ -164,6 +164,11 @@ static const struct debug_named_value agx_g15_unpack_options[] = {
    {"f32", AGX_G15_UNPACK_F32, "G15: unpackUnorm4x8 as two hardware unpacks to 32-bit pairs (unpack rg8unorm, Apple's normflt), not four extracts, conversions and multiplies"},
    DEBUG_NAMED_VALUE_END
 };
+
+static const struct debug_named_value agx_g15_fs_options[] = {
+   {"centre", AGX_G15_FS_CENTRE, "G15: a Honeykrisp main shader built for its pipeline's one sample iterates its centroid and interpolateAtSample inputs at the pixel centre, the one sample's place, projected as Apple's, not from loaded coefficients (agx_nir_lower_interpolation)"},
+   DEBUG_NAMED_VALUE_END
+};
 /* clang-format on */
 
 DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_unpack_opt, "AGX_G15_UNPACK",
@@ -173,6 +178,15 @@ uint32_t
 agx_g15_unpack(void)
 {
    return debug_get_option_agx_g15_unpack_opt();
+}
+
+DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_fs_opt, "AGX_G15_FS", agx_g15_fs_options,
+                            AGX_G15_FS_DEFAULT)
+
+uint32_t
+agx_g15_fs(void)
+{
+   return debug_get_option_agx_g15_fs_opt();
 }
 
 /* clang-format off */
@@ -360,6 +374,8 @@ agx_g15_latency_key(void)
 
    if (agx_g15_unpack() != AGX_G15_UNPACK_DEFAULT)
       key ^= 0x5851f42d4c957f2dull * (1 + (uint64_t)agx_g15_unpack());
+   if (agx_g15_fs() != AGX_G15_FS_DEFAULT)
+      key ^= 0xa0761d6478bd642full * (1 + (uint64_t)agx_g15_fs());
 
    return key;
 }
