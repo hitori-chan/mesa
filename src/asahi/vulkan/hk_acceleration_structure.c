@@ -49,6 +49,14 @@ static const uint32_t encode_g15_group_chain_spv[] = {
 #include "bvh/encode_g15_group_chain.spv.h"
 };
 
+static const uint32_t encode_g15_task_spv[] = {
+#include "bvh/encode_g15_task.spv.h"
+};
+
+static const uint32_t encode_g15_group_task_spv[] = {
+#include "bvh/encode_g15_group_task.spv.h"
+};
+
 static const uint32_t copy_g15_spv[] = {
 #include "bvh/copy_g15.spv.h"
 };
@@ -67,6 +75,10 @@ static const uint32_t refit_init_spv[] = {
 
 static const uint32_t refit_g15_spv[] = {
 #include "bvh/refit_g15.spv.h"
+};
+
+static const uint32_t refit_g15_fast_spv[] = {
+#include "bvh/refit_g15_fast.spv.h"
 };
 
 static_assert(sizeof(struct hk_bvh_header) == HK_BVH_ROOT_NODE_OFFSET,
@@ -364,6 +376,11 @@ hk_get_encode_scratch_size(
    if (!hk_hwrt(dev))
       return 0;
 
+   if (HK_PERF(dev, BVHTASK)) {
+      return 8 + sizeof(struct hk_g15_encode_state) +
+             HK_G15_TASK_SCRATCH((uint64_t)MAX2(state->leaf_node_count, 1));
+   }
+
    return 8 + sizeof(struct hk_g15_encode_state) +
           MAX2(state->leaf_node_count, 2) * sizeof(struct hk_g15_task);
 }
@@ -530,17 +547,24 @@ hk_encode_g15_group(VkCommandBuffer commandBuffer,
    VkPipeline pipeline;
    VkPipelineLayout layout;
 
-   bool chain = HK_PERF(dev, BVHCHAIN);
+   bool task = HK_PERF(dev, BVHTASK);
+   bool chain = !task && HK_PERF(dev, BVHCHAIN);
    VkResult result =
-      chain ? hk_get_pipeline(dev, "hk-bvh-encode-g15-group-chain",
-                              encode_g15_group_chain_spv,
-                              sizeof(encode_g15_group_chain_spv),
-                              sizeof(struct hk_encode_g15_group_args),
-                              &pipeline, &layout)
-            : hk_get_pipeline(dev, "hk-bvh-encode-g15-group",
-                              encode_g15_group_spv, sizeof(encode_g15_group_spv),
-                              sizeof(struct hk_encode_g15_group_args),
-                              &pipeline, &layout);
+      task    ? hk_get_pipeline(dev, "hk-bvh-encode-g15-group-task",
+                                encode_g15_group_task_spv,
+                                sizeof(encode_g15_group_task_spv),
+                                sizeof(struct hk_encode_g15_group_args),
+                                &pipeline, &layout)
+      : chain ? hk_get_pipeline(dev, "hk-bvh-encode-g15-group-chain",
+                                encode_g15_group_chain_spv,
+                                sizeof(encode_g15_group_chain_spv),
+                                sizeof(struct hk_encode_g15_group_args),
+                                &pipeline, &layout)
+              : hk_get_pipeline(dev, "hk-bvh-encode-g15-group",
+                                encode_g15_group_spv,
+                                sizeof(encode_g15_group_spv),
+                                sizeof(struct hk_encode_g15_group_args),
+                                &pipeline, &layout);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -570,7 +594,9 @@ hk_encode_g15_group(VkCommandBuffer commandBuffer,
    disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
                           0, sizeof(push), &push);
    disp->CmdDispatch(commandBuffer, n, 1, 1);
-   if (chain)
+   if (task)
+      hk_bvh_report(dev, HK_PERF_BVHTASK);
+   else if (chain)
       hk_bvh_report(dev, HK_PERF_BVHCHAIN);
 }
 
@@ -606,16 +632,22 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
    }
    vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 
-   bool chain = HK_PERF(dev, BVHCHAIN);
+   bool task = HK_PERF(dev, BVHTASK);
+   bool chain = !task && HK_PERF(dev, BVHCHAIN);
    VkResult result =
-      chain ? hk_get_pipeline(dev, "hk-bvh-encode-g15-chain",
-                              encode_g15_chain_spv, sizeof(encode_g15_chain_spv),
-                              sizeof(struct hk_encode_g15_args), &pipeline,
-                              &layout)
-            : hk_get_pipeline(dev, "hk-bvh-encode-g15", encode_g15_spv,
-                              sizeof(encode_g15_spv),
-                              sizeof(struct hk_encode_g15_args), &pipeline,
-                              &layout);
+      task    ? hk_get_pipeline(dev, "hk-bvh-encode-g15-task",
+                                encode_g15_task_spv, sizeof(encode_g15_task_spv),
+                                sizeof(struct hk_encode_g15_args), &pipeline,
+                                &layout)
+      : chain ? hk_get_pipeline(dev, "hk-bvh-encode-g15-chain",
+                                encode_g15_chain_spv,
+                                sizeof(encode_g15_chain_spv),
+                                sizeof(struct hk_encode_g15_args), &pipeline,
+                                &layout)
+              : hk_get_pipeline(dev, "hk-bvh-encode-g15", encode_g15_spv,
+                                sizeof(encode_g15_spv),
+                                sizeof(struct hk_encode_g15_args), &pipeline,
+                                &layout);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -647,7 +679,11 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
                                 VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
                                 &push);
 
-         if (level == 0 || level == HK_G15_MAX_LEVELS) {
+         if (level == HK_G15_MAX_LEVELS && task) {
+            /* an invocation a leaf: the recorded leaf entries */
+            hk_cmd_dispatch_unaligned(
+               commandBuffer, MAX2(states[i].leaf_node_count, 1), 1, 1);
+         } else if (level == 0 || level == HK_G15_MAX_LEVELS) {
             hk_cmd_dispatch_unaligned(commandBuffer, 1, 1, 1);
          } else {
             hk_cmd_dispatch_indirect_addr(
@@ -659,7 +695,9 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, true);
    }
 
-   if (chain)
+   if (task)
+      hk_bvh_report(dev, HK_PERF_BVHTASK);
+   else if (chain)
       hk_bvh_report(dev, HK_PERF_BVHCHAIN);
 }
 
@@ -989,10 +1027,14 @@ hk_refit_g15(VkCommandBuffer commandBuffer,
    if (barrier)
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 
-   VkResult result = hk_get_pipeline(dev, "hk-bvh-refit-g15", refit_g15_spv,
-                                     sizeof(refit_g15_spv),
-                                     sizeof(struct hk_refit_args), &pipeline,
-                                     &layout);
+   bool fast = HK_PERF(dev, BVHREFIT);
+   VkResult result =
+      fast ? hk_get_pipeline(dev, "hk-bvh-refit-g15-fast", refit_g15_fast_spv,
+                             sizeof(refit_g15_fast_spv),
+                             sizeof(struct hk_refit_args), &pipeline, &layout)
+           : hk_get_pipeline(dev, "hk-bvh-refit-g15", refit_g15_spv,
+                             sizeof(refit_g15_spv),
+                             sizeof(struct hk_refit_args), &pipeline, &layout);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
@@ -1049,17 +1091,40 @@ hk_refit_g15(VkCommandBuffer commandBuffer,
    }
    assert(k == n);
 
+   /* bvhrefit's: each workgroup's update after the updates, where
+    * refit_g15.comp searches them
+    */
+   size_t size = n * sizeof(*updates) + (fast ? groups * sizeof(uint32_t) : 0);
+   uint8_t *upload = malloc(size);
+   if (!upload) {
+      free(updates);
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   memcpy(upload, updates, n * sizeof(*updates));
+   if (fast) {
+      uint32_t *group_update = (uint32_t *)(upload + n * sizeof(*updates));
+      for (uint32_t u = 0; u < n; u++) {
+         uint32_t end = u + 1 < n ? updates[u + 1].first_group : groups;
+         for (uint32_t g = updates[u].first_group; g < end; g++)
+            group_update[g] = u;
+      }
+   }
+   free(updates);
+
    const struct hk_refit_args push = {
-      .geometries = hk_pool_upload(cmd, updates, n * sizeof(*updates), 16),
+      .geometries = hk_pool_upload(cmd, upload, size, 16),
       .count = n,
    };
-   free(updates);
+   free(upload);
 
    disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                          pipeline);
    disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
                           0, sizeof(push), &push);
    disp->CmdDispatch(commandBuffer, groups, 1, 1);
+   if (fast)
+      hk_bvh_report(dev, HK_PERF_BVHREFIT);
 }
 
 static void

@@ -768,6 +768,361 @@ level_tasks(uint32_t level)
 }
 #endif
 
+#ifdef HK_G15_TASK
+/* A level's tasks, in the region of its parity (hk_g15_task2) */
+VOID_REF
+task_region(uint32_t level)
+{
+   return OFFSET(args.tasks, (level & 1u) *
+                                HK_G15_TASK_REGION(leaf_count_bound()) *
+                                SIZEOF(hk_g15_task2));
+}
+
+REF(hk_g15_leaf_record)
+leaf_record(uint32_t k)
+{
+   return INDEX(hk_g15_leaf_record,
+                OFFSET(args.tasks, HK_G15_TASK_RECORDS(leaf_count_bound())), k);
+}
+
+/* A recorded leaf entry (the last pass) */
+void
+write_record(hk_g15_leaf_record r)
+{
+   if (instances())
+      write_instance_leaf(r.at / HK_G15_BLOCK, r.ir_offset);
+   else if (aabbs())
+      write_box_leaf(r.at, r.ir_offset);
+   else
+      write_leaf(r.at / HK_G15_BLOCK, r.ir_offset);
+}
+
+/* An IR node's first 32 bytes: its box, and an inner node's children (a
+ * leaf's bytes there unused), two vec4 loads (eight registers, where a vec3
+ * pair and the children take more and three loads)
+ */
+void
+read_kid(uint32_t o, out vk_aabb b, out uvec2 r)
+{
+   /* vec4: 4-byte aligned (an IR node is 8-byte aligned, uvec4's type 16) */
+   vec4 x = DEREF(REF(vec4)(OFFSET(args.intermediate_bvh, o)));
+   vec4 y = DEREF(REF(vec4)(OFFSET(args.intermediate_bvh, o + 16)));
+   b.min = x.xyz;
+   b.max = vec3(x.w, y.xy);
+   r = floatBitsToUint(y.zw);
+}
+
+/* A child's slot from what was read: an inner node's area and children, a
+ * leaf's area -1 (an inner node's is 0 or more, or NaN) and its own offset
+ */
+void
+kid_slot(uint32_t o, vk_aabb b, uvec2 r, out float a, out uvec2 ch)
+{
+   bool lf = is_leaf(o);
+   a = lf ? -1.0 : area(b);
+   ch = lf ? uvec2(o, VK_BVH_INVALID_NODE) : r;
+}
+
+/* A slot's child is a leaf (kid_slot's area) */
+bool
+slot_leaf(float a)
+{
+   return a < 0.0;
+}
+
+/* encode_node_chain from a task: the node's children rc, which its parent
+ * read; its leaf entries recorded, not written. The node's grid is set by its
+ * own box, the union of its two children's (the builder's boxes are their
+ * children's unions, so it is the union of any cut under the node: the
+ * encoder's own union, but where an inner node with no child is dropped),
+ * so each child's word is quantized when its box is read, beside the next
+ * opening's reads, and no box is read again. A child's slot j keeps its
+ * place; its word waits at the node's word j (a store, not 16 registers
+ * through the openings), is read back beside the atomics, and is stored at
+ * its place in the node, dest[j] (the inner children first, then the
+ * leaves, each in slot order). The atomics and a
+ * triangle leaf's opacity are issued together. A slot keeps its child's
+ * area and, an inner node's, its children, a leaf's, its offset; the grid's
+ * exponents are its scales' (no register of their own).
+ */
+void
+encode_node_task(uint32_t block, uint32_t level, uint32_t parent, uvec2 rc)
+{
+   REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
+   /* what an absent child's read reads: the first inner node */
+   uint32_t none = internal_offset();
+   /* the node's block: slot j's word is kept at its word j until the end */
+   VOID_REF dst = OFFSET(args.output_bvh, block * HK_G15_BLOCK);
+
+   float karea[HK_G15_FANOUT];
+   uvec2 kch[HK_G15_FANOUT];
+   [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+      karea[j] = 1.0;
+      kch[j] = uvec2(VK_BVH_INVALID_NODE);
+   }
+
+   /* The node's two children, and its grid */
+   uint32_t n;
+   vec3 origin, sc;
+   /* the children whose words are still to quantize: slots qa and qb (8 for
+    * none), their boxes
+    */
+   uint32_t qa, qb;
+   vk_aabb ba, bb;
+   {
+      bool v0 = rc.x != VK_BVH_INVALID_NODE, v1 = rc.y != VK_BVH_INVALID_NODE;
+      uint32_t o0 = v0 ? ir_id_to_offset(rc.x) : none;
+      uint32_t o1 = v1 ? ir_id_to_offset(rc.y) : none;
+      float a0, a1;
+      uvec2 c0, c1;
+      vk_aabb b0, b1;
+      uvec2 r0, r1;
+      read_kid(o0, b0, r0);
+      read_kid(o1, b1, r1);
+      kid_slot(o0, b0, r0, a0, c0);
+      kid_slot(o1, b1, r1, a1, c1);
+      karea[0] = v0 ? a0 : a1;
+      kch[0] = v0 ? c0 : c1;
+      ba = v0 ? b0 : b1;
+      if (v0 && v1) {
+         karea[1] = a1;
+         kch[1] = c1;
+      }
+      bb = b1;
+      n = uint32_t(v0) + uint32_t(v1);
+      qa = n > 0 ? 0 : 8;
+      qb = n > 1 ? 1 : 8;
+
+      vk_aabb all;
+      all.min = min(ba.min, n > 1 ? bb.min : ba.min);
+      all.max = max(ba.max, n > 1 ? bb.max : ba.max);
+      origin = vec3(bf16_down(all.min.x), bf16_down(all.min.y),
+                    bf16_down(all.min.z));
+      sc = vec3(scale(exponent(origin.x, all.max.x)),
+                scale(exponent(origin.y, all.max.y)),
+                scale(exponent(origin.z, all.max.z)));
+   }
+
+   /* Open the binary tree, the largest inner child first (the first of
+    * equal ones), as encode_node does; the words of the children read last
+    * time quantized while this opening's reads are in flight
+    */
+   while (n < HK_G15_FANOUT) {
+      int best = -1;
+      float best_area = -1.0;
+      uvec2 ch = uvec2(VK_BVH_INVALID_NODE);
+      [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+         if (j < n && karea[j] > best_area) {
+            best = int(j);
+            best_area = karea[j];
+            ch = kch[j];
+         }
+      }
+      if (best < 0)
+         break;
+
+      bool w0 = ch.x != VK_BVH_INVALID_NODE, w1 = ch.y != VK_BVH_INVALID_NODE;
+      uint32_t p0 = w0 ? ir_id_to_offset(ch.x) : none;
+      uint32_t p1 = w1 ? ir_id_to_offset(ch.y) : none;
+      /* the reads issued, the last pair's words quantized while they are
+       * in flight, and only then their first use (the wait)
+       */
+      vk_aabb b0, b1;
+      uvec2 r0, r1;
+      read_kid(p0, b0, r0);
+      read_kid(p1, b1, r1);
+
+      if (qa < HK_G15_FANOUT)
+         DEREF(INDEX(uint64_t, dst, qa)) = box_word(ba, origin, sc);
+      if (qb < HK_G15_FANOUT)
+         DEREF(INDEX(uint64_t, dst, qb)) = box_word(bb, origin, sc);
+
+      float a0, a1;
+      uvec2 c0, c1;
+      kid_slot(p0, b0, r0, a0, c0);
+      kid_slot(p1, b1, r1, a1, c1);
+
+      /* the first child takes the opened node's slot, a second the next
+       * free one; an inner node with no child is dropped, the last slot
+       * taking its place
+       */
+      uint32_t m = uint32_t(w0) + uint32_t(w1);
+      float fa = w0 ? a0 : a1;
+      uvec2 fc = w0 ? c0 : c1;
+      ba = w0 ? b0 : b1;
+      bb = b1;
+      qa = m > 0 ? uint32_t(best) : 8;
+      qb = m == 2 ? n : 8;
+      if (m == 0) {
+         n--;
+         [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+            if (j == n) {
+               fa = karea[j];
+               fc = kch[j];
+            }
+         }
+         if (uint32_t(best) != n)
+            DEREF(INDEX(uint64_t, dst, best)) = DEREF(INDEX(uint64_t, dst, n));
+      }
+      [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+         if (int(j) == best) {
+            karea[j] = fa;
+            kch[j] = fc;
+         } else if (m == 2 && j == n) {
+            karea[j] = a1;
+            kch[j] = c1;
+         }
+      }
+      if (m == 2)
+         n++;
+   }
+
+   if (qa < HK_G15_FANOUT)
+      DEREF(INDEX(uint64_t, dst, qa)) = box_word(ba, origin, sc);
+   if (qb < HK_G15_FANOUT)
+      DEREF(INDEX(uint64_t, dst, qb)) = box_word(bb, origin, sc);
+
+   if (n == 0) {
+      write_empty_root();
+      return;
+   }
+
+   /* Each slot's place: the inner children first, then the leaves */
+   uint32_t inner = 0;
+   [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+      if (j < n && !slot_leaf(karea[j]))
+         inner++;
+   }
+   uint32_t leaves = n - inner;
+   uint32_t dest[HK_G15_FANOUT];
+   {
+      uint32_t ci = 0, cl = inner;
+      [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+         bool lf = slot_leaf(karea[j]);
+         dest[j] = j >= n ? j : lf ? cl : ci;
+         if (j < n) {
+            if (lf)
+               cl++;
+            else
+               ci++;
+         }
+      }
+   }
+
+   /* The node's blocks, its index, its inner children's task slots and its
+    * leaves' records, a triangle leaf's opacity and the slots' words,
+    * together
+    */
+   uint64_t kword[HK_G15_FANOUT];
+   [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++)
+      kword[j] = j < n ? DEREF(INDEX(uint64_t, dst, j)) : 0;
+   uint32_t es = entry_size();
+   bool push = inner > 0 && level + 1 < HK_G15_MAX_LEVELS;
+   uint32_t base = HK_G15_FIRST_BLOCK +
+                   atomicAdd(DEREF(state).blocks,
+                             inner + (leaves * es + HK_G15_BLOCK - 1) /
+                                        HK_G15_BLOCK);
+   uint32_t index = atomicAdd(DEREF(state).nodes, 1);
+   uint32_t first = 0;
+   if (push)
+      first = atomicAdd(DEREF(state).count[level + 1], inner);
+   uint32_t lfirst = atomicAdd(DEREF(state).leaves, leaves);
+
+   bool tris = !instances() && !aabbs();
+   uint32_t opaque = 0;
+   [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+      bool tl = tris && j < n && slot_leaf(karea[j]);
+      uint32_t fo = tl ? kch[j].x : none;
+      uint32_t g = DEREF(REF(vk_ir_triangle_node)(
+                      OFFSET(args.intermediate_bvh, fo)))
+                      .geometry_id_and_flags;
+      if (tl && (g & VK_GEOMETRY_OPAQUE) != 0)
+         opaque |= 1u << j;
+   }
+
+   /* An updatable structure's node table (the bound is never reached) */
+   if (args.updatable != 0 && index < HK_G15_REFIT_NODES(leaf_count_bound())) {
+      hk_g15_refit_node r;
+      r.block = block;
+      r.parent = parent;
+      DEREF(INDEX(hk_g15_refit_node,
+                  OFFSET(args.output_bvh, HK_G15_FIRST_BLOCK * HK_G15_BLOCK),
+                  index)) = r;
+   }
+
+   /* The inner children's tasks and the leaves' records; the leaf type */
+   VOID_REF next = task_region(level + 1);
+   uint32_t type = HK_G15_LEAF_NONE;
+   [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+      if (j >= n)
+         continue;
+      if (dest[j] < inner) {
+         if (push) {
+            hk_g15_task2 t;
+            t.block = base + dest[j];
+            t.parent = (index << 3) | dest[j];
+            t.child[0] = kch[j].x;
+            t.child[1] = kch[j].y;
+            DEREF(INDEX(hk_g15_task2, next, first + dest[j])) = t;
+         }
+      } else {
+         hk_g15_leaf_record r;
+         r.at = (base + inner) * HK_G15_BLOCK + (dest[j] - inner) * es;
+         r.ir_offset = kch[j].x;
+         DEREF(leaf_record(lfirst + dest[j] - inner)) = r;
+
+         uint32_t t = instances()               ? HK_G15_LEAF_INSTANCE
+                      : aabbs()                 ? HK_G15_LEAF_BOX
+                      : (opaque & (1u << j)) != 0 ? HK_G15_LEAF_QUAD_OPAQUE
+                                                : HK_G15_LEAF_QUAD;
+         type = type == HK_G15_LEAF_NONE ? t
+                : type == t              ? t
+                                         : HK_G15_LEAF_MIXED;
+      }
+   }
+
+   /* The node's header bits, word by word */
+   uint32_t form = instances() ? (1u | (7u << 5))
+                   : aabbs()   ? (4u << 5)
+                               : (5u << 5);
+   uint32_t counts = inner == 8    ? 0u
+                     : leaves == 8 ? (7u | (7u << 3))
+                                   : (inner | (leaves << 3));
+   uvec3 e = floatBitsToUint(sc) >> 23;
+   uint32_t hdr[8];
+   hdr[0] = form | (e.x << 8);
+   hdr[1] = floatBitsToUint(origin.x) >> 16;
+   hdr[2] = floatBitsToUint(origin.y) >> 16;
+   hdr[3] = floatBitsToUint(origin.z) >> 16;
+   hdr[4] = (e.y << 8) | e.z;
+   hdr[5] = base >> 16;
+   hdr[6] = base & 0xffffu;
+   hdr[7] = counts | (type << 8);
+
+   /* Slot j's word at its place; the places past the children have their
+    * header bits alone
+    */
+   [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+      uint32_t d = dest[j];
+      uint64_t w = j < n ? kword[j] : 0;
+      if (j < n && d >= inner)
+         w |= (uint64_t(d - inner) << 16) | (uint64_t(1) << 20);
+      uint32_t h = hdr[0];
+      [[unroll]] for (uint32_t k = 1; k < 8; k++) {
+         if (d == k)
+            h = hdr[k];
+      }
+      DEREF(INDEX(uint64_t, dst, d)) = w | uint64_t(h);
+   }
+
+   if (push) {
+      atomicMax(DEREF(state).dispatch[level + 1][0],
+                (first + inner - 1) / 64 + 1);
+      atomicMax(DEREF(state).depth, level + 2);
+   }
+}
+#endif
+
 void
 store_u64(uint32_t offset, uint64_t v)
 {
@@ -877,13 +1232,17 @@ encode_root()
    if (args.updatable != 0)
       atomicAdd(DEREF(state).blocks, HK_G15_REFIT_BLOCKS(leaf_count_bound()));
 
+#ifndef HK_G15_TASK
    uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
    if (internal_count == 0) {
       write_empty_root();
       return;
    }
+#endif
 
-#ifdef HK_G15_CHAIN
+#if defined(HK_G15_TASK)
+   /* the caller encodes the root from its task (root_task) */
+#elif defined(HK_G15_CHAIN)
    encode_node_chain(internal_offset() +
                         (internal_count - 1) * SIZEOF(vk_ir_box_node),
                      0, 0, HK_BVH_INVALID_NODE, 1);
@@ -893,9 +1252,39 @@ encode_root()
 #endif
 }
 
+#ifdef HK_G15_TASK
+/* The root's task, after encode_root's state: false for an empty tree (its
+ * root written)
+ */
+bool
+root_task(out hk_g15_task2 t)
+{
+   t.block = 0;
+   t.parent = HK_BVH_INVALID_NODE;
+   t.child[0] = VK_BVH_INVALID_NODE;
+   t.child[1] = VK_BVH_INVALID_NODE;
+
+   encode_root();
+   uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
+   if (internal_count == 0) {
+      write_empty_root();
+      return false;
+   }
+
+   REF(vk_ir_box_node) root = REF(vk_ir_box_node)(OFFSET(
+      args.intermediate_bvh,
+      internal_offset() + (internal_count - 1) * SIZEOF(vk_ir_box_node)));
+   t.child[0] = DEREF(root).children[0];
+   t.child[1] = DEREF(root).children[1];
+   return true;
+}
+#endif
+
 #ifdef HK_G15_ONE_GROUP
+#ifndef HK_G15_TASK
 shared uint32_t group_tasks;
-#ifdef HK_G15_CHAIN
+#endif
+#if defined(HK_G15_CHAIN) && !defined(HK_G15_TASK)
 shared uint32_t group_base;
 #endif
 
@@ -924,9 +1313,50 @@ main()
       DEREF(INDEX(uint32_t, args.state, w)) = 0;
    group_barrier();
 
+#ifndef HK_G15_TASK
    if (lid == 0)
       encode_root();
+#endif
 
+#ifdef HK_G15_TASK
+   /* Each level: the root's task at level 0, invocation 0's; then the
+    * level's count, the same in every invocation after the barrier, read
+    * beside the invocation's first task
+    */
+   for (uint32_t level = 0; level < HK_G15_MAX_LEVELS; level++) {
+      group_barrier();
+      VOID_REF r = task_region(level);
+      uint32_t n = 0;
+      hk_g15_task2 t;
+      if (level == 0) {
+         if (lid == 0 && root_task(t))
+            n = 1;
+      } else {
+         n = DEREF(state).count[level];
+         t = DEREF(INDEX(hk_g15_task2, r, lid));
+         if (n == 0)
+            break;
+      }
+
+      for (uint32_t i = lid; i < n; i += HK_G15_GROUP_SIZE) {
+         if (i != lid)
+            t = DEREF(INDEX(hk_g15_task2, r, i));
+         encode_node_task(t.block, level, t.parent,
+                          uvec2(t.child[0], t.child[1]));
+      }
+   }
+
+   /* The leaf entries, every invocation's share, and block 1 and the
+    * headers
+    */
+   group_barrier();
+   uint32_t leaves = DEREF(state).leaves;
+   for (uint32_t k = lid; k < leaves; k += HK_G15_GROUP_SIZE)
+      write_record(DEREF(leaf_record(k)));
+   if (lid == 0)
+      finish();
+}
+#else
    for (uint32_t level = 1; level < HK_G15_MAX_LEVELS; level++) {
       group_barrier();
       /* the level's count, the same in every invocation */
@@ -965,6 +1395,7 @@ main()
    if (lid == 0)
       finish();
 }
+#endif
 #else
 void
 main()
@@ -973,18 +1404,47 @@ main()
    REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
 
    if (args.level == HK_G15_MAX_LEVELS) {
+#ifdef HK_G15_TASK
+      /* an invocation a leaf (the bound): the recorded entries */
+      uint32_t leaves = DEREF(state).leaves;
+      hk_g15_leaf_record r = DEREF(leaf_record(i));
       if (i == 0)
          finish();
+      if (i < leaves)
+         write_record(r);
+#else
+      if (i == 0)
+         finish();
+#endif
       return;
    }
 
+#if defined(HK_G15_TASK)
+   /* the root's task at level 0, else the level's, read beside its count */
+   uint32_t n = 0;
+   hk_g15_task2 t;
+   if (args.level == 0) {
+      if (i == 0 && root_task(t))
+         n = 1;
+   } else {
+      n = DEREF(state).count[args.level];
+      t = DEREF(INDEX(hk_g15_task2, task_region(args.level), i));
+   }
+   if (i >= n)
+      return;
+
+   encode_node_task(t.block, args.level, t.parent,
+                    uvec2(t.child[0], t.child[1]));
+#else
    if (args.level == 0) {
       if (i == 0)
          encode_root();
       return;
    }
+#endif
 
-#ifdef HK_G15_CHAIN
+#if defined(HK_G15_TASK)
+#elif defined(HK_G15_CHAIN)
    uvec2 lt = level_tasks(args.level);
    if (i >= lt.y)
       return;

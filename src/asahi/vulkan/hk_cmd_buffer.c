@@ -1742,6 +1742,8 @@ hk_bvh_report(struct hk_device *dev, uint64_t bit)
    fprintf(stderr, "hk-exp: bvh: %s\n",
            bit == HK_PERF_BVHCONC     ? "conc: a build's dispatches unordered"
            : bit == HK_PERF_BVHSTREAM ? "stream: a build's barrier in the stream"
+           : bit == HK_PERF_BVHTASK   ? "task: the encoder's tasks carry children, its leaves in the last pass"
+           : bit == HK_PERF_BVHREFIT  ? "refit: the refit's reads together"
                                       : "chain: the encoder's reads together");
 }
 

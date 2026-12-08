@@ -80,6 +80,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"bvhconc",   HK_PERF_BVHCONC,  "G15: an acceleration-structure build's dispatches between its barriers run together, not each after the one before (hk-exp: bvh:)"},
    {"bvhstream", HK_PERF_BVHSTREAM, "G15: an acceleration-structure build's barriers between its compute passes stay in the compute stream, not ending it (hk-exp: bvh:)"},
    {"bvhchain",  HK_PERF_BVHCHAIN, "G15: the structure encoder's node reads issued together, not one after another (hk-exp: bvh:)"},
+   {"bvhtask",   HK_PERF_BVHTASK,  "G15: the structure encoder's tasks carry their nodes' children and its leaves are written together in its last pass (hk-exp: bvh:)"},
+   {"bvhrefit",  HK_PERF_BVHREFIT, "G15: a structure update's refit reads a batch of leaves together and climbs two waits a node (hk-exp: bvh:)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

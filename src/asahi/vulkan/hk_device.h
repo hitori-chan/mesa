@@ -310,6 +310,8 @@ enum hk_perftest {
    HK_PERF_BVHCONC = BITFIELD64_BIT(40),
    HK_PERF_BVHSTREAM = BITFIELD64_BIT(41),
    HK_PERF_BVHCHAIN = BITFIELD64_BIT(42),
+   HK_PERF_BVHTASK = BITFIELD64_BIT(43),
+   HK_PERF_BVHREFIT = BITFIELD64_BIT(44),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

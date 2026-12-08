@@ -203,7 +203,8 @@ struct hk_g15_encode_state {
    uint32_t blocks;
    uint32_t nodes;
    uint32_t depth;
-   uint32_t pad;
+   /* the leaf entries recorded (HK_G15_TASK) */
+   uint32_t leaves;
    uint32_t count[HK_G15_MAX_LEVELS];
    uint32_t dispatch[HK_G15_MAX_LEVELS][3];
 };
@@ -216,6 +217,33 @@ struct hk_g15_task {
    uint32_t block;
    uint32_t parent;
 };
+
+/* HK_PERFTEST=bvhtask's encoder (encode_g15.comp under HK_G15_TASK): a task
+ * carries its IR node's two children, which its parent read while opening,
+ * so a node's first read is its children's; a level's tasks are in one of
+ * two regions by the level's parity, so the task is read beside the level's
+ * count, not after it; and a node records its leaf entries (where each goes,
+ * its IR leaf) for the last pass, which writes them all in parallel, where
+ * the node wrote them one after another. A region holds the inner nodes'
+ * bound and the reads past the count of a workgroup (HK_G15_GROUP_SIZE, the
+ * largest); the records follow, a leaf's and a workgroup's past the leaves.
+ */
+struct hk_g15_task2 {
+   uint32_t block;
+   uint32_t parent;
+   uint32_t child[2];
+};
+
+/* A leaf entry to write: its byte in the tree, its IR leaf */
+struct hk_g15_leaf_record {
+   uint32_t at;
+   uint32_t ir_offset;
+};
+
+#define HK_G15_TASK_REGION(n)  (HK_G15_REFIT_NODES(n) + HK_G15_GROUP_SIZE)
+#define HK_G15_TASK_RECORDS(n) (2 * HK_G15_TASK_REGION(n) * 16)
+#define HK_G15_TASK_SCRATCH(n)                                                 \
+   (HK_G15_TASK_RECORDS(n) + ((n) + HK_G15_GROUP_SIZE) * 8)
 
 struct hk_encode_g15_args {
    VOID_REF intermediate_bvh;
@@ -319,6 +347,8 @@ struct hk_refit_g15 {
 #ifdef VULKAN
 TYPE(hk_g15_encode_state, 4);
 TYPE(hk_g15_task, 4);
+TYPE(hk_g15_task2, 4);
+TYPE(hk_g15_leaf_record, 4);
 TYPE(hk_g15_refit_node, 4);
 TYPE(hk_refit_g15, 8);
 TYPE(hk_g15_unit, 8);
