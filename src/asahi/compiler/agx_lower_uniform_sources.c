@@ -122,7 +122,9 @@ agx_g15_stale_uniform_base(agx_context *ctx, agx_instr *I, unsigned s)
 }
 
 /*
- * G15's shuffles read their value from a register only. Its rcp, rsqrt, log2,
+ * G15's shuffles read their value from a register only, and its reductions
+ * are given one (AGX_G15_LAT=sred: the trees take a uniform, which Apple's
+ * code never gives them and no run has tried). Its rcp, rsqrt, log2,
  * exp2 and sin read a uniform the preamble wrote as it was before: a main
  * program's rcp of the preamble's uniforms got the values a previous program
  * left there, while the ALU operations reading them got the new ones (KHR-GL46
@@ -145,6 +147,10 @@ agx_g15_register_only(agx_context *ctx, agx_instr *I, unsigned s)
    case AGX_OPCODE_QUAD_SHUFFLE_XOR:
    case AGX_OPCODE_QUAD_SHUFFLE_UP:
    case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
+   case AGX_OPCODE_SIMD_REDUCE:
+   case AGX_OPCODE_QUAD_REDUCE:
+   case AGX_OPCODE_SIMD_PREFIX:
+   case AGX_OPCODE_QUAD_PREFIX:
       return s == 0;
    case AGX_OPCODE_RCP:
    case AGX_OPCODE_RSQRT:
