@@ -720,6 +720,16 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
  * buffer, or a sampled image's) is the texture's pair with index 1, as Apple's
  * kernels fetch with ss 1, the driver's sampler at +0x20 (texture.md).
  *
+ * uidx: a key that gets no pair, on a pushed table below u32 (a descriptor
+ * set's, or the one a wide base adds the index's high bits to), keeps that
+ * table and names its index in a 64-bit preamble slot below u64 (the index
+ * whole, zero-extended) through the instruction's 32-bit uniform form (ts/ss
+ * bit 0 with bit 8, and the size bit of the 20-byte form: the 14-byte form
+ * reads the slot's low half, which a wide index past 65,535 overflows), as
+ * Apple's D3DMetal shaders name their heaps' indices: the slots follow the
+ * pairs, a key the pairs need (on no pushed table, or a txfss sampler riding
+ * it) taking a pair first.
+ *
  * The texture unit reads these pairs as the preamble left them, though the
  * memory unit's address read of such a uniform is stale
  * (agx_lower_uniform_sources): Apple's D3DMetal code for this game reads its
@@ -734,6 +744,11 @@ struct g15_pair_key {
    unsigned table, index;
    float weight;
    int slot;
+   /* uidx: the pushed table the slot's index reads, or ~0; a txfss sampler
+    * rides the key (a pair's index 1) */
+   unsigned utable;
+   bool next;
+   bool uidx;
 };
 
 struct g15_pair_use {
@@ -1139,14 +1154,16 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
    nir_function_impl *preamble = nir_shader_get_preamble(nir);
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    unsigned first = ALIGN_POT(reserved, 4);
-   if (!preamble || first + 4 > 64)
+   bool lowpairs = agx_g15_texops() & AGX_G15_TEXOPS_LOWPAIRS;
+   bool uidx = agx_g15_texops() & AGX_G15_TEXOPS_UIDX;
+   if (!preamble || first + 4 > (uidx ? 128 : 64))
       return false;
 
    struct util_dynarray keys, uses, ranges;
    util_dynarray_init(&keys, NULL);
    util_dynarray_init(&uses, NULL);
    util_dynarray_init(&ranges, NULL);
-   bool txfss = agx_g15_texops() & AGX_G15_TEXOPS_TXFSS;
+   bool txfss = lowpairs && (agx_g15_texops() & AGX_G15_TEXOPS_TXFSS);
    bool progress = false;
 
    nir_foreach_block(block, impl) {
@@ -1201,6 +1218,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
                K[u->key].weight -= 1.0f + 8.0f * g15_loop_depth(&u->tex->instr);
                u->key = t->key;
                u->imm = 1;
+               K[t->key].next = true;
                break;
             }
          }
@@ -1226,14 +1244,52 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
           nir_block_dominates(nir_def_block(table[k]), end) &&
           nir_block_dominates(nir_def_block(index[k]), end))
          order[ncand++] = k;
+
+      /* uidx: the pushed table below u32 the index reads whole */
+      K[k].utable = ~0;
+      if (uidx && !K[k].next) {
+         unsigned t = K[k].table;
+         if (K[k].wide) {
+            nir_intrinsic_instr *st = find_store_preamble(preamble, t);
+            t = st ? g15_wide_table(st->src[0].ssa) : ~0;
+         }
+
+         if (t != ~0u && !(t & 3) && t + 4 <= MIN2(reserved, 64))
+            K[k].utable = t;
+      }
    }
 
-   /* the most used first */
+   /* the most used first; with uidx, the keys only a pair serves first
+    * (while pairs fit), those a slot serves after them */
    for (unsigned i = 0; i < ncand; ++i) {
       for (unsigned j = i + 1; j < ncand; ++j) {
          if (K[order[j]].weight > K[order[i]].weight)
             SWAP(order[i], order[j]);
       }
+   }
+
+   if (uidx) {
+      unsigned *sel = calloc(MAX2(ncand, 1), sizeof(unsigned));
+      unsigned nsel = 0, room = lowpairs ? (64 - MIN2(first, 64)) / 4 : 0;
+
+      for (unsigned i = 0; i < ncand && nsel < room; ++i) {
+         if (K[order[i]].utable == ~0u)
+            sel[nsel++] = order[i];
+      }
+
+      unsigned npair = nsel;
+      for (unsigned i = 0; i < ncand; ++i) {
+         if (K[order[i]].utable != ~0u && first + 4 * (nsel + 1) <= 128)
+            sel[nsel++] = order[i];
+      }
+
+      for (unsigned i = 0; i < nsel; ++i) {
+         K[sel[i]].uidx = i >= npair;
+         order[i] = sel[i];
+      }
+
+      ncand = nsel;
+      free(sel);
    }
 
    /* the preamble's stores past the pushed uniforms */
@@ -1275,7 +1331,8 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
     * (Cyberpunk's 183-half fragment shader moved 90 more constants with
     * mov_imm when they did). A wide texture's pair replaces its base's and
     * index's uniforms (6 halves), a narrow one its index's (2). */
-   unsigned npairs = overlap ? 0 : MIN2(ncand, (64 - first) / 4);
+   unsigned npairs =
+      overlap ? 0 : uidx ? ncand : MIN2(ncand, (64 - first) / 4);
    unsigned new_size = 0;
 
    for (; npairs > 0; --npairs) {
@@ -1328,7 +1385,8 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
       for (unsigned i = 0; i < npairs; ++i) {
          unsigned k = order[i];
          nir_builder b = nir_builder_at(nir_after_impl(preamble));
-         nir_def *a = g15_pair_address(&b, table[k], index[k]);
+         nir_def *a = K[k].uidx ? nir_u2u64(&b, index[k])
+                                : g15_pair_address(&b, table[k], index[k]);
          nir_store_preamble(&b, a, .base = first + 4 * i,
                             .preamble_class = nir_preamble_class_general);
       }
@@ -1341,6 +1399,18 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
          nir_def *a =
             nir_load_preamble(&b, 1, 64, .base = first + 4 * K[u->key].slot,
                               .preamble_class = nir_preamble_class_general);
+
+         /* uidx: the slot's index on the pushed table
+          * (agx_translate_bindless_index) */
+         if (K[u->key].uidx) {
+            nir_def *t =
+               nir_load_preamble(&b, 1, 64, .base = K[u->key].utable,
+                                 .preamble_class = nir_preamble_class_general);
+            nir_src_rewrite(&u->tex->src[u->src].src,
+                            nir_bindless_image_base_agx(&b, a, t));
+            continue;
+         }
+
          nir_src_rewrite(&u->tex->src[u->src].src,
                          nir_bindless_image_base_agx(
                             &b, nir_imm_int(&b, u->imm), a));
@@ -1570,7 +1640,9 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
    if (g15 && progress)
       NIR_PASS(_, nir, agx_nir_g15_bias_q56, &sizes[0]);
 
-   if (g15 && progress && (agx_g15_texops() & AGX_G15_TEXOPS_LOWPAIRS))
+   if (g15 && progress &&
+       (agx_g15_texops() &
+        (AGX_G15_TEXOPS_LOWPAIRS | AGX_G15_TEXOPS_UIDX)))
       NIR_PASS(_, nir, agx_nir_g15_tex_pairs, &sizes[0], reserved);
 
    int16_t heap[512];
