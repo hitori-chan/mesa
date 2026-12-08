@@ -249,6 +249,8 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"layer0",    AGX_G15_TEXOPS_LAYER0,    "G15: a 2D array's layer 0 by construction is the sample's immediate, an explicit level F42's (a constant or a uniform), as Apple's"},
    {"masked",    AGX_G15_TEXOPS_MASKED,    "G15: a read of some channels takes registers for those alone, as Apple's (G13's reads write four whatever the mask)"},
    {"grads",     AGX_G15_TEXOPS_GRADS,     "G15, with nocollect and direct: a gradient read's gradient words and minimum LOD as its coordinates, and a coordinate or gradient vector's copy that several textures read dropped for all of them (agx3_assign_crs)"},
+   {"f42hi",     AGX_G15_TEXOPS_F42HI,     "G15, with layer0: a q5.6 level or bias beside an immediate layer, F42's uniform, anywhere below u256 (its 9-bit index), as Apple's: a texture's other uniforms stay below u128"},
+   {"gather0",   AGX_G15_TEXOPS_GATHER0,   "G15, with layer0: a gather of a 2D array's layer 0 by construction without a compare in the same form, its layer the immediate, two crs, not four (Apple's code 13, with a constant offset 795, bit 84 clear)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
