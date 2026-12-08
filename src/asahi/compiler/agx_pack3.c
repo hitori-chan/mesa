@@ -1030,6 +1030,7 @@ a3_memshift(const struct a3 *a, unsigned bytes)
 #define T_ICMP_BAL "1707540002041038a202"     /* icmp_ballot ieq */
 #define T_FCMP_BAL "97075400020410a888840000" /* fcmp_ballot flt */
 #define T_SHUFFLE  "c70454000204022c0000"     /* simd_shuffle_xor */
+#define T_RED      "3f00540000000000"         /* simd_and, no operands */
 #define T_IF       "0f055401"                 /* if cc0, 1 */
 #define T_ELSE     "0f042401"                 /* else cc0, 1 */
 #define T_WHILE    "8f045405"                 /* while cc1, 1 */
@@ -5137,6 +5138,98 @@ a3_shuffle(enum agx_opcode op)
    }
 }
 
+/* The SIMD-group and quad reductions and the SIMD group's exclusive prefix
+ * (AGX_G15_LAT=sred): one instruction, sRed or qRed, as Apple's code has them
+ * (AGX3.xml's red_* groups). The operation picks the layout, and with it the
+ * scan bit: 58 for the bitwise and unsigned operations, 59 for iadd, smin and
+ * smax (58 their flag, which Apple's smax sets), 61 for the 32-bit float ones
+ * (and their 16-bit forms of fmin and fmax), 60 for hadd and hmul. A 16-bit
+ * fadd or fmul is hadd or hmul, as a half's own add. */
+static void
+a3_reduce(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
+{
+   bool quad =
+      I->op == AGX_OPCODE_QUAD_REDUCE || I->op == AGX_OPCODE_QUAD_PREFIX;
+   bool scan =
+      I->op == AGX_OPCODE_SIMD_PREFIX || I->op == AGX_OPCODE_QUAD_PREFIX;
+   bool h = I->dest[0].size == AGX_SIZE_16;
+   enum agx3_instr instr;
+   unsigned scan_bit = 58;
+   bool flag = false;
+
+   if (I->dest[0].size != I->src[0].size ||
+       (I->dest[0].size != AGX_SIZE_16 && I->dest[0].size != AGX_SIZE_32))
+      a3_fail(a, "a reduction of other sizes");
+
+#define A3_RED(x) (quad ? AGX3_QUAD_##x : AGX3_SIMD_##x)
+   switch (I->simd_op) {
+   case AGX_SIMD_OP_AND:
+      instr = A3_RED(AND);
+      break;
+   case AGX_SIMD_OP_OR:
+      instr = A3_RED(OR);
+      break;
+   case AGX_SIMD_OP_XOR:
+      instr = A3_RED(XOR);
+      break;
+   case AGX_SIMD_OP_UMIN:
+      instr = A3_RED(UMIN);
+      break;
+   case AGX_SIMD_OP_UMAX:
+      instr = A3_RED(UMAX);
+      break;
+   case AGX_SIMD_OP_IADD:
+      instr = A3_RED(IADD);
+      scan_bit = 59;
+      break;
+   case AGX_SIMD_OP_SMIN:
+      instr = A3_RED(SMIN);
+      scan_bit = 59;
+      flag = true;
+      break;
+   case AGX_SIMD_OP_SMAX:
+      instr = A3_RED(SMAX);
+      scan_bit = 59;
+      flag = true;
+      break;
+   case AGX_SIMD_OP_FADD:
+      instr = h ? A3_RED(HADD) : A3_RED(FADD);
+      scan_bit = h ? 60 : 61;
+      break;
+   case AGX_SIMD_OP_FMUL:
+      instr = h ? A3_RED(HMUL) : A3_RED(FMUL);
+      scan_bit = h ? 60 : 61;
+      break;
+   case AGX_SIMD_OP_FMIN:
+      instr = A3_RED(FMIN);
+      scan_bit = 61;
+      break;
+   case AGX_SIMD_OP_FMAX:
+      instr = A3_RED(FMAX);
+      scan_bit = 61;
+      break;
+   default:
+      a3_fail(a, "a reduction's operation");
+   }
+#undef A3_RED
+
+   a3_begin(a, I, instr, T_RED);
+   a3_set(a, 0, a3_reg(a, 0, I->dest[0], 0, 0, 0));
+   a3_set(a, 1, a3_reg(a, 1, I->src[0], 0, 0, 0));
+
+   int op = a3_op_at_bit(a, scan_bit);
+   assert(op >= 0);
+   a3_set(a, op, scan);
+
+   if (flag) {
+      op = a3_op_at_bit(a, 58);
+      assert(op >= 0);
+      a3_set(a, op, 1);
+   }
+
+   a3_emit(a, emission);
+}
+
 /* Control flow. G15 keeps the exec mask stack in hardware, not in r0l
  * (boot #145: r0l = 1 + pop_exec 0 masks nothing). The stack instructions
  * (if, else, while, break; push_exec = if cc_always, pop_exec) take a
@@ -5327,7 +5420,7 @@ a3_hints(const agx_instr *I)
    case AGX_OPCODE_SIN_PT_2:
    case AGX_OPCODE_ITER:
       return BITFIELD_BIT(A3_CACHE) | BITFIELD_BIT(A3_LU);
-   /* A branch's compare, the shuffles and the ballots */
+   /* A branch's compare, the shuffles, the ballots and the reductions */
    case AGX_OPCODE_IF_ICMP:
    case AGX_OPCODE_IF_FCMP:
    case AGX_OPCODE_BREAK_IF_ICMP:
@@ -5342,6 +5435,10 @@ a3_hints(const agx_instr *I)
    case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
    case AGX_OPCODE_ICMP_BALLOT:
    case AGX_OPCODE_FCMP_BALLOT:
+   case AGX_OPCODE_SIMD_REDUCE:
+   case AGX_OPCODE_QUAD_REDUCE:
+   case AGX_OPCODE_SIMD_PREFIX:
+   case AGX_OPCODE_QUAD_PREFIX:
       return (agx_g15_latency() & AGX_G15_LAT_LASTUSE)
                 ? BITFIELD_BIT(A3_CACHE) | BITFIELD_BIT(A3_LU)
                 : 0;
@@ -5990,6 +6087,13 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
    case AGX_OPCODE_FCMP_BALLOT:
    case AGX_OPCODE_FCMP_QUAD_BALLOT:
       a3_ballot(&a, I, emission);
+      return;
+
+   case AGX_OPCODE_SIMD_REDUCE:
+   case AGX_OPCODE_QUAD_REDUCE:
+   case AGX_OPCODE_SIMD_PREFIX:
+   case AGX_OPCODE_QUAD_PREFIX:
+      a3_reduce(&a, I, emission);
       return;
 
    case AGX_OPCODE_SHUFFLE:
