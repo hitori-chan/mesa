@@ -3519,6 +3519,23 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
       NIR_PASS(_, nir, agx_nir_lower_bary_coord);
       NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, false);
+
+      /* AGX_G15_FS=centre: the pipeline's one sample is at the pixel centre,
+       * so its centroid and interpolateAtSample inputs are the centre's,
+       * which G15 iterates and projects as Apple's (agx_emit_load_vary)
+       * where an off-centre input loads its coefficients and tests its plane
+       * (agx_nir_lower_interpolation), as GL's one-sample programs do. Not
+       * Honeykrisp's own shaders, which a draw at another count may run.
+       */
+      if (key->fs.one_sample && !nir->info.internal &&
+          !nir->info.fs.uses_sample_shading &&
+          dev->dev.params.gpu_generation >= 15 &&
+          (agx_g15_fs() & AGX_G15_FS_CENTRE)) {
+         const nir_lower_single_sampled_options lss_opts = {
+            .lower_sample_mask_in = false,
+         };
+         NIR_PASS(_, nir, nir_lower_single_sampled, &lss_opts);
+      }
    } else if (sw_stage == MESA_SHADER_VERTEX) {
       hk_populate_vs_key(&key_tmp.vs, state);
       key = &key_tmp;
