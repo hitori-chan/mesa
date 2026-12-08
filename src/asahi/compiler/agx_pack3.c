@@ -1746,28 +1746,35 @@ a3_pack_unorm(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 }
 
 /* unpack_unorm: the mode, the destination (two 16-bit floats, the halves of
- * a 32-bit register) and the 16-bit source (AGX3.xml's unpack_unorm). The
- * mode's bit 3 is the destination's, so the IR's mode replaces its bits
- * 60:62 alone; the destination's case of two 16-bit values is its second. */
+ * a 32-bit register, or two 32-bit floats, a 64-bit pair) and the 16-bit
+ * source (AGX3.xml's unpack_unorm). The mode's bit 3 is the destination's
+ * count, so the IR's mode replaces its bits 60:62 alone; the destination's
+ * case of two 16-bit values is its second, of two 32-bit values its fourth
+ * (bit 50, size32). */
 static void
 a3_unpack_unorm(struct a3 *a, const agx_instr *I,
                 struct util_dynarray *emission)
 {
-   if (I->dest[0].size != AGX_SIZE_32 || I->src[0].size != AGX_SIZE_16 ||
-       I->dest[0].type != AGX_INDEX_REGISTER)
-      a3_fail(a, "unpack_unorm's operands are not a 32- and a 16-bit register");
+   bool size32 = I->dest[0].size == AGX_SIZE_64;
+
+   if ((I->dest[0].size != AGX_SIZE_32 && !size32) ||
+       I->src[0].size != AGX_SIZE_16 || I->dest[0].type != AGX_INDEX_REGISTER)
+      a3_fail(a, "unpack_unorm's operands are not a 32- or 64-bit and a "
+                 "16-bit register");
 
    a3_begin(a, I, AGX3_UNPACK_UNORM, T_UNPACK);
    a3_set(a, 0, (a->ops[0] & ~BITFIELD64_MASK(3)) | I->pack_mode);
    a3_set(a, 2, a3_reg(a, 2, I->src[0], 0, 0, 0));
 
-   const struct agx3_case *c = a->spec->cases + a->spec->case_start[1] + 1;
-   assert(a->spec->ncases[1] > 1 && c->kind == A3_REG);
-   /* the case's field holds the 32-bit register's number (the dense value
-    * of index and half) */
+   const struct agx3_case *c =
+      a->spec->cases + a->spec->case_start[1] + (size32 ? 3 : 1);
+   assert(a->spec->ncases[1] > (size32 ? 3 : 1) && c->kind == A3_REG);
+   /* the field holds the first 32-bit register's number (base = dense << 1
+    * halves): a 16-bit case's dense value of index and half, a 32-bit case's
+    * index */
    struct agx3_reg r = {
-      .index = I->dest[0].value >> 2,
-      .half = (I->dest[0].value >> 1) & 1,
+      .index = I->dest[0].value >> (size32 ? 1 : 2),
+      .half = size32 ? 0 : (I->dest[0].value >> 1) & 1,
    };
    uint64_t v = a3_fix_carry(a, 1, c, agx3_reg_value(c, &r));
    if (v == UINT64_MAX)
