@@ -59,7 +59,7 @@ uint64_t agx_get_compiler_debug(void);
  * drivers' cache keys.
  *
  * AGX_G15_LAT, hiding load and sample latency (default every arm but check,
- * uniload and gcm), and AGX_G15_TEX_BUDGET, the occupancy tiers the early
+ * uniload, gcm and sred), and AGX_G15_TEX_BUDGET, the occupancy tiers the early
  * issue may take (agx_pressure_schedule; default -2). check, debug builds
  * only, verifies every wait (agx_check_waits) and is off by default. fence and
  * xfence undo a cost of xblock: a shader that waits for the texture fence
@@ -96,6 +96,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_MGAIN = BITFIELD_BIT(25),
    AGX_G15_LAT_CRGRAD = BITFIELD_BIT(26),
    AGX_G15_LAT_LOOPTHRU = BITFIELD_BIT(27),
+   AGX_G15_LAT_SRED = BITFIELD_BIT(28),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
@@ -105,9 +106,9 @@ enum agx_g15_lat {
     AGX_G15_LAT_ADDR | AGX_G15_LAT_SHUF | AGX_G15_LAT_CRSHARE |                \
     AGX_G15_LAT_PCOMP | AGX_G15_LAT_PADDR | AGX_G15_LAT_LDFREE |               \
     AGX_G15_LAT_PLEVEL | AGX_G15_LAT_MLEVEL | AGX_G15_LAT_VEC8 |               \
-    AGX_G15_LAT_CR3D | AGX_G15_LAT_FENCE | AGX_G15_LAT_XFENCE |               \
-    AGX_G15_LAT_TG | AGX_G15_LAT_CRGRAD |                                     \
-    AGX_G15_LAT_LOOPTHRU)
+    AGX_G15_LAT_CR3D | AGX_G15_LAT_FENCE | AGX_G15_LAT_XFENCE |                \
+    AGX_G15_LAT_TG | AGX_G15_LAT_CRGRAD |                                      \
+    AGX_G15_LAT_LOOPTHRU | AGX_G15_LAT_SRED)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
  * agx_nir_opt_preamble.c; default every arm) */
