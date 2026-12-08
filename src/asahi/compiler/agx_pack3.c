@@ -2706,8 +2706,14 @@ a3_tex_minlod_words(struct a3 *a, const agx_instr *I, unsigned cr,
    lo.channels_m1 = hi.channels_m1 = 0;
 
    if (I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN) {
-      /* the minimum, the low half of the 32-bit word after the gradients */
+      /* the minimum, the low half of the 32-bit word after the gradients, or
+       * of the word its copy there read (AGX_G15_TEXOPS=grads) */
       lo.value += 2 * lod.channels_m1;
+      if (!agx_is_null(I->g15_cr_src[AGX_G15_CR_MIN])) {
+         lo = I->g15_cr_src[AGX_G15_CR_MIN];
+         lo.size = AGX_SIZE_16;
+         lo.channels_m1 = 0;
+      }
       a3_tex_pack(a, I, cr + 3, 0xb, lo, agx_null(), pc, emission);
       return;
    }
@@ -2973,6 +2979,13 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       agx_index v = lod;
       v.value += 2 * i;
       v.channels_m1 = 0;
+
+      /* AGX_G15_TEXOPS=grads: as the coordinates */
+      if (I->g15_cr_direct & BITFIELD_BIT(4 + i))
+         continue;
+      if (!agx_is_null(I->g15_cr_src[4 + i]))
+         v = I->g15_cr_src[4 + i];
+
       a3_mov_cr(a, I, cr + 4 + i, v, emission);
    }
 
@@ -3605,11 +3618,18 @@ a3_writes_reg(const agx_instr *I, unsigned r, unsigned n)
    return false;
 }
 
+/* I reads registers r to r + n - 1, through a source or, a texture, through a
+ * mov to a cr from elsewhere (g15_cr_src) */
 static bool
 a3_reads_reg(const agx_instr *I, unsigned r, unsigned n)
 {
    agx_foreach_src(I, s) {
       if (a3_reg_overlaps(I->src[s], r, n))
+         return true;
+   }
+
+   for (unsigned k = 0; k < AGX_G15_CR_SLOTS; ++k) {
+      if (a3_reg_overlaps(I->g15_cr_src[k], r, n))
          return true;
    }
 
@@ -3631,6 +3651,11 @@ a3_live_after(agx_block *block, const agx_instr *I, BITSET_WORD *live)
                             agx_index_size_16(J->dest[d]));
       agx_foreach_reg_src(J, s)
          BITSET_SET_COUNT(live, J->src[s].value, agx_index_size_16(J->src[s]));
+      for (unsigned k = 0; k < AGX_G15_CR_SLOTS; ++k) {
+         agx_index S = J->g15_cr_src[k];
+         if (S.type == AGX_INDEX_REGISTER)
+            BITSET_SET_COUNT(live, S.value, agx_index_size_16(S));
+      }
    }
 }
 
@@ -3787,10 +3812,281 @@ a3_tex_direct(agx_context *ctx, agx_block *block, agx_instr *I, unsigned slot,
    }
 }
 
+/* The emission order of a texture's slots (a3_texture): the coordinates, the
+ * LOD word's pack (a gradient read's minimum), then the gradients */
+static const uint8_t a3_cr_slot_order[AGX_G15_CR_SLOTS] = {
+   0, 1, 2, 3, AGX_G15_CR_MIN, 4, 5, 6, 7, 8, 9,
+};
+
+/* The register whose 32-bit word slot's mov to its cr reads (or, for
+ * AGX_G15_CR_MIN, whose low half a gradient read's pack_smpir reads), or ~0
+ * for none: the coordinates (but a layer that goes through the LOD word), the
+ * gradients, a gradient read's minimum */
+static unsigned
+a3_tex_slot_reg(const agx_instr *I, unsigned slot)
+{
+   if (slot >= 4) {
+      agx_index lod = I->src[1];
+      if (lod.type != AGX_INDEX_REGISTER || lod.size != AGX_SIZE_32)
+         return ~0u;
+
+      if (slot == AGX_G15_CR_MIN)
+         return I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN
+                   ? lod.value + 2 * lod.channels_m1
+                   : ~0u;
+
+      return slot - 4 < a3_tex_grad_words(I) ? lod.value + 2 * (slot - 4)
+                                               : ~0u;
+   }
+
+   agx_index coords = I->src[0];
+   if (coords.type != AGX_INDEX_REGISTER || coords.size != AGX_SIZE_32)
+      return ~0u;
+
+   bool word = a3_tex_lod_word(I) || a3_tex_offset_in_word(I);
+   for (unsigned c = 0; c < a3_tex_coords(I); ++c) {
+      if (a3_tex_slot(I, c) == slot && !(word && slot == 3))
+         return coords.value + 2 * c;
+   }
+
+   return ~0u;
+}
+
+static bool
+a3_is_tex(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
+}
+
+/* The slots of texture T that read register r's word, or 0 where T reads r
+ * otherwise too (another source, a layer in the LOD word, a slot already
+ * sourced from elsewhere) */
+static unsigned
+a3_tex_slots_reading(const agx_instr *T, unsigned r)
+{
+   if (!a3_is_tex(T))
+      return 0;
+
+   unsigned slots = 0;
+   for (unsigned k = 0; k < AGX_G15_CR_SLOTS; ++k) {
+      if (a3_reg_overlaps(T->g15_cr_src[k], r, 2) ||
+          ((T->g15_cr_direct & BITFIELD_BIT(k)) && a3_tex_slot_reg(T, k) == r))
+         return 0;
+
+      if (a3_tex_slot_reg(T, k) == r)
+         slots |= BITFIELD_BIT(k);
+   }
+
+   /* the coordinate and gradient vectors read r at those slots alone */
+   agx_foreach_src(T, s) {
+      if (!a3_reg_overlaps(T->src[s], r, 2))
+         continue;
+
+      if (s > 1)
+         return 0;
+
+      bool slot_word = false;
+      u_foreach_bit(k, slots)
+         slot_word |= (k >= 4) == (s == 1);
+
+      if (!slot_word)
+         return 0;
+   }
+
+   return slots;
+}
+
+/* A register read by several movs of one texture: the last use is the last
+ * in emission order */
+static void
+a3_tex_last_discard(agx_instr *I)
+{
+   for (unsigned i = 0; i < AGX_G15_CR_SLOTS; ++i) {
+      agx_index *k = &I->g15_cr_src[a3_cr_slot_order[i]];
+      for (unsigned j = i + 1; j < AGX_G15_CR_SLOTS; ++j) {
+         agx_index *l = &I->g15_cr_src[a3_cr_slot_order[j]];
+         if (k->type == AGX_INDEX_REGISTER && a3_reg_overlaps(*l, k->value, 2)) {
+            l->discard |= k->discard;
+            k->discard = false;
+         }
+      }
+   }
+}
+
+/* AGX_G15_TEXOPS=grads: nocollect for word r of I, read by I and maybe by
+ * textures after it. J, r's last writer before I, is a plain 32-bit copy of S
+ * that nothing reads on the way; every reader of r from I up to r's next
+ * write in the block (or the block's end, where r is dead) is a texture that
+ * reads it at slots alone; nothing writes S before the last of them reads it.
+ * Then each such slot reads S, and J is dropped. Returns the number of
+ * readers, 0 where nothing changed. */
+static unsigned
+a3_tex_nocollect_all(agx_block *block, agx_instr *I, unsigned r)
+{
+   agx_instr *J = list_entry(I->link.prev, agx_instr, link);
+
+   for (; &J->link != &block->instructions;
+        J = list_entry(J->link.prev, agx_instr, link)) {
+      if (a3_writes_reg(J, r, 2)) {
+         if (!a3_is_mov32(J) || J->dest[0].value != r)
+            return 0;
+         break;
+      }
+
+      if (a3_reads_reg(J, r, 2))
+         return 0;
+   }
+
+   if (&J->link == &block->instructions)
+      return 0;
+
+   agx_index S = J->src[0];
+   if (a3_reg_overlaps(S, r, 2))
+      return 0;
+
+   struct {
+      agx_instr *T;
+      unsigned slots;
+   } rd[8];
+   unsigned nr = 0;
+   bool written = false;
+
+   for (agx_instr *K = I; &K->link != &block->instructions;
+        K = list_entry(K->link.next, agx_instr, link)) {
+      if (a3_reads_reg(K, r, 2)) {
+         unsigned slots = a3_tex_slots_reading(K, r);
+         if (!slots || nr == ARRAY_SIZE(rd))
+            return 0;
+
+         rd[nr].T = K;
+         rd[nr].slots = slots;
+         nr++;
+      }
+
+      if (a3_writes_reg(K, r, 2)) {
+         written = true;
+         break;
+      }
+   }
+
+   if (!nr || rd[0].T != I ||
+       (!written && BITSET_TEST_COUNT(block->reg_live_out, r, 2)))
+      return 0;
+
+   agx_instr *last = rd[nr - 1].T;
+
+   /* S holds the word up to the last reader's movs; a uniform store (a
+    * preamble's) may change a uniform */
+   for (agx_instr *K = list_entry(J->link.next, agx_instr, link); K != last;
+        K = list_entry(K->link.next, agx_instr, link)) {
+      if ((S.type == AGX_INDEX_REGISTER && a3_writes_reg(K, S.value, 2)) ||
+          (S.type == AGX_INDEX_UNIFORM && K->op == AGX_OPCODE_UNIFORM_STORE))
+         return 0;
+   }
+
+   /* A last use of S on the way moves to the last mov, unless the last
+    * reader reads S itself after its movs */
+   bool discard = S.type == AGX_INDEX_REGISTER && S.discard;
+   if (S.type == AGX_INDEX_REGISTER) {
+      for (agx_instr *K = list_entry(J->link.next, agx_instr, link); K != last;
+           K = list_entry(K->link.next, agx_instr, link)) {
+         agx_foreach_src(K, s) {
+            if (a3_reg_overlaps(K->src[s], S.value, 2) && K->src[s].discard) {
+               K->src[s].discard = false;
+               discard = true;
+            }
+         }
+      }
+
+      if (a3_reads_reg(last, S.value, 2))
+         discard = false;
+   }
+
+   S.discard = false;
+   S.cache = false;
+
+   for (unsigned i = 0; i < nr; ++i) {
+      u_foreach_bit(k, rd[i].slots)
+         rd[i].T->g15_cr_src[k] = S;
+   }
+
+   u_foreach_bit(k, rd[nr - 1].slots) {
+      last->g15_cr_src[k].discard = discard;
+      break;
+   }
+
+   a3_tex_last_discard(last);
+   agx_remove_instruction(J);
+   return nr;
+}
+
+/* AGX_G15_TEXOPS=grads: a3_texops_crs over every slot, the gradients and the
+ * minimum too */
+static void
+agx3_texops_crs_all(agx_context *ctx, agx_block *block, agx_instr *I,
+                    bool due)
+{
+   uint32_t ops = agx_g15_texops();
+
+   BITSET_DECLARE(live, AGX_NUM_REGS);
+   a3_live_after(block, I, live);
+
+   for (unsigned slot = 0; slot < AGX_G15_CR_SLOTS; ++slot) {
+      unsigned r = a3_tex_slot_reg(I, slot);
+
+      /* a slot an earlier texture's copy already sources */
+      if (r == ~0u || !agx_is_null(I->g15_cr_src[slot]))
+         continue;
+
+      unsigned slots = a3_tex_slots_reading(I, r);
+      if (!(slots & BITFIELD_BIT(slot)))
+         continue;
+
+      unsigned R = r;
+      unsigned nr = 0;
+      if (ops & AGX_G15_TEXOPS_NOCOLLECT)
+         nr = a3_tex_nocollect_all(block, I, r);
+
+      if (nr) {
+         /* S's producer may write the cr where S dies at the texture */
+         agx_index S = I->g15_cr_src[slot];
+         if (nr > 1 || S.type != AGX_INDEX_REGISTER ||
+             (BITSET_TEST_COUNT(live, S.value, 2) &&
+              !a3_writes_reg(I, S.value, 2)))
+            continue;
+         R = S.value;
+      } else if (BITSET_TEST_COUNT(live, r, 2) && !a3_writes_reg(I, r, 2)) {
+         continue;
+      }
+
+      /* the minimum is packed, not moved; a word in several slots */
+      if (due || slot == AGX_G15_CR_MIN || util_bitcount(slots) > 1)
+         continue;
+
+      /* R read by another slot's mov, or by the texture */
+      bool shared = false;
+      for (unsigned k = 0; k < AGX_G15_CR_SLOTS; ++k)
+         shared |= k != slot && a3_reg_overlaps(I->g15_cr_src[k], R, 2);
+      agx_foreach_src(I, s)
+         shared |= R != r && a3_reg_overlaps(I->src[s], R, 2);
+
+      if (!shared)
+         a3_tex_direct(ctx, block, I, slot, R, ops & AGX_G15_TEXOPS_DIRECT);
+   }
+
+   a3_tex_last_discard(I);
+}
+
 static void
 agx3_texops_crs(agx_context *ctx, agx_block *block, agx_instr *I, bool due)
 {
    uint32_t ops = agx_g15_texops();
+
+   if (ops & AGX_G15_TEXOPS_GRADS) {
+      agx3_texops_crs_all(ctx, block, I, due);
+      return;
+   }
    agx_index coords = I->src[0];
 
    if (coords.type != AGX_INDEX_REGISTER || coords.size != AGX_SIZE_32)
@@ -3902,13 +4198,6 @@ a3_word_before(agx_block *block, const agx_instr *I, unsigned r)
    }
 
    return w;
-}
-
-static bool
-a3_is_tex(const agx_instr *I)
-{
-   return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
-          I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
 }
 
 static bool
