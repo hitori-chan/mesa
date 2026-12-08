@@ -779,7 +779,7 @@ agx_g15_tex_slack(void)
 
 static signed
 early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
-                 signed *own, bool *over)
+                 signed *own, bool *over, signed *peak)
 {
    BITSET_WORD *live = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
    signed max = 0;
@@ -795,6 +795,8 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
          live_update(live, I);
       }
    }
+
+   *peak = max;
 
    if (ctx->key->is_helper)
       return -1;
@@ -968,6 +970,61 @@ loop_through_over(agx_context *ctx, BITSET_WORD **thru, const uint8_t *size,
    return any;
 }
 
+/*
+ * AGX_G15_LAT=xthru: loopthru's sets for the blocks outside loops, the values a
+ * block has live in and out and reads nowhere in it. The spiller stores those
+ * first where the block is over the registers (they are the values used
+ * furthest away), so counted in the block's pressure they only kept its reads
+ * waited for one at a time: Cyberpunk 2077's denoiser 2094 (its RT Ultra frame,
+ * 183 halves) carries 32 to 68 values through its filter blocks, and their
+ * samples waited at once, where Apple's program for it (0157ea0e) issues 5 to
+ * 12 together and stores the values it carries in stack registers.
+ */
+static void
+block_through(agx_context *ctx, void *memctx, BITSET_WORD **thru)
+{
+   BITSET_WORD *in_loop =
+      rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->num_blocks));
+
+   agx_foreach_block(ctx, header) {
+      if (!header->loop_header)
+         continue;
+
+      unsigned latch = header->index;
+      agx_foreach_predecessor(header, pred) {
+         latch = MAX2(latch, (*pred)->index);
+      }
+
+      BITSET_SET_RANGE(in_loop, header->index, latch);
+   }
+
+   agx_foreach_block(ctx, b) {
+      if (BITSET_TEST(in_loop, b->index))
+         continue;
+
+      BITSET_WORD *set =
+         rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
+      bool any = false;
+      U_SPARSE_BITSET_FOREACH_SET(&b->live_in, v) {
+         if (u_sparse_bitset_test(&b->live_out, v)) {
+            BITSET_SET(set, v);
+            any = true;
+         }
+      }
+
+      if (!any)
+         continue;
+
+      agx_foreach_instr_in_block(b, I) {
+         agx_foreach_ssa_src(I, src)
+            BITSET_CLEAR(set, I->src[src].value);
+      }
+
+      if (!__bitset_is_empty(set, BITSET_WORDS(ctx->alloc)))
+         thru[b->index] = set;
+   }
+}
+
 /* The block by schedule_preamble_block where that takes less than time: the
  * first try where it fits max halves, else the fastest of those that do */
 static bool
@@ -1011,14 +1068,19 @@ schedule_by_level(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    return best != ~0u;
 }
 
-static void
+/* Returns how far the first early schedule went past the budget, else 0 */
+static signed
 schedule_by_pressure(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                      const uint8_t *size, void *memctx,
                      struct sched_node **last_write, bool fit)
 {
+   signed first = 0;
+
    for (unsigned attempt = 0;; ++attempt) {
       s->dag = create_dag(ctx, block, memctx, last_write, s);
       signed over = pressure_schedule_block(ctx, block, s, size);
+      if (attempt == 0)
+         first = over;
 
       /* Back to no readers for the next block */
       util_dynarray_foreach(&s->readers, struct sched_reader, r) {
@@ -1032,6 +1094,8 @@ schedule_by_pressure(agx_context *ctx, agx_block *block, struct sched_ctx *s,
 
       s->target -= over;
    }
+
+   return first;
 }
 
 void
@@ -1044,7 +1108,7 @@ agx_pressure_schedule(agx_context *ctx)
    bool early_tex = ctx->key->dev.gpu_generation >= 15 &&
                     !(agx_compiler_debug & AGX_DBG_NOLATENCY);
    uint8_t *size = NULL;
-   signed budget = -1, own = -1;
+   signed budget = -1, own = -1, peak = 0;
    bool over = false;
 
    if (early_tex) {
@@ -1065,7 +1129,7 @@ agx_pressure_schedule(agx_context *ctx)
          }
       }
 
-      budget = early_tex_budget(ctx, size, memctx, &own, &over);
+      budget = early_tex_budget(ctx, size, memctx, &own, &over, &peak);
       early_tex = budget >= 0;
 
       /* AGX_G15_LAT=fitspill: a budget past the program's own tier made it
@@ -1079,10 +1143,32 @@ agx_pressure_schedule(agx_context *ctx)
       }
    }
 
-   BITSET_WORD **thru = early_tex && over && !ctx->is_preamble &&
-                              (agx_g15_latency() & AGX_G15_LAT_LOOPTHRU)
-                           ? loop_through(ctx, memctx)
-                           : NULL;
+   bool thru_arm = early_tex && over && !ctx->is_preamble;
+   bool loopthru = thru_arm && (agx_g15_latency() & AGX_G15_LAT_LOOPTHRU);
+
+   /* xthru: also where the peak is within the registers but the allocator's
+    * reserve below the table base pairs (16 halves, agx_spill_reserved) takes
+    * it past them, so that it spills all the same: 2094's peak is 185 halves,
+    * and the allocator spills 10 values at 187 and the 16 */
+   bool xthru = early_tex && !ctx->is_preamble &&
+                (agx_g15_latency() & AGX_G15_LAT_XTHRU) &&
+                (over || peak + (ctx->g15_tex_base ? AGX_G15_TEX_BASE_REG + 8
+                                                   : 0) >
+                            AGX_G15_MAX_HALFREGS);
+   BITSET_WORD **thru =
+      loopthru ? loop_through(ctx, memctx)
+      : xthru  ? rzalloc_array(memctx, BITSET_WORD *, ctx->num_blocks)
+               : NULL;
+
+   /* AGX_G15_LAT=xthru: the blocks' own sets, and the blocks whose reads the
+    * budget held back in the first pass */
+   BITSET_WORD **xset = NULL;
+   uint8_t *held = NULL;
+   if (xthru) {
+      xset = rzalloc_array(memctx, BITSET_WORD *, ctx->num_blocks);
+      held = rzalloc_array(memctx, uint8_t, ctx->num_blocks);
+      block_through(ctx, memctx, xset);
+   }
 
    BITSET_WORD *live = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
    struct sched_node **last_write =
@@ -1128,12 +1214,44 @@ agx_pressure_schedule(agx_context *ctx)
    /* With AGX_G15_LAT=loopthru, a second pass over the loops still over the
     * registers with what they carry, without it (loop_through_over) */
    for (unsigned pass = 0; pass < (thru ? 2 : 1); ++pass) {
-      if (pass && !loop_through_over(ctx, thru, size, live))
-         break;
+      if (pass) {
+         bool any = loop_through_over(ctx, thru, size, live);
+
+         /* xthru: a block outside loops again where the budget held its
+          * reads back, the values live through it left out */
+         if (xset) {
+            agx_foreach_block(ctx, b) {
+               if (xset[b->index] && held[b->index]) {
+                  thru[b->index] = xset[b->index];
+                  any = true;
+               }
+            }
+         }
+
+         if (!any)
+            break;
+      }
 
       agx_foreach_block(ctx, block) {
          if (pass && !thru[block->index])
             continue;
+
+         /* xthru: the block's first order and its time by block_time, kept
+          * unless the second pass takes an eighth less: the values it leaves
+          * out are stored and loaded again, and a block whose reads the first
+          * pass already sent early gains little for them */
+         struct util_dynarray before;
+         uint32_t before_time = 0;
+         bool xb = pass && xset && thru[block->index] == xset[block->index];
+         if (xb) {
+            signed peak;
+            util_dynarray_init(&before, memctx);
+            agx_foreach_instr_in_block(block, I)
+               util_dynarray_append(&before, I);
+
+            sctx.thru = thru[block->index];
+            before_time = block_time(block, &sctx, size, ready, &peak);
+         }
 
          sctx.target = budget;
          sctx.nodes = plevel ? &nodes : NULL;
@@ -1149,7 +1267,10 @@ agx_pressure_schedule(agx_context *ctx)
             sctx.nodes = NULL;
          }
 
-         schedule_by_pressure(ctx, block, &sctx, size, memctx, last_write, fit);
+         signed held_over = schedule_by_pressure(ctx, block, &sctx, size, memctx,
+                                                 last_write, fit);
+         if (held && !pass && held_over > 0)
+            held[block->index] = 1;
 
          /* Then again with the loads in any order, kept where the block waits less
           * for it, or as long with no more registers: the choice of a load by the
@@ -1166,8 +1287,10 @@ agx_pressure_schedule(agx_context *ctx)
 
             sctx.ldfree = true;
             sctx.target = budget;
-            schedule_by_pressure(ctx, block, &sctx, size, memctx, last_write,
-                                 fit);
+            held_over = schedule_by_pressure(ctx, block, &sctx, size, memctx,
+                                             last_write, fit);
+            if (held && !pass && held_over > 0)
+               held[block->index] = 1;
             uint32_t free_time = block_time(block, &sctx, size, ready, &free_peak);
 
             /* Near the budget it may spill: the registers come first there */
@@ -1212,6 +1335,19 @@ agx_pressure_schedule(agx_context *ctx)
                }
 
                sctx.nodes = NULL;
+            }
+         }
+
+         if (xb) {
+            signed peak;
+            uint32_t time = block_time(block, &sctx, size, ready, &peak);
+            bool keep = time < before_time - before_time / 8;
+
+            if (!keep) {
+               agx_foreach_instr_in_block_safe(block, I)
+                  list_del(&I->link);
+               util_dynarray_foreach(&before, agx_instr *, I)
+                  list_addtail(&(*I)->link, &block->instructions);
             }
          }
       }
