@@ -254,6 +254,7 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"gather0",   AGX_G15_TEXOPS_GATHER0,   "G15, with layer0: a gather of a 2D array's layer 0 by construction without a compare in the same form, its layer the immediate, two crs, not four (Apple's code 13, with a constant offset 795, bit 84 clear)"},
    {"imgw",      AGX_G15_TEXOPS_IMGW,      "G15, with nocollect: an image write's coordinates and data are moved to their crs from where they live, the vectors' copies dropped, as Apple's (agx3_assign_crs)"},
    {"hidx",      AGX_G15_TEXOPS_HIDX,      "G15, with lowpairs: a texture's or sampler's index the main program computes from uniforms alone moves to the preamble even where it saves less than its move, so the handle takes a pair (agx_nir_opt_preamble)"},
+   {"uidx",      AGX_G15_TEXOPS_UIDX,      "G15: a uniform texture or sampler index that gets no lowpairs pair in a 64-bit preamble slot below u64 the instruction reads (ts/ss bit 0 with bit 8), on its descriptor set's pushed table; a wide index whole (agx_nir_opt_preamble)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -2486,6 +2487,24 @@ agx_translate_bindless_index(agx_builder *b, nir_src *handle, agx_index *base,
     * instruction names, with a small immediate index (agx_nir_opt_preamble) */
    if (intr->intrinsic == nir_intrinsic_bindless_image_base_agx) {
       nir_intrinsic_instr *pair = nir_src_as_intrinsic(intr->src[1]);
+      nir_intrinsic_instr *slot = nir_src_as_intrinsic(intr->src[0]);
+
+      /* AGX_G15_TEXOPS=uidx: the index in a 64-bit preamble slot below u64
+       * (a 64-bit index is uidx's alone), the table a pushed pair below u32
+       * (agx_nir_opt_preamble) */
+      if ((agx_g15_texops() & AGX_G15_TEXOPS_UIDX) && pair && slot &&
+          slot->intrinsic == nir_intrinsic_load_preamble &&
+          slot->def.bit_size == 64 && slot->def.num_components == 1 &&
+          nir_intrinsic_preamble_class(slot) == nir_preamble_class_general &&
+          (nir_intrinsic_base(slot) & 3) == 0 &&
+          nir_intrinsic_base(slot) + 4 <= 128 &&
+          pair->intrinsic == nir_intrinsic_load_preamble &&
+          pair->def.bit_size == 64 && pair->def.num_components == 1 &&
+          (nir_intrinsic_base(pair) & 3) == 0 &&
+          nir_intrinsic_base(pair) + 4 <= 64) {
+         *base = agx_uniform(nir_intrinsic_base(pair), AGX_SIZE_64);
+         return agx_uniform(nir_intrinsic_base(slot), AGX_SIZE_64);
+      }
 
       if ((agx_g15_texops() & AGX_G15_TEXOPS_LOWPAIRS) && pair &&
           pair->intrinsic == nir_intrinsic_load_preamble &&
