@@ -15,6 +15,7 @@
 #include <stdio.h>
 
 #include "agx_esl.h"
+#include "bvh/hk_bvh_g15.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_nir_ray_tracing.h"
@@ -486,10 +487,13 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       }
    }
 
-   bool dispatcher = (dev->dev.debug & AGX_DBG_RTDISPATCH) ||
-                     hk_nir_rt_needs_dispatcher(&kernel_info);
+   bool dispatcher;
    struct hk_api_shader *obj;
    struct hk_shader *s;
+
+kernel:
+   dispatcher = (dev->dev.debug & AGX_DBG_RTDISPATCH) ||
+                hk_nir_rt_needs_dispatcher(&kernel_info);
 
    for (;;) {
       nir_shader *nir = dispatcher
@@ -556,6 +560,18 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
                             end, AGX_ESL_MAX_STACK_B);
          goto out;
       }
+
+      /* A user slot's trace needs the payload copy's room past the frames
+       * (hk_rt_stack_end): where the default stack fits only without it,
+       * the kernel runs its any-hits itself, as with every slot taken */
+      if (user.slot && end + 4 * HK_RAY_PAYLOAD_WORDS > AGX_ESL_MAX_STACK_B) {
+         vk_shader_destroy(vk_dev, &obj->vk, pAllocator);
+         hk_ray_user_release(dev, &user);
+         kernel_info.ray_user = false;
+         kernel_info.ray_payload_in = 0;
+         kernel_info.ray_payload_out = 0;
+         goto kernel;
+      }
    }
 
    obj->ray_user = user;
@@ -600,14 +616,23 @@ hk_rt_stack_end(struct hk_cmd_buffer *cmd, const struct hk_shader *s)
    if (stack == 0)
       stack = s->info.cs.rt_default_stack;
 
-   /* Linking checked the default. A size set past what a thread can have
-    * is clamped: the kernel stops a thread whose next frame would not fit
+   /* With a user slot a trace copies the payload words its program uses,
+    * up to 28 B past a small payload's end (payload_copy): hk_upload_esl
+    * gives the thread that much past the frames' end, which must fit too.
+    */
+   uint32_t max = AGX_ESL_MAX_STACK_B;
+   if (cmd->state.rt.shader->ray_user.slot)
+      max -= 4 * HK_RAY_PAYLOAD_WORDS;
+
+   /* Linking checked the default against the whole. A size set past what a
+    * thread can have is clamped, the default too when the copy's room does
+    * not fit: the kernel stops a thread whose next frame would not fit
     * (hk_nir_rt_pipeline.c, build_cases).
     */
-   if (base + stack > AGX_ESL_MAX_STACK_B) {
+   if (base + stack > max) {
       mesa_logw_once("a ray-tracing stack of %" PRIu64 " B clamped to %u B",
-                     stack, AGX_ESL_MAX_STACK_B - base);
-      stack = AGX_ESL_MAX_STACK_B - base;
+                     stack, max - base);
+      stack = max - base;
    }
 
    return base + stack;
