@@ -18,10 +18,12 @@
 #include <float.h>
 
 #include "asahi/compiler/agx_compile.h"
+#include "asahi/compiler/agx_debug.h"
 #include "bvh/hk_bvh_g15.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_nir_ray_tracing.h"
+#include "hk_physical_device.h"
 #include "util/os_misc.h"
 
 /* The candidate path, the default; HK_HWRT_CAND=0 the opaque path
@@ -80,12 +82,9 @@ struct hk_rp {
    nir_def *rl;
    /* where rp_reply writes, when a program has it ready */
    nir_def *reply;
+   /* the push's: the device's pipelines use user slots (hk_ray_user_enabled) */
+   bool user;
 };
-
-/* Whether the device's pipelines use user slots (hk_ray_user_enabled), for
- * the push being compiled
- */
-static bool rp_user;
 
 /* The ray's record, a clique's 32 rays together (8 bytes a lane in the
  * segments the programs touch but the instance leaves')
@@ -437,7 +436,7 @@ rp_push_enter(nir_builder *b, struct hk_rp *p, nir_def *leaf, nir_def *rec8,
     * the opaque ones too, and none is handed back.
     */
    nir_def *f6 = nir_iand_imm(b, nir_ushr_imm(b, h, 1), 0x3f);
-   if (rp_user) {
+   if (p->user) {
       nir_def *force = nir_bcsel(
          b, nir_test_mask(b, flags, 8), nir_imm_int(b, 2),
          nir_bcsel(b, nir_test_mask(b, flags, 4), nir_imm_int(b, 1),
@@ -452,7 +451,7 @@ rp_push_enter(nir_builder *b, struct hk_rp *p, nir_def *leaf, nir_def *rec8,
     * 0 for the other queries, which force opaque and so never reach a slot.
     * Otherwise Apple's: the instance's offset added.
     */
-   nir_def *slot_word = rp_user
+   nir_def *slot_word = p->user
                            ? nir_channel(b, inst, 1)
                            : nir_iadd(b, nir_ushr_imm(b, flags, 4),
                                       nir_channel(b, inst, 1));
@@ -511,9 +510,10 @@ rp_push_enter(nir_builder *b, struct hk_rp *p, nir_def *leaf, nir_def *rec8,
  * bottom level's bounds.
  */
 static void
-rp_push_build(nir_builder *b, bool cull)
+rp_push_build(nir_builder *b, bool cull, bool user)
 {
    struct hk_rp p = rp_begin(b);
+   p.user = user;
    nir_def *leaf = rp_leaf(b, &p, p.lane);
    nir_def *rec8 = rp_rec8(b, &p);
    nir_def *head = nir_load_global(b, 4, 32, leaf, .align_mul = 64);
@@ -573,12 +573,6 @@ rp_push_build(nir_builder *b, bool cull)
       rp_reply(b, &p, nir_ior_imm(b, p.vrid, 1 << 13));
    }
    nir_pop_if(b, NULL);
-}
-
-static void
-rp_push(nir_builder *b)
-{
-   rp_push_build(b, false);
 }
 
 /* The pop (Apple's agx.cliqueS_pop_commit_end, o_pop1.ll): the object
@@ -1622,7 +1616,7 @@ rp_box_cand(nir_builder *b)
 
 static void (*const rp_build[HK_RAY_PROGRAMS])(nir_builder *) = {
    [HK_RAY_PROGRAM_MISS] = rp_miss,
-   [HK_RAY_PROGRAM_PUSH] = rp_push,
+   /* the push: rp_push_build */
    [HK_RAY_PROGRAM_POP] = rp_pop,
    [HK_RAY_PROGRAM_QUAD] = rp_quad,
    [HK_RAY_PROGRAM_BOX] = rp_box_cand,
@@ -1635,6 +1629,29 @@ static const char *const rp_name[HK_RAY_PROGRAMS] = {
    [HK_RAY_PROGRAM_QUAD] = "hk_ray_quad",
    [HK_RAY_PROGRAM_BOX] = "hk_ray_box",
 };
+
+/* A ray program's backend compile; under AGX_MESA_DEBUG one at a time, as
+ * the shaders' (hk_compile_nir), so that their dumps do not mix
+ */
+static void
+rp_compile(struct hk_device *dev, nir_shader *nir, struct agx_shader_part *bin)
+{
+   struct agx_shader_key key = {
+      .dev = agx_gather_device_key(&dev->dev),
+      .secondary = true,
+      .ray_program = true,
+   };
+
+   simple_mtx_t *lock = NULL;
+   if (agx_get_compiler_debug())
+      lock = &hk_device_physical(dev)->debug_compile_lock;
+
+   if (lock)
+      simple_mtx_lock(lock);
+   agx_compile_shader_nir(nir, &key, bin);
+   if (lock)
+      simple_mtx_unlock(lock);
+}
 
 /* Compiles program p into bin (bin->binary malloc'ed). Its stub gives it no
  * stack, and the compiler keeps a ray program within r63: a driver program
@@ -1651,25 +1668,18 @@ hk_ray_program_compile(struct hk_device *dev, enum hk_ray_program p,
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
 
-   rp_user = hk_ray_user_enabled(dev);
    if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand() && !HK_PERF(dev, TRI1))
       rp_quad_cand4(&b);
    else if (p == HK_RAY_PROGRAM_QUAD && hk_hwrt_cand())
       rp_quad_cand(&b);
-   else if (p == HK_RAY_PROGRAM_PUSH && HK_PERF(dev, INSTCULL))
-      rp_push_build(&b, true);
+   else if (p == HK_RAY_PROGRAM_PUSH)
+      rp_push_build(&b, HK_PERF(dev, INSTCULL), hk_ray_user_enabled(dev));
    else
       rp_build[p](&b);
    nir_barrier_ray_agx(&b, .base = 2312);
 
    agx_preprocess_nir(b.shader);
-
-   struct agx_shader_key key = {
-      .dev = agx_gather_device_key(&dev->dev),
-      .secondary = true,
-      .ray_program = true,
-   };
-   agx_compile_shader_nir(b.shader, &key, bin);
+   rp_compile(dev, b.shader, bin);
    ralloc_free(b.shader);
 
    assert(bin->info.stack_size == 0 && bin->info.scratch_size == 0);
@@ -2491,12 +2501,7 @@ hk_ray_user_compile(struct hk_device *dev, nir_shader *nir,
       }
    }
 
-   struct agx_shader_key key = {
-      .dev = agx_gather_device_key(&dev->dev),
-      .secondary = true,
-      .ray_program = true,
-   };
-   agx_compile_shader_nir(nir, &key, bin);
+   rp_compile(dev, nir, bin);
 
    if (bin->info.stack_size || bin->info.scratch_size)
       return "a stack";
