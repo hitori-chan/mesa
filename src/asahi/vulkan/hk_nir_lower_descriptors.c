@@ -7,6 +7,7 @@
 #include "pipe/p_defines.h"
 #include "vulkan/vulkan_core.h"
 #include "agx_abi.h"
+#include "agx_debug.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "hk_cmd_buffer.h"
@@ -987,8 +988,37 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
       nir_src_rewrite(&tex->src[li].src, lod);
    }
 
+   /* G15: a fetch of level 0 under the view's minimum LOD (lower_min_lod's
+    * source) through a mutable descriptor of 96 B reads the descriptor's
+    * fetch entry, past the edge's constants where the view's integer minimum
+    * is not 0 (hk_descriptor_set.h), so no select of its coordinate. Its
+    * sampler stays the txf sampler after the texture. A layer's check stays
+    * (agx_nir_lower_texture). */
+   bool fetch_entry = false;
+   if (ctx->g15 && (agx_g15_minlod() & AGX_G15_MINLOD_ENTRY) &&
+       tex->op == nir_texop_txf && !tex->is_sparse && plane == 0 &&
+       nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0) {
+      int lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+      uint32_t set, binding;
+      nir_def *index;
+      get_resource_deref_binding(
+         b, nir_src_as_deref(nir_src_for_ssa(texture)), &set, &binding, &index);
+
+      fetch_entry =
+         (lod_idx < 0 || (nir_src_is_const(tex->src[lod_idx].src) &&
+                          nir_src_as_uint(tex->src[lod_idx].src) == 0)) &&
+         hk_binding_has_fetch_entry_g15(get_binding_layout(set, binding, ctx));
+
+      if (fetch_entry)
+         nir_steal_tex_src(tex, nir_tex_src_min_lod);
+   }
+
    {
-      unsigned offset_B = plane_offset_B + SAMPLED_OFFS(ctx, tex);
+      unsigned offset_B =
+         plane_offset_B +
+         (fetch_entry
+             ? offsetof(struct hk_sampled_image_descriptor_g15_fetch, fetch)
+             : SAMPLED_OFFS(ctx, tex));
 
       nir_def *handle =
          load_image_handle(b, ctx, nir_src_for_ssa(texture), offset_B, false,
