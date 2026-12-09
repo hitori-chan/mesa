@@ -1040,20 +1040,26 @@ lower_cube_g15(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
  */
 /*
  * G15 has no known minimum-LOD form for a cube read: a fragment shader's
- * implicit-LOD cube sample with a minimum LOD becomes a sample with its
+ * implicit-LOD cube sample with a minimum LOD (the shader's, or the view's
+ * from Honeykrisp's lower_min_lod, at 16 bits) becomes a sample with its
  * direction's derivatives, scaled by 2^bias, which lower_txd_cube_map turns
- * into an explicit LOD clamped to the minimum (dEQP-VK textureclamp cubes).
+ * into an explicit LOD clamped to the minimum (dEQP-VK textureclamp cubes and
+ * image_view_min_lod cubes). That clamp is an fmax of its 32-bit LOD and the
+ * minimum, so the minimum goes to 32 bits here.
  */
 static bool
 cube_min_lod_to_txd(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 {
+   int mi = nir_tex_instr_src_index(tex, nir_tex_src_min_lod);
+
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE ||
-       (tex->op != nir_texop_tex && tex->op != nir_texop_txb) ||
-       nir_tex_instr_src_index(tex, nir_tex_src_min_lod) < 0 ||
+       (tex->op != nir_texop_tex && tex->op != nir_texop_txb) || mi < 0 ||
        !nir_shader_supports_implicit_lod(b->shader))
       return false;
 
    b->cursor = nir_before_instr(&tex->instr);
+   nir_src_rewrite(&tex->src[mi].src, nir_f2f32(b, tex->src[mi].src.ssa));
+
    nir_def *dir =
       nir_trim_vector(b, nir_get_tex_src(tex, nir_tex_src_coord), 3);
    nir_def *dx = nir_ddx(b, dir), *dy = nir_ddy(b, dir);
