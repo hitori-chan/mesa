@@ -214,6 +214,15 @@ struct hk_render_registers {
    uint32_t tr_cview[AGX_MAX_RENDER_TARGETS];
    uint32_t tr_bar;
 
+   /* [tr] HK_TR_PASSLOG, tahold: which rule of hk_cmd_buffer_dependency set
+    * the vertex dependencies (HK_TR_WHY_*), the stage and access masks of
+    * the memory and buffer barriers (m) and of the image barriers (i)
+    * recorded since the render before (src, dst, src access), and how the
+    * draws' vertex side reaches images (HK_TR_VIK_*) */
+   uint32_t tr_why;
+   uint64_t tr_m[3], tr_i[3];
+   uint8_t tr_vik;
+
    /* G15: the pass reads what the pass before stored (a resolve pass): its
     * vertex stage waits until those stores are visible */
    bool wait_stores;
@@ -960,6 +969,23 @@ struct hk_rpm_bar {
 
 /* The most barriers a command buffer's head keeps for xrpm, past which its
  * first pass continues none */
+/* [tr] tahold: the rules of hk_cmd_buffer_dependency that set the vertex
+ * dependencies, and how a draw's vertex side reaches images */
+#define HK_TR_WHY_MEMWRITE  (1u << 0) /* memory barrier, writes: vertex_dep */
+#define HK_TR_WHY_CHAINMEM  (1u << 1) /* chained as memory: vertex_dep */
+#define HK_TR_WHY_CHAINSOFT (1u << 2) /* chained as an image's or through one */
+#define HK_TR_WHY_IMAGE     (1u << 3) /* image barrier, not chained */
+#define HK_TR_WHY_EXEC      (1u << 4) /* memory barrier, no write, from fragment */
+#define HK_TR_WHY_NOTR2R    (1u << 5) /* a barrier render_to_render refused */
+#define HK_TR_WHY_CHAINDEP  (1u << 6) /* hk_chained_dependency took one */
+#define HK_TR_WHY_HEADWAIT  (1u << 7) /* HK_PERFTEST=headwait */
+#define HK_TR_VIK_OTHER     (1u << 0) /* not a plain hardware vertex shader */
+#define HK_TR_VIK_TEX       (1u << 1) /* a texture instruction, not a buffer's */
+#define HK_TR_VIK_TEXBUF    (1u << 2) /* a texel buffer's texture instruction */
+#define HK_TR_VIK_IMG       (1u << 3) /* an image intrinsic, not a buffer's */
+#define HK_TR_VIK_IMGBUF    (1u << 4) /* a storage texel buffer's */
+#define HK_TR_VIK_LOWERED   (1u << 5) /* accesses_images after lowering */
+
 #define HK_XRPM_MAX_BARS 64
 
 struct hk_cmd_buffer {
@@ -967,6 +993,11 @@ struct hk_cmd_buffer {
 
    /* [tr] HK_TR_PASSLOG: barriers since the last render ended */
    uint32_t tr_bar;
+
+   /* [tr] HK_TR_PASSLOG, tahold: hk_render_registers' tr_why, tr_m and tr_i
+    * since the last render's first stream */
+   uint32_t tr_why;
+   uint64_t tr_m[3], tr_i[3];
 
    struct {
       struct hk_graphics_state gfx;

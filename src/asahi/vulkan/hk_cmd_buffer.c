@@ -302,6 +302,10 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
    cmd->vertex_dep = headwait;
    cmd->vertex_dep_mem = cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
+   /* [tr] tahold */
+   cmd->tr_why = headwait ? HK_TR_WHY_HEADWAIT : 0;
+   memset(cmd->tr_m, 0, sizeof(cmd->tr_m));
+   memset(cmd->tr_i, 0, sizeof(cmd->tr_i));
    cmd->avail_mem = cmd->avail_img = 0;
    cmd->head = cmd->head_live = !headwait;
    cmd->head_src = cmd->head_dst = cmd->head_mem = cmd->head_img = 0;
@@ -497,9 +501,11 @@ hk_chained_vertex_dep(struct hk_cmd_buffer *cmd, unsigned chained, bool image)
 
    if (chained == 2 && (!image || HK_PERF(dev, IMGCHAIN))) {
       hk_vertex_dep_mem(cmd);
+      cmd->tr_why |= HK_TR_WHY_CHAINMEM; /* [tr] tahold */
    } else {
       cmd->vertex_dep_image = true;
       cmd->vertex_dep_exec = true;
+      cmd->tr_why |= HK_TR_WHY_CHAINSOFT; /* [tr] tahold */
    }
 }
 
@@ -518,6 +524,7 @@ hk_chained_dependency(struct hk_cmd_buffer *cmd, unsigned chained,
        !hk_render_stages(dst, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
       return;
 
+   cmd->tr_why |= HK_TR_WHY_CHAINDEP; /* [tr] tahold */
    hk_chained_vertex_dep(cmd, chained, image);
 }
 
@@ -559,6 +566,17 @@ hk_memory_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
 {
    unsigned chained = hk_chain(cmd, src, dst);
    bool writes = src_access & ~HK_READ_ACCESSES;
+
+   /* [tr] tahold */
+   cmd->tr_m[0] |= src;
+   cmd->tr_m[1] |= dst;
+   cmd->tr_m[2] |= src_access;
+   if (!hk_render_to_render(src, dst))
+      cmd->tr_why |= HK_TR_WHY_NOTR2R;
+   else if (writes)
+      cmd->tr_why |= HK_TR_WHY_MEMWRITE;
+   else if (!chained && !hk_vertex_side(src))
+      cmd->tr_why |= HK_TR_WHY_EXEC;
 
    if (!hk_render_to_render(src, dst)) {
       if (writes && hk_render_stages(src, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
@@ -646,6 +664,15 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
       unsigned chained = hk_chain(cmd, b->srcStageMask, b->dstStageMask);
+
+      /* [tr] tahold */
+      cmd->tr_i[0] |= b->srcStageMask;
+      cmd->tr_i[1] |= b->dstStageMask;
+      cmd->tr_i[2] |= b->srcAccessMask;
+      if (!hk_render_to_render(b->srcStageMask, b->dstStageMask))
+         cmd->tr_why |= HK_TR_WHY_NOTR2R;
+      else if (!chained)
+         cmd->tr_why |= HK_TR_WHY_IMAGE;
 
       if (!hk_render_to_render(b->srcStageMask, b->dstStageMask)) {
          if ((b->srcAccessMask & ~HK_READ_ACCESSES) &&
@@ -2719,6 +2746,14 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.vertex_dep_exec = cmd->vertex_dep_exec;
    cs->cr.vertex_dep_head = cmd->head;
    cmd->head = false;
+   /* [tr] tahold */
+   cs->cr.tr_why = cmd->tr_why;
+   memcpy(cs->cr.tr_m, cmd->tr_m, sizeof(cmd->tr_m));
+   memcpy(cs->cr.tr_i, cmd->tr_i, sizeof(cmd->tr_i));
+   cs->cr.tr_vik = 0;
+   cmd->tr_why = 0;
+   memset(cmd->tr_m, 0, sizeof(cmd->tr_m));
+   memset(cmd->tr_i, 0, sizeof(cmd->tr_i));
    /* A vertex stage that waits follows every render before it; one in the
     * render of the pass it continues (rpmerge) does not follow that pass */
    if (cmd->vertex_dep && !cs->merge_prev) {

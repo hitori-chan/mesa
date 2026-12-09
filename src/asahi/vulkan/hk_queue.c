@@ -145,6 +145,19 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
    }
 }
 
+/* [tr] tahold: HK_TR_FORCEOV=1 (asahi_fill_vdm_command) */
+static bool
+hk_tr_forceov(struct hk_device *dev, const struct hk_cs *cs)
+{
+   static int on = -1;
+   if (on < 0)
+      on = debug_get_bool_option("HK_TR_FORCEOV", false);
+
+   return on && cs->cr.width <= 512 && cs->cr.height <= 256 &&
+          !cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15 &&
+          !HK_PERF(dev, NOOVERLAP);
+}
+
 static void
 asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
                        struct hk_cs *cs, struct drm_asahi_cmd_render *c)
@@ -271,6 +284,24 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
       !(pending && (cs->cr.vertex_images || cs->cr.vertex_stores)) &&
       !cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15 &&
       !HK_PERF(dev, NOOVERLAP);
+
+   /* [tr] tahold: HK_TR_FORCEOV=1 flags every render of at most 512x256
+    * (no store wait), its dependencies or not: the bound of what the flag
+    * gains Cyberpunk 2077's small renders, whose pictures it may break */
+   if (!overlap && hk_tr_forceov(dev, cs))
+      overlap = true;
+
+   /* [tr] tahold: the proof that the rule ran: a render it let overlap
+    * that r351's held (a dependency on memory writes, no stores pending) */
+   if (overlap && !mem_dep &&
+       (cs->cr.vertex_dep_mem || (queue->head_carry & HK_HEAD_MEM))) {
+      static bool told;
+      if (!told) {
+         told = true;
+         fprintf(stderr, "hk: [tr] tahold: a render's dependency on memory "
+                         "writes, no stores pending, overlaps\n");
+      }
+   }
 
    if (overlap)
       c->flags |= DRM_ASAHI_RENDER_OVERLAP_VERTEX;
@@ -1536,6 +1567,7 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
       merged->fs_stores |= cs->fs_stores;
       merged->att_linear |= cs->att_linear;
       merged->cr.vertex_images |= cs->cr.vertex_images;
+      merged->cr.tr_vik |= cs->cr.tr_vik; /* [tr] tahold */
 
       /* A joined pass's vertex stage waited for the renders before it, but
        * for the passes it joins: the render waits for those (rpmerge; a
@@ -1545,6 +1577,12 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
          merged->cr.vertex_dep_mem |= cs->cr.vertex_dep_mem;
          merged->cr.vertex_dep_image |= cs->cr.vertex_dep_image;
          merged->cr.vertex_dep_exec |= cs->cr.vertex_dep_exec;
+         /* [tr] tahold */
+         merged->cr.tr_why |= cs->cr.tr_why;
+         for (unsigned k = 0; k < 3; ++k) {
+            merged->cr.tr_m[k] |= cs->cr.tr_m[k];
+            merged->cr.tr_i[k] |= cs->cr.tr_i[k];
+         }
       }
 
       if (merged->cr.dbias_is_int == U_TRISTATE_UNSET)
@@ -1716,7 +1754,8 @@ hk_tr_submit_end(void)
  * other times only, its end printed 0) and its line
  */
 static struct hk_tr_slot
-hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
+hk_tr_cs(struct hk_device *dev, struct hk_queue *queue, struct hk_tr_sub *s,
+         const struct hk_cs *cs)
 {
    struct hk_tr_slot r = {0};
 
@@ -1752,6 +1791,37 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
       fprintf(tr_passlog, " zls=%x", zls);
       if (cs->cr.tr_bar)
          fprintf(tr_passlog, " bar=%u", cs->cr.tr_bar);
+
+      /* [tr] tahold: asahi_fill_vdm_command's overlap and its terms: the
+       * render's dependencies (hard, through images, of execution), the
+       * command buffers' share (head_carry), the queue's pending one, the
+       * vertex side's images (HK_TR_VIK_*) and stores, a store wait; the
+       * rules that set them (HK_TR_WHY_*), the barriers' masks since the
+       * render before (memory, image: src/dst/src access) and the command
+       * buffer
+       */
+      bool vm = cs->cr.vertex_dep_mem || (queue->head_carry & HK_HEAD_MEM);
+      bool pend = cs->cr.vertex_dep_image || cs->cr.vertex_dep_exec ||
+                  queue->vertex_dep_pending ||
+                  (queue->head_carry & HK_HEAD_SOFT);
+      bool ov = !cs->cr.vertex_dep && !(vm && queue->stores_pending) &&
+                !(queue->head_carry & HK_HEAD_DEP) &&
+                !(pend && (cs->cr.vertex_images || cs->cr.vertex_stores)) &&
+                !cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15 &&
+                !HK_PERF(dev, NOOVERLAP);
+      fprintf(tr_passlog,
+              " ov=%u fo=%u vd=%u%u%u hc=%x qp=%u vi=%u/%x vst=%u ws=%u why=%x"
+              " mb=%" PRIx64 "/%" PRIx64 "/%" PRIx64 " ib=%" PRIx64
+              "/%" PRIx64 "/%" PRIx64 " cb=%x vm=%u sp=%u fst=%u al=%u",
+              ov, !ov && hk_tr_forceov(dev, cs), cs->cr.vertex_dep,
+              cs->cr.vertex_dep_image,
+              cs->cr.vertex_dep_exec, queue->head_carry,
+              queue->vertex_dep_pending, cs->cr.vertex_images, cs->cr.tr_vik,
+              cs->cr.vertex_stores, cs->cr.wait_stores, cs->cr.tr_why,
+              cs->cr.tr_m[0], cs->cr.tr_m[1], cs->cr.tr_m[2], cs->cr.tr_i[0],
+              cs->cr.tr_i[1], cs->cr.tr_i[2],
+              (unsigned)(((uintptr_t)cs->cmd >> 4) & 0xffffff), vm,
+              queue->stores_pending, cs->fs_stores, cs->att_linear);
    }
    fprintf(tr_passlog, " cmds=%u calls=%u", cs->stats.cmds, cs->stats.calls);
    if (cs->type == HK_CS_VDM)
@@ -1827,7 +1897,7 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
              unsigned *nr_cdm, struct hk_tr_sub *tr)
 {
    /* [tr] HK_TR_PASSLOG */
-   struct hk_tr_slot tr_slot = hk_tr_cs(tr, cs);
+   struct hk_tr_slot tr_slot = hk_tr_cs(dev, queue, tr, cs);
 
    /* Barrier on previous command */
    struct drm_asahi_cmd_header header =

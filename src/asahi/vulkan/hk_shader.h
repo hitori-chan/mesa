@@ -111,7 +111,9 @@ struct hk_shader_info {
          bool use_prolog;
          /* The shader samples, reads or writes an image */
          bool accesses_images;
-         uint8_t _pad[6];
+         /* [tr] tahold: HK_TR_VIK_* of the stage before its lowering */
+         uint8_t tr_vik;
+         uint8_t _pad[5];
       } vs;
 
       struct {

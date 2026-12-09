@@ -2548,6 +2548,34 @@ lower_per_primitive_input(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* [tr] tahold: a stage's texture and image instructions before its lowering
+ * (which makes a texel buffer's a 2D image's), as HK_TR_VIK_* */
+static unsigned
+hk_tr_vik(nir_shader *nir)
+{
+   unsigned vik = 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex) {
+               bool buf =
+                  nir_instr_as_tex(instr)->sampler_dim == GLSL_SAMPLER_DIM_BUF;
+               vik |= buf ? HK_TR_VIK_TEXBUF : HK_TR_VIK_TEX;
+            } else if (instr->type == nir_instr_type_intrinsic &&
+                       nir_intrinsic_has_image_dim(
+                          nir_instr_as_intrinsic(instr))) {
+               bool buf = nir_intrinsic_image_dim(nir_instr_as_intrinsic(
+                             instr)) == GLSL_SAMPLER_DIM_BUF;
+               vik |= buf ? HK_TR_VIK_IMGBUF : HK_TR_VIK_IMG;
+            }
+         }
+      }
+   }
+
+   return vik;
+}
+
 /* Whether the shader has any texture or image instruction */
 static bool
 hk_accesses_images(nir_shader *nir)
@@ -3159,6 +3187,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
          BITSET_LAST_BIT(shader->info.vs.attrib_components_read), 4);
       kill_psiz = key->vs.kill_psiz;
       shader->info.vs.accesses_images = hk_accesses_images(nir);
+      /* [tr] tahold: hk_compile_shaders' classification */
+      shader->info.vs.tr_vik = nir->info.vs.blit_sgprs_amd << 1;
    } else if (sw_stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_per_primitive_input,
                nir_metadata_control_flow, NULL);
@@ -4054,6 +4084,11 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
          }
       }
 
+      /* [tr] tahold: the vertex stage's image accesses, before the
+       * lowering makes a texel buffer's a 2D image's */
+      unsigned tr_vik = nir->info.stage == MESA_SHADER_VERTEX
+                           ? hk_tr_vik(nir) : 0;
+
       /* A captured stage prints its own NIR, names included */
       if (info->internal_flags &
           VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA) {
@@ -4065,6 +4100,10 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
                                    hk_features);
          infos[i].nir = nir;
       }
+
+      /* [tr] tahold: carried to hk_compile_nir in a field only AMD reads */
+      if (nir->info.stage == MESA_SHADER_VERTEX)
+         nir->info.vs.blit_sgprs_amd = (tr_vik >> 1) & 0xf;
 
       if (nir->xfb_info) {
          /* Fold constant offset srcs for IO. */

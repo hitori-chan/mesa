@@ -4794,6 +4794,22 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
    cs->fs_stores |= fs && fs->info.fs.writes_memory;
 
+   /* [tr] tahold: how the draws' vertex side reaches images */
+   {
+      struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
+      bool plain =
+         vs && hw_vs == &vs->variants[HK_VS_VARIANT_HW] &&
+         !gfx->shaders[MESA_SHADER_TESS_CTRL] &&
+         !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
+         !gfx->shaders[MESA_SHADER_GEOMETRY] &&
+         !gfx->shaders[MESA_SHADER_TASK] && !gfx->shaders[MESA_SHADER_MESH];
+      if (!plain)
+         cs->cr.tr_vik |= HK_TR_VIK_OTHER;
+      else
+         cs->cr.tr_vik |= hw_vs->info.vs.tr_vik |
+                          (hw_vs->info.vs.accesses_images ? HK_TR_VIK_LOWERED : 0);
+   }
+
    /* Only a plain vertex shader's accesses are followed */
    if (!cs->cr.vertex_images) {
       struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
