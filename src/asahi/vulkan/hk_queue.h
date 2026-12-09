@@ -18,6 +18,7 @@ struct hk_device;
  * only (hk_queue_head) */
 #define HK_HEAD_DEP  (1 << 0)
 #define HK_HEAD_SOFT (1 << 1)
+#define HK_HEAD_MEM  (1 << 2)
 
 struct hk_queue {
    struct vk_queue vk;
@@ -53,12 +54,18 @@ struct hk_queue {
    bool vertex_dep_pending;
 
    /* G15: what the command buffers submitted before leave for the next one's
-    * first render: a dependency (tail_dep), one through images or of
-    * execution only (tail_soft), and the stages that the writes they made
-    * available reach since a render last waited (avail); the next render's
-    * share of it (head_carry, HK_HEAD_*), set while it is submitted
-    * (hk_queue_head) */
-   bool tail_dep, tail_soft;
+    * first render: a dependency (tail_dep), one on memory writes (tail_mem),
+    * one through images or of execution only (tail_soft), and the stages
+    * that the writes they made available reach since a render last waited
+    * (avail); the next render's share of it (head_carry, HK_HEAD_*), set
+    * while it is submitted (hk_queue_head) */
+   bool tail_dep, tail_mem, tail_soft;
+
+   /* G15: a render since the last one that waited for the render before it
+    * (that one included) stored to memory a later vertex stage may read as
+    * memory: its shaders' stores, or its linear attachments (vertex_dep_mem)
+    */
+   bool stores_pending;
    VkPipelineStageFlags2 avail;
    uint8_t head_carry;
 

@@ -244,16 +244,21 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    /* A render with no dependency on render work before it may run its vertex
     * stage under the earlier renders' fragment stages: one through images or
     * of execution only counts only if its vertex side accesses images or
-    * stores (hk_cmd_buffer_dependency). A command buffer's first render adds
-    * what the command buffers before it left (head_carry, hk_queue_head). One that did not count stays pending
-    * for the renders after it until a render waits, as the kernel may run a
-    * vertex stage several renders ahead.
+    * stores (hk_cmd_buffer_dependency), one on memory writes only if a render
+    * since the last one that waited stored to memory (stores_pending,
+    * hk_vertex_dep_mem). A command buffer's first render adds what the
+    * command buffers before it left (head_carry, hk_queue_head). One that did
+    * not count stays pending for the renders after it until a render waits,
+    * as the kernel may run a vertex stage several renders ahead.
     */
+   bool mem_dep =
+      (cs->cr.vertex_dep_mem || (queue->head_carry & HK_HEAD_MEM)) &&
+      queue->stores_pending;
    bool pending = cs->cr.vertex_dep_image || cs->cr.vertex_dep_exec ||
                   queue->vertex_dep_pending ||
                   (queue->head_carry & HK_HEAD_SOFT);
    bool overlap =
-      !cs->cr.vertex_dep && !(queue->head_carry & HK_HEAD_DEP) &&
+      !cs->cr.vertex_dep && !mem_dep && !(queue->head_carry & HK_HEAD_DEP) &&
       !(pending && (cs->cr.vertex_images || cs->cr.vertex_stores)) &&
       !cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15 &&
       !HK_PERF(dev, NOOVERLAP);
@@ -261,6 +266,12 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    if (overlap)
       c->flags |= DRM_ASAHI_RENDER_OVERLAP_VERTEX;
    queue->vertex_dep_pending = overlap && pending;
+
+   /* A render that waits follows the stores of the renders before it; its
+    * own, and those of one that overlaps, stay pending */
+   queue->stores_pending = (overlap && queue->stores_pending) ||
+                           cs->fs_stores || cs->cr.vertex_stores ||
+                           cs->att_linear;
 
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
@@ -1406,7 +1417,8 @@ hk_join_zls(struct agx_zls_control_packed *out, struct hk_cs **all,
  * writes they made available (avail) into the barriers this one records
  * before a render waits, which may chain to each other's (their destination
  * stages taken whole). A chain into those that reach the vertex stage as
- * memory is a dependency, through an image one through images.
+ * memory is a dependency on memory writes (hk_vertex_dep_mem), through an
+ * image one through images.
  * A render that waited at recording follows every render before it, so the
  * writes made available before it end there; one that waits only for the
  * carried dependency leaves them, which is no less safe.
@@ -1414,26 +1426,32 @@ hk_join_zls(struct agx_zls_control_packed *out, struct hk_cs **all,
 static uint8_t
 hk_queue_head(struct hk_queue *queue, const struct hk_cmd_buffer *cmd)
 {
+   struct hk_device *dev = hk_queue_device(queue);
    VkPipelineStageFlags2 avail = queue->avail;
 
    if (avail & cmd->head_src)
       avail |= cmd->head_dst;
 
-   bool dep = queue->tail_dep || (avail & cmd->head_mem);
-   bool soft = queue->tail_soft || (avail & cmd->head_img);
+   bool chain_mem = avail & cmd->head_mem;
+   bool dep = queue->tail_dep || (chain_mem && HK_PERF(dev, MEMDEP));
+   bool mem = queue->tail_mem || (chain_mem && !HK_PERF(dev, MEMDEP));
+   bool soft = queue->tail_soft || (avail & cmd->head_img) || mem;
 
    if (cmd->rendered) {
       queue->avail = (cmd->head_live ? avail : 0) | cmd->tail_avail;
       queue->tail_dep = cmd->tail_dep;
+      queue->tail_mem = cmd->tail_mem;
       queue->tail_soft = cmd->tail_soft;
    } else {
       /* No render: what it leaves adds to what was left before it */
       queue->avail = avail | cmd->tail_avail;
       queue->tail_dep = dep || cmd->tail_dep;
+      queue->tail_mem = mem || cmd->tail_mem;
       queue->tail_soft = soft || cmd->tail_soft;
    }
 
-   return (dep ? HK_HEAD_DEP : 0) | (soft ? HK_HEAD_SOFT : 0);
+   return (dep ? HK_HEAD_DEP : 0) | (mem ? HK_HEAD_MEM : 0) |
+          (soft ? HK_HEAD_SOFT : 0);
 }
 
 static void
@@ -1476,6 +1494,8 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
       merged->cr.process_empty_tiles |= cs->cr.process_empty_tiles;
       merged->cr.wait_stores |= cs->cr.wait_stores;
       merged->cr.vertex_stores |= cs->cr.vertex_stores;
+      merged->fs_stores |= cs->fs_stores;
+      merged->att_linear |= cs->att_linear;
       merged->cr.vertex_images |= cs->cr.vertex_images;
 
       /* A joined pass's vertex stage waited for the renders before it, but
@@ -1483,6 +1503,7 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
        * command buffer's first pass in a chain joins one, xrpm) */
       if (cs->merge_prev || cs->xrpm_first) {
          merged->cr.vertex_dep |= cs->cr.vertex_dep;
+         merged->cr.vertex_dep_mem |= cs->cr.vertex_dep_mem;
          merged->cr.vertex_dep_image |= cs->cr.vertex_dep_image;
          merged->cr.vertex_dep_exec |= cs->cr.vertex_dep_exec;
       }

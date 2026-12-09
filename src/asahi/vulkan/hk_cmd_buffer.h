@@ -221,6 +221,15 @@ struct hk_render_registers {
     * pass's fragment stage */
    bool vertex_dep;
 
+   /* G15: a barrier made memory writes visible to the pass's vertex stage
+    * (a memory or buffer barrier with writes in its first scope, or one
+    * chained as memory to them), and the vertex side reaches memory only
+    * through images or the earlier renders' shader stores: it waits only if a
+    * render since the last one that waited stored to memory (stores_pending,
+    * asahi_fill_vdm_command); else it counts as vertex_dep_image and
+    * vertex_dep_exec do (HK_PERFTEST=memdep: as vertex_dep) */
+   bool vertex_dep_mem;
+
    /* G15: the pass is its command buffer's first: what the command buffers
     * submitted before it left counts too (hk_queue_head) */
    bool vertex_dep_head;
@@ -704,6 +713,10 @@ struct hk_cs {
    /* VDM: a draw's fragment shader writes memory */
    bool fs_stores;
 
+   /* VDM: an attachment or a resolve attachment is linear: what the render
+    * stores there a buffer that aliases it may read (vertex_dep_mem) */
+   bool att_linear;
+
    /* VDM: the ZLS word before hk_trim_zls, and the depth and stencil
     * accesses of its pass's draws (HK_ZS_*; all of its attachments' for a
     * stream that is not its pass's last): a render chain that joins passes
@@ -896,9 +909,9 @@ struct hk_cmd_buffer {
     */
    bool simultaneous;
 
-   /* The next render's vertex_dep, vertex_dep_image and vertex_dep_exec
-    * (struct hk_render_registers) */
-   bool vertex_dep, vertex_dep_image, vertex_dep_exec;
+   /* The next render's vertex_dep, vertex_dep_mem, vertex_dep_image and
+    * vertex_dep_exec (struct hk_render_registers) */
+   bool vertex_dep, vertex_dep_mem, vertex_dep_image, vertex_dep_exec;
 
    /* G15: no render recorded yet: the next is the command buffer's first
     * (head); no render whose vertex stage waits recorded yet (head_live), and
@@ -911,11 +924,11 @@ struct hk_cmd_buffer {
    VkPipelineStageFlags2 head_src, head_dst, head_mem, head_img;
 
    /* G15: at the end, what the barriers after the last render leave for the
-    * next command buffer's first render: a dependency (tail_dep) or one
-    * through images or of execution only (tail_soft), and the stages that
-    * avail_mem and avail_img reach (tail_avail); whether it recorded a render
-    * (rendered) */
-   bool tail_dep, tail_soft, rendered;
+    * next command buffer's first render: a dependency (tail_dep), one on
+    * memory writes (tail_mem, as vertex_dep_mem) or one through images or of
+    * execution only (tail_soft), and the stages that avail_mem and avail_img
+    * reach (tail_avail); whether it recorded a render (rendered) */
+   bool tail_dep, tail_mem, tail_soft, rendered;
    VkPipelineStageFlags2 tail_avail;
 
    /* rpmerge: the render pass instance that ended last, which

@@ -301,7 +301,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    bool headwait = HK_PERF(dev, HEADWAIT);
 
    cmd->vertex_dep = headwait;
-   cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
+   cmd->vertex_dep_mem = cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
    cmd->avail_mem = cmd->avail_img = 0;
    cmd->head = cmd->head_live = !headwait;
    cmd->head_src = cmd->head_dst = cmd->head_mem = cmd->head_img = 0;
@@ -353,6 +353,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    /* G15: what the barriers after the last render leave for the next
     * command buffer's first render (hk_queue_head) */
    cmd->tail_dep = cmd->vertex_dep;
+   cmd->tail_mem = cmd->vertex_dep_mem;
    cmd->tail_soft = cmd->vertex_dep_image || cmd->vertex_dep_exec;
    cmd->tail_avail = cmd->avail_mem | cmd->avail_img;
    cmd->rendered = false;
@@ -454,6 +455,33 @@ hk_render_to_render(VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst)
 }
 
 /*
+ * A dependency that makes memory writes visible to the next render's vertex
+ * stage. What that stage may read of them as memory, not through an image, is
+ * only what the earlier renders' shaders stored (or their linear
+ * attachments): a transfer that writes a buffer runs as compute (hk_cmd_copy,
+ * the meta copies to a buffer, the query copies), which a render waits for as
+ * for any compute work, and the attachments and the images a transfer draws
+ * are read through images. Whether such stores are pending is known at
+ * submission (vertex_dep_mem, asahi_fill_vdm_command); without them the
+ * dependency is one through images and of execution only. HK_PERFTEST=memdep:
+ * the vertex stage waits whatever was stored.
+ */
+static void
+hk_vertex_dep_mem(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (HK_PERF(dev, MEMDEP)) {
+      cmd->vertex_dep = true;
+      return;
+   }
+
+   cmd->vertex_dep_mem = true;
+   cmd->vertex_dep_image = true;
+   cmd->vertex_dep_exec = true;
+}
+
+/*
  * A barrier chained to writes (hk_chain) that reaches the next render's
  * vertex stage. Writes chained as memory reach it as memory through a memory
  * or buffer barrier, whose visibility covers all memory; an image barrier's
@@ -468,7 +496,7 @@ hk_chained_vertex_dep(struct hk_cmd_buffer *cmd, unsigned chained, bool image)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (chained == 2 && (!image || HK_PERF(dev, IMGCHAIN))) {
-      cmd->vertex_dep = true;
+      hk_vertex_dep_mem(cmd);
    } else {
       cmd->vertex_dep_image = true;
       cmd->vertex_dep_exec = true;
@@ -522,7 +550,8 @@ hk_chain(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
  * the previous reads only: from the vertex side, whose stages run in order,
  * that holds anyway; from the fragment side the next render's vertex stage
  * must wait only if it stores (or accesses images, for writes chained from an
- * image's). A write keeps the next vertex stage waiting.
+ * image's). A write keeps the next vertex stage waiting if a render stored to
+ * memory (hk_vertex_dep_mem).
  */
 static void
 hk_memory_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
@@ -539,7 +568,7 @@ hk_memory_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
    }
 
    if (writes)
-      cmd->vertex_dep = true;
+      hk_vertex_dep_mem(cmd);
    else if (chained)
       hk_chained_vertex_dep(cmd, chained, false);
    else if (!hk_vertex_side(src))
@@ -2605,6 +2634,23 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                prog->b.workgroup, barrier & AGX_BARRIER_ALL);
 }
 
+/* Whether an attachment's view has a linear plane (vertex_dep_mem) */
+static bool
+hk_view_linear(const struct hk_image_view *view)
+{
+   if (!view)
+      return false;
+
+   const struct hk_image *image =
+      container_of(view->vk.image, struct hk_image, vk);
+   for (unsigned p = 0; p < view->plane_count; ++p) {
+      if (image->planes[view->planes[p].image_plane].layout.tiling ==
+          AIL_TILING_LINEAR)
+         return true;
+   }
+   return false;
+}
+
 void
 hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -2626,12 +2672,23 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->att_views[HK_MAX_RTS] = render->depth_att.iview;
    cs->att_views[HK_MAX_RTS + 1] = render->stencil_att.iview;
 
+   cs->att_linear = false;
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      cs->att_linear |= hk_view_linear(render->color_att[i].iview) ||
+                        hk_view_linear(render->color_att[i].resolve_iview);
+   }
+   cs->att_linear |= hk_view_linear(render->depth_att.iview) ||
+                     hk_view_linear(render->depth_att.resolve_iview) ||
+                     hk_view_linear(render->stencil_att.iview) ||
+                     hk_view_linear(render->stencil_att.resolve_iview);
+
    /* Assume this is not the first control stream of the render pass, so
     * initially use the partial background/EOT program and ZLS control.
     * hk_BeginRendering/hk_EndRendering will override.
     */
    cs->cr = render->cr;
    cs->cr.vertex_dep = cmd->vertex_dep;
+   cs->cr.vertex_dep_mem = cmd->vertex_dep_mem;
    cs->cr.vertex_dep_image = cmd->vertex_dep_image;
    cs->cr.vertex_dep_exec = cmd->vertex_dep_exec;
    cs->cr.vertex_dep_head = cmd->head;
@@ -2642,7 +2699,8 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cmd->avail_mem = cmd->avail_img = 0;
       cmd->head_live = false;
    }
-   cmd->vertex_dep = cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
+   cmd->vertex_dep = cmd->vertex_dep_mem = false;
+   cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
    cs->cr.bg.main = render->cr.bg.partial;
    cs->cr.eot.main = render->cr.eot.partial;
    cs->cr.zls_control = render->cr.zls_control_partial;
