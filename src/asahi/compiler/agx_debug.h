@@ -221,15 +221,23 @@ uint32_t agx_g15_pre(void);
  * tgbar, a threadgroup barrier at threadgroup scope, 0x961 (a3_barrier);
  * elsec, an else side of copies alone (constants, uniforms, registers into
  * registers dead across the then side, after RA) made before the if, its else
- * dropped (agx_opt_else_copies) */
+ * dropped (agx_opt_else_copies); onetrip, a loop that never takes its back
+ * edge (DXIL's breakable blocks) as plain control flow, as Apple's code has
+ * none (agx_nir_opt_one_trip_loops); otunroll (off), with onetrip, a loop
+ * around one may then be unrolled, not kept rolled as it was; otflag (on),
+ * with onetrip, also the loops whose breaks need a flag */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
    AGX_G15_CF_ELSEC = BITFIELD_BIT(2),
+   AGX_G15_CF_ONETRIP = BITFIELD_BIT(3),
+   AGX_G15_CF_OTUNROLL = BITFIELD_BIT(4),
+   AGX_G15_CF_OTFLAG = BITFIELD_BIT(5),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
-   (AGX_G15_CF_JMP | AGX_G15_CF_TGBAR | AGX_G15_CF_ELSEC)
+   (AGX_G15_CF_JMP | AGX_G15_CF_TGBAR | AGX_G15_CF_ELSEC |                    \
+    AGX_G15_CF_ONETRIP | AGX_G15_CF_OTFLAG)
 
 uint32_t agx_g15_cf(void);
 

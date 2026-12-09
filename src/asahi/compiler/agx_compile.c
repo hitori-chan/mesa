@@ -148,6 +148,9 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"jmp", AGX_G15_CF_JMP, "G15: a jmp_exec_none over every if and else side of 5 instructions or more without a barrier or pixel fence, as Apple's code has, not Mesa's cost estimate (agx_opt_jmp_none)"},
    {"tgbar", AGX_G15_CF_TGBAR, "G15: a threadgroup barrier at threadgroup scope (0x961), as Apple's threadgroup_barrier(mem_threadgroup), not 0x361 (a3_barrier)"},
    {"elsec", AGX_G15_CF_ELSEC, "G15: an if whose else side only copies constants, uniforms or registers into registers dead across its then side has the copies made before the if, as Apple's code, and its else dropped (agx_opt_else_copies)"},
+   {"onetrip", AGX_G15_CF_ONETRIP, "G15: a loop that never takes its back edge (DXIL's breakable blocks, loop { ... break }, with breaks inside nested ifs) as plain control flow, a flag where a break sits below the body's top level, as Apple's code has no such loop (agx_nir_opt_one_trip_loops)"},
+   {"otunroll", AGX_G15_CF_OTUNROLL, "G15: with onetrip, a loop around a one-trip loop may be unrolled once the one-trip loop is gone (nir_opt_loop_unroll's own rule), not kept as it was (dont_unroll)"},
+   {"otflag", AGX_G15_CF_OTFLAG, "G15: with onetrip, also the one-trip loops whose breaks need the flag (a break inside an if whose side does not always leave); without it those stay loops"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -5381,6 +5384,11 @@ agx_optimize_loop_nir(nir_shader *nir)
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_constant_folding);
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_undef);
       NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_loop_unroll);
+
+      if (agx_g15_cf() & AGX_G15_CF_ONETRIP)
+         NIR_LOOP_PASS(progress, skip, nir, agx_nir_opt_one_trip_loops,
+                       agx_g15_cf() & AGX_G15_CF_OTUNROLL,
+                       agx_g15_cf() & AGX_G15_CF_OTFLAG);
    } while (progress);
 
    _mesa_set_destroy(skip, NULL);
