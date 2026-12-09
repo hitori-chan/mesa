@@ -44,7 +44,7 @@ agx3_pack_h = custom_target(
   output : 'agx3_pack.h',
   command : [prog_python, '@INPUT@'],
   capture : true,
-  depend_files : files('isa.py'),
+  depend_files : files('isa.py', 'agx3-operands.txt'),
 )
 
 idep_agx3_pack_h = declare_dependency(
