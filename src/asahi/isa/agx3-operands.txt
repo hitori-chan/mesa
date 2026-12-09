@@ -1,0 +1,267 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# AGX3.xml's operand order, by instruction (gen-pack.py)
+mov_imm7 vdst imm7
+mov_imm32 vdst imm32 group
+get_sr g vdst sr
+get_stack g q vdst stack_src wait unk
+device_load g type mask memreg membase memidx_load shift offset wait l1 q0 q1 unk
+device_store g type mask memreg membase memidx_store shift offset wait l1 q0 unk
+ldtps g type mask memreg tpsidx offset q wait shift unk unk2
+sttps g type mask memreg tpsidx offset lu wait shift unk unk2
+texture_gather g0 g1 component texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp
+texture_gather_2d_array g0 g1 component texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp
+texture_gather_offset g0 g1 component texreg ts cr q1 q2 wait unk ss usmp utex q3 offset sparse rtex rsmp
+texture_gather_offset_2d_array g0 g1 component texreg ts cr q1 q2 wait unk ss usmp utex q3 offset sparse rtex rsmp
+texture_sample g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_sample_2d_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_sample_3d g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_sample_cube g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_sample_cube_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_sample_auto g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp b26
+texture_sample_auto_1d g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp b26
+texture_sample_auto_1d_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp b26
+texture_sample_auto_2d_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp b26
+texture_sample_auto_2d_ms g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp b26
+texture_sample_auto_2d_ms_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp b26
+texture_sample_auto_3d g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp b26
+texture_sample_auto_cube g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp b26
+texture_sample_auto_cube_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 sparse rtex rsmp b26
+texture_load g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex lod sparse rtex rsmp b26
+texture_load_2d_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex lod sparse rtex rsmp b26
+texture_load_3d g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex lod sparse rtex rsmp b26
+texture_load_cube g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex lod sparse rtex rsmp b26
+texture_load_cube_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex lod sparse rtex rsmp b26
+texture_load_nolod g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_load_nolod_1d g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_load_nolod_1d_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_load_nolod_2d_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_load_nolod_2d_ms g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_load_nolod_2d_ms_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_load_nolod_3d g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_load_nolod_cube g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_load_nolod_cube_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex sparse rtex rsmp b26
+texture_sample_offset g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 offset sparse rtex rsmp b26
+texture_sample_offset_2d_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 offset sparse rtex rsmp b26
+texture_sample_offset_3d g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 offset sparse rtex rsmp b26
+texture_sample_l0_offset g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 offset sparse rtex rsmp b26
+texture_sample_l0_offset_2d_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 offset sparse rtex rsmp b26
+texture_sample_l0_offset_3d g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 offset sparse rtex rsmp b26
+texture_load_offset g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex lod offset sparse rtex rsmp b26
+texture_load_offset_2d_array g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex lod offset sparse rtex rsmp b26
+texture_load_offset_3d g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex lod offset sparse rtex rsmp b26
+texture_gather_mode g0 g1 component texreg ts cr q1 q2 wait unk ss usmp utex q3 offset mode sparse rtex rsmp
+texture_gather_layer0_mode g0 g1 component texreg ts cr q1 q2 wait unk ss usmp utex q3 offset mode sparse rtex rsmp
+texture_sample_mode g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 offset mode sparse rtex rsmp lodh uoff b26
+texture_load_mode g0 g1 mask texreg ts cr q1 q2 wait unk ss usmp utex q3 offset mode sparse rtex rsmp b26
+mov vdst vsrc group wait
+bitop_unary_zero op vdst vsrc group wait
+bitop_unary_mov5 op vdst vsrc group wait
+and4 vdst vsrc vsrc
+xor4 vdst vsrc vsrc
+or4 vdst vsrc vsrc
+not10 vdst vsrc group wait
+mov10 vdst vsrc group wait
+and10 vdst vsrc vsrc group wait
+andn110 vdst vsrc vsrc group wait
+andn210 vdst vsrc vsrc group wait
+xor10 vdst vsrc vsrc group wait
+or10 vdst vsrc vsrc group wait
+nor10 vdst vsrc vsrc group wait
+xnor10 vdst vsrc vsrc group wait
+orn110 vdst vsrc vsrc group wait
+orn210 vdst vsrc vsrc group wait
+nand10 vdst vsrc vsrc group wait
+bitop10 tt vdst vsrc vsrc group wait
+bitrev fdst vt fsrc group wait unk
+popcount fdst vt fsrc group wait unk
+ffs fdst vt fsrc group wait unk
+bfi fdst vt fsrc fsrc fsrc mask group wait unk
+bfeil fdst vt fsrc fsrc fsrc mask group wait unk
+extr fdst vt fsrc fsrc fsrc mask group wait unk
+shlhi fdst vt fsrc fsrc fsrc mask group wait unk
+shrhi fdst vt fsrc fsrc fsrc mask group wait unk
+asr fdst vt fsrc fsrc group wait unk
+asrh fdst vt fsrc fsrc group wait unk
+st_var crsrc uvslot g wait unk
+allocate_uvb src9 src9 wait unk
+uvst uvpair kind wait unk
+tile_store type mask memreg tilecoord src9 src9 a b lu wait unk
+tile_load g type mask memreg tilecoord src9 src9 a b wait unk
+wait_pix mask f0 f1 wait unk
+signal_pix mask wait unk
+ldcf g atomreg src9 wait unk
+iter idst cfimm mode persp wait unk
+iter_coords idst cfimm itrcrd wait unk
+itrcoords itrsrc reg8x2 sample dcache wait unk
+inctk f25 f24
+zs_emit crsrc g zs wait unk
+movmsk crsrc g wait unk
+pack_imgwir crsrc g src9 imgsrc_b imgsrc_c layout wait unk
+pack_smpir crsrc g src9 imgsrc_c mode wait unk
+pack_smpir2 crsrc g src9 imgsrc_b imgsrc_c mode wait unk
+block_image_store crsrc g membase imgoff flags pcache plu wait unk
+image_write_1d crsrc g membase imgidx lod data wait unk pcache plu q102 q103 q104 q107 q108 q109
+image_write crsrc g membase imgidx lod data wait unk pcache plu q102 q103 q104 q107 q108 q109
+image_write_3d crsrc g membase imgidx lod data wait unk pcache plu q102 q103 q104 q107 q108 q109
+image_write_cube crsrc g membase imgidx lod data wait unk pcache plu q102 q103 q104 q107 q108 q109
+image_write_1d_array crsrc g membase imgidx lod data wait unk pcache plu q102 q103 q104 q107 q108 q109
+image_write_2d_array crsrc g membase imgidx lod data wait unk pcache plu q102 q103 q104 q107 q108 q109
+image_write_cube_array crsrc g membase imgidx lod data wait unk pcache plu q102 q103 q104 q107 q108 q109
+iadd fdst vt wt fsrc fsrc group wait sat q
+isub fdst vt wt fsrc fsrc group wait sat q
+iadd64 fdst vt wt fsrc fsrc group wait q
+isub64 fdst vt wt fsrc fsrc group wait q
+iadd_shift fdst vt wt fsrc fsrc shift group wait q
+isub_shift fdst vt wt fsrc fsrc shift group wait q
+imadd fdst vt fsrc fsrc fsrc group wait sat q
+imsub fdst vt fsrc fsrc fsrc group wait sat q
+ffma4_z1 vdst vsrc vdst vsrc hidden
+ffma4_z0 vdst vsrc vsrc vdst
+ffma6 vdst vsrc vsrc vsrc
+ffma8 vdst vsrc vsrc vsrc wait
+ffma10 vdst vsrc vsrc vsrc group wait sat first
+fmul4 vdst vsrc vsrc
+fmul6 vdst vsrc vsrc wait
+fmul8 vdst vsrc vsrc group wait sat
+fmul_cf vdst vsrc vsrc cfimm cfimm
+fmul12 vdst vsrc vsrc group wait sat
+fadd4 vdst vsrc vsrc
+fadd6 vdst vsrc vsrc wait
+fadd8 vdst vsrc vsrc group wait sat
+fadd10 vdst vsrc vsrc group wait sat
+hfma4_z1 vdst vsrc vdst vsrc
+hfma4_z0 vdst vsrc vsrc vdst
+hfma6 vdst vsrc vsrc vsrc
+hfma8 vdst vsrc vsrc vsrc wait
+hfma10 vdst vsrc vsrc vsrc wait sat first
+hmul4 vdst vsrc vsrc
+hmul6 vdst vsrc vsrc wait
+hmul8 vdst vsrc vsrc wait sat
+hmul10 vdst vsrc vsrc wait sat
+hadd4 vdst vsrc vsrc
+hadd6 vdst vsrc vsrc wait
+hadd8 vdst vsrc vsrc wait sat
+hadd10 vdst vsrc vsrc wait sat
+rint fdst_inv vt fsrc group wait unk
+floor fdst_inv vt fsrc group wait unk
+ceil fdst_inv vt fsrc group wait unk
+trunc fdst_inv vt fsrc group wait unk
+rcp fdst_inv vt fsrc group wait unk
+rcp_cf fdst_inv vt fsrc group wait unk cfimm
+rsqrt fdst_inv vt fsrc group wait unk
+rsqrt_special fdst_inv vt fsrc group wait unk
+dfdx fdst_inv vt fsrc group wait unk end_helpers
+dfdy fdst_inv vt fsrc group wait unk end_helpers
+sinc fdst_inv vt fsrc group wait unk
+log2 fdst_inv vt fsrc group wait unk
+exp2 fdst_inv vt fsrc group wait unk
+cmpcc6 cc D vsrc vsrc wait
+cmpselcc6 cc D vsrc vsrc wait
+cmpcc10 cc D vsrc vsrc vsrc_omit_r0l vsrc_omit_r0l wait
+cmpselcc10 cc D vsrc vsrc vsrc vsrc wait
+cmpcc14 cc D vsrc vsrc vsrc_omit_r0l vsrc_omit_r0l wait
+cmpselcc14 cc D vsrc vsrc vsrc vsrc wait
+cmpsel6_full0 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full1 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full2 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full3 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full4 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full5 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full6 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full7 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full8 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full9 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full10 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full11 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full12 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel6_full13 cc vdst vsrc vsrc vsrc vsrc group wait
+fmax vdst vsrc vsrc group wait hidden
+fmin vdst vsrc vsrc group wait hidden
+fmaxsse vdst vsrc vsrc group wait hidden
+fminsse vdst vsrc vsrc group wait hidden
+umax vdst vsrc vsrc group wait hidden
+umin vdst vsrc vsrc group wait hidden
+smax vdst vsrc vsrc group wait hidden
+smin vdst vsrc vsrc group wait hidden
+cmov8 cc vdst vsrc vsrc vsrc group wait
+cmpsel10 cc vdst vsrc vsrc vsrc vsrc group wait
+cmpsel14 cc vdst vsrc vsrc vsrc vsrc group wait
+push_exec n An unk
+if A n unk
+else A n unk
+while A n unk
+break A n unk
+pop_exec n unk
+jmp_exec_none branch unk
+jmp_exec_any branch unk
+call branch unk unk
+ret unk unk
+convert_f2i mode fdst vt fsrc group wait unk
+convert_i2f mode fdst vt fsrc rnd group wait unk
+unpack_unorm mode unpack_unorm_dst unpack_unorm_src wait unk
+unpack_float mode unpack_float_dst fsrc wait unk
+pack_unorm mode pack_unorm_dst fsrc fsrc_pack_b wait unk
+pack_float mode fdst fsrc fsrc fsrc fsrc_pack_w wait unk
+icmp_ballot cc fdst vt fsrc fsrc group wait unk
+icmp_quad_ballot cc fdst vt fsrc fsrc group wait unk
+fcmp_ballot cc fdst vt fsrc fsrc group wait unk
+fcmp_quad_ballot cc fdst vt fsrc fsrc group wait unk
+simd_shuffle fdst vt shsrc fsrc group wait unk
+quad_shuffle fdst vt shsrc fsrc group wait unk
+simd_shuffle_xor fdst vt shsrc fsrc group wait unk
+quad_shuffle_xor fdst vt shsrc fsrc group wait unk
+simd_shuffle_up fdst vt shsrc fsrc group wait unk
+quad_shuffle_up fdst vt shsrc fsrc group wait unk
+simd_shuffle_down fdst vt shsrc fsrc group wait unk
+quad_shuffle_down fdst vt shsrc fsrc group wait unk
+simd_shuffle_and_fill_up fdst vt shsrc shsrc fsrc mod group wait unk
+simd_shuffle_and_fill_down fdst vt shsrc shsrc fsrc mod group wait unk
+simd_and fdst redsrc scan wait unk
+simd_or fdst redsrc scan wait unk
+simd_xor fdst redsrc scan wait unk
+simd_umin fdst redsrc scan wait unk
+simd_umax fdst redsrc scan wait unk
+quad_and fdst redsrc scan wait unk
+quad_or fdst redsrc scan wait unk
+quad_xor fdst redsrc scan wait unk
+quad_umin fdst redsrc scan wait unk
+quad_umax fdst redsrc scan wait unk
+simd_iadd fdst redsrc flag scan wait unk
+simd_smin fdst redsrc flag scan wait unk
+simd_smax fdst redsrc flag scan wait unk
+quad_iadd fdst redsrc flag scan wait unk
+quad_smin fdst redsrc flag scan wait unk
+quad_smax fdst redsrc flag scan wait unk
+simd_fadd fdst_inv redsrc flag58 flag59 scan wait unk
+simd_fmul fdst_inv redsrc flag58 flag59 scan wait unk
+quad_fadd fdst_inv redsrc flag58 flag59 scan wait unk
+quad_fmul fdst_inv redsrc flag58 flag59 scan wait unk
+simd_fmin fdst_inv redsrc_inv flag58 flag59 scan wait unk
+simd_fmax fdst_inv redsrc_inv flag58 flag59 scan wait unk
+quad_fmin fdst_inv redsrc_inv flag58 flag59 scan wait unk
+quad_fmax fdst_inv redsrc_inv flag58 flag59 scan wait unk
+simd_hadd fdst redsrc flag56 flag57 flag58 scan wait unk
+simd_hmul fdst redsrc flag56 flag57 flag58 scan wait unk
+quad_hadd fdst redsrc flag56 flag57 flag58 scan wait unk
+quad_hmul fdst redsrc flag56 flag57 flag58 scan wait unk
+threadgroup_load g type mask memreg tgbase tgidx shift offset wait unk
+threadgroup_store type mask memreg tgbase tgidx shift offset wait unk
+threadgroup_atomic g atomreg atomreg tgbase atgidx op shift offset c wait unk
+device_atomic atomreg atombase atomidx op shift offset c wait unk
+device_atomic64 atomreg64 atombase atomidx op shift offset c wait unk
+device_atomic_ret g stackdst atomreg atombase atomidx op shift offset c wait unk
+barrier flags wait unk
+yield src9 wait unk
+scs_release mask type scsbase scsidx shift offset u72 u77 u96 wait unk
+scs_load g type mask scsreg scsbase scsidx shift offset u72 wait unk
+scs_store type mask memreg scsbase scsidx shift offset u72 lu wait unk
+intersect_ray raytable scsidx9 raysrc raysrc k unk2 wait unk
+continue_ray k wait unk
+update_bvh bvhheap bvhidx wait unk
+speclm samples stride shape imageblock threadgroup size
+ldshdr va size
+spectpr cr stack stack2
+stop
+nop
+wait_long wait
+wait wait
