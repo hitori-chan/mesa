@@ -6099,6 +6099,60 @@ agx3_wait_tile_loads(agx_context *ctx)
    }
 }
 
+/* AGX_G15_LAT=srwait: a get_sr is not waited for at once, as Apple's are not
+ * (Cyberpunk 2077's compute main 9643e8b8, 27.2: each waited for at its first
+ * reader, three issued back to back at 0x4742): it delivers in group 0 (the
+ * field a3 packs), and its block waits for group 0 before the first
+ * instruction that reads or writes a register a pending get_sr writes, before
+ * a ninth get_sr (a slot's 8, as agx_insert_waits takes them) and at its
+ * logical end. A wait on group 0 also covers what else delivers there (a cr's
+ * ALU write, a store): waiting more is safe. The get_srs are marked
+ * g15_nosync, their waits placed. Mesa's compute programs read their system
+ * values at the start, each waited for before the next (bd9701fe: six get_srs,
+ * six wait instructions).
+ */
+void
+agx3_wait_srs(agx_context *ctx)
+{
+   if (!(agx_g15_latency() & AGX_G15_LAT_SRWAIT) ||
+       (agx_compiler_debug & AGX_DBG_WAIT))
+      return;
+
+   BITSET_DECLARE(pending, AGX_NUM_REGS);
+
+   agx_foreach_block(ctx, block) {
+      unsigned n = 0;
+      BITSET_ZERO(pending);
+
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+
+         bool sr = I->op == AGX_OPCODE_GET_SR && !agx_is_null(I->dest[0]);
+
+         if (n && ((sr && n >= 8) || a3_touches(I, pending))) {
+            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+            agx_wait(&b, 0);
+            BITSET_ZERO(pending);
+            n = 0;
+         }
+
+         if (sr) {
+            assert(I->dest[0].type == AGX_INDEX_REGISTER);
+            I->g15_nosync = true;
+            BITSET_SET_COUNT(pending, I->dest[0].value,
+                             agx_index_size_16(I->dest[0]));
+            n++;
+         }
+      }
+
+      if (n) {
+         agx_builder b = agx_init_builder(ctx, agx_after_block_logical(block));
+         agx_wait(&b, 0);
+      }
+   }
+}
+
 /* Fold each wait into the next instruction of its block where that one has
  * a wait field, as Apple's B1 code does (its only waits of their own come
  * before an else or a pop_exec, which have none): the instruction waits
