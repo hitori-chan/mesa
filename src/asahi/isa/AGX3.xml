@@ -2242,9 +2242,19 @@
   </encoding>
 
   <!--
-   Texture state: an immediate index, or (bit 8 set) a 16-bit register
-   counting halves (bits 1:7, so r0l..r63h; boot #323). Bit 0 set with
-   bit 8 is a second register form whose meaning is not known.
+   Texture state (libLLVM 32023's smp tree: f96/f97 the number, f103 the
+   file, f104 the size): an immediate index, or (bit 8 set) an operand
+   counting halves, bit 0 its file: 0 a register (bits 1:7, 9: r0l..r127h;
+   boot #323), 1 a uniform (bits 1:7, 9:10: u0l..u255h). Bit 11 is the
+   operand's size: 0 reads the half the field names, 1 the 32-bit
+   register or uniform (the field even). Bits 9:11 are instruction bits
+   122, 123 and 125, so in the 20-byte form only; the 14-byte form reads
+   16 bits (a uniform index past 65,535 read there lost its high bits:
+   vkuidx, 1 1 4 4). Apple's D3DMetal shaders read their heaps' indices
+   as 32-bit uniforms (fields 16-124 in steps of 4) or registers: in 400
+   Cyberpunk 2077 programs every 20-byte texture index from a uniform
+   (1,930) or a register (12) has bit 11 set. For a register, bit 10 is a
+   flag of the tree's (f107), not the number.
   -->
   <encoding name="ts">
     <case>
@@ -2254,11 +2264,35 @@
     <case>
       <exact bit="8">1</exact>
       <exact bit="0">0</exact>
-      <immediate name="reg" bit="1:7"/>
+      <exact bit="11">0</exact>
+      <immediate name="reg" bit="1:7 9"/>
+    </case>
+    <case>
+      <exact bit="8">1</exact>
+      <exact bit="0">0</exact>
+      <exact bit="11">1</exact>
+      <exact bit="1">0</exact>
+      <immediate name="reg" bit="2:7 9" shift="1"/>
+      <property name="size32"/>
+    </case>
+    <case>
+      <exact bit="8">1</exact>
+      <exact bit="0">1</exact>
+      <exact bit="11">0</exact>
+      <immediate name="uniform" bit="1:7 9:10"/>
+    </case>
+    <case>
+      <exact bit="8">1</exact>
+      <exact bit="0">1</exact>
+      <exact bit="11">1</exact>
+      <exact bit="1">0</exact>
+      <immediate name="uniform" bit="2:7 9:10" shift="1"/>
+      <property name="size32"/>
     </case>
   </encoding>
 
-  <!-- Sampler state: the same two forms -->
+  <!-- Sampler state: the same forms (f125/f126, f132, f133; bits 9:11
+       instruction bits 116, 117 and 119) -->
   <encoding name="ss">
     <case>
       <exact bit="8">0</exact>
@@ -2267,7 +2301,30 @@
     <case>
       <exact bit="8">1</exact>
       <exact bit="0">0</exact>
-      <immediate name="reg" bit="1:7"/>
+      <exact bit="11">0</exact>
+      <immediate name="reg" bit="1:7 9"/>
+    </case>
+    <case>
+      <exact bit="8">1</exact>
+      <exact bit="0">0</exact>
+      <exact bit="11">1</exact>
+      <exact bit="1">0</exact>
+      <immediate name="reg" bit="2:7 9" shift="1"/>
+      <property name="size32"/>
+    </case>
+    <case>
+      <exact bit="8">1</exact>
+      <exact bit="0">1</exact>
+      <exact bit="11">0</exact>
+      <immediate name="uniform" bit="1:7 9:10"/>
+    </case>
+    <case>
+      <exact bit="8">1</exact>
+      <exact bit="0">1</exact>
+      <exact bit="11">1</exact>
+      <exact bit="1">0</exact>
+      <immediate name="uniform" bit="2:7 9:10" shift="1"/>
+      <property name="size32"/>
     </case>
   </encoding>
 
@@ -2961,13 +3018,13 @@
     <immediate name="g1" bit="42:44"/>
     <immediate name="component" bit="27:28"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 =11 =1 =0 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 =0"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <immediate name="q3" bit="64"/>
@@ -2990,13 +3047,13 @@
     <immediate name="g1" bit="42:44"/>
     <immediate name="component" bit="27:28"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 =11 =1 =0 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 =0"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <immediate name="q3" bit="64"/>
@@ -3017,13 +3074,13 @@
     <immediate name="g1" bit="42:44"/>
     <modifier name="mask" bit="27:28 37 86" kind="texture_sample_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <modifier name="sparse" bit="81" display="sparse"/>
@@ -3046,13 +3103,13 @@
     <immediate name="g1" bit="42:44"/>
     <modifier name="mask" bit="27:28 37 86" kind="texture_sample_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <immediate name="q3" bit="64"/>
@@ -3080,13 +3137,13 @@
     <immediate name="g1" bit="42:44"/>
     <modifier name="mask" bit="27:28 37 86" kind="texture_load_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <immediate name="lod" bit="59:63 89:94 20"/>
@@ -3110,13 +3167,13 @@
     <immediate name="g1" bit="42:44"/>
     <modifier name="mask" bit="27:28 37 86" kind="texture_load_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <modifier name="sparse" bit="81" display="sparse"/>
@@ -3151,13 +3208,13 @@
     <immediate name="g1" bit="42:44"/>
     <modifier name="mask" bit="27:28 37 86" kind="texture_sample_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <immediate name="q3" bit="64"/>
@@ -3180,13 +3237,13 @@
     <immediate name="g1" bit="42:44"/>
     <modifier name="mask" bit="27:28 37 86" kind="texture_sample_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <immediate name="q3" bit="64"/>
@@ -3209,13 +3266,13 @@
     <immediate name="g1" bit="42:44"/>
     <modifier name="mask" bit="27:28 37 86" kind="texture_load_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <immediate name="lod" bit="59:63 89:94 20"/>
@@ -3247,7 +3304,7 @@
     <immediate name="g1" bit="42:44"/>
     <immediate name="component" bit="27:28"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 =11 =1 =0 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 =0"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
@@ -3288,7 +3345,7 @@
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <immediate name="q3" bit="64"/>
@@ -3307,13 +3364,13 @@
     <immediate name="g1" bit="42:44"/>
     <modifier name="mask" bit="27:28 37 86" kind="texture_sample_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <immediate name="q3" bit="64"/>
@@ -3339,13 +3396,13 @@
     <immediate name="g1" bit="42:44"/>
     <modifier name="mask" bit="27:28 37 86" kind="texture_load_mask"/>
     <dest kind="texreg" bit="3 4:7 22:23 15 27:28 37 86 153"/>
-    <src kind="ts" bit="71 11:14 68:70 87"/>
+    <src kind="ts" bit="71 11:14 68:70 87 122:123 125"/>
     <src kind="cr" bit="8:10 24:25 128"/>
     <immediate name="q1" bit="29"/>
     <immediate name="q2" bit="31"/>
     <modifier name="wait" bit="39:41" kind="wait1"/>
     <modifier name="unk" bit="18:19 36" kind="expect3"/>
-    <src kind="ss" bit="72 32:35 65:67 88"/>
+    <src kind="ss" bit="72 32:35 65:67 88 116:117 119"/>
     <immediate name="usmp" bit="96:99"/>
     <immediate name="utex" bit="100:103"/>
     <immediate name="q3" bit="64"/>
