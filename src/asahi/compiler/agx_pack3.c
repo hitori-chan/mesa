@@ -4188,6 +4188,88 @@ agx3_texops_crs(agx_context *ctx, agx_block *block, agx_instr *I, bool due)
    }
 }
 
+/* An image write's tuple (a3_image_write): the cr, from its first, of
+ * coordinate c (src 1) or data word c (src 0). With two coordinates (2D, a 1D
+ * array's layer as the second): x, y, data x, data y in slots 0-3, data z
+ * and w in 6 and 7. A 2D array's layer is slot 3 and moves data y to slot 5;
+ * a 3D image's z is slot 2 and moves the data to slots 4-7. */
+static unsigned
+a3_imgw_slot(const agx_instr *I, unsigned src, unsigned c)
+{
+   static const uint8_t data_slots[3][4] = {
+      {2, 3, 6, 7}, /* two coordinates */
+      {2, 5, 6, 7}, /* an array's layer */
+      {4, 5, 6, 7}, /* a 3D image's z */
+   };
+   bool is_3d = I->dim == AGX_DIM_3D;
+
+   if (src == 1)
+      return c < 2 ? c : (is_3d ? 2 : 3);
+
+   unsigned ncoords = I->src[1].channels_m1 + 1;
+   return data_slots[ncoords > 2 ? (is_3d ? 2 : 1) : 0][c];
+}
+
+/* AGX_G15_TEXOPS=imgw (with nocollect): an image write's words as a
+ * texture's coordinates (a3_tex_nocollect). Apple's code moves each
+ * coordinate and data word to its cr from the register that holds it
+ * (Cyberpunk 2077's 568be6d3 in D3DMetal's cache: umin cr0, r0, u23; mov cr4,
+ * r3), where Mesa copied the words into a coordinate and a data vector first
+ * (agx_emit_collect) and moved them from there: seven copies a 3D write, in
+ * its loops too (e8baa08f's slice loop, 50 instructions an iteration). The
+ * movs stay at the write, so the tuple's waits do not change. g15_cr_src is
+ * indexed by the cr's slot in the tuple; a register several slots read is
+ * last used by the last mov packed (coordinates, then data). */
+static void
+agx3_imgw_nocollect(agx_block *block, agx_instr *I)
+{
+   unsigned slot[7], reg[7], src[7], n = 0;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      agx_index v = I->src[s];
+      if (v.type != AGX_INDEX_REGISTER || v.size != AGX_SIZE_32)
+         continue;
+
+      unsigned words = s == 1 ? v.channels_m1 + 1 : 4;
+      for (unsigned c = 0; c < words; ++c) {
+         slot[n] = a3_imgw_slot(I, s, c);
+         reg[n] = v.value + 2 * c;
+         src[n++] = s;
+      }
+   }
+
+   BITSET_DECLARE(live, AGX_NUM_REGS);
+   a3_live_after(block, I, live);
+
+   for (unsigned i = 0; i < n; ++i) {
+      unsigned r = reg[i];
+
+      /* another source of the write's (the other vector, the base, the
+       * index), or the word live past it */
+      bool other = false;
+      agx_foreach_src(I, s)
+         other |= s != src[i] && a3_reg_overlaps(I->src[s], r, 2);
+
+      if (other || (BITSET_TEST_COUNT(live, r, 2) && !a3_writes_reg(I, r, 2)))
+         continue;
+
+      a3_tex_nocollect(block, I, slot[i], r);
+   }
+
+   /* packed order: the coordinates' slots, then the data's (the order the
+    * list was built in) */
+   for (unsigned i = 0; i < n; ++i) {
+      agx_index *k = &I->g15_cr_src[slot[i]];
+      for (unsigned j = i + 1; j < n; ++j) {
+         agx_index *l = &I->g15_cr_src[slot[j]];
+         if (k->type == AGX_INDEX_REGISTER && a3_reg_overlaps(*l, k->value, 2)) {
+            l->discard |= k->discard;
+            k->discard = false;
+         }
+      }
+   }
+}
+
 /* agx3_assign_crs's counters, which run on in layout order */
 struct a3_crs {
    unsigned next_vary, next_imgw, last_tex;
@@ -4539,6 +4621,11 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
          agx3_texops_crs(ctx, block, I, due);
       else if (emit && tex && !due && !(agx_compiler_debug & AGX_DBG_OLDBODY))
          agx3_direct_crs(block, I);
+      else if (emit && I->op == AGX_OPCODE_IMAGE_WRITE &&
+               !(agx_compiler_debug & AGX_DBG_OLDBODY) &&
+               (agx_g15_texops() & AGX_G15_TEXOPS_NOCOLLECT) &&
+               (agx_g15_texops() & AGX_G15_TEXOPS_IMGW))
+         agx3_imgw_nocollect(block, I);
 
       for (unsigned g = 0; g < A3_GROUPS; g++) {
          if (pending[g] & crs) {
@@ -5371,28 +5458,26 @@ a3_image_write(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 
    unsigned ncoords = coords.channels_m1 + 1;
 
-   /* The third coordinate: a 3D image's z or an array's layer */
-   bool is_3d = I->dim == AGX_DIM_3D;
-   const uint8_t coord_slot[3] = {0, 1, is_3d ? 2 : 3};
-   static const uint8_t data_slots[3][4] = {
-      {2, 3, 6, 7}, /* two coordinates */
-      {2, 5, 6, 7}, /* an array's layer */
-      {4, 5, 6, 7}, /* a 3D image's z */
-   };
-   const uint8_t *data_slot = data_slots[ncoords > 2 ? (is_3d ? 2 : 1) : 0];
-
+   /* Each word from its vector, or from where it lives (AGX_G15_TEXOPS=imgw,
+    * agx3_imgw_nocollect) */
    for (unsigned c = 0; c < ncoords; ++c) {
+      unsigned slot = a3_imgw_slot(I, 1, c);
       agx_index v = coords;
       v.value += 2 * c;
       v.channels_m1 = 0;
-      a3_mov_cr(a, I, I->vary_cr + coord_slot[c], v, emission);
+      if (!agx_is_null(I->g15_cr_src[slot]))
+         v = I->g15_cr_src[slot];
+      a3_mov_cr(a, I, I->vary_cr + slot, v, emission);
    }
 
    for (unsigned c = 0; c < 4; ++c) {
+      unsigned slot = a3_imgw_slot(I, 0, c);
       agx_index v = data;
       v.value += 2 * c;
       v.channels_m1 = 0;
-      a3_mov_cr(a, I, I->vary_cr + data_slot[c], v, emission);
+      if (!agx_is_null(I->g15_cr_src[slot]))
+         v = I->g15_cr_src[slot];
+      a3_mov_cr(a, I, I->vary_cr + slot, v, emission);
    }
 
    a3_begin(a, I, instr[I->dim], T_IMGW);
@@ -5913,6 +5998,15 @@ a3_touches(const agx_instr *I, const BITSET_WORD *regs)
       if (I->src[s].type == AGX_INDEX_REGISTER &&
           BITSET_TEST_COUNT(regs, I->src[s].value,
                             agx_index_size_16(I->src[s])))
+         return true;
+   }
+
+   /* a texture's or image write's movs to its crs from elsewhere
+    * (nocollect): the copy that read the register is gone */
+   for (unsigned k = 0; k < AGX_G15_CR_SLOTS; ++k) {
+      agx_index S = I->g15_cr_src[k];
+      if (S.type == AGX_INDEX_REGISTER &&
+          BITSET_TEST_COUNT(regs, S.value, agx_index_size_16(S)))
          return true;
    }
 
