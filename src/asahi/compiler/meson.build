@@ -19,6 +19,7 @@ libasahi_agx_files = files(
   'agx_nir_insert_yields.c',
   'agx_nir_lower_tile_raw.c',
   'agx_nir_lower_texture.c',
+  'agx_nir_opt_one_trip_loops.c',
   'agx_nir_opt_preamble.c',
   'agx_lower_64bit.c',
   'agx_lower_divergent_shuffle.c',
