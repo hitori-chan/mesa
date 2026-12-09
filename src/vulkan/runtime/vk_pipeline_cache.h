@@ -77,6 +77,10 @@ struct vk_pipeline_cache_object_ops {
     *
     * returns the created object
     *
+    * A NULL return after reading the blob to its end without an overrun says
+    * the data is good but the object cannot be made now (a device resource
+    * ran out): the disk cache keeps the entry, which it removes otherwise.
+    *
     * This function is optional.
     */
    struct vk_pipeline_cache_object *(*deserialize)(struct vk_pipeline_cache *cache,
