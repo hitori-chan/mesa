@@ -102,6 +102,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_FITSPILL = BITFIELD_BIT(30),
    AGX_G15_LAT_CR64 = BITFIELD_BIT(31),
    AGX_G15_LAT_XTHRU = BITFIELD64_BIT(32),
+   AGX_G15_LAT_SRWAIT = BITFIELD64_BIT(33),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
@@ -114,7 +115,8 @@ enum agx_g15_lat {
     AGX_G15_LAT_CR3D | AGX_G15_LAT_FENCE | AGX_G15_LAT_XFENCE |                \
     AGX_G15_LAT_TG | AGX_G15_LAT_CRGRAD |                                      \
     AGX_G15_LAT_LOOPTHRU | AGX_G15_LAT_SRED | AGX_G15_LAT_SPACES |           \
-    AGX_G15_LAT_FITSPILL | AGX_G15_LAT_CR64 | AGX_G15_LAT_XTHRU)
+    AGX_G15_LAT_FITSPILL | AGX_G15_LAT_CR64 | AGX_G15_LAT_XTHRU |             \
+    AGX_G15_LAT_SRWAIT)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
  * agx_nir_opt_preamble.c; default every arm but uidx, which hangs Cyberpunk
@@ -207,16 +209,21 @@ enum agx_g15_pre {
 uint32_t agx_g15_pre(void);
 
 /* AGX_G15_CF, control flow and barriers as Apple's G15 code has them (default
- * both): jmp, a jmp_exec_none over every if and else side of 5 instructions
+ * all): jmp, a jmp_exec_none over every if and else side of 5 instructions
  * or more, none over a shorter one, as Apple's, not Mesa's cost estimate,
  * which a side holding a barrier or a pixel fence keeps (agx_opt_jmp_none);
- * tgbar, a threadgroup barrier at threadgroup scope, 0x961 (a3_barrier) */
+ * tgbar, a threadgroup barrier at threadgroup scope, 0x961 (a3_barrier);
+ * elsec, an else side of copies alone (constants, uniforms, registers into
+ * registers dead across the then side, after RA) made before the if, its else
+ * dropped (agx_opt_else_copies) */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
+   AGX_G15_CF_ELSEC = BITFIELD_BIT(2),
 };
 
-#define AGX_G15_CF_DEFAULT (AGX_G15_CF_JMP | AGX_G15_CF_TGBAR)
+#define AGX_G15_CF_DEFAULT                                                     \
+   (AGX_G15_CF_JMP | AGX_G15_CF_TGBAR | AGX_G15_CF_ELSEC)
 
 uint32_t agx_g15_cf(void);
 
