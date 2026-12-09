@@ -156,6 +156,15 @@ DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_cf_opt, "AGX_G15_CF", agx_g15_cf_options,
 uint32_t
 agx_g15_cf(void)
 {
+   /* [tr] cs0's proof: the switches' values once a process */
+   static bool said;
+   if (!said) {
+      said = true;
+      fprintf(stderr, "agx: [tr] cs0: AGX_G15_CF 0x%x srwait %d\n",
+              (unsigned)debug_get_option_agx_g15_cf_opt(),
+              !!(agx_g15_latency() & AGX_G15_LAT_SRWAIT));
+   }
+
    return debug_get_option_agx_g15_cf_opt();
 }
 

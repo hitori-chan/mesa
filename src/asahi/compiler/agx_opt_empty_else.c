@@ -4,6 +4,7 @@
  */
 
 #include <stdio.h>
+#include <stdio.h>
 #include "util/list.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
@@ -241,6 +242,14 @@ agx_opt_else_copies(agx_context *ctx)
 
          list_del(&I->link);
          list_addtail(&I->link, &if_->link);
+
+         /* [tr] cs0's proof: once a process */
+         static bool said;
+         if (!said) {
+            said = true;
+            fprintf(stderr, "agx: [tr] elsec: an else side's copy before "
+                            "its if\n");
+         }
       }
    }
 }

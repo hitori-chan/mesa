@@ -6139,6 +6139,15 @@ agx3_wait_srs(agx_context *ctx)
 
          if (sr) {
             assert(I->dest[0].type == AGX_INDEX_REGISTER);
+
+            /* [tr] cs0's proof: a get_sr's wait placed, once a process */
+            static bool said;
+            if (!said) {
+               said = true;
+               fprintf(stderr, "agx: [tr] srwait: a get_sr waited at its "
+                               "first reader\n");
+            }
+
             I->g15_nosync = true;
             BITSET_SET_COUNT(pending, I->dest[0].value,
                              agx_index_size_16(I->dest[0]));
