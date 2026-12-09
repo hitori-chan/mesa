@@ -138,11 +138,12 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
    const uint64_t cdbg = agx_get_compiler_debug();
 
    /* under hwrt the kernel's ray-query feature picks the queries' lowering,
-    * HK_HWRT_CAND their path, HK_HWRT_PIPE the pipelines' traces and
-    * HK_PERFTEST=noahunit their any-hits, ahuloop their slot program's form;
-    * varclamp, descriptor indices. Every bit of the key is taken (the
-    * compiler's flags 0-25 and 60-61), so each of the six is a 64-bit tag
-    * XORed in, no tag in the key when it is off. */
+    * HK_HWRT_CAND their path, HK_HWRT_ELECT=0 their unit words a lane each,
+    * HK_HWRT_PIPE the pipelines' traces and HK_PERFTEST=noahunit their
+    * any-hits, ahuloop their slot program's form; varclamp, descriptor
+    * indices. Every bit of the key is taken (the compiler's flags 0-25 and
+    * 60-61), so each of the seven is a 64-bit tag XORed in, no tag in the
+    * key when it is off. */
    const uint64_t rq_unit =
       !!(pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY);
    const bool hwrt = pdev->dev.params.gpu_generation >= 15 &&
@@ -155,7 +156,8 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                              (pdev->perftest & HK_PERF_VARCLAMP
                                  ? 0x85ebca77c2b2ae63ull : 0) ^
                              (pdev->perftest & HK_PERF_AHULOOP
-                                 ? 0x94d049bb133111ebull : 0);
+                                 ? 0x94d049bb133111ebull : 0) ^
+                             (!hk_hwrt_elect() ? 0xbf58476d1ce4e5b9ull : 0);
 
    return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
            (perf_key << 56) | (((cdbg >> 24) & 1) << 60) |
