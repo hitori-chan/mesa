@@ -119,8 +119,7 @@ enum agx_g15_lat {
     AGX_G15_LAT_SRWAIT)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
- * agx_nir_opt_preamble.c; default every arm but uidx, which hangs Cyberpunk
- * 2077's vertex jobs) */
+ * agx_nir_opt_preamble.c; default every arm) */
 enum agx_g15_texops {
    AGX_G15_TEXOPS_DIRECT    = BITFIELD_BIT(0),
    AGX_G15_TEXOPS_NOCOLLECT = BITFIELD_BIT(1),
@@ -142,8 +141,9 @@ enum agx_g15_texops {
    (AGX_G15_TEXOPS_DIRECT | AGX_G15_TEXOPS_NOCOLLECT |                         \
     AGX_G15_TEXOPS_HOLDBASE | AGX_G15_TEXOPS_LOWPAIRS |                        \
     AGX_G15_TEXOPS_TXFSS | AGX_G15_TEXOPS_FWDBASE | AGX_G15_TEXOPS_LAYER0 |    \
-    AGX_G15_TEXOPS_MASKED | AGX_G15_TEXOPS_GRADS | AGX_G15_TEXOPS_F42HI |      \
-    AGX_G15_TEXOPS_GATHER0 | AGX_G15_TEXOPS_IMGW | AGX_G15_TEXOPS_HIDX)
+    AGX_G15_TEXOPS_MASKED | AGX_G15_TEXOPS_GRADS | AGX_G15_TEXOPS_UIDX |       \
+    AGX_G15_TEXOPS_F42HI | AGX_G15_TEXOPS_GATHER0 | AGX_G15_TEXOPS_IMGW |      \
+    AGX_G15_TEXOPS_HIDX)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
  * (lower_tex_min_lod_g15; default word,imm,txf,entry; hw names word,imm):
