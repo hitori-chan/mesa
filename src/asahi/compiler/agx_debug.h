@@ -135,6 +135,7 @@ enum agx_g15_texops {
    AGX_G15_TEXOPS_F42HI     = BITFIELD_BIT(10),
    AGX_G15_TEXOPS_GATHER0   = BITFIELD_BIT(11),
    AGX_G15_TEXOPS_IMGW      = BITFIELD_BIT(12),
+   AGX_G15_TEXOPS_HIDX      = BITFIELD_BIT(13),
 };
 
 #define AGX_G15_TEXOPS_DEFAULT                                                 \
@@ -142,24 +143,29 @@ enum agx_g15_texops {
     AGX_G15_TEXOPS_HOLDBASE | AGX_G15_TEXOPS_LOWPAIRS |                        \
     AGX_G15_TEXOPS_TXFSS | AGX_G15_TEXOPS_FWDBASE | AGX_G15_TEXOPS_LAYER0 |    \
     AGX_G15_TEXOPS_MASKED | AGX_G15_TEXOPS_GRADS | AGX_G15_TEXOPS_F42HI |      \
-    AGX_G15_TEXOPS_GATHER0 | AGX_G15_TEXOPS_IMGW)
+    AGX_G15_TEXOPS_GATHER0 | AGX_G15_TEXOPS_IMGW | AGX_G15_TEXOPS_HIDX)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
- * (lower_tex_min_lod_g15; default word,imm,txf; hw names word,imm): word, a
- * bias's and gradients' minimum on 2D, 2D array and 3D textures, but an
- * array's bias; imm, an array's bias and minimum where its layer is 0 by
+ * (lower_tex_min_lod_g15; default word,imm,txf,entry; hw names word,imm):
+ * word, a bias's and gradients' minimum on 2D, 2D array and 3D textures, but
+ * an array's bias; imm, an array's bias and minimum where its layer is 0 by
  * construction (a plain view read as an array of one:
  * hk_sampled_views_as_arrays), as F28's immediate layer and a 2D's LOD word
  * (Apple's Cyberpunk form). txf: a fetch of level 0 under a view's minimum
- * goes past the edge, not to a replaced result (agx_nir_lower_texture). */
+ * goes past the edge, not to a replaced result (agx_nir_lower_texture).
+ * entry: such a fetch through a mutable descriptor reads the descriptor's
+ * fetch entry instead, which Honeykrisp writes with the constants past the
+ * edge reads where the minimum is not 0 (hk_descriptor_set.h): no select. */
 enum agx_g15_minlod {
    AGX_G15_MINLOD_WORD    = BITFIELD_BIT(0),
    AGX_G15_MINLOD_ARR_IMM = BITFIELD_BIT(1),
    AGX_G15_MINLOD_TXF     = BITFIELD_BIT(2),
+   AGX_G15_MINLOD_ENTRY   = BITFIELD_BIT(3),
 };
 
 #define AGX_G15_MINLOD_DEFAULT                                                 \
-   (AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM | AGX_G15_MINLOD_TXF)
+   (AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM | AGX_G15_MINLOD_TXF |       \
+    AGX_G15_MINLOD_ENTRY)
 
 uint32_t agx_g15_minlod(void);
 

@@ -9,6 +9,7 @@
 
 #include "hk_private.h"
 
+#include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_object.h"
@@ -125,6 +126,37 @@ static_assert(offsetof(struct hk_storage_image_descriptor_g15,
               "the residency bitmap is where a sampled image's words are");
 static_assert(offsetof(struct hk_storage_image_descriptor_g15, pbe) == 64,
               "the PBE is the third entry");
+
+/*
+ * G15, a sampled image in a mutable binding of 96 B (a storage image's size:
+ * vkd3d-proton's heaps) on a device with the view's minimum LOD (the driconf
+ * hk_image_view_min_lod): a third entry, the fetch entry, which a fetch of
+ * level 0 reads (AGX_G15_MINLOD's entry, hk_nir_lower_descriptors.c). It is
+ * the texture where the view's integer minimum LOD is 0, else the texture with
+ * each channel the constant a fetch past its edge reads (robustImageAccess2's
+ * value through the swizzle: 1 where the swizzle reads 1, else 0), which is
+ * what that fetch must read. So such a fetch selects no coordinate, and
+ * fetches at one coordinate share it; D3DMetal's carry no check at all.
+ */
+struct hk_sampled_image_descriptor_g15_fetch {
+   struct hk_sampled_image_descriptor_g15 sampled;
+   struct agx_texture_packed fetch;
+   uint32_t fetch_pad[2];
+};
+static_assert(sizeof(struct hk_sampled_image_descriptor_g15_fetch) == 96,
+              "three 32 B entries");
+static_assert(offsetof(struct hk_sampled_image_descriptor_g15_fetch, fetch) ==
+                 offsetof(struct hk_storage_image_descriptor_g15, pbe),
+              "the fetch entry is the third entry");
+
+/* Whether a binding's sampled images hold the fetch entry, once the device
+ * reads the view's minimum LOD */
+static inline bool
+hk_binding_has_fetch_entry_g15(const struct hk_descriptor_set_binding_layout *b)
+{
+   return b->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
+          b->stride >= sizeof(struct hk_sampled_image_descriptor_g15_fetch);
+}
 
 /* This has to match nir_address_format_64bit_bounded_global */
 struct hk_buffer_address {
