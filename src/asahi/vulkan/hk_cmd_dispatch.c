@@ -23,11 +23,23 @@
 #include "pool.h"
 
 #include <stdlib.h>
+#include "util/u_debug.h"
 
 void
 hk_cmd_buffer_begin_compute(struct hk_cmd_buffer *cmd,
                             const VkCommandBufferBeginInfo *pBeginInfo)
 {
+}
+
+/* [tr] HK_TR_CSNOBAR's proof: the barriers dropped, counted once a process
+ * at the first and every 4096th
+ */
+void
+hk_tr_nobar_dropped(void)
+{
+   static uint64_t n;
+   if ((n++ & 4095) == 0)
+      fprintf(stderr, "hk: [tr] csnobar: %" PRIu64 " barriers dropped\n", n);
 }
 
 void
@@ -196,6 +208,45 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
    }
    if (k == ARRAY_SIZE(cs->stats.tr_cs))
       cs->stats.tr_cs_other++;
+
+   /* [tr] HK_TR_CSNOBAR=LO-HI[:N]: a direct dispatch of a million
+    * invocations or more of a shader with LO to HI instructions starts a
+    * stream of N dispatches (13: Cyberpunk 2077's raster compute stream, its
+    * first shader 2,160 instructions on r350) whose CDM barriers are dropped
+    * but the last's (hk_cmd_buffer_end_compute_internal), wrong results
+    * allowed (cs0)
+    */
+   static int nobar_lo = -1, nobar_hi, nobar_n = 13;
+   if (nobar_lo < 0) {
+      const char *e = getenv("HK_TR_CSNOBAR");
+      nobar_lo = nobar_hi = 0;
+      if (e && sscanf(e, "%d-%d:%d", &nobar_lo, &nobar_hi, &nobar_n) >= 2)
+         fprintf(stderr, "hk: [tr] csnobar: a stream from a direct dispatch "
+                 "of %d-%d instructions, %d dispatches\n", nobar_lo,
+                 nobar_hi, nobar_n);
+      else
+         nobar_lo = 0;
+   }
+
+   if (nobar_lo && !agx_is_indirect(grid) &&
+       (uint64_t)grid.count[0] * grid.count[1] * grid.count[2] >= 1000000 &&
+       s->b.info.stats.instrs >= (unsigned)nobar_lo &&
+       s->b.info.stats.instrs <= (unsigned)nobar_hi)
+      cmd->tr_nobar = nobar_n;
+
+   /* [tr] HK_TR_CSPLIT=1: each dispatch ends its compute command, so with
+    * ASAHI_MESA_DEBUG=nomerge it is a job of its own and the pass log times
+    * it apart (cs-stream)
+    */
+   static int csplit = -1;
+   if (csplit < 0) {
+      csplit = debug_get_bool_option("HK_TR_CSPLIT", false);
+      if (csplit)
+         fprintf(stderr, "hk: [tr] csplit: each dispatch its own command\n");
+   }
+
+   if (csplit)
+      hk_cmd_buffer_end_compute(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL
