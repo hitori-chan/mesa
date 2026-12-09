@@ -146,6 +146,7 @@ agx_g15_pre(void)
 static const struct debug_named_value agx_g15_cf_options[] = {
    {"jmp", AGX_G15_CF_JMP, "G15: a jmp_exec_none over every if and else side of 5 instructions or more without a barrier or pixel fence, as Apple's code has, not Mesa's cost estimate (agx_opt_jmp_none)"},
    {"tgbar", AGX_G15_CF_TGBAR, "G15: a threadgroup barrier at threadgroup scope (0x961), as Apple's threadgroup_barrier(mem_threadgroup), not 0x361 (a3_barrier)"},
+   {"elsec", AGX_G15_CF_ELSEC, "G15: an if whose else side only copies constants, uniforms or registers into registers dead across its then side has the copies made before the if, as Apple's code, and its else dropped (agx_opt_else_copies)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -222,6 +223,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"lastuse", AGX_G15_LAT_LASTUSE, "G15: last-use marks in divergent blocks, by each lane's own liveness (agx_opt_register_cache)"},
    {"spaces", AGX_G15_LAT_SPACES, "G15: a read or write of threadgroup memory keeps no order with one of device memory, images or textures, which it cannot alias, as the barriers, atomics and coherent accesses still keep (agx_pressure_schedule)"},
    {"fitspill", AGX_G15_LAT_FITSPILL, "G15: a main program that spills where its early issue went past its own occupancy tier is compiled again within that tier (agx_compile_function_nir)"},
+   {"srwait", AGX_G15_LAT_SRWAIT, "G15: a special register read (get_sr) waited for at its first reader, as Apple's, not at once (agx3_wait_srs)"},
    {"cr64", AGX_G15_LAT_CR64, "G15: a texture read (not a gather) whose coordinates find cr0-cr31 held by reads in flight takes crs up to cr63, as Apple's, not a wait (agx3_assign_crs)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
@@ -6629,6 +6631,11 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
         ctx->stage == MESA_SHADER_TESS_EVAL) &&
        !impl->function->is_preamble && !ctx->key->secondary)
       agx_set_st_vary_final(ctx);
+
+   /* G15: an else side of copies alone made before its if, so it goes */
+   if (ctx->key->dev.gpu_generation >= 15 && !ctx->is_preamble &&
+       (agx_g15_cf() & AGX_G15_CF_ELSEC))
+      agx_opt_else_copies(ctx);
 
    agx_insert_waits(ctx);
    agx_opt_empty_else(ctx);
