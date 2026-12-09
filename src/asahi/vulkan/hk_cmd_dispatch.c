@@ -22,6 +22,7 @@
 #include "libagx_shaders.h"
 #include "pool.h"
 
+#include <stdarg.h>
 #include <stdlib.h>
 #include "util/u_debug.h"
 
@@ -40,6 +41,89 @@ hk_tr_nobar_dropped(void)
    static uint64_t n;
    if ((n++ & 4095) == 0)
       fprintf(stderr, "hk: [tr] csnobar: %" PRIu64 " barriers dropped\n", n);
+}
+
+/* [tr] cbar: HK_TR_CSNOBAR's window ends (why: count, launch, render, end,
+ * kernel, indirect). A barrier it owes goes where it was, at the end of the
+ * stream that left it out. Proof lines: the first three windows a process
+ * with their dispatches (instructions:invocations), then every 256th.
+ */
+void
+hk_tr_nobar_end(struct hk_cmd_buffer *cmd, const char *why)
+{
+   static uint32_t windows, restored;
+
+   if (!cmd->tr_nobar && !cmd->tr_nobar_pend && !cmd->tr_nobar_owed)
+      return;
+
+   bool owed = cmd->tr_nobar_owed != NULL;
+   if (owed) {
+      struct hk_cs *a = cmd->tr_nobar_owed;
+      hk_ensure_cs_has_space(cmd, a, AGX_CDM_BARRIER_LENGTH);
+      hk_cdm_cache_flush(hk_cmd_buffer_device(cmd), a);
+      p_atomic_inc(&restored);
+   }
+
+   uint32_t w = p_atomic_inc_return(&windows);
+   if (cmd->tr_nobar_log || (w & 255) == 0)
+      fprintf(stderr,
+              "hk: [tr] csnobar: window %u ends (%s), %u dispatches, %u "
+              "barriers dropped, %s restored (%u so far): %.*s\n",
+              w, why, cmd->tr_nobar_n, cmd->tr_nobar_dropped - owed,
+              owed ? "one" : "none", restored, (int)cmd->tr_nobar_len,
+              cmd->tr_nobar_buf);
+
+   cmd->tr_nobar = cmd->tr_nobar_pend = cmd->tr_nobar_skip = 0;
+   cmd->tr_nobar_owed = NULL;
+   cmd->tr_nobar_log = false;
+   cmd->tr_nobar_n = cmd->tr_nobar_dropped = cmd->tr_nobar_len = 0;
+}
+
+/* [tr] cbar: HK_TR_BARLOG's log: what a command buffer records after the
+ * trigger (dispatches, kernels, renders, barriers), printed once it holds N
+ * barriers or the command buffer ends
+ */
+void
+hk_tr_barlog_add(struct hk_cmd_buffer *cmd, const char *fmt, ...)
+{
+   if (!cmd->tr_barlog || cmd->tr_barlog_len >= sizeof(cmd->tr_barlog_buf) - 1)
+      return;
+
+   va_list ap;
+   va_start(ap, fmt);
+   int n = vsnprintf(cmd->tr_barlog_buf + cmd->tr_barlog_len,
+                     sizeof(cmd->tr_barlog_buf) - cmd->tr_barlog_len, fmt, ap);
+   va_end(ap);
+   if (n > 0)
+      cmd->tr_barlog_len = MIN2(cmd->tr_barlog_len + n,
+                                sizeof(cmd->tr_barlog_buf) - 1);
+}
+
+/* [tr] cbar: HK_TR_BARLOG, the dispatch's first eight push constant words:
+ * vkd3d-proton's root table offsets into the descriptor heap (cs-stream's
+ * SPIR-V reaches every heap slot as one of them plus a constant)
+ */
+static void
+hk_tr_barlog_push(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->tr_barlog)
+      return;
+
+   uint32_t p[8];
+   memcpy(p, cmd->state.cs.descriptors.root.push, sizeof(p));
+   hk_tr_barlog_add(cmd, " p%x,%x,%x,%x,%x,%x,%x,%x", p[0], p[1], p[2], p[3],
+                    p[4], p[5], p[6], p[7]);
+}
+
+void
+hk_tr_barlog_flush(struct hk_cmd_buffer *cmd, const char *why)
+{
+   if (!cmd->tr_barlog)
+      return;
+
+   fprintf(stderr, "hk: [tr] barlog (%s):%.*s\n", why,
+           (int)cmd->tr_barlog_len, cmd->tr_barlog_buf);
+   cmd->tr_barlog = cmd->tr_barlog_len = 0;
 }
 
 void
@@ -97,6 +181,18 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
 {
    hk_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
    cs->stats.cmds++;
+
+   /* [tr] cbar: a direct dispatch of HK_TR_CSNOBAR's window keeps the barrier
+    * the window left out dropped; any other launch restores it and ends the
+    * window
+    */
+   struct hk_cmd_buffer *tcmd = cs->cmd;
+   if (tcmd->tr_nobar || tcmd->tr_nobar_owed) {
+      if (tcmd->tr_nobar_launch)
+         tcmd->tr_nobar_owed = NULL;
+      else
+         hk_tr_nobar_end(tcmd, "launch");
+   }
 
    if (dev->dev.params.gpu_generation >= 15 && !usc) {
       fprintf(stderr, "G15: dispatch skipped (no entry program)\n");
@@ -170,6 +266,31 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
       grid.count[2] *= local_size.z;
    }
 
+   /* [tr] cbar: an indirect dispatch ends HK_TR_CSNOBAR's window first, its
+    * owed barrier restored before it; a direct one of the window is logged
+    * for the first windows
+    */
+   if ((cmd->tr_nobar || cmd->tr_nobar_owed) &&
+       (agx_is_indirect(grid) || cmd->in_meta))
+      hk_tr_nobar_end(cmd, agx_is_indirect(grid) ? "indirect" : "meta");
+
+   hk_tr_barlog_add(cmd, " D%u:%" PRIu64 "%s", s->b.info.stats.instrs,
+                    agx_is_indirect(grid) ? 0 :
+                    (uint64_t)grid.count[0] * grid.count[1] * grid.count[2],
+                    agx_is_indirect(grid) ? "i" : cmd->in_meta ? "m" : "");
+   hk_tr_barlog_push(cmd);
+
+   cmd->tr_nobar_launch = cmd->tr_nobar != 0;
+   if (cmd->tr_nobar_launch) {
+      cmd->tr_nobar_n++;
+      if (cmd->tr_nobar_log && cmd->tr_nobar_len < sizeof(cmd->tr_nobar_buf) - 32)
+         cmd->tr_nobar_len += snprintf(
+            cmd->tr_nobar_buf + cmd->tr_nobar_len,
+            sizeof(cmd->tr_nobar_buf) - cmd->tr_nobar_len, " %u:%" PRIu64,
+            s->b.info.stats.instrs,
+            (uint64_t)grid.count[0] * grid.count[1] * grid.count[2]);
+   }
+
    /* vk_meta's dispatches keep their order: its operations are hk's own. A
     * structure build's on G15's ray unit do not: the builder puts a barrier
     * between its dependent passes, and a pass's dispatches (one a build or a
@@ -177,6 +298,7 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
     */
    hk_dispatch_with_local_size(cmd, cs, s, grid, local_size,
                                cmd->in_meta && !cmd->bvh_conc);
+   cmd->tr_nobar_launch = false;
    cs->stats.calls++;
 
    /* [tr] HK_TR_PASSLOG: the stream's shaders, their dispatches and the
@@ -209,30 +331,92 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
    if (k == ARRAY_SIZE(cs->stats.tr_cs))
       cs->stats.tr_cs_other++;
 
-   /* [tr] HK_TR_CSNOBAR=LO-HI[:N]: a direct dispatch of a million
-    * invocations or more of a shader with LO to HI instructions starts a
-    * stream of N dispatches (13: Cyberpunk 2077's raster compute stream, its
-    * first shader 2,160 instructions on r350) whose CDM barriers are dropped
-    * but the last's (hk_cmd_buffer_end_compute_internal), wrong results
-    * allowed (cs0)
+   /* [tr] HK_TR_CSNOBAR=LO-HI[:N[:MIN[:SKIP]]]: a direct dispatch of MIN
+    * invocations or more (a million) of a shader with LO to HI instructions
+    * starts a stream of N dispatches (13: Cyberpunk 2077's raster compute
+    * stream, its first shader 2,160 instructions on r350) whose CDM barriers
+    * are dropped but the last's (hk_cmd_buffer_end_compute_internal), wrong
+    * results allowed (cs0). cbar: with SKIP the window opens after the
+    * barriers of the trigger's stream and the next SKIP - 1 streams with
+    * dispatches (1: the ray-traced reflections' denoisers after their second
+    * trace; 3: the raster stream's barrier between its two chains alone); it
+    * also ends at any other launch, a render or the command buffer's end,
+    * the barrier before that restored (hk_tr_nobar_end). The first three
+    * windows a process are logged.
     */
-   static int nobar_lo = -1, nobar_hi, nobar_n = 13;
+   static int nobar_lo = -1, nobar_hi, nobar_n = 13, nobar_min = 1000000,
+              nobar_skip;
+   static uint32_t nobar_logged;
    if (nobar_lo < 0) {
       const char *e = getenv("HK_TR_CSNOBAR");
       nobar_lo = nobar_hi = 0;
-      if (e && sscanf(e, "%d-%d:%d", &nobar_lo, &nobar_hi, &nobar_n) >= 2)
+      if (e && sscanf(e, "%d-%d:%d:%d:%d", &nobar_lo, &nobar_hi, &nobar_n,
+                      &nobar_min, &nobar_skip) >= 2)
          fprintf(stderr, "hk: [tr] csnobar: a stream from a direct dispatch "
-                 "of %d-%d instructions, %d dispatches\n", nobar_lo,
-                 nobar_hi, nobar_n);
+                 "of %d-%d instructions over %d invocations or more, %d "
+                 "dispatches, SKIP %d (the window after the trigger's barrier "
+                 "and SKIP - 1 more)\n", nobar_lo, nobar_hi, nobar_min,
+                 nobar_n, nobar_skip);
       else
          nobar_lo = 0;
    }
 
-   if (nobar_lo && !agx_is_indirect(grid) &&
-       (uint64_t)grid.count[0] * grid.count[1] * grid.count[2] >= 1000000 &&
+   if (nobar_lo && !agx_is_indirect(grid) && !cmd->tr_nobar &&
+       !cmd->tr_nobar_pend &&
+       (uint64_t)grid.count[0] * grid.count[1] * grid.count[2] >=
+          (uint64_t)nobar_min &&
        s->b.info.stats.instrs >= (unsigned)nobar_lo &&
-       s->b.info.stats.instrs <= (unsigned)nobar_hi)
-      cmd->tr_nobar = nobar_n;
+       s->b.info.stats.instrs <= (unsigned)nobar_hi) {
+      if (nobar_skip > 0) {
+         cmd->tr_nobar_pend = nobar_n;
+         cmd->tr_nobar_skip = nobar_skip;
+      } else {
+         cmd->tr_nobar = nobar_n;
+      }
+      cmd->tr_nobar_n = cmd->tr_nobar_dropped = 0;
+      cmd->tr_nobar_log = p_atomic_inc_return(&nobar_logged) <= 3;
+      cmd->tr_nobar_len = cmd->tr_nobar_log
+         ? snprintf(cmd->tr_nobar_buf, sizeof(cmd->tr_nobar_buf),
+                    "trigger %u:%" PRIu64 ";", s->b.info.stats.instrs,
+                    (uint64_t)grid.count[0] * grid.count[1] * grid.count[2])
+         : 0;
+   }
+
+   /* [tr] cbar: HK_TR_BARLOG=LO-HI:N[:MIN]: a direct dispatch of MIN
+    * invocations or more (a million) of a shader with LO to HI instructions
+    * starts a log of what its command buffer records next, to its Nth
+    * barrier: each dispatch (instructions:invocations, i indirect, m meta), a
+    * libagx kernel (K), a render (R) and a barrier's memory, buffer and image
+    * barriers (stages and accesses in hex, an image's address and layouts),
+    * the first three triggers a process
+    */
+   static int barlog_lo = -1, barlog_hi, barlog_n, barlog_min = 1000000;
+   static uint32_t barlog_logged;
+   if (barlog_lo < 0) {
+      const char *e = getenv("HK_TR_BARLOG");
+      barlog_lo = barlog_hi = 0;
+      if (e && sscanf(e, "%d-%d:%d:%d", &barlog_lo, &barlog_hi, &barlog_n,
+                      &barlog_min) >= 3)
+         fprintf(stderr, "hk: [tr] barlog: from a direct dispatch of %d-%d "
+                 "instructions over %d invocations or more, %d barriers\n",
+                 barlog_lo, barlog_hi, barlog_min, barlog_n);
+      else
+         barlog_lo = 0;
+   }
+
+   if (barlog_lo && !cmd->tr_barlog && !agx_is_indirect(grid) &&
+       (uint64_t)grid.count[0] * grid.count[1] * grid.count[2] >=
+          (uint64_t)barlog_min &&
+       s->b.info.stats.instrs >= (unsigned)barlog_lo &&
+       s->b.info.stats.instrs <= (unsigned)barlog_hi &&
+       p_atomic_inc_return(&barlog_logged) <= 3) {
+      cmd->tr_barlog = barlog_n;
+      cmd->tr_barlog_len = 0;
+      hk_tr_barlog_add(cmd, " T%u:%" PRIu64, s->b.info.stats.instrs,
+                       (uint64_t)grid.count[0] * grid.count[1] *
+                          grid.count[2]);
+      hk_tr_barlog_push(cmd);
+   }
 
    /* [tr] HK_TR_CSPLIT=1: each dispatch ends its compute command, so with
     * ASAHI_MESA_DEBUG=nomerge it is a job of its own and the pass log times

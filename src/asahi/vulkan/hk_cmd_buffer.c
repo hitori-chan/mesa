@@ -164,6 +164,11 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->current_cs.post_gfx = NULL;
    cmd->current_cs.pre_gfx = NULL;
    memset(&cmd->rpm, 0, sizeof(cmd->rpm));
+   /* [tr] cbar: no HK_TR_CSNOBAR window across a reset */
+   cmd->tr_nobar = cmd->tr_nobar_pend = cmd->tr_nobar_skip = 0;
+   cmd->tr_nobar_owed = NULL;
+   cmd->tr_nobar_launch = cmd->tr_nobar_log = false;
+   cmd->tr_barlog = cmd->tr_barlog_len = 0;
    cmd->xrpm.open = true;
    cmd->xrpm.refused = cmd->xrpm.resume_end = false;
    cmd->xrpm.bars_at_resume = 0;
@@ -349,6 +354,12 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    perf_debug(cmd, "End command buffer");
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+
+   /* [tr] cbar: HK_TR_CSNOBAR's window ends with the command buffer, its owed
+    * barrier restored before the streams merge; HK_TR_BARLOG's log printed
+    */
+   hk_tr_nobar_end(cmd, "end");
+   hk_tr_barlog_flush(cmd, "end");
 
    /* G15: what the barriers after the last render leave for the next
     * command buffer's first render (hk_queue_head) */
@@ -1776,6 +1787,42 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    /* [tr] HK_TR_PASSLOG */
    cmd->tr_bar++;
 
+   /* [tr] cbar: HK_TR_BARLOG, the barrier: m (memory), b (buffer), i (image:
+    * its address, old>new layout) with src stages/accesses > dst
+    */
+   if (cmd->tr_barlog) {
+      const VkDependencyInfo *d = pDependencyInfo;
+      hk_tr_barlog_add(cmd, " |");
+      for (uint32_t i = 0; i < d->memoryBarrierCount; ++i) {
+         const VkMemoryBarrier2 *b = &d->pMemoryBarriers[i];
+         hk_tr_barlog_add(cmd, " m%" PRIx64 "/%" PRIx64 ">%" PRIx64 "/%" PRIx64,
+                          b->srcStageMask, b->srcAccessMask, b->dstStageMask,
+                          b->dstAccessMask);
+      }
+      for (uint32_t i = 0; i < d->bufferMemoryBarrierCount; ++i) {
+         const VkBufferMemoryBarrier2 *b = &d->pBufferMemoryBarriers[i];
+         VK_FROM_HANDLE(hk_buffer, buf, b->buffer);
+         hk_tr_barlog_add(cmd, " b%" PRIx64 "+%" PRIx64 ":%" PRIx64 "/%" PRIx64
+                          ">%" PRIx64 "/%" PRIx64,
+                          hk_buffer_address(buf, b->offset, false), b->size,
+                          b->srcStageMask, b->srcAccessMask, b->dstStageMask,
+                          b->dstAccessMask);
+      }
+      for (uint32_t i = 0; i < d->imageMemoryBarrierCount; ++i) {
+         const VkImageMemoryBarrier2 *b = &d->pImageMemoryBarriers[i];
+         VK_FROM_HANDLE(hk_image, img, b->image);
+         hk_tr_barlog_add(cmd, " i%" PRIx64 ":%u>%u:%" PRIx64 "/%" PRIx64
+                          ">%" PRIx64 "/%" PRIx64,
+                          hk_image_base_address(img, 0), b->oldLayout,
+                          b->newLayout, b->srcStageMask, b->srcAccessMask,
+                          b->dstStageMask, b->dstAccessMask);
+      }
+      if (--cmd->tr_barlog == 0) {
+         cmd->tr_barlog = 1;
+         hk_tr_barlog_flush(cmd, "count");
+      }
+   }
+
    hk_rp_merge_barrier(cmd, pDependencyInfo);
    hk_xrpm_barrier(cmd, pDependencyInfo);
    hk_cmd_buffer_dependency(cmd, pDependencyInfo);
@@ -2578,6 +2625,9 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (!cs)
       return;
 
+   /* [tr] cbar: HK_TR_BARLOG */
+   hk_tr_barlog_add(cmd, " K%u", idx);
+
    /* [tr] HK_TR_PASSLOG: the kernel by its libagx index */
    {
       unsigned k;
@@ -2636,6 +2686,12 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    uint8_t *map = cs->current;
+
+   /* [tr] cbar: a render ends HK_TR_CSNOBAR's window, its owed barrier
+    * restored
+    */
+   hk_tr_nobar_end(cmd, "render");
+   hk_tr_barlog_add(cmd, " R");
 
    cs->tib = render->tilebuffer;
 
