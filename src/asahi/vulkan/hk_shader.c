@@ -2061,6 +2061,17 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
     */
    NIR_PASS(_, nir, agx_nir_lower_texture_early, true /* support_lod_bias */);
 
+   struct hk_instance *instance = hk_physical_device_instance(
+      (struct hk_physical_device *)dev->vk.physical);
+
+   /* Before G15's cube lowering: that marks a cube's read
+    * AGX_TEXTURE_FLAG_NO_CLAMP (its layer word holds the face), which
+    * lower_min_lod skips, and takes a cube's minimum LOD only as a source it
+    * already has (cube_min_lod_to_txd) */
+   if (instance->drirc.misc.image_view_min_lod) {
+      NIR_PASS(_, nir, agx_nir_lower_image_view_min_lod);
+   }
+
    /* G15 samples a cube in cube array mode (pack_texture_g15), seamless */
    if (dev->dev.params.gpu_generation >= 15)
       NIR_PASS(_, nir, agx_nir_lower_cube_g15);
@@ -2069,13 +2080,6 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    if (hk_device_physical(dev)->sampled_views_as_arrays) {
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_2d_as_array,
                nir_metadata_control_flow, NULL);
-   }
-
-   struct hk_instance *instance = hk_physical_device_instance(
-      (struct hk_physical_device *)dev->vk.physical);
-
-   if (instance->drirc.misc.image_view_min_lod) {
-      NIR_PASS(_, nir, agx_nir_lower_image_view_min_lod);
    }
 
    /* G15 takes custom borders from the descriptor (hk_descriptor_set.h) */
