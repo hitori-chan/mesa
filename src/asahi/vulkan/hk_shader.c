@@ -4543,7 +4543,9 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       }
 
       /* The kernel has no any-hit of its own: with every slot taken it is
-       * linked again, without the program
+       * linked again, without the program. The blob is read to its end, so
+       * the disk cache keeps the entry for a process with a slot free
+       * (vk_pipeline_cache_object_ops::deserialize).
        */
       if (code_size) {
          memcpy(u->code, code, code_size);
