@@ -110,6 +110,7 @@ static const struct debug_named_value agx_g15_minlod_options[] = {
    {"imm",  AGX_G15_MINLOD_ARR_IMM, "G15: an array's bias and minimum LOD with a layer 0 by construction: F28's immediate layer and the LOD word"},
    {"hw",   AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM, "G15: both"},
    {"txf",  AGX_G15_MINLOD_TXF, "G15: a fetch of level 0 under a view's minimum goes past the edge, not to a replaced result"},
+   {"entry", AGX_G15_MINLOD_ENTRY, "G15: such a fetch through a mutable descriptor reads its fetch entry (hk_descriptor_set.h), no select"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -267,6 +268,7 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"f42hi",     AGX_G15_TEXOPS_F42HI,     "G15, with layer0: a q5.6 level or bias beside an immediate layer, F42's uniform, anywhere below u256 (its 9-bit index), as Apple's: a texture's other uniforms stay below u128"},
    {"gather0",   AGX_G15_TEXOPS_GATHER0,   "G15, with layer0: a gather of a 2D array's layer 0 by construction without a compare in the same form, its layer the immediate, two crs, not four (Apple's code 13, with a constant offset 795, bit 84 clear)"},
    {"imgw",      AGX_G15_TEXOPS_IMGW,      "G15, with nocollect: an image write's coordinates and data are moved to their crs from where they live, the vectors' copies dropped, as Apple's (agx3_assign_crs)"},
+   {"hidx",      AGX_G15_TEXOPS_HIDX,      "G15, with lowpairs: a texture's or sampler's index the main program computes from uniforms alone moves to the preamble even where it saves less than its move, so the handle takes a pair (agx_nir_opt_preamble)"},
    {"uidx",      AGX_G15_TEXOPS_UIDX,      "G15: a uniform texture or sampler index that gets no lowpairs pair in a 64-bit preamble slot below u64 the instruction reads (ts/ss bit 0 with bit 8), on its descriptor set's pushed table; a wide index whole (agx_nir_opt_preamble)"},
    DEBUG_NAMED_VALUE_END
 };

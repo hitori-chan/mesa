@@ -305,6 +305,42 @@ rewrite_cost(nir_def *def, const void *data)
                      : 0;
 }
 
+/* G15, hidx: a value used as a texture's or sampler's index, and otherwise
+ * only by ALU instructions that fold it (rewrite_cost), costs nothing to
+ * rewrite: the pairs pass replaces the handle by its uniform pair
+ * (agx_nir_g15_tex_pairs). Left in the main program, the index and its table
+ * hold registers at every read: the denoiser 1a5994f5's fetches through the
+ * descriptor after their sampled view (vkd3d's minimum LOD), at 3 x a root
+ * constant + 11 and that + 1, came to 1.76 against a move's 2, so its 25
+ * fetches took r4:r5, r6:r7 and three indices (x86 shim: 941 instructions,
+ * 16:15 spills:fills). A constant is the instruction's immediate. */
+static float
+rewrite_cost_g15(nir_def *def, const void *data)
+{
+   bool handle = false;
+   bool other = nir_def_instr_type(def) == nir_instr_type_load_const;
+   nir_foreach_use_including_if(use, def) {
+      nir_instr *u = nir_src_is_if(use) ? NULL : nir_src_use_instr(use);
+      if (u && u->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(u);
+         bool h = use == &intr->src[0] &&
+                  (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+                   intr->intrinsic == nir_intrinsic_bindless_image_base_agx ||
+                   intr->intrinsic == nir_intrinsic_bindless_sampler_agx);
+         handle |= h;
+         other |= !h;
+      } else if (u && u->type == nir_instr_type_alu) {
+         nir_op op = nir_instr_as_alu(u)->op;
+         other |= op == nir_op_mov || op == nir_op_vec2 || op == nir_op_vec3 ||
+                  op == nir_op_vec4;
+      } else {
+         other = true;
+      }
+   }
+
+   return handle && !other ? 0.0f : rewrite_cost(def, data);
+}
+
 static bool
 avoid_instr(const nir_instr *instr, const void *data)
 {
@@ -732,7 +768,11 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
  * txfss: a fetch's sampler that is the entry after its texture
  * (hk's sampler_after_texture_g15: the txf sampler of a storage image or texel
  * buffer, or a sampled image's) is the texture's pair with index 1, as Apple's
- * kernels fetch with ss 1, the driver's sampler at +0x20 (texture.md).
+ * kernels fetch with ss 1, the driver's sampler at +0x20 (texture.md). A
+ * fetch's texture that is the entry after its sampler (Honeykrisp's fetch
+ * entry) is the sampler's pair with index 1, or where the entry before the
+ * sampler has a pair (the same descriptor's texture, sampled), that pair's
+ * with index 2, the sampler 1.
  *
  * uidx: a key that gets no pair, on a pushed table below u32 (a descriptor
  * set's, or the one a wide base adds the index's high bits to), keeps that
@@ -1237,6 +1277,57 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
             }
          }
       }
+
+      /* and a fetch's texture that is its sampler's next entry (Honeykrisp's
+       * fetch entry after the txf sampler: hk_descriptor_set.h) rides the
+       * sampler's pair with index 1 */
+      util_dynarray_foreach(&uses, struct g15_pair_use, t) {
+         if (t->tex->src[t->src].src_type != nir_tex_src_texture_handle ||
+             t->imm != 0)
+            continue;
+
+         int si = nir_tex_instr_src_index(t->tex, nir_tex_src_sampler_handle);
+         util_dynarray_foreach(&uses, struct g15_pair_use, u) {
+            if (u->tex == t->tex && (int)u->src == si && u->imm == 0 &&
+                u->key != t->key &&
+                g15_pair_next(preamble, &K[u->key], &K[t->key])) {
+               K[t->key].weight -= 1.0f + 8.0f * g15_loop_depth(&t->tex->instr);
+               t->key = u->key;
+               t->imm = 1;
+               K[u->key].next = true;
+               break;
+            }
+         }
+      }
+
+      /* such a fetch rides instead the pair of its descriptor's first entry,
+       * where other reads name that one (a texture both sampled and fetched),
+       * the sampler with index 1 and the texture 2: one pair a descriptor */
+      util_dynarray_foreach(&uses, struct g15_pair_use, u) {
+         if (u->tex->src[u->src].src_type != nir_tex_src_sampler_handle ||
+             u->imm != 0)
+            continue;
+
+         int ti = nir_tex_instr_src_index(u->tex, nir_tex_src_texture_handle);
+         struct g15_pair_use *t = NULL;
+         util_dynarray_foreach(&uses, struct g15_pair_use, x) {
+            if (x->tex == u->tex && (int)x->src == ti && x->key == u->key &&
+                x->imm == 1)
+               t = x;
+         }
+
+         for (unsigned k = 0; t && k < nkeys; ++k) {
+            if ((int)k != u->key && K[k].weight > 0.5f &&
+                g15_pair_next(preamble, &K[k], &K[u->key])) {
+               K[u->key].weight -= 1.0f + 8.0f * g15_loop_depth(&u->tex->instr);
+               u->key = t->key = k;
+               u->imm = 1;
+               t->imm = 2;
+               K[k].next = true;
+               break;
+            }
+         }
+      }
    }
 
    /* each key's table and index in the preamble, where they reach its end */
@@ -1646,6 +1737,9 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
       options.avoid_instr_cb = avoid_instr_g15;
       options.can_move_instr_cb = can_move_instr_g15;
       options.components_read = agx_g15_latency() & AGX_G15_LAT_PCOMP;
+      if ((agx_g15_texops() & (AGX_G15_TEXOPS_HIDX | AGX_G15_TEXOPS_LOWPAIRS)) ==
+          (AGX_G15_TEXOPS_HIDX | AGX_G15_TEXOPS_LOWPAIRS))
+         options.rewrite_cost_cb = rewrite_cost_g15;
    }
 
    unsigned reserved = sizes[0];
