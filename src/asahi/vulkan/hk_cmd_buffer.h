@@ -1326,6 +1326,7 @@ void hk_dispatch_timestamp_nop(struct hk_cmd_buffer *cmd);
 void hk_cdm_order(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_tr_nobar_dropped(void);
 void hk_tr_nobar_end(struct hk_cmd_buffer *cmd, const char *why);
+bool hk_tr_nobar_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_tr_barlog_add(struct hk_cmd_buffer *cmd, const char *fmt, ...)
    PRINTFLIKE(2, 3);
 void hk_tr_barlog_flush(struct hk_cmd_buffer *cmd, const char *why);
@@ -1367,7 +1368,8 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
        * direct dispatches alone (no kernel, no other launch) owes its barrier
        * until the next launch (hk_tr_nobar_end); with a window pending, the
        * trigger's stream and the next with dispatches keep their barriers,
-       * SKIP of them, and the last opens the window.
+       * SKIP of them, and the last opens the window. With HK_TR_CSWORD the
+       * window's barriers are written as its word instead, nothing owed.
        */
       bool cur = ptr == &cmd->current_cs.cs;
       if (cur && cs->stats.calls && cmd->tr_nobar_pend) {
@@ -1382,9 +1384,11 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
                  cs->stats.cmds == cs->stats.calls) {
          cmd->tr_nobar -= cs->stats.calls;
          if (cs->cdm_unordered) {
-            hk_tr_nobar_dropped();
             cmd->tr_nobar_dropped++;
-            cmd->tr_nobar_owed = cs;
+            if (!hk_tr_nobar_word(cmd, cs)) {
+               hk_tr_nobar_dropped();
+               cmd->tr_nobar_owed = cs;
+            }
          }
          cs->cdm_unordered = false;
       } else {

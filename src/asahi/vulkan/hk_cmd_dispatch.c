@@ -43,6 +43,30 @@ hk_tr_nobar_dropped(void)
       fprintf(stderr, "hk: [tr] csnobar: %" PRIu64 " barriers dropped\n", n);
 }
 
+/* [tr] cbar: HK_TR_CSWORD=WORD (hex): HK_TR_CSNOBAR's window writes its
+ * barriers as WORD instead of dropping them (Metal's 0x60000160 against our
+ * 0x60000173: metal-compute.md "The barrier"), nothing owed
+ */
+static uint32_t tr_csword;
+
+bool
+hk_tr_nobar_word(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   static uint64_t n;
+
+   if (!tr_csword)
+      return false;
+
+   hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
+   *(uint32_t *)cs->current = tr_csword;
+   cs->current = (uint8_t *)cs->current + AGX_CDM_BARRIER_LENGTH;
+   cs->stats.flushes++;
+   if ((n++ & 4095) == 0)
+      fprintf(stderr, "hk: [tr] csword: %" PRIu64 " barriers as 0x%08x\n",
+              n, tr_csword);
+   return true;
+}
+
 /* [tr] cbar: HK_TR_CSNOBAR's window ends (why: count, launch, render, end,
  * kernel, indirect). A barrier it owes goes where it was, at the end of the
  * stream that left it out. Proof lines: the first three windows a process
@@ -68,8 +92,9 @@ hk_tr_nobar_end(struct hk_cmd_buffer *cmd, const char *why)
    if (cmd->tr_nobar_log || (w & 255) == 0)
       fprintf(stderr,
               "hk: [tr] csnobar: window %u ends (%s), %u dispatches, %u "
-              "barriers dropped, %s restored (%u so far): %.*s\n",
+              "barriers %s, %s restored (%u so far): %.*s\n",
               w, why, cmd->tr_nobar_n, cmd->tr_nobar_dropped - owed,
+              tr_csword ? "as the word" : "dropped",
               owed ? "one" : "none", restored, (int)cmd->tr_nobar_len,
               cmd->tr_nobar_buf);
 
@@ -359,6 +384,11 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
                  nobar_n, nobar_skip);
       else
          nobar_lo = 0;
+
+      e = getenv("HK_TR_CSWORD");
+      if (nobar_lo && e && (tr_csword = strtoul(e, NULL, 16)))
+         fprintf(stderr, "hk: [tr] csword: the window's barriers as 0x%08x\n",
+                 tr_csword);
    }
 
    if (nobar_lo && !agx_is_indirect(grid) && !cmd->tr_nobar &&
