@@ -23,11 +23,49 @@
 # corpus encoding must round-trip, and every operand value must
 # decompose to exactly one case.
 
+import os
 import sys
 
 from isa import load, MAX_BITS
 
 isa = load(sys.argv[1])
+
+# agx_pack3.c names operands by position (TEX_MODE_LODH, IMGW_WAIT, ...), so
+# the order of an instruction's operands in AGX3.xml is part of the packer's
+# interface. agx3-operands.txt holds each instruction's order; an operand may
+# be appended, and an instruction added, but one inserted, moved or removed
+# stops the build until agx_pack3.c's positions are checked and the file is
+# rewritten (gen-pack.py AGX3.xml --write-order).
+ORDER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     'agx3-operands.txt')
+
+
+def operand_names(instr):
+    return [getattr(op, 'name', None) or op.kind for _, op in instr.ordered]
+
+
+if '--write-order' in sys.argv[2:]:
+    with open(ORDER, 'w') as f:
+        f.write('# SPDX-License-Identifier: GPL-2.0-only\n'
+                '# AGX3.xml\'s operand order, by instruction (gen-pack.py)\n')
+        f.writelines(' '.join([k] + operand_names(instr)) + '\n'
+                     for k, instr in isa.instrs.items())
+    sys.exit(0)
+
+with open(ORDER) as f:
+    for line in f:
+        if line.startswith('#'):
+            continue
+        k, *names = line.split()
+        if k not in isa.instrs:
+            sys.exit(f'gen-pack.py: {k} is gone from AGX3.xml: check '
+                     f'agx_pack3.c, then rewrite {os.path.basename(ORDER)}')
+        have = operand_names(isa.instrs[k])
+        if have[:len(names)] != names:
+            sys.exit(f'gen-pack.py: {k}\'s operands moved ({" ".join(names)} '
+                     f'-> {" ".join(have)}): agx_pack3.c names them by '
+                     f'position; append new ones, or check its positions and '
+                     f'rewrite {os.path.basename(ORDER)}')
 
 # The value space is one 64-bit word at most (asserted below)
 MAX_FIELDS = 8  # the most a case holds (kind ranges + modifiers)
