@@ -213,8 +213,9 @@ uint32_t agx_g15_pre(void);
  * or more, none over a shorter one, as Apple's, not Mesa's cost estimate,
  * which a side holding a barrier or a pixel fence keeps (agx_opt_jmp_none);
  * tgbar, a threadgroup barrier at threadgroup scope, 0x961 (a3_barrier);
- * elsec, an else side of constant and uniform phi copies alone written before
- * the if, its else dropped (agx_opt_else_consts) */
+ * elsec, an else side of copies alone (constants, uniforms, registers into
+ * registers dead across the then side, after RA) made before the if, its else
+ * dropped (agx_opt_else_copies) */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
