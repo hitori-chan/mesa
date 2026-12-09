@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdio.h>
 #include "util/list.h"
 #include "agx_builder.h"
 #include "agx_compiler.h"
@@ -96,6 +97,150 @@ agx_opt_empty_else(agx_context *ctx)
          assert(state_for_instr(else_instr) == STATE_ELSE && "block matched");
 
          agx_remove_instruction(else_instr);
+      }
+   }
+}
+
+/*
+ * G15: an else side that only copies constants, uniforms or registers into
+ * registers dead across the then side has the copies made before its if.
+ * The then side's writes are its own lanes', so the else lanes keep the
+ * values, and agx_opt_empty_else then drops the empty else. After RA, into
+ * registers nothing holds across the then side, so no register is added.
+ * Apple's G15 code writes such values ahead of the if and has no else there:
+ * Cyberpunk 2077's full-size compute main has 7 else in D3DMetal's program
+ * (9643e8b8) against Mesa's 31, 24 of them an else side of copies alone
+ * (bd9701fe).
+ */
+static bool
+overlaps(agx_index a, unsigned reg, unsigned n)
+{
+   return a.value < reg + n && reg < a.value + agx_index_size_16(a);
+}
+
+/*
+ * A register copy's source written in the if's block by a synchronous
+ * instruction: one a load writes may be in flight, and the copy's wait would
+ * hold the then side too.
+ */
+static bool
+source_ready(agx_block *F, agx_instr *if_, agx_index src)
+{
+   unsigned r = src.value, n = agx_index_size_16(src);
+
+   if (if_ == agx_first_instr(F))
+      return false;
+
+   agx_foreach_instr_in_block_from_rev(F, J, agx_prev_op(if_)) {
+      agx_foreach_reg_dest(J, d) {
+         if (overlaps(J->dest[d], r, n)) {
+            return !(agx_opcodes_info[J->op].immediates &
+                     AGX_IMMEDIATE_SCOREBOARD) &&
+                   J->op != AGX_OPCODE_GET_SR;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+hoistable(agx_block *F, agx_block *P, agx_block *T, agx_instr *if_,
+          agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_MOV_IMM && I->op != AGX_OPCODE_MOV)
+      return false;
+
+   agx_index d = I->dest[0];
+
+   if (d.type != AGX_INDEX_REGISTER || d.memory)
+      return false;
+
+   if (I->op == AGX_OPCODE_MOV &&
+       ((I->src[0].type != AGX_INDEX_REGISTER &&
+         I->src[0].type != AGX_INDEX_UNIFORM) ||
+        I->src[0].memory))
+      return false;
+
+   if (I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_REGISTER &&
+       !source_ready(F, if_, I->src[0]))
+      return false;
+
+   unsigned r = d.value, n = agx_index_size_16(d);
+
+   /* The then side reads nothing of it, the if does not */
+   for (unsigned i = 0; i < n; ++i) {
+      if (BITSET_TEST(T->reg_live_in, r + i))
+         return false;
+   }
+
+   agx_foreach_reg_src(if_, s) {
+      if (overlaps(if_->src[s], r, n))
+         return false;
+   }
+
+   /* No copy of the else side reads it, none writes what it reads */
+   agx_foreach_instr_in_block(P, J) {
+      agx_foreach_reg_src(J, s) {
+         if (overlaps(J->src[s], r, n))
+            return false;
+      }
+
+      if (I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_REGISTER) {
+         agx_foreach_reg_dest(J, e) {
+            if (overlaps(J->dest[e], I->src[0].value,
+                         agx_index_size_16(I->src[0])))
+               return false;
+         }
+      }
+   }
+
+   return true;
+}
+
+void
+agx_opt_else_copies(agx_context *ctx)
+{
+   agx_compute_postra_liveness(ctx);
+
+   agx_foreach_block(ctx, P) {
+      agx_instr *first = agx_first_instr(P), *last = agx_last_instr(P);
+
+      if (!first || first->op != AGX_OPCODE_ELSE_FCMP || !last ||
+          last->op != AGX_OPCODE_POP_EXEC || first == last ||
+          agx_num_predecessors(P) != 1)
+         continue;
+
+      agx_block *F = *util_dynarray_element(&P->predecessors, agx_block *, 0);
+      agx_instr *if_ = agx_last_instr(F);
+
+      if (!if_ ||
+          (if_->op != AGX_OPCODE_IF_ICMP && if_->op != AGX_OPCODE_IF_FCMP) ||
+          if_->target != P || agx_num_successors(F) != 2)
+         continue;
+
+      agx_block *T = F->successors[0] == P ? F->successors[1]
+                                           : F->successors[0];
+
+      /* All of the copies or none: one left keeps the else */
+      bool all = true;
+
+      agx_foreach_instr_in_block(P, I) {
+         if (I != first && I != last && !hoistable(F, P, T, if_, I)) {
+            all = false;
+            break;
+         }
+      }
+
+      if (!all)
+         continue;
+
+      agx_foreach_instr_in_block_safe(P, I) {
+         if (I == first || I == last)
+            continue;
+
+         list_del(&I->link);
+         list_addtail(&I->link, &if_->link);
       }
    }
 }
