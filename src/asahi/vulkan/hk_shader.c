@@ -1832,8 +1832,10 @@ query_min_lod(nir_builder *b, nir_tex_instr *tex, bool int_coords)
 }
 
 static bool
-lower_min_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
+lower_min_lod(nir_builder *b, nir_tex_instr *tex, void *data)
 {
+   bool g15 = *(bool *)data;
+
    if (nir_tex_instr_is_query(tex))
       return false;
 
@@ -1850,6 +1852,35 @@ lower_min_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
    b->cursor = nir_before_instr(&tex->instr);
    nir_def *min_lod = query_min_lod(b, tex, int_coords);
    nir_def *other_min_lod = nir_steal_tex_src(tex, nir_tex_src_min_lod);
+
+   /* G15 has no minimum-LOD form for a cube read: a fragment shader's
+    * implicit-LOD cube sample with a minimum takes an explicit LOD from its
+    * derivatives (cube_min_lod_to_txd), about 50 instructions and no
+    * anisotropy. A view's minimum is 0 unless Direct3D clamps the resource,
+    * so through a uniform descriptor the sample branches on it, uniformly,
+    * and samples as it is where it is 0. Both copies are marked NO_CLAMP, as
+    * the cube lowering marks every cube, so this pass leaves them. */
+   if (g15 && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && !other_min_lod &&
+       (tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
+       !tex->texture_non_uniform &&
+       nir_shader_supports_implicit_lod(b->shader)) {
+
+      nir_push_if(b, nir_fneu_imm(b, min_lod, 0.0));
+      nir_tex_instr *clamped =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      clamped->backend_flags |= AGX_TEXTURE_FLAG_NO_CLAMP;
+      nir_builder_instr_insert(b, &clamped->instr);
+      nir_tex_instr_add_src(clamped, nir_tex_src_min_lod, min_lod);
+      nir_push_else(b, NULL);
+      nir_tex_instr *plain =
+         nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      plain->backend_flags |= AGX_TEXTURE_FLAG_NO_CLAMP;
+      nir_builder_instr_insert(b, &plain->instr);
+      nir_pop_if(b, NULL);
+
+      nir_def_replace(&tex->def, nir_if_phi(b, &clamped->def, &plain->def));
+      return true;
+   }
 
    if (tex->op == nir_texop_tg4) {
       b->cursor = nir_after_instr(&tex->instr);
@@ -1892,9 +1923,9 @@ lower_min_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
 }
 
 static bool
-agx_nir_lower_image_view_min_lod(nir_shader *nir)
+agx_nir_lower_image_view_min_lod(nir_shader *nir, bool g15)
 {
-   return nir_shader_tex_pass(nir, lower_min_lod, nir_metadata_none, NULL);
+   return nir_shader_tex_pass(nir, lower_min_lod, nir_metadata_none, &g15);
 }
 
 /*
@@ -2063,6 +2094,18 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
     */
    NIR_PASS(_, nir, agx_nir_lower_texture_early, true /* support_lod_bias */);
 
+   struct hk_instance *instance = hk_physical_device_instance(
+      (struct hk_physical_device *)dev->vk.physical);
+
+   /* Before G15's cube lowering: that marks a cube's read
+    * AGX_TEXTURE_FLAG_NO_CLAMP (its layer word holds the face), which
+    * lower_min_lod skips, and takes a cube's minimum LOD only as a source it
+    * already has (cube_min_lod_to_txd) */
+   if (instance->drirc.misc.image_view_min_lod) {
+      NIR_PASS(_, nir, agx_nir_lower_image_view_min_lod,
+               dev->dev.params.gpu_generation >= 15);
+   }
+
    /* G15 samples a cube in cube array mode (pack_texture_g15), seamless */
    if (dev->dev.params.gpu_generation >= 15)
       NIR_PASS(_, nir, agx_nir_lower_cube_g15);
@@ -2071,13 +2114,6 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    if (hk_device_physical(dev)->sampled_views_as_arrays) {
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_2d_as_array,
                nir_metadata_control_flow, NULL);
-   }
-
-   struct hk_instance *instance = hk_physical_device_instance(
-      (struct hk_physical_device *)dev->vk.physical);
-
-   if (instance->drirc.misc.image_view_min_lod) {
-      NIR_PASS(_, nir, agx_nir_lower_image_view_min_lod);
    }
 
    /* G15 takes custom borders from the descriptor (hk_descriptor_set.h) */
