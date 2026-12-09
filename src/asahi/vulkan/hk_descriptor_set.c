@@ -17,6 +17,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
+#include "hk_instance.h"
 #include "hk_image_view.h"
 #include "hk_physical_device.h"
 #include "hk_sampler.h"
@@ -209,6 +210,42 @@ desc_sampler(struct hk_descriptor_set *set, uint32_t binding, uint32_t elem,
       return hk_sampler_from_handle(info->sampler);
 }
 
+/* Whether a set's device reads the view's minimum LOD (the driconf
+ * hk_image_view_min_lod), whose fetches a fetch entry serves */
+static bool
+set_reads_min_lod(const struct hk_descriptor_set *set)
+{
+   /* The layout's device: a push descriptor set has no object of its own */
+   struct hk_device *dev = (struct hk_device *)set->layout->vk.base.device;
+   return hk_physical_device_instance(hk_device_physical(dev))
+      ->drirc.misc.image_view_min_lod;
+}
+
+/* G15: a sampled image's fetch entry (hk_descriptor_set.h): its texture, or
+ * where the view's integer minimum LOD is not 0, the texture with each channel
+ * the constant a fetch past its edge reads: AGX_CHANNEL_1 kept, any other
+ * swizzle AGX_CHANNEL_0 (the swizzle is bits 16-27 of the first word, three
+ * bits a channel). The minimum is the descriptor's own min_lod_uint16, so a
+ * copy remakes the entry from the descriptor alone. */
+static void
+g15_fetch_entry(struct agx_texture_packed *fetch,
+                const struct hk_sampled_image_descriptor_g15 *desc)
+{
+   *fetch = desc->tex;
+   if (desc->min_lod_uint16 == 0)
+      return;
+
+   uint32_t w = fetch->opaque[0];
+   for (unsigned c = 0; c < 4; ++c) {
+      unsigned shift = 16 + 3 * c;
+      unsigned s = (w >> shift) & 7;
+      unsigned k = s == AGX_CHANNEL_1 ? AGX_CHANNEL_1 : AGX_CHANNEL_0;
+      w = (w & ~(7u << shift)) | (k << shift);
+   }
+
+   fetch->opaque[0] = w;
+}
+
 /* G15's layout of a sampled image descriptor (hk_descriptor_set.h) */
 static void
 write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
@@ -282,6 +319,17 @@ write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
          }
       }
    }
+
+   /* An image in a mutable binding of 96 B, its fetch entry too */
+   if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER && plane_count == 1 &&
+       hk_binding_has_fetch_entry_g15(&set->layout->binding[binding]) &&
+       set_reads_min_lod(set)) {
+      struct hk_sampled_image_descriptor_g15_fetch f = {.sampled = desc[0]};
+      g15_fetch_entry(&f.fetch, &desc[0]);
+      write_desc(set, binding, elem, &f, sizeof(f));
+      return;
+   }
+
    write_desc(set, binding, elem, desc, sizeof(desc[0]) * plane_count);
 }
 
@@ -666,6 +714,12 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          memcpy(dst_map, src_map, size);
       } else if (dst_binding_layout->stride > 0 &&
                  src_binding_layout->stride > 0) {
+         const bool fetch_entries =
+            set_is_g15(dst) &&
+            hk_binding_has_fetch_entry_g15(dst_binding_layout) &&
+            !hk_binding_has_fetch_entry_g15(src_binding_layout) &&
+            set_reads_min_lod(dst);
+
          for (uint32_t j = 0; j < copy->descriptorCount; j++) {
             ASSERTED uint32_t dst_max_size, src_max_size;
             void *dst_map = desc_ubo_data(
@@ -676,6 +730,15 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                MIN2(dst_binding_layout->stride, src_binding_layout->stride);
             assert(copy_size <= dst_max_size && copy_size <= src_max_size);
             memcpy(dst_map, src_map, copy_size);
+
+            /* A sampled image from a binding without the fetch entry into
+             * one with it: the entry made from the copy (whatever the copy
+             * was, as a mutable descriptor's type is not kept) */
+            if (fetch_entries &&
+                copy_size >= sizeof(struct hk_sampled_image_descriptor_g15)) {
+               struct hk_sampled_image_descriptor_g15_fetch *f = dst_map;
+               g15_fetch_entry(&f->fetch, &f->sampled);
+            }
          }
       }
 
