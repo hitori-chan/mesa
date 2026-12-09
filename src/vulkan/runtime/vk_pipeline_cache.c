@@ -258,8 +258,12 @@ static struct vk_pipeline_cache_object *
 vk_pipeline_cache_object_deserialize(struct vk_pipeline_cache *cache,
                                      const void *key_data, uint32_t key_size,
                                      const void *data, size_t data_size,
-                                     const struct vk_pipeline_cache_object_ops *ops)
+                                     const struct vk_pipeline_cache_object_ops *ops,
+                                     bool *read_whole)
 {
+   if (read_whole != NULL)
+      *read_whole = false;
+
    if (ops == NULL)
       ops = &vk_raw_data_cache_object_ops;
 
@@ -275,8 +279,14 @@ vk_pipeline_cache_object_deserialize(struct vk_pipeline_cache *cache,
    struct vk_pipeline_cache_object *object =
       ops->deserialize(cache, key_data, key_size, &reader);
 
-   if (object == NULL)
+   if (object == NULL) {
+      /* read to its end without an overrun: the data was good, the object
+       * could not be made now (see vk_pipeline_cache_object_ops::deserialize)
+       */
+      if (read_whole != NULL)
+         *read_whole = reader.current == reader.end && !reader.overrun;
       return NULL;
+   }
 
    assert(reader.current == reader.end && !reader.overrun);
    assert(object->ops == ops);
@@ -373,19 +383,22 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
          size_t data_size;
          uint8_t *data = disk_cache_get(disk_cache, cache_key, &data_size);
          if (data) {
+            bool read_whole;
             object = vk_pipeline_cache_object_deserialize(cache,
                                                           key_data, key_size,
                                                           data, data_size,
-                                                          ops);
+                                                          ops, &read_whole);
             free(data);
             if (object != NULL) {
                return vk_pipeline_cache_insert_object(cache, object);
             }
 
             /* Deserialization failed, there is likely an issue with the disk
-             * cache entry, just remove it.
+             * cache entry, just remove it. Not one read whole, whose object
+             * could not be made now: the next process may make it.
              */
-            disk_cache_remove(disk_cache, cache_key);
+            if (!read_whole)
+               disk_cache_remove(disk_cache, cache_key);
          }
       }
 
@@ -406,7 +419,7 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
                                               data_obj->base.key_data,
                                               data_obj->base.key_size,
                                               data_obj->data,
-                                              data_obj->data_size, ops);
+                                              data_obj->data_size, ops, NULL);
       if (real_object == NULL) {
          vk_pipeline_cache_log(cache,
                                "Deserializing pipeline cache object failed");
@@ -478,7 +491,7 @@ vk_pipeline_cache_create_and_insert_object(struct vk_pipeline_cache *cache,
 
    struct vk_pipeline_cache_object *object =
        vk_pipeline_cache_object_deserialize(cache, key_data, key_size, data,
-                                            data_size, ops);
+                                            data_size, ops, NULL);
 
    if (object)
       object = vk_pipeline_cache_insert_object(cache, object);
