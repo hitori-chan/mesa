@@ -378,11 +378,15 @@ hk_populate_vs_key(struct hk_vs_key *key,
 {
    memset(key, 0, sizeof(*key));
 
-   if (state && state->ia &&
-       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY)) {
-
+   /* A dynamic topology keeps the pipeline's class
+    * (dynamicPrimitiveTopologyUnrestricted is false), as Metal's pipelines fix
+    * theirs (inputPrimitiveTopology), so only a point pipeline writes the
+    * point size: one output word a vertex less and the TA's point size off for
+    * the rest. vkd3d-proton's pipelines are all of this kind, their topology
+    * type a Direct3D 12 pipeline's own.
+    */
+   if (state && state->ia)
       key->kill_psiz = state->ia->primitive_topology != MESA_PRIM_POINTS;
-   }
 
    if (state && state->vi && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI) &&
        !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI_BINDINGS_VALID)) {

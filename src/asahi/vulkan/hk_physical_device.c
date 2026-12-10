@@ -1175,7 +1175,8 @@ hk_get_device_properties(const struct agx_device *dev,
          dev->params.gpu_generation >= 15 ? (1 << 20) : 4000,
 
       /* VK_EXT_extended_dynamic_state3 */
-      .dynamicPrimitiveTopologyUnrestricted = true,
+      /* A pipeline's topology class fixed (hk_populate_vs_key) */
+      .dynamicPrimitiveTopologyUnrestricted = false,
 
       /* VK_EXT_graphics_pipeline_library */
       .graphicsPipelineLibraryFastLinking = true,
