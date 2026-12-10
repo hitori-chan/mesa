@@ -724,6 +724,12 @@ struct hk_cs {
     */
    bool cdm_unordered;
 
+   /* G15 CDM: the last barrier word (hk_cdm_cache_flush), which a merge that
+    * makes it a job's inner barrier turns to Metal's serial word
+    * (hk_cs_merge_cdm); NULL under HK_PERFTEST=csbar and before G15
+    */
+   uint32_t *cdm_bar;
+
    /* Statistics */
    struct {
       uint32_t calls, cmds, flushes, merged;
@@ -774,6 +780,16 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    assert(!a->timestamp.end.handle);
    assert(!a->cdm_unordered && "a stream ends ordered (hk_cdm_order)");
 
+   /* G15: the barrier that ended the first stream now orders the second's
+    * launches inside one job, as Metal's serial encoder orders its
+    * dispatches (0x60000160, its in-encoder and queue barriers under
+    * D3DMetal alike: metal-compute.md); the job's last barrier keeps bits 0
+    * and 1 (HK_PERFTEST=csbar: every one keeps them)
+    */
+   if (a->cdm_bar &&
+       (uint8_t *)a->cdm_bar + AGX_CDM_BARRIER_LENGTH == (uint8_t *)a->current)
+      *a->cdm_bar = agx_cdm_barrier_serial_g15();
+
    agx_cdm_jump(a->current, b->addr);
    a->current = b->current;
    a->stream_linked = true;
@@ -792,6 +808,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->marker |= b->marker;
    a->movable_cmds += b->movable_cmds;
    a->cdm_unordered = b->cdm_unordered;
+   a->cdm_bar = b->cdm_bar;
 
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;

@@ -443,6 +443,26 @@ agx_vdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
    return out;
 }
 
+/* G15: Metal's serial encoder's word after a launch, 0x60000160, with bit 4
+ * (the next job's texture reads see what a launch wrote: metal-compute.md),
+ * where a job's next launch follows: what the launch before wrote is read as
+ * Metal's next dispatch reads it, without bits 0 and 1's wait for it to end
+ */
+#ifndef __OPENCL_VERSION__
+static inline uint32_t
+agx_cdm_barrier_serial_g15(void)
+{
+   uint32_t w;
+   agx_pack(&w, CDM_BARRIER, cfg) {
+      cfg.unk_4 = true;
+      cfg.unk_5 = true;
+      cfg.unk_6 = true;
+      cfg.unk_8 = true;
+   }
+   return w;
+}
+#endif
+
 static inline GLOBAL uint32_t *
 agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
 {

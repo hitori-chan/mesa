@@ -50,6 +50,8 @@ hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
    assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
           "caller must ensure space");
 
+   bool serial = dev->dev.chip >= AGX_CHIP_G15G && !HK_PERF(dev, CSBAR);
+   cs->cdm_bar = serial ? cs->current : NULL;
    cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
 
    cs->stats.flushes++;
