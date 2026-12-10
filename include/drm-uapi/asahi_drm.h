@@ -867,8 +867,10 @@ enum drm_asahi_render_flags {
 	 * primitives in all, counted before clipping, each instance's apart
 	 * (G15: bit 0 of the ISP control word, as macOS sets it for such a
 	 * render). Set it only where the count is known: no indirect, mesh,
-	 * tessellated or geometry-shaded draw. Kernels that do not know it
-	 * ignore it on G15.
+	 * tessellated or geometry-shaded draw. It takes effect only with
+	 * @DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING, as macOS sets it: the bit
+	 * without the vertex stage on one cluster hangs the fragment stage.
+	 * Kernels that do not know it ignore it on G15.
 	 */
 	DRM_ASAHI_RENDER_FEW_PRIMITIVES = (1U << 9),
 

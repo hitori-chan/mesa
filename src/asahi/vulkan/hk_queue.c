@@ -204,8 +204,9 @@ hk_queue_scratch(struct hk_device *dev, struct hk_queue *queue,
  * AGXMetalG15X_M1_272 0x24c3ebf0c, from the pass's primitive count and a flag
  * cleared by an indirect, mesh, tessellated or ICB draw): fewer than 63, its
  * vertex stage on one cluster at a time (raw+0x247, the TA context record's
- * +0x1C0); at most four, bit 0 of the ISP control word. A render with no draw
- * is left as it was.
+ * +0x1C0); at most four, bit 0 of the ISP control word too, never alone: the
+ * bit without the vertex stage on one cluster hangs the fragment stage (#849),
+ * and Metal's rule never sends it so. A render with no draw is left as it was.
  */
 static uint32_t
 hk_small_render_flags(struct hk_device *dev, const struct hk_cs *cs)
@@ -214,10 +215,10 @@ hk_small_render_flags(struct hk_device *dev, const struct hk_cs *cs)
        !cs->stats.calls)
       return 0;
 
-   uint32_t flags = 0;
+   if (cs->cr.prims >= 63 || HK_PERF(dev, NOSMALLTA))
+      return 0;
 
-   if (cs->cr.prims < 63 && !HK_PERF(dev, NOSMALLTA))
-      flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
+   uint32_t flags = DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
 
    if (cs->cr.prims <= 4 && !HK_PERF(dev, NOSMALLISP))
       flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
