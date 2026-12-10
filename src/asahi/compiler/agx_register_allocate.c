@@ -909,6 +909,23 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
 
       reg = assign_regs_by_copying(rctx, I->dest[dest_idx], I, &copies);
 
+      /* [tr] AGX_TR_COPIES=2: each shuffle */
+      if (getenv("AGX_TR_COPIES") && atoi(getenv("AGX_TR_COPIES")) >= 2 &&
+          !rctx->shader->is_preamble) {
+         unsigned v = I->dest[dest_idx].value, nfree = 0, holes = 0;
+         for (unsigned r = 0; r < rctx->bound[RA_GPR]; ++r) {
+            bool f = !BITSET_TEST(rctx->used_regs[RA_GPR], r) || (r >= reg && r < reg + count);
+            nfree += f;
+         }
+         (void)holes;
+         fprintf(stderr, "[tr] shuf b%u %s: n %u/%u size %u, %u copies, free %u of %u, %s\n",
+                 rctx->block->index, agx_opcodes_info[I->op].name,
+                 rctx->ncomps_unrounded[v], count, rctx->sizes[v],
+                 (unsigned)util_dynarray_num_elements(&copies, struct agx_copy), nfree,
+                 rctx->bound[RA_GPR],
+                 tr_shuf == AGX_TR_SHUFA ? "a" : tr_shuf == AGX_TR_SHUFX ? "x" : "-");
+      }
+
       /* Insert the necessary copies. Phis need special handling since we can't
        * insert instructions before the phi.
        */
