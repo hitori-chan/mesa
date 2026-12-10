@@ -319,10 +319,10 @@ struct hk_rendering_state {
     * ladder's (cleared when the application begins or ends a query); an xN
     * arm keeps them all but those of a fragment program of N instructions
     */
-   uint32_t tr_lad, tr_lad_draw, tr_lad_skip, tr_lad_xi;
+   uint32_t tr_lad, tr_lad_draw, tr_lad_skip, tr_lad_xi, tr_lad_skipmeta;
    int32_t tr_lad_keep;
    uint16_t tr_lad_ring;
-   bool tr_lad_count, tr_lad_oq;
+   bool tr_lad_count, tr_lad_oq, tr_lad_nometa;
 };
 
 /* rpmerge: what the barriers between two passes joined in one

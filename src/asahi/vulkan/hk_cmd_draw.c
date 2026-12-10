@@ -730,6 +730,7 @@ static int tr_lad_n = -1; /* the arms; 0: off */
 static int32_t tr_lad_keep[TR_LAD_MAX];
 static uint32_t tr_lad_xi[TR_LAD_MAX];
 static bool tr_lad_cnt[TR_LAD_MAX];
+static bool tr_lad_nometa[TR_LAD_MAX];
 static char tr_lad_rt[HK_MAX_RTS][32];
 static unsigned tr_lad_nrt;
 static uint32_t tr_lad_seq;
@@ -755,10 +756,15 @@ hk_tr_lad_init(struct hk_device *dev)
       snprintf(buf, sizeof(buf), "%s", arms);
       for (char *save = NULL, *t = strtok_r(buf, ",", &save);
            t && n < TR_LAD_MAX; t = strtok_r(NULL, ",", &save)) {
-         bool all = t[0] == 'a' || t[0] == 'n' || t[0] == 'x';
-         tr_lad_keep[n] = all ? -1 : atoi(t);
+         /* nN and cN: the first N, counting nothing; c, cN: the meta draws
+          * (vkCmdClearAttachments') dropped as well
+          */
+         bool pre = t[0] == 'n' || t[0] == 'c';
+         bool all = t[0] == 'a' || t[0] == 'x' || (pre && !t[1]);
+         tr_lad_keep[n] = all ? -1 : atoi(pre ? t + 1 : t);
          tr_lad_xi[n] = t[0] == 'x' ? atoi(t + 1) : 0;
-         tr_lad_cnt[n] = t[0] != 'n';
+         tr_lad_cnt[n] = !pre;
+         tr_lad_nometa[n] = t[0] == 'c';
          n++;
       }
    }
@@ -786,7 +792,8 @@ hk_tr_lad_init(struct hk_device *dev)
          setvbuf(tr_lad_log, NULL, _IOLBF, 0);
          fprintf(tr_lad_log,
                  "# seq idx kept fs instrs alu pt blend mask ztest zwrite zop "
-                 "stencil count instances indirect indexed oq sx sy sw sh\n");
+                 "stencil count instances indirect indexed oq sx sy sw sh "
+                 "vs vinstrs vgprs vthreads\n");
       }
 
       /* as many ring entries as the table gives, up to TR_OQ_RING; under 8
@@ -859,6 +866,7 @@ hk_tr_lad_begin(struct hk_cmd_buffer *cmd, struct hk_rendering_state *render)
    render->tr_lad_keep = tr_lad_keep[seq % n];
    render->tr_lad_xi = tr_lad_xi[seq % n];
    render->tr_lad_count = tr_lad_cnt[seq % n] && hk_tr_oq_rings;
+   render->tr_lad_nometa = tr_lad_nometa[seq % n];
    if (render->tr_lad_count) {
       /* zeroed here only: the hardware adds to them, and the readout
        * (hk_queue.c) checks that no later pass took the entry since
@@ -902,16 +910,22 @@ hk_tr_lad_log(struct hk_cmd_buffer *cmd, uint32_t idx, bool kept, int pt,
    }
    bool ind = agx_is_indirect(draw.b);
    const VkRect2D *sc = &dyn->vp.scissors[0];
+   struct hk_api_shader *vso = cmd->state.gfx.shaders[MESA_SHADER_VERTEX];
+   struct hk_shader *vs =
+      vso && vso->vk.stage == MESA_SHADER_VERTEX
+         ? &vso->variants[HK_VS_VARIANT_HW] : NULL;
    fprintf(tr_lad_log,
            "%u %u %u %08x %u %u %d %u %u %u %u %u %u %d %d %u %u %u %d %d %u "
-           "%u\n",
+           "%u %08x %u %u %u\n",
            render->tr_lad - 1, idx, kept, (uint32_t)(uintptr_t)fs,
            fs ? fs->b.info.stats.instrs : 0, fs ? fs->b.info.stats.alu : 0, pt,
            blend, mask, dyn->ds.depth.test_enable, dyn->ds.depth.write_enable,
            dyn->ds.depth.compare_op, dyn->ds.stencil.test_enable,
            ind ? -1 : (int)draw.b.count[0], ind ? -1 : (int)draw.b.count[1],
            ind, draw.indexed, kept && render->tr_lad_oq, sc->offset.x,
-           sc->offset.y, sc->extent.width, sc->extent.height);
+           sc->offset.y, sc->extent.width, sc->extent.height,
+           (uint32_t)(uintptr_t)vs, vs ? vs->b.info.stats.instrs : 0,
+           vs ? vs->b.info.stats.gprs : 0, vs ? vs->b.info.stats.threads : 0);
 }
 
 /* A draw of a selected render: its index, or -1 if its arm drops it; a kept
@@ -5462,6 +5476,10 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
       tr_lad_idx = hk_tr_lad_draw(cmd, draw_);
       if (tr_lad_idx < 0)
          return;
+   } else if (unlikely(cmd->state.gfx.render.tr_lad &&
+                       cmd->state.gfx.render.tr_lad_nometa)) {
+      cmd->state.gfx.render.tr_lad_skipmeta++;
+      return;
    }
 
    hk_foreach_view(cmd) {
