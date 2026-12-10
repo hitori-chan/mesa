@@ -333,10 +333,13 @@ agx_g15_spill(void)
  * select picking the result (nir_opt_peephole_select); a G15 arm */
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_if_limit, "AGX_G15_IF_LIMIT", 8)
 
-DEBUG_GET_ONCE_NUM_OPTION(agx_g15_uidx_cost, "AGX_G15_UIDX_COST", 0)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_uidx_cost, "AGX_G15_UIDX_COST", 8)
 
 /* AGX_G15_UIDX_COST: the constant program's worth of a wide handle's index or
- * base (agx_nir_opt_preamble's instr_cost_g15), 0 none */
+ * base (agx_nir_opt_preamble's instr_cost_g15), 0 none. Cyberpunk 2077's
+ * raster corpus on the x86 shim, against 0: 8 takes its fragment shaders'
+ * instructions 1.4 % down, IC 3.8 %, threads +0.5 %, fills +2.7 % (12 and 16
+ * fewer instructions in the lighting shader, more fills elsewhere) */
 unsigned
 agx_g15_uidx_cost(void)
 {
@@ -391,7 +394,7 @@ agx_g15_latency_key(void)
    if (agx_g15_if_limit() != 8)
       key ^= 0x27d4eb2f165667c5ull * (1 + (uint64_t)agx_g15_if_limit());
 
-   if (agx_g15_uidx_cost())
+   if (agx_g15_uidx_cost() != 8)
       key ^= 0x9e3779b97f4a7c15ull * (1 + (uint64_t)agx_g15_uidx_cost());
 
    if (!agx_img_fence_tail())
