@@ -49,12 +49,14 @@ struct agx_unlinked_uvs_layout {
    /* Size of the UVS_VARYINGS */
    uint8_t user_size;
 
-   uint8_t pad;
+   /* The unwritten word that makes the size even (agx_nir_lower_uvs): 0 or 1 */
+   uint8_t pad_words;
 
    /* Number of 32-bit components written for each slot. TODO: Model 16-bit.
     *
     * Invariant: sum_{slot} (components[slot]) =
-    *            group_offs[PSIZ] - group_offs[VARYINGS]
+    *            group_offs[PSIZ] - group_offs[VARYINGS], less the pad word
+    *            that makes the size even (agx_nir_lower_uvs)
     */
    uint8_t components[VARYING_SLOT_MAX];
 };

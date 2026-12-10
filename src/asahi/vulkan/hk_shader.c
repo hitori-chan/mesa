@@ -1599,14 +1599,16 @@ remove_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 /*
  * The UVS holds 128 words. The conservative variant writes 7 more than the
  * rasterization variant: the fragment test's bounding box and edges. Drop the
- * edges, then the box, when they do not fit.
+ * edges, then the box, when they do not fit. The rasterization variant's pad
+ * word is not counted: the conservative one pads its own total.
  */
 static void
 hk_lower_conservative_budget(nir_shader *nir, struct hk_shader *shader,
-                             unsigned rast_uvs_size)
+                             const struct agx_unlinked_uvs_layout *rast_uvs)
 {
    static const gl_varying_slot box = POLY_VARYING_SLOT_CONSERVATIVE_BOX;
    static const gl_varying_slot edges = POLY_VARYING_SLOT_CONSERVATIVE_EDGES;
+   unsigned rast_uvs_size = rast_uvs->size - rast_uvs->pad_words;
 
    if (rast_uvs_size + 7 <= 128) {
       shader->info.conservative = AGX_CONSERVATIVE_BOX_EDGES;
@@ -2015,7 +2017,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
       if (rast_cons) {
          agx_preprocess_nir(rast_cons);
          hk_lower_conservative_budget(rast_cons, cons_variant,
-                                      shader->info.uvs.size);
+                                      &shader->info.uvs);
          hk_lower_hw_vs(rast_cons, cons_variant, false,
                         dev->dev.params.gpu_generation >= 15);
          cons_variant->info.gs = count_variant->info.gs;
@@ -2086,7 +2088,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
       if (rast_cons) {
          agx_preprocess_nir(rast_cons);
          hk_lower_conservative_budget(rast_cons, cons_variant,
-                                      rast_variant->info.uvs.size);
+                                      &rast_variant->info.uvs);
          hk_lower_hw_vs(rast_cons, cons_variant, true,
                         dev->dev.params.gpu_generation >= 15);
          cons_variant->info.mesh = main_variant->info.mesh;
