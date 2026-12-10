@@ -515,6 +515,7 @@ uint32_t hk_g15_robust(void);
 float hk_g15_guard_band(void);
 bool hk_tavert(void);
 bool hk_g15_cull2_apple(void);
+bool hk_g15_vsw0(void);
 
 struct agx_device;
 struct agx_bo;

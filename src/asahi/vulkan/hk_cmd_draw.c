@@ -3421,7 +3421,18 @@ hk_push_vs_state(struct hk_cmd_buffer *cmd, uint8_t *out,
       cfg.vertex_unknown_present = true;
    }
 
-   agx_push_packed(out, hw_vs->counts, VDM_STATE_VERTEX_SHADER_WORD_0);
+   /* Word 0 as Metal's on G15 (HK_G15_VSW0=0: G13's counts): 0 for a
+    * vertex program without amplification or a thread-invariant stack (bit
+    * 31 the amplification, bits 19:8 the stack: VertexProgramVariant::
+    * finalize, AGXMetalG15X_M1_272 0x24bf57f84). G13's counts put the
+    * sampler and preamble counts in bits 15:8, the stack's on G15.
+    */
+   if (dev->dev.params.gpu_generation >= 15 && hk_g15_vsw0()) {
+      agx_push(out, VDM_STATE_VERTEX_SHADER_WORD_0, cfg)
+         ;
+   } else {
+      agx_push_packed(out, hw_vs->counts, VDM_STATE_VERTEX_SHADER_WORD_0);
+   }
 
    out = agx_push_vertex_shader_word_1(out, dev->dev.params.gpu_generation,
                                        dev->dev.shader_base, pipeline);

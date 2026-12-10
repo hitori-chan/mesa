@@ -2292,9 +2292,11 @@ hk_g15_mdi_mode(void)
  * 7 with no W clamp (0x80, AGXMetalG15X_M1_272 RenderPipeline's constructor
  * 0x24c04a260; G13X's the same) where ours set G13's bit 5 with W clamp 1e-10.
  * The factor changes the compiled vertex programs, so an arm needs a shader
- * cache of its own. */
+ * cache of its own. HK_G15_VSW0=0: G13's counts in the vertex state's word
+ * 0, where Metal's is 0 (hk_push_vs_state). */
 DEBUG_GET_ONCE_NUM_OPTION(hk_g15_guard, "HK_G15_GUARD", HK_GUARD_BAND)
 DEBUG_GET_ONCE_BOOL_OPTION(hk_g15_cull2, "HK_G15_CULL2", false)
+DEBUG_GET_ONCE_BOOL_OPTION(hk_g15_vsw0, "HK_G15_VSW0", true)
 
 float
 hk_g15_guard_band(void)
@@ -2307,6 +2309,12 @@ bool
 hk_g15_cull2_apple(void)
 {
    return debug_get_option_hk_g15_cull2();
+}
+
+bool
+hk_g15_vsw0(void)
+{
+   return debug_get_option_hk_g15_vsw0();
 }
 
 unsigned
