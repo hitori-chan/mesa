@@ -228,6 +228,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"spaces", AGX_G15_LAT_SPACES, "G15: a read or write of threadgroup memory keeps no order with one of device memory, images or textures, which it cannot alias, as the barriers, atomics and coherent accesses still keep (agx_pressure_schedule)"},
    {"fitspill", AGX_G15_LAT_FITSPILL, "G15: a main program that spills where its early issue went past its own occupancy tier is compiled again within that tier (agx_compile_function_nir)"},
    {"srwait", AGX_G15_LAT_SRWAIT, "G15: a special register read (get_sr) waited for at its first reader, as Apple's, not at once (agx3_wait_srs)"},
+   {"crxblock", AGX_G15_LAT_CRXBLK, "G15: with crshare, a texture read in a block that follows its only predecessor reads the crs of one there at the same coordinates (a branch side's read, as Apple's), and a shared read's coordinate registers count as unread, so their copies go (agx3_share_crs)"},
    {"cr64", AGX_G15_LAT_CR64, "G15: a texture read (not a gather) whose coordinates find cr0-cr31 held by reads in flight takes crs up to cr63, as Apple's, not a wait (agx3_assign_crs)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
