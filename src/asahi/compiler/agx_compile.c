@@ -275,6 +275,7 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"imgw",      AGX_G15_TEXOPS_IMGW,      "G15, with nocollect: an image write's coordinates and data are moved to their crs from where they live, the vectors' copies dropped, as Apple's (agx3_assign_crs)"},
    {"hidx",      AGX_G15_TEXOPS_HIDX,      "G15, with lowpairs: a texture's or sampler's index the main program computes from uniforms alone moves to the preamble even where it saves less than its move, so the handle takes a pair (agx_nir_opt_preamble)"},
    {"idirect",   AGX_G15_TEXOPS_IDIRECT,   "G15, with direct: a coordinate's last asr, bfeil or float-to-integer convert writes its cr itself, as Apple's (asr cr0, r11.sx, 4; convert f_to_s32, cr2, r6), not a register and a mov, also right before the texture (agx3_assign_crs)"},
+   {"sdirect",   AGX_G15_TEXOPS_SDIRECT,   "G15, with direct: an integer select or min/max (smin, umin, smax, umax) writes its texture's cr also right before the texture, as Apple's (smin cr3, ^r7, u27 then texture_load), not a register and a mov (agx3_assign_crs)"},
    {"uidx",      AGX_G15_TEXOPS_UIDX,      "G15: a uniform texture or sampler index that gets no lowpairs pair in a 64-bit preamble slot below u64 the instruction reads (ts/ss bit 0 with bit 8), on its descriptor set's pushed table; a wide index whole (agx_nir_opt_preamble)"},
    DEBUG_NAMED_VALUE_END
 };
