@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 #include <xf86drm.h>
 #include <sys/stat.h>
@@ -1462,6 +1463,16 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    _mesa_blake3_update(&blake3_ctx, &guard, sizeof(guard));
    const bool tavert = hk_tavert();
    _mesa_blake3_update(&blake3_ctx, &tavert, sizeof(tavert));
+
+   /* [tr] the probes' proof, once a process */
+   static bool tr_once;
+   if (!tr_once) {
+      tr_once = true;
+      fprintf(stderr, "hk-exp: guard %g, cull2 %s, tavert %s, vsw0 %s\n",
+              guard, hk_g15_cull2_apple() ? "metal" : "ours",
+              tavert ? "on" : "off",
+              hk_tr_vsw0_alt() ? "alt" : hk_g15_vsw0() ? "metal" : "ours");
+   }
 
    /* The compiler's debug flags, whose last six compiler_flags lacks, and the
     * view's minimum LOD, which adds code to every sample */

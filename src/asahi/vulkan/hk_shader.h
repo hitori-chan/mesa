@@ -516,6 +516,7 @@ float hk_g15_guard_band(void);
 bool hk_tavert(void);
 bool hk_g15_cull2_apple(void);
 bool hk_g15_vsw0(void);
+bool hk_tr_vsw0_alt(void);
 
 struct agx_device;
 struct agx_bo;

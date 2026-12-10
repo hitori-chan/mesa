@@ -708,12 +708,28 @@ hk_add_slc_range(struct hk_render_registers *cr, uint64_t va,
    };
 }
 
+/* [tr] HK_TR_VSW0_ALT=1: the vertex state's word 0 alternates by the renders
+ * begun in the process, ours in the odd ones, Metal's in the even ones (a
+ * client's two arms in turn, render by render).
+ */
+DEBUG_GET_ONCE_BOOL_OPTION(hk_tr_vsw0_alt, "HK_TR_VSW0_ALT", false)
+static unsigned hk_tr_vsw0_renders;
+
+bool
+hk_tr_vsw0_alt(void)
+{
+   return debug_get_option_hk_tr_vsw0_alt();
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   if (hk_tr_vsw0_alt())
+      hk_tr_vsw0_renders++;
 
    memset(render, 0, sizeof(*render));
 
@@ -3427,7 +3443,11 @@ hk_push_vs_state(struct hk_cmd_buffer *cmd, uint8_t *out,
     * finalize, AGXMetalG15X_M1_272 0x24bf57f84). G13's counts put the
     * sampler and preamble counts in bits 15:8, the stack's on G15.
     */
-   if (dev->dev.params.gpu_generation >= 15 && hk_g15_vsw0()) {
+   bool vsw0 = hk_g15_vsw0();
+   if (hk_tr_vsw0_alt())
+      vsw0 = !(hk_tr_vsw0_renders & 1);
+
+   if (dev->dev.params.gpu_generation >= 15 && vsw0) {
       agx_push(out, VDM_STATE_VERTEX_SHADER_WORD_0, cfg)
          ;
    } else {
