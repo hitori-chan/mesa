@@ -872,9 +872,11 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
           * Otherwise, a later copy can match a phi we already moved into its
           * source register and move that phi again instead of the evicted one.
           */
+         agx_tr_cause = AGX_TR_SHUFPHI;
          util_dynarray_foreach_reverse(&copies, struct agx_copy, copy) {
             agx_emit_move_before_phi(rctx->shader, rctx->block, copy);
          }
+         agx_tr_cause = 0;
       } else {
          agx_builder b = agx_init_builder(rctx->shader, agx_before_instr(I));
          unsigned nr = util_dynarray_num_elements(&copies, struct agx_copy);
@@ -889,7 +891,9 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
                                    *(rctx->count[RA_GPR]));
          }
 
+         agx_tr_cause = AGX_TR_SHUF;
          agx_emit_parallel_copies_temp(&b, copies.data, nr, temp);
+         agx_tr_cause = 0;
       }
 
       util_dynarray_fini(&copies);
@@ -953,6 +957,14 @@ join_source(struct ra_ctx *rctx)
          best = kept;
          from = agx_predecessor_index(block, *pred);
       }
+   }
+
+   /* [tr] the proof that the switch took */
+   if (from) {
+      static bool once;
+      if (!once)
+         fprintf(stderr, "agx: [tr] join: a join's registers from predecessor %u\n", from);
+      once = true;
    }
 
    return from;
@@ -1827,6 +1839,10 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
                .dest = dest.value + offs,
                .dest_mem = dest.memory,
                .src = src_,
+               .tr_cause = phi->tr_cause == AGX_TR_SHUFPHI ? AGX_TR_SHUFPHI
+                           : !succ->loop_header       ? AGX_TR_IFJOIN
+                           : block->index >= succ->index ? AGX_TR_BACK
+                                                         : AGX_TR_ENTRY,
             };
          }
       }
@@ -1958,7 +1974,9 @@ lower_exports(agx_context *ctx)
    }
 
    agx_builder b = agx_init_builder(ctx, agx_after_block_logical(block));
+   agx_tr_cause = AGX_TR_EXPORT;
    agx_emit_parallel_copies(&b, copies, nr);
+   agx_tr_cause = 0;
 }
 
 /* G15: the register file ends at AGX_G15_MAX_HALFREGS (or at AGX_G15_MAX_REG),
@@ -2154,6 +2172,14 @@ agx_ra(agx_context *ctx)
 {
    bool g15 = ctx->key->dev.gpu_generation >= 15;
 
+   /* [tr] the arms in force, once */
+   if (g15) {
+      static bool once;
+      if (!once)
+         fprintf(stderr, "agx: [tr] AGX_G15_SPILL 0x%x\n", agx_g15_spill());
+      once = true;
+   }
+
    /* G15 spills to the thread-private stack, which the entry program sizes
     * from the program's stack (agx3_stack_size, esl_spectpr): it needs no
     * scratch buffer, so internal programs spill too. A preamble does not:
@@ -2310,10 +2336,17 @@ agx_ra(agx_context *ctx)
       remat = true;
    }
 
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_MOV)
+         I->tr_cause = AGX_TR_IRMOV;
+   }
+
    if (spilling || remat) {
       assert((remat || can_spill) && "this shader cannot spill");
 
+      agx_tr_cause = AGX_TR_SPILLER;
       agx_spill(ctx, max_possible_regs, remat);
+      agx_tr_cause = 0;
 
       /* After spilling, recalculate liveness and demand */
       agx_compute_liveness(ctx);
@@ -2517,6 +2550,58 @@ agx_ra(agx_context *ctx)
 
    assert(ctx->max_reg <= max_regs);
 
+   /* [tr] AGX_TR_COPIES=3: the program after assignment, before SSA goes */
+   if (getenv("AGX_TR_COPIES") && atoi(getenv("AGX_TR_COPIES")) >= 3 &&
+       !ctx->is_preamble && ctx->stage == MESA_SHADER_FRAGMENT)
+      agx_print_shader(ctx, stderr);
+
+   /* [tr] AGX_TR_COPIES: why each join's copies are there, by phi source */
+   if (getenv("AGX_TR_COPIES")) {
+      unsigned c[2][4] = {0};
+      agx_foreach_block(ctx, block) {
+         if (block->loop_header)
+            continue;
+         agx_foreach_phi_in_block(block, phi) {
+            agx_index d = phi->dest[0];
+            if (d.type != AGX_INDEX_NORMAL || d.memory || !d.has_reg)
+               continue;
+
+            unsigned through = 0, n = 0;
+            agx_foreach_ssa_src(phi, s) {
+               agx_block *p = *util_dynarray_element(&block->predecessors, agx_block *, s);
+               n++;
+               through += u_sparse_bitset_test(&p->live_in, phi->src[s].value);
+            }
+
+            agx_foreach_ssa_src(phi, s) {
+               agx_index v = phi->src[s];
+               agx_block *p = *util_dynarray_element(&block->predecessors, agx_block *, s);
+               if (v.memory || !v.has_reg || v.reg == d.reg)
+                  continue;
+
+               unsigned k;
+               if (u_sparse_bitset_test(&block->live_in, v.value))
+                  k = 0; /* live after the join */
+               else if (!u_sparse_bitset_test(&p->live_in, v.value))
+                  k = 1; /* defined in its edge's block */
+               else if (through == n)
+                  k = 2; /* every source defined before its edge's block */
+               else
+                  k = 3; /* defined before, another source on its edge */
+
+               if (atoi(getenv("AGX_TR_COPIES")) >= 2 && !ctx->is_preamble)
+                  fprintf(stderr, "[tr] join b%u: %u = phi src %u (%u) from b%u r%u -> r%u: %s\n",
+                          block->index, d.value, s, v.value, p->index, v.reg, d.reg,
+                          (const char *[]){"live-after", "local", "all-through", "through"}[k]);
+               c[block->index > 0 && 0][k]++;
+               c[1][k] += agx_channels(v) > 1;
+            }
+         }
+      }
+      fprintf(stderr, "[tr] joins %s: live-after %u, local %u, all-through %u, through %u\n",
+              ctx->is_preamble ? "pre" : "main", c[0][0], c[0][1], c[0][2], c[0][3]);
+   }
+
    /* Validate RA after assigning registers just before lowering SSA */
    agx_validate_ra(ctx);
 
@@ -2557,7 +2642,9 @@ agx_ra(agx_context *ctx)
             };
          }
 
+         agx_tr_cause = AGX_TR_COLLECT;
          agx_emit_parallel_copies_temp(&b, copies, n, reserved_temp);
+         agx_tr_cause = 0;
          agx_remove_instruction(ins);
          continue;
       } else if (ins->op == AGX_OPCODE_SPLIT) {
@@ -2591,7 +2678,9 @@ agx_ra(agx_context *ctx)
 
          /* Lower away */
          agx_builder b = agx_init_builder(ctx, agx_after_instr(ins));
+         agx_tr_cause = AGX_TR_SPLIT;
          agx_emit_parallel_copies_temp(&b, copies, n, reserved_temp);
+         agx_tr_cause = 0;
          agx_remove_instruction(ins);
          continue;
       }

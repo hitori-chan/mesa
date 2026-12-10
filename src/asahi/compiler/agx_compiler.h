@@ -505,7 +505,27 @@ typedef struct agx_instr_s {
    /* G15: a load or a texture read with another close behind
     * (agx3_batch_reads) */
    bool g15_more : 1;
+
+   /* [tr] what emitted this copy (agx_tr_cause, AGX_TR_COPIES) */
+   unsigned tr_cause : 4;
 } agx_instr;
+
+/* [tr] AGX_TR_COPIES: the cause the builder tags each new instruction with */
+enum agx_tr_cause {
+   AGX_TR_NONE,
+   AGX_TR_SHUF,
+   AGX_TR_SHUFPHI,
+   AGX_TR_COLLECT,
+   AGX_TR_SPLIT,
+   AGX_TR_EXPORT,
+   AGX_TR_IFJOIN,
+   AGX_TR_ENTRY,
+   AGX_TR_BACK,
+   AGX_TR_IRMOV,
+   AGX_TR_SPILLER,
+   AGX_TR_N,
+};
+extern _Thread_local unsigned agx_tr_cause;
 
 static inline void
 agx_replace_src(agx_instr *I, unsigned src_index, agx_index replacement)
@@ -1098,6 +1118,8 @@ agx_init_builder(agx_context *ctx, agx_cursor cursor)
 static inline void
 agx_builder_insert(agx_cursor *cursor, agx_instr *I)
 {
+   I->tr_cause = agx_tr_cause;
+
    switch (cursor->option) {
    case agx_cursor_after_instr:
       list_add(&I->link, &cursor->instr->link);
@@ -1232,6 +1254,9 @@ struct agx_copy {
 
    /* Whether the copy has been handled. Callers must leave to false. */
    bool done;
+
+   /* [tr] its cause, else the caller's agx_tr_cause */
+   uint8_t tr_cause;
 };
 
 void agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
@@ -1244,6 +1269,7 @@ void agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
                                    unsigned n, unsigned temp);
 
 void agx_compute_liveness(agx_context *ctx);
+void agx_tr_count_copies(agx_context *ctx);
 void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 
 bool agx_nir_merge_uniform_loads(nir_shader *s);

@@ -45,7 +45,20 @@ print_copies(const struct agx_copy *copies, unsigned nr)
  */
 
 static void
+do_copy_(agx_builder *b, const struct agx_copy *copy);
+
+static void
 do_copy(agx_builder *b, const struct agx_copy *copy)
+{
+   unsigned old = agx_tr_cause;
+   if (copy->tr_cause)
+      agx_tr_cause = copy->tr_cause;
+   do_copy_(b, copy);
+   agx_tr_cause = old;
+}
+
+static void
+do_copy_(agx_builder *b, const struct agx_copy *copy)
 {
    agx_index dst = copy->dest_mem
                       ? agx_memory_register(copy->dest, copy->src.size)
@@ -101,7 +114,11 @@ do_swap(agx_builder *b, const struct agx_copy *copy)
       agx_mov_to(b, y, temp1);
       agx_mov_to(b, x, temp2);
    } else {
+      unsigned old = agx_tr_cause;
+      if (copy->tr_cause)
+         agx_tr_cause = copy->tr_cause;
       agx_swap(b, x, y);
+      agx_tr_cause = old;
    }
 }
 
@@ -153,6 +170,7 @@ split_32bit_copy(struct copy_ctx *ctx, struct agx_copy *entry)
    new_entry->src = entry->src;
    new_entry->src.value += 1;
    new_entry->done = false;
+   new_entry->tr_cause = entry->tr_cause;
    entry->src.size = AGX_SIZE_16;
    new_entry->src.size = AGX_SIZE_16;
    ctx->physreg_dest[entry->dest + 1] = new_entry;
@@ -218,8 +236,12 @@ break_cycle_with_temp(agx_builder *b, struct copy_ctx *ctx, unsigned temp)
       if (!within)
          continue;
 
+      unsigned old = agx_tr_cause;
+      if (entry->tr_cause)
+         agx_tr_cause = entry->tr_cause;
       agx_mov_to(b, agx_register(temp, entry->src.size),
                  agx_register(entry->dest, entry->src.size));
+      agx_tr_cause = old;
 
       for (unsigned j = 0; j < ctx->entry_count; j++) {
          struct agx_copy *reader = &ctx->entries[j];

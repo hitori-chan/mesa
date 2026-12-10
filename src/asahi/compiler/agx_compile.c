@@ -6655,6 +6655,34 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
        (agx_g15_cf() & AGX_G15_CF_ELSEC))
       agx_opt_else_copies(ctx);
 
+   /* [tr] AGX_TR_LOOPPAD=N: a fragment main program that spills (r2 and r3,
+    * the spiller's swap temporaries, hold nothing between instructions)
+    * copies r3 to r2 N times at each loop header's start, none reading
+    * another's result: the cost of copies a loop iteration, as a probe */
+   if (getenv("AGX_TR_LOOPPAD") && ctx->has_spill_pcopy_reserved &&
+       !ctx->is_preamble && ctx->stage == MESA_SHADER_FRAGMENT &&
+       !ctx->key->secondary) {
+      unsigned n = atoi(getenv("AGX_TR_LOOPPAD")), loops = 0;
+
+      agx_foreach_block(ctx, block) {
+         if (!block->loop_header)
+            continue;
+
+         agx_builder b = agx_init_builder(ctx, agx_before_block(block));
+         for (unsigned i = 0; i < n; ++i)
+            agx_mov_to(&b, agx_register(4, AGX_SIZE_32),
+                       agx_register(6, AGX_SIZE_32));
+         loops++;
+      }
+
+      if (loops) {
+         static bool once;
+         if (!once)
+            fprintf(stderr, "agx: [tr] looppad %u a loop\n", n);
+         once = true;
+      }
+   }
+
    agx_insert_waits(ctx);
    agx_opt_empty_else(ctx);
    agx_opt_break_if(ctx);
@@ -6663,6 +6691,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    if (ctx->any_quad_divergent_shuffle)
       agx_lower_divergent_shuffle(ctx);
 
+   agx_tr_count_copies(ctx);
    agx_lower_pseudo(ctx);
 
    if (ctx->is_preamble && ctx->key->dev.gpu_generation >= 15 &&
@@ -7193,4 +7222,67 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
       agx_compile_shader_nir_impl(copy, key, out, true);
 
    ralloc_free(copy);
+}
+
+/* [tr] AGX_TR_COPIES=1: each program's register copies by cause, outside and
+ * inside loops, on stderr */
+_Thread_local unsigned agx_tr_cause;
+
+void
+agx_tr_count_copies(agx_context *ctx)
+{
+   static const char *names[AGX_TR_N] = {
+      "other", "shuf", "shufphi", "collect", "split", "export",
+      "ifjoin", "entry", "back", "irmov", "spiller",
+   };
+   unsigned reg[AGX_TR_N][2] = {0}, uni[AGX_TR_N][2] = {0};
+   unsigned swaps[2] = {0}, total = 0;
+
+   if (!getenv("AGX_TR_COPIES"))
+      return;
+
+   /* A block is in a loop between a header and its back edge's block */
+   BITSET_WORD *inloop = BITSET_CALLOC(ctx->num_blocks);
+   agx_foreach_block(ctx, block) {
+      agx_foreach_successor(block, succ) {
+         if (succ->loop_header && succ->index <= block->index)
+            BITSET_SET_RANGE(inloop, succ->index, block->index);
+      }
+   }
+
+   agx_foreach_block(ctx, block) {
+      unsigned l = BITSET_TEST(inloop, block->index);
+
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_SWAP) {
+            swaps[l]++;
+            continue;
+         }
+
+         if (I->op != AGX_OPCODE_MOV || I->dest[0].type != AGX_INDEX_REGISTER ||
+             I->dest[0].memory)
+            continue;
+
+         if (I->src[0].type == AGX_INDEX_REGISTER && !I->src[0].memory) {
+            reg[I->tr_cause][l]++;
+            total++;
+         } else if (I->src[0].type == AGX_INDEX_UNIFORM) {
+            uni[I->tr_cause][l]++;
+         }
+      }
+   }
+
+   fprintf(stderr, "[tr] copies %s %s: %u reg", _mesa_shader_stage_to_abbrev(ctx->stage),
+           ctx->is_preamble ? "pre" : "main", total);
+   for (unsigned i = 0; i < AGX_TR_N; ++i) {
+      if (reg[i][0] || reg[i][1])
+         fprintf(stderr, " %s %u/%u", names[i], reg[i][0], reg[i][1]);
+   }
+   fprintf(stderr, " | swaps %u/%u | uni", swaps[0], swaps[1]);
+   for (unsigned i = 0; i < AGX_TR_N; ++i) {
+      if (uni[i][0] || uni[i][1])
+         fprintf(stderr, " %s %u/%u", names[i], uni[i][0], uni[i][1]);
+   }
+   fprintf(stderr, "\n");
+   free(inloop);
 }
