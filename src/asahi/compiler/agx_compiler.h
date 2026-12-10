@@ -461,6 +461,10 @@ typedef struct agx_instr_s {
    struct agx_instr_s *g15_cr_from;
    bool g15_cr_keep : 1;
 
+   /* G15: a later read in the next block reads this one's crs
+    * (AGX_G15_LAT=crxblock), so they stay reserved to the block's end */
+   bool g15_cr_xkeep : 1;
+
    /* G15: an fmul_cf (or with AGX_G15_TEXOPS=direct or nocollect another ALU
     * op) that writes a texture's coordinate register itself, that cr plus
     * one, and the texture's slots so written, whose movs are dropped
