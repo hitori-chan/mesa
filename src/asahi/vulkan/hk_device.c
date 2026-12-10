@@ -77,6 +77,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"headwait",  HK_PERF_HEADWAIT, "G15: a command buffer's first render waits for the renders before it, whatever the command buffers before left"},
    {"nomfcomp",  HK_PERF_NOMFCOMP, "G15: leave B10G11R11 images uncompressed (Metal compresses a Direct3D render target of that format)"},
    {"noxrpmerge", HK_PERF_NOXRPMERGE, "G15: rpmerge neither continues a suspended pass that a pass resumed with no draws ended (vkd3d-proton ends each so) nor joins a command buffer's last pass to a later one's first"},
+   {"noleafreads", HK_PERF_NOLEAFREADS, "G15: the structure encoder writes a node's leaves one after another, each read after the last one's writes, not four leaves' reads together"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

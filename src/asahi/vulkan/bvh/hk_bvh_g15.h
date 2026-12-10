@@ -217,6 +217,13 @@ struct hk_g15_task {
    uint32_t parent;
 };
 
+/* In hk_encode_g15_args' build_flags, past the builder's own: a node's leaves
+ * written four at a time, the four's reads issued together before their
+ * writes (HK_PERFTEST=noleafreads: one after another, as each leaf's reads
+ * come after the last one's writes in program order)
+ */
+#define HK_G15_LEAF_READS (1u << 31)
+
 struct hk_encode_g15_args {
    VOID_REF intermediate_bvh;
    /* Honeykrisp's header, at the structure's address */
@@ -233,7 +240,7 @@ struct hk_encode_g15_args {
     */
    uint32_t level;
    /* the builder's VK_BUILD_FLAG_*: with HAS_QUADS each IR leaf is followed
-    * by its pair (vk_ir_triangle_node_quad)
+    * by its pair (vk_ir_triangle_node_quad); and HK_G15_LEAF_READS
     */
    uint32_t build_flags;
    /* the structure's hk_g15_unit */

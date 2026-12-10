@@ -491,7 +491,8 @@ hk_encode_g15_args(struct hk_device *dev,
       .leaf_node_count = state->leaf_node_count,
       .geometry_type = vk_get_as_geometry_type(state->build_info),
       .level = level,
-      .build_flags = state->config.build_flags,
+      .build_flags = state->config.build_flags |
+                     (HK_PERF(dev, NOLEAFREADS) ? 0 : HK_G15_LEAF_READS),
       .heap = hk_ray_heap_va(dev),
       .slot = hk_acceleration_structure_from_handle(
                  state->build_info->dstAccelerationStructure)
