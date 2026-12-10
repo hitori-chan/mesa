@@ -1174,7 +1174,8 @@ hk_get_device_properties(const struct agx_device *dev,
          dev->params.gpu_generation >= 15 ? (1 << 20) : 4000,
 
       /* VK_EXT_extended_dynamic_state3 */
-      .dynamicPrimitiveTopologyUnrestricted = true,
+      /* A pipeline's topology class fixed (hk_populate_vs_key) */
+      .dynamicPrimitiveTopologyUnrestricted = !hk_tavert(),
 
       /* VK_EXT_graphics_pipeline_library */
       .graphicsPipelineLibraryFastLinking = true,
@@ -1455,9 +1456,12 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    const uint32_t rob = hk_g15_robust();
    _mesa_blake3_update(&blake3_ctx, &rob, sizeof(rob));
 
-   /* HK_G15_GUARD's factor, which scales every vertex program's position */
+   /* HK_G15_GUARD's factor, which scales every vertex program's position,
+    * and HK_TAVERT, which moves its outputs */
    const float guard = hk_g15_guard_band();
    _mesa_blake3_update(&blake3_ctx, &guard, sizeof(guard));
+   const bool tavert = hk_tavert();
+   _mesa_blake3_update(&blake3_ctx, &tavert, sizeof(tavert));
 
    /* The compiler's debug flags, whose last six compiler_flags lacks, and the
     * view's minimum LOD, which adds code to every sample */
@@ -1491,6 +1495,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    _mesa_blake3_update(&id_ctx, &lat, sizeof(lat));
    _mesa_blake3_update(&id_ctx, &rob, sizeof(rob));
    _mesa_blake3_update(&id_ctx, &guard, sizeof(guard));
+   _mesa_blake3_update(&id_ctx, &tavert, sizeof(tavert));
    _mesa_blake3_update(&id_ctx, more, sizeof(more));
    _mesa_blake3_final(&id_ctx, id);
 

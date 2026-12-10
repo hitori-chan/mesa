@@ -65,6 +65,25 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *value = intr->src[0].ssa;
    nir_def *offset = intr->src[1].ssa;
 
+   /* A clip or cull distance the fragment shader does not read (linked by
+    * nir_opt_varyings, which marks it no_varying) has no varying slot: a clip
+    * distance goes to its clip slot alone, a cull distance nowhere (its
+    * coverage is agx_nir_lower_cull_distance_vs's varying) */
+   if (sem.no_varying && (sem.location == VARYING_SLOT_CLIP_DIST0 ||
+                          sem.location == VARYING_SLOT_CLIP_DIST1)) {
+      unsigned clip_base = ctx->layout->group_offs[UVS_CLIP_DIST];
+      unsigned c = 4 * (sem.location - VARYING_SLOT_CLIP_DIST0) + component;
+
+      if (c < b->shader->info.clip_distance_array_size) {
+         nir_def *index = nir_iadd_imm(
+            b, nir_imul_imm(b, nir_u2u16(b, offset), 4), clip_base + c);
+
+         nir_store_uvs_agx(b, value, index);
+      }
+
+      return true;
+   }
+
    /* If there is only 1 user varying, it is at the base of the varying section.
     * This saves us an indirection on simple separate shaders.
     */
@@ -139,6 +158,11 @@ gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
    unsigned component = nir_intrinsic_component(intr);
+
+   /* No varying slot for a distance no fragment shader reads (lower) */
+   if (sem.no_varying && (sem.location == VARYING_SLOT_CLIP_DIST0 ||
+                          sem.location == VARYING_SLOT_CLIP_DIST1))
+      return false;
 
    if (nir_src_is_const(intr->src[1])) {
       unsigned loc = sem.location + nir_src_as_uint(intr->src[1]);

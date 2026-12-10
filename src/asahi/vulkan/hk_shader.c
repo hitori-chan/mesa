@@ -372,16 +372,34 @@ hk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
 }
 
+/* HK_TAVERT=0, the TA probes' control: a vertex program under a dynamic
+ * topology writes the point size whatever the pipeline's class, and a clip
+ * distance no fragment shader reads keeps its varying slot */
+DEBUG_GET_ONCE_BOOL_OPTION(hk_tavert, "HK_TAVERT", true)
+
+bool
+hk_tavert(void)
+{
+   return debug_get_option_hk_tavert();
+}
+
 static void
 hk_populate_vs_key(struct hk_vs_key *key,
                    const struct vk_graphics_pipeline_state *state)
 {
    memset(key, 0, sizeof(*key));
 
+   /* A dynamic topology keeps the pipeline's class
+    * (dynamicPrimitiveTopologyUnrestricted is false), as Metal's pipelines fix
+    * theirs (inputPrimitiveTopology): the point size only for points.
+    * vkd3d-proton's pipelines are all of this kind, their topology type a
+    * Direct3D 12 pipeline's own. */
    if (state && state->ia &&
-       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY)) {
+       (hk_tavert() ||
+        !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY))) {
 
-      key->kill_psiz = state->ia->primitive_topology != MESA_PRIM_POINTS;
+      key->kill_psiz =
+         state->ia->primitive_topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
    }
 
    if (state && state->vi && !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI) &&
@@ -2492,6 +2510,22 @@ lower_guard_band(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static bool
+keep_clip_varyings(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (!sem.no_varying || (sem.location != VARYING_SLOT_CLIP_DIST0 &&
+                           sem.location != VARYING_SLOT_CLIP_DIST1))
+      return false;
+
+   sem.no_varying = false;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   return true;
+}
+
 static void
 hk_lower_hw_vs(nir_shader *nir, struct hk_shader *shader, bool kill_psiz,
                bool g15)
@@ -2515,6 +2549,12 @@ hk_lower_hw_vs(nir_shader *nir, struct hk_shader *shader, bool kill_psiz,
    }
 
    NIR_PASS(_, nir, agx_nir_lower_cull_distance_vs);
+
+   /* HK_TAVERT=0: the clip distances keep their varying slots */
+   if (!hk_tavert()) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, keep_clip_varyings,
+               nir_metadata_all, NULL);
+   }
 
    NIR_PASS(_, nir, agx_nir_lower_uvs, &shader->info.uvs);
 }

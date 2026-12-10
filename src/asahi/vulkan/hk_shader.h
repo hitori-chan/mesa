@@ -513,6 +513,7 @@ enum hk_g15_robust {
 
 uint32_t hk_g15_robust(void);
 float hk_g15_guard_band(void);
+bool hk_tavert(void);
 bool hk_g15_cull2_apple(void);
 
 struct agx_device;
