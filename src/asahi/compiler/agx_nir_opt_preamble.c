@@ -350,6 +350,33 @@ avoid_instr(const nir_instr *instr, const void *data)
 /* G15 has no texture or sampler state registers: its texture instructions
  * name the tables' uniform pairs and index them, so the handles stay in the
  * shader for the backend */
+/* G15, uidx: a wide handle's index and table base (lower_wide_texture_index_g15)
+ * left in the main program cost each texture its index's and base's
+ * arithmetic and the copies to the reserved pairs (Cyberpunk 2077's lighting
+ * shader: 25 textures of 4-6 instructions each, on an index the main program
+ * loads); stored, the pairs pass names the index whole in a slot on the
+ * pushed table as Apple's D3DMetal code does (agx_nir_g15_tex_pairs). So each
+ * is worth the main program's instructions for it, not its own instruction's.
+ */
+static float
+instr_cost_g15(nir_instr *instr, const void *data)
+{
+   float cost = instr_cost(instr, data);
+   if (instr->type != nir_instr_type_alu)
+      return cost;
+
+   nir_def *def = &nir_instr_as_alu(instr)->def;
+   nir_foreach_use(use, def) {
+      nir_instr *u = nir_src_use_instr(use);
+      if (u->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(u)->intrinsic ==
+             nir_intrinsic_bindless_image_base_agx)
+         return cost + agx_g15_uidx_cost();
+   }
+
+   return cost;
+}
+
 static bool
 avoid_instr_g15(const nir_instr *instr, const void *data)
 {
@@ -1888,6 +1915,8 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
       if ((agx_g15_texops() & (AGX_G15_TEXOPS_HIDX | AGX_G15_TEXOPS_LOWPAIRS)) ==
           (AGX_G15_TEXOPS_HIDX | AGX_G15_TEXOPS_LOWPAIRS))
          options.rewrite_cost_cb = rewrite_cost_g15;
+      if ((agx_g15_texops() & AGX_G15_TEXOPS_UIDX) && agx_g15_uidx_cost() > 0)
+         options.instr_cost_cb = instr_cost_g15;
    }
 
    unsigned reserved = sizes[0];

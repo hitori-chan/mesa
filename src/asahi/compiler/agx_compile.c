@@ -333,6 +333,16 @@ agx_g15_spill(void)
  * select picking the result (nir_opt_peephole_select); a G15 arm */
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_if_limit, "AGX_G15_IF_LIMIT", 8)
 
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_uidx_cost, "AGX_G15_UIDX_COST", 0)
+
+/* AGX_G15_UIDX_COST: the constant program's worth of a wide handle's index or
+ * base (agx_nir_opt_preamble's instr_cost_g15), 0 none */
+unsigned
+agx_g15_uidx_cost(void)
+{
+   return debug_get_option_agx_g15_uidx_cost();
+}
+
 unsigned
 agx_g15_if_limit(void)
 {
@@ -380,6 +390,9 @@ agx_g15_latency_key(void)
 
    if (agx_g15_if_limit() != 8)
       key ^= 0x27d4eb2f165667c5ull * (1 + (uint64_t)agx_g15_if_limit());
+
+   if (agx_g15_uidx_cost())
+      key ^= 0x9e3779b97f4a7c15ull * (1 + (uint64_t)agx_g15_uidx_cost());
 
    if (!agx_img_fence_tail())
       key ^= 0xbf58476d1ce4e5b9ull;
