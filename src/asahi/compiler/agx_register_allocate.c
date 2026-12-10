@@ -115,6 +115,9 @@ struct ra_ctx {
    /* AGX_G15_SPILL=pack */
    bool pack;
 
+   /* AGX_G15_SPILL=join, or NULL: each block's immediate dominator, by index */
+   agx_block **idom;
+
    struct phi_web_node *phi_web;
 
    /* If bit i of used_regs is set, and register i is the first consecutive
@@ -910,6 +913,98 @@ search_ssa_to_reg_out(struct ra_ctx *ctx, struct agx_block *blk,
 }
 
 /*
+ * AGX_G15_SPILL=join: the predecessor a join's live-in values take their
+ * registers from. Any one predecessor's assignment is valid; the first's (the
+ * then side's end) took a value moved inside an if, so every enclosing if's
+ * other side and the loop's back edge moved it again. The predecessor that
+ * kept the most of them where the join's dominator had them moves each back
+ * once, at its own side's end. Cyberpunk 2077's lighting shader moved two
+ * values out of a light loop's vector loads' way and back on four sides and
+ * the back edge, each light.
+ */
+static unsigned
+join_source(struct ra_ctx *rctx)
+{
+   agx_block *block = rctx->block;
+   unsigned nr_preds = agx_num_predecessors(block);
+
+   if (!rctx->idom || nr_preds < 2 || block->loop_header)
+      return 0;
+
+   agx_block *dom = rctx->idom[block->index];
+   if (!dom || !dom->reg_to_ssa_out[RA_GPR])
+      return 0;
+
+   unsigned from = 0, best = 0;
+
+   agx_foreach_predecessor(block, pred) {
+      unsigned kept = 0;
+
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
+         if (!BITSET_TEST(rctx->visited, i))
+            continue;
+
+         enum ra_class cls = rctx->classes[i];
+         unsigned reg = search_ssa_to_reg_out(rctx, *pred, cls, i);
+         kept += dom->reg_to_ssa_out[cls][reg] == i;
+      }
+
+      if (kept > best) {
+         best = kept;
+         from = agx_predecessor_index(block, *pred);
+      }
+   }
+
+   return from;
+}
+
+/* Each block's immediate dominator (Cooper, Harvey and Kennedy): the blocks are
+ * in source order, where a dominator precedes what it dominates */
+static agx_block **
+agx_idoms(agx_context *ctx)
+{
+   agx_block **idom = calloc(ctx->num_blocks, sizeof(*idom));
+   agx_block *start = agx_start_block(ctx);
+   idom[start->index] = start;
+
+   for (bool changed = true; changed;) {
+      changed = false;
+
+      agx_foreach_block(ctx, block) {
+         if (block == start)
+            continue;
+
+         agx_block *dom = NULL;
+
+         agx_foreach_predecessor(block, pred) {
+            agx_block *p = *pred;
+            if (!idom[p->index])
+               continue;
+
+            if (!dom) {
+               dom = p;
+               continue;
+            }
+
+            while (dom != p) {
+               while (dom->index > p->index)
+                  dom = idom[dom->index];
+               while (p->index > dom->index)
+                  p = idom[p->index];
+            }
+         }
+
+         if (idom[block->index] != dom) {
+            idom[block->index] = dom;
+            changed = true;
+         }
+      }
+   }
+
+   return idom;
+}
+
+/*
  * Loop over live-in values at the start of the block and mark their registers
  * as in-use. We process blocks in dominance order, so this handles everything
  * but loop headers.
@@ -929,6 +1024,8 @@ reserve_live_in(struct ra_ctx *rctx)
 
    agx_builder b =
       agx_init_builder(rctx->shader, agx_before_block(rctx->block));
+
+   unsigned from = join_source(rctx);
 
    U_SPARSE_BITSET_FOREACH_SET(&rctx->block->live_in, i) {
       /* Skip values defined in loops when processing the loop header */
@@ -978,8 +1075,8 @@ reserve_live_in(struct ra_ctx *rctx)
           * particular predecessor. That means that such a register allocation
           * is valid here, because it was valid in the predecessor.
           */
-         assert(phi->src[0].has_reg && "not loop source");
-         phi->dest[0] = phi->src[0];
+         assert(phi->src[from].has_reg && "not loop source");
+         phi->dest[0] = phi->src[from];
          base = phi->dest[0].reg;
       } else {
          /* If we don't emit a phi, there is already a unique register */
@@ -2363,6 +2460,9 @@ agx_ra(agx_context *ctx)
 
    unsigned reg_count = 0, mem_slot_count = 0;
    unsigned reserved_temp = pcopy_reserved_temp(ctx);
+   agx_block **idom = g15 && (agx_g15_spill() & AGX_G15_SPILL_JOIN)
+                         ? agx_idoms(ctx)
+                         : NULL;
 
    /* Assign registers in dominance-order. This coincides with source-order due
     * to a NIR invariant, so we do not need special handling for this.
@@ -2379,6 +2479,7 @@ agx_ra(agx_context *ctx)
          .phi_def = phi_def,
          .pack = g15 && !ctx->is_preamble &&
                  (agx_g15_spill() & AGX_G15_SPILL_PACK),
+         .idom = idom,
          .ncomps = ncomps,
          .ncomps_unrounded = ncomps_unrounded,
          .sizes = sizes,
@@ -2538,6 +2639,7 @@ agx_ra(agx_context *ctx)
       }
    }
 
+   free(idom);
    free(phi_web);
    free(last_reg);
    free(want);
