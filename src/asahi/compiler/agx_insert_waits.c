@@ -434,6 +434,31 @@ xb_need(const struct xb_state *st, agx_block *block, agx_instr *I,
    }
 }
 
+/* The distance to the first instruction after I that reads or writes I's
+ * destination or waits for every slot, as xb_need's, UINT32_MAX for none */
+static uint32_t
+xb_first_use(agx_block *block, agx_instr *I)
+{
+   struct xb_state own = {.nr = {1}};
+   unsigned d = 0;
+
+   agx_foreach_dest(I, i) {
+      if (I->dest[i].type == AGX_INDEX_REGISTER)
+         BITSET_SET_COUNT(own.writes[0], I->dest[i].value,
+                          agx_index_size_16(I->dest[i]));
+   }
+
+   for (agx_instr *J = list_entry(I->link.next, agx_instr, link);
+        &J->link != &block->instructions && d < XB_LOOKAHEAD;
+        J = list_entry(J->link.next, agx_instr, link), ++d) {
+      if ((xb_barrier(J) && !xb_fence(J)) || J->op == AGX_OPCODE_STOP ||
+          xb_touches(&own, 0, J))
+         return d;
+   }
+
+   return UINT32_MAX;
+}
+
 static unsigned
 xb_choose(agx_context *ctx, struct xb_state *st, agx_block *block,
           agx_instr *I, const unsigned last[XB_SLOTS], bool emit)
@@ -441,10 +466,35 @@ xb_choose(agx_context *ctx, struct xb_state *st, agx_block *block,
    uint32_t need[XB_SLOTS];
    xb_need(st, block, I, need);
 
-   /* An empty slot first, then the latest reader, then the youngest */
    uint64_t key[XB_SLOTS];
    unsigned n = agx_num_slots(ctx);
    int best = -1;
+
+   /* AGX_G15_LAT=onegroup: a read whose first reader is the first reader of
+    * a slot's pending reads joins that slot (the youngest such), before an
+    * empty one: that reader waits for both whichever their groups, and with
+    * one group it waits in its own wait field (agx3_fold_waits), not in a
+    * wait instruction for two; the empty slot stays for a later read. Apple's
+    * code groups reads so: Cyberpunk 2077's compute main 9643e8b8 issues the
+    * device load and the threadgroup loads its first fmul reads into group 5
+    * (0xbe0), the two texture loads its first fmax reads into group 0
+    * (0x1024), and has no wait instruction; Mesa's (bd9701fe) had 7 such
+    * waits for two groups. Never later for any read: the slot was waited for
+    * at that reader already. */
+   if (agx_g15_latency() & AGX_G15_LAT_ONEGROUP) {
+      uint32_t own = xb_first_use(block, I);
+
+      for (unsigned i = 0; i < n && own != UINT32_MAX; ++i) {
+         if (st->nr[i] && st->nr[i] < AGX_MAX_PENDING && need[i] == own &&
+             (best < 0 || last[i] > last[best]))
+            best = i;
+      }
+
+      if (best >= 0)
+         return best;
+   }
+
+   /* An empty slot first, then the latest reader, then the youngest */
 
    for (unsigned i = 0; i < n; ++i) {
       key[i] = st->nr[i] ? need[i] : (uint64_t)UINT32_MAX + 1;
