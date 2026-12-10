@@ -182,8 +182,24 @@ agx_nir_lower_uvs(nir_shader *s, struct agx_unlinked_uvs_layout *layout)
       }
    }
 
+   /* An even count of output words, the pad word unwritten, at the end of the
+    * varyings: from 8 words to 9 a vertex-bound draw's TA took 3.5 % more on
+    * G15, with the point size and with a clip distance alike, where 10 and 32
+    * words cost nothing more than 8. The rasterizer finds the point size, the
+    * layer and viewport and the clip distances from the end of the vertex, so
+    * the pad goes before them. The UVS holds 128 words.
+    */
+   unsigned total = 0;
+   for (enum uvs_group g = 0; g < UVS_NUM_GROUP; ++g)
+      total += sizes[g];
+
+   bool pad = (total & 1) && total < 128;
+
    unsigned offs = 0;
    for (enum uvs_group g = 0; g < UVS_NUM_GROUP; ++g) {
+      if (g == UVS_PSIZ && pad)
+         offs++;
+
       layout->group_offs[g] = offs;
       offs += sizes[g];
    }
