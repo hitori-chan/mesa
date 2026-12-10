@@ -959,6 +959,11 @@ join_source(struct ra_ctx *rctx)
       }
    }
 
+   /* [tr] AGX_TR_JOINLAST: every join's registers from its last predecessor, a
+    * stress arm of the mechanism (any predecessor's assignment is valid) */
+   if (getenv("AGX_TR_JOINLAST"))
+      from = nr_preds - 1;
+
    /* [tr] the proof that the switch took */
    if (from) {
       static bool once;
