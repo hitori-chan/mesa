@@ -199,6 +199,32 @@ hk_queue_scratch(struct hk_device *dev, struct hk_queue *queue,
    return va;
 }
 
+/*
+ * G15: a render of few primitives as Metal runs it (endRenderPassCommon,
+ * AGXMetalG15X_M1_272 0x24c3ebf0c, from the pass's primitive count and a flag
+ * cleared by an indirect, mesh, tessellated or ICB draw): fewer than 63, its
+ * vertex stage on one cluster at a time (raw+0x247, the TA context record's
+ * +0x1C0); at most four, bit 0 of the ISP control word. A render with no draw
+ * is left as it was.
+ */
+static uint32_t
+hk_small_render_flags(struct hk_device *dev, const struct hk_cs *cs)
+{
+   if (dev->dev.params.gpu_generation < 15 || cs->cr.prims_unknown ||
+       !cs->stats.calls)
+      return 0;
+
+   uint32_t flags = 0;
+
+   if (cs->cr.prims < 63 && !HK_PERF(dev, NOSMALLTA))
+      flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
+
+   if (cs->cr.prims <= 4 && !HK_PERF(dev, NOSMALLISP))
+      flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
+
+   return flags;
+}
+
 static void
 asahi_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
                        struct hk_cs *cs, struct drm_asahi_cmd_compute *cmd)
@@ -268,6 +294,8 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    if (dev->dev.debug & AGX_DBG_NOCLUSTER) {
       c->flags |= DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING;
    }
+
+   c->flags |= hk_small_render_flags(dev, cs);
 
    agx_tilebuffer_set_drm_cmd(c, &cs->tib);
 
@@ -1559,6 +1587,8 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
       merged->cr.wait_stores |= cs->cr.wait_stores;
       merged->cr.vertex_stores |= cs->cr.vertex_stores;
       merged->cr.vertex_images |= cs->cr.vertex_images;
+      merged->cr.prims = hk_prims_add(merged->cr.prims, cs->cr.prims);
+      merged->cr.prims_unknown |= cs->cr.prims_unknown;
 
       /* A joined pass's vertex stage waited for the renders before it, but
        * for the passes it joins: the render waits for those (rpmerge; a

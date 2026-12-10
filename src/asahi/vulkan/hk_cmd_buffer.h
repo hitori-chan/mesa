@@ -280,6 +280,14 @@ struct hk_render_registers {
     * whose accesses are not followed */
    bool vertex_images;
 
+   /* G15: the primitives the render's draws hold, counted from their
+    * topologies and counts (each instance's apart), saturating, unless a draw's
+    * count is not known on the CPU (prims_unknown): an indirect, mesh,
+    * tessellated or geometry-shaded draw. A render of few primitives runs as
+    * Metal runs it (hk_small_render_flags) */
+   uint32_t prims;
+   bool prims_unknown;
+
    struct {
       uint32_t dimensions;
       uint64_t buffer, meta;
@@ -306,6 +314,13 @@ struct hk_render_registers {
    struct hk_slc_range slc[HK_SLC_RANGES];
    uint32_t slc_count;
 };
+
+/* hk_render_registers::prims plus n, saturating */
+static inline uint32_t
+hk_prims_add(uint32_t prims, uint64_t n)
+{
+   return MIN2((uint64_t)prims + n, UINT32_MAX);
+}
 
 struct hk_rendering_state {
    VkRenderingFlagBits flags;

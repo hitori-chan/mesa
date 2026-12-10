@@ -76,6 +76,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"norpmerge2", HK_PERF_NORPMERGE2, "G15: a barrier between two passes on the same attachments splits them into two renders whenever it concerns the attachments (rp-merge's rule only)"},
    {"headwait",  HK_PERF_HEADWAIT, "G15: a command buffer's first render waits for the renders before it, whatever the command buffers before left"},
    {"nomfcomp",  HK_PERF_NOMFCOMP, "G15: leave B10G11R11 images uncompressed (Metal compresses a Direct3D render target of that format)"},
+   {"nosmallta", HK_PERF_NOSMALLTA, "G15: a render of fewer than 63 primitives runs its vertex stage on every cluster, not on one at a time (Metal's)"},
+   {"nosmallisp", HK_PERF_NOSMALLISP, "G15: a render of at most four primitives runs without Metal's ISP bit for it (isp_ctl bit 0)"},
    {"noxrpmerge", HK_PERF_NOXRPMERGE, "G15: rpmerge neither continues a suspended pass that a pass resumed with no draws ended (vkd3d-proton ends each so) nor joins a command buffer's last pass to a later one's first"},
    DEBUG_NAMED_VALUE_END
 };

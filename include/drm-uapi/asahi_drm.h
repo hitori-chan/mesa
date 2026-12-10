@@ -808,7 +808,10 @@ enum drm_asahi_render_flags {
 	 * cluster (on multi-cluster GPUs)
 	 *
 	 * This harms performance but can workaround certain sync/coherency
-	 * bugs, and therefore is useful for debugging.
+	 * bugs, and therefore is useful for debugging. On G15 the firmware
+	 * runs such a vertex stage on one cluster at a time, rotating, as
+	 * macOS runs a render of fewer than 63 primitives: set it for such a
+	 * render.
 	 */
 	DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING = (1U << 2),
 
@@ -858,6 +861,16 @@ enum drm_asahi_render_flags {
 	 * that is there too. Only with DRM_ASAHI_FEATURE_RENDER_RAY_QUERY.
 	 */
 	DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT = (1U << 8),
+
+	/**
+	 * @DRM_ASAHI_RENDER_FEW_PRIMITIVES: The render's draws hold at most four
+	 * primitives in all, counted before clipping, each instance's apart
+	 * (G15: bit 0 of the ISP control word, as macOS sets it for such a
+	 * render). Set it only where the count is known: no indirect, mesh,
+	 * tessellated or geometry-shaded draw. Kernels that do not know it
+	 * ignore it on G15.
+	 */
+	DRM_ASAHI_RENDER_FEW_PRIMITIVES = (1U << 9),
 
 	/**
 	 * @DRM_ASAHI_RENDER_DBIAS_IS_INT: Use integer depth bias formula.

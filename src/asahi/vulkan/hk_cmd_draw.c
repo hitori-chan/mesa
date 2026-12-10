@@ -5221,6 +5221,20 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
 
       cs->stats.calls++;
 
+      /* The render's primitives, as Metal counts them: the topology's from
+       * the vertex or index count, each instance's (hk_small_render_flags).
+       * Restarts only lower it, robustness keeps it.
+       */
+      if (geom || tess || agx_is_indirect(draw.b)) {
+         cs->cr.prims_unknown = true;
+      } else {
+         enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
+         uint64_t prims = u_decomposed_prims_for_vertices(
+            prim, MIN2(draw.b.count[0], INT32_MAX));
+
+         cs->cr.prims = hk_prims_add(cs->cr.prims, prims * draw.b.count[1]);
+      }
+
       if (geom || tess) {
          ccs =
             hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
@@ -5611,6 +5625,8 @@ hk_g15_mdi(struct hk_cmd_buffer *cmd, uint64_t args, uint32_t stride_B,
    /* The device is lost: dropped, as hk_draw drops a draw */
    if (!cs)
       return true;
+
+   cs->cr.prims_unknown = true;
 
    /* What the flush settles: the linked vertex program, a passthrough
     * geometry shader */
@@ -6013,6 +6029,8 @@ hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_grid grid)
          hk_flush_gfx_state(cmd, draw_id, (struct agx_draw){.b = grid});
       if (!cs)
          return;
+
+      cs->cr.prims_unknown = true;
 
       if (gfx->mesh_hw) {
          hk_draw_mesh_hw(cmd, cs);
