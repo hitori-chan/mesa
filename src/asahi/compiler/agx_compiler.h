@@ -523,6 +523,9 @@ enum agx_tr_cause {
    AGX_TR_BACK,
    AGX_TR_IRMOV,
    AGX_TR_SPILLER,
+   AGX_TR_SHUFA,
+   AGX_TR_IFREP,
+   AGX_TR_BACKREP,
    AGX_TR_N,
 };
 #ifdef __cplusplus

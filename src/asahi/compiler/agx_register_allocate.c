@@ -862,6 +862,23 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
 
       struct util_dynarray copies = UTIL_DYNARRAY_INIT;
 
+      /* [tr] AGX_TR_COPIES: whether the value's own halves were free at its
+       * element's alignment (2 halves, 1 for 16-bit): a shuffle placement at
+       * any 32-bit register would not have needed */
+      unsigned tr_shuf = AGX_TR_SHUF;
+      {
+         unsigned v = I->dest[dest_idx].value;
+         unsigned n = rctx->ncomps_unrounded[v];
+         unsigned a = rctx->sizes[v] == AGX_SIZE_16 ? 1 : 2;
+         unsigned bnd = ra_bound(rctx, cls, v);
+         for (unsigned r = 0; r + n <= bnd; r += a) {
+            if (!BITSET_TEST_COUNT(rctx->used_regs[cls], r, n)) {
+               tr_shuf = AGX_TR_SHUFA;
+               break;
+            }
+         }
+      }
+
       reg = assign_regs_by_copying(rctx, I->dest[dest_idx], I, &copies);
 
       /* Insert the necessary copies. Phis need special handling since we can't
@@ -891,7 +908,7 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
                                    *(rctx->count[RA_GPR]));
          }
 
-         agx_tr_cause = AGX_TR_SHUF;
+         agx_tr_cause = tr_shuf;
          agx_emit_parallel_copies_temp(&b, copies.data, nr, temp);
          agx_tr_cause = 0;
       }
@@ -1060,6 +1077,7 @@ reserve_live_in(struct ra_ctx *rctx)
       if (nr_preds > 1) {
          /* We'll fill in the destination after, to coalesce one of the moves */
          agx_instr *phi = agx_phi_to(&b, agx_null(), nr_preds);
+         phi->tr_cause = AGX_TR_IFREP; /* [tr] a live-in value's own phi */
 
          agx_foreach_predecessor(rctx->block, pred) {
             unsigned pred_idx = agx_predecessor_index(rctx->block, *pred);
@@ -1840,6 +1858,10 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
                .dest_mem = dest.memory,
                .src = src_,
                .tr_cause = phi->tr_cause == AGX_TR_SHUFPHI ? AGX_TR_SHUFPHI
+                           : phi->tr_cause == AGX_TR_IFREP
+                              ? (!succ->loop_header ? AGX_TR_IFREP
+                                 : block->index >= succ->index ? AGX_TR_BACKREP
+                                                               : AGX_TR_ENTRY)
                            : !succ->loop_header       ? AGX_TR_IFJOIN
                            : block->index >= succ->index ? AGX_TR_BACK
                                                          : AGX_TR_ENTRY,
