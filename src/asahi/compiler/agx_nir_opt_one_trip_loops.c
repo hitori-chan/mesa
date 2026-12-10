@@ -32,6 +32,14 @@
  * changes the one-trip loops alone. Without flagged, a loop that needs the flag
  * stays a loop: only the breaks that end an if's side that always leaves,
  * or the body, go.
+ *
+ * In a loop, a lane that broke has the body's variables undefined: at its
+ * break, and with left_undef on the side of each if (go) that it takes.
+ * Without the latter, a variable written in the code under if (go) is, where
+ * that if joins, the value it had before; on the paths that never wrote it
+ * that is the value from the last iteration of the loop around, so each such
+ * variable lives through all of that loop (Cyberpunk 2077's bd9701fe, four
+ * 32-bit ones: 167 registers against 159 as a loop, 576 threads against 640).
  */
 
 #include "compiler/nir/nir.h"
@@ -58,6 +66,9 @@ struct one_trip {
 
    /* A loop around this one */
    bool nested;
+
+   /* The body's variables undefined on if (go)'s other side */
+   bool left_undef;
 };
 
 static bool lower_list(struct exec_list *list, struct one_trip *s);
@@ -330,6 +341,11 @@ lower_if(nir_if *nif, struct one_trip *s)
       /* A side leaves on some paths only: what follows runs where none did */
       b->cursor = nir_after_cf_node(&nif->cf_node);
       nir_if *rest_if = nir_push_if(b, nir_load_reg(b, s->go));
+      if (s->nested && s->left_undef) {
+         /* Each lane here broke: as at its break (lower_block) */
+         nir_push_else(b, rest_if);
+         store_undef(b, &s->vars);
+      }
       nir_pop_if(b, rest_if);
       reinsert_rest(&rest, nir_before_cf_list(&rest_if->then_list), s);
    }
@@ -369,11 +385,12 @@ lower_list(struct exec_list *list, struct one_trip *s)
 
 
 static void
-lower_loop(nir_function_impl *impl, nir_loop *loop)
+lower_loop(nir_function_impl *impl, nir_loop *loop, bool left_undef)
 {
    struct one_trip s = {
       .b = nir_builder_create(impl),
       .loop = loop,
+      .left_undef = left_undef,
    };
    util_dynarray_init(&s.exits, NULL);
    util_dynarray_init(&s.vars, NULL);
@@ -493,7 +510,7 @@ merge_undef_phis(nir_function_impl *impl)
 
 bool
 agx_nir_opt_one_trip_loops(nir_shader *shader, bool unroll_outer,
-                           bool flagged)
+                           bool flagged, bool left_undef)
 {
    bool any = false;
 
@@ -525,7 +542,7 @@ agx_nir_opt_one_trip_loops(nir_shader *shader, bool unroll_outer,
 
       /* Inner loops first: an outer one's lowering moves them whole */
       util_dynarray_foreach_reverse(&loops, nir_loop *, loop)
-         lower_loop(impl, *loop);
+         lower_loop(impl, *loop, left_undef);
 
       util_dynarray_fini(&loops);
 

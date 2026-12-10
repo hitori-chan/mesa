@@ -231,7 +231,9 @@ uint32_t agx_g15_pre(void);
  * edge (DXIL's breakable blocks) as plain control flow, as Apple's code has
  * none (agx_nir_opt_one_trip_loops); otunroll (off), with onetrip, a loop
  * around one may then be unrolled, not kept rolled as it was; otflag (on),
- * with onetrip, also the loops whose breaks need a flag */
+ * with onetrip, also the loops whose breaks need a flag; otundef (on), with
+ * otflag in a loop, the body's variables undefined where the flag says a
+ * break was taken, not carried round the loop around */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
@@ -239,11 +241,12 @@ enum agx_g15_cf {
    AGX_G15_CF_ONETRIP = BITFIELD_BIT(3),
    AGX_G15_CF_OTUNROLL = BITFIELD_BIT(4),
    AGX_G15_CF_OTFLAG = BITFIELD_BIT(5),
+   AGX_G15_CF_OTUNDEF = BITFIELD_BIT(6),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
    (AGX_G15_CF_JMP | AGX_G15_CF_TGBAR | AGX_G15_CF_ELSEC |                    \
-    AGX_G15_CF_ONETRIP | AGX_G15_CF_OTFLAG)
+    AGX_G15_CF_ONETRIP | AGX_G15_CF_OTFLAG | AGX_G15_CF_OTUNDEF)
 
 uint32_t agx_g15_cf(void);
 
