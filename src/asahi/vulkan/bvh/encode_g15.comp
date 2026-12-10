@@ -134,10 +134,11 @@ store_block(uint32_t block, uint64_t w[8])
  * of T1 off the edge. A lone triangle: v3 = v2, both IDs its own, rotation 0.
  */
 uint32_t
-write_leaf_from(uint32_t block, vk_ir_triangle_node src,
-                vk_ir_triangle_node_quad q)
+write_leaf(uint32_t block, uint32_t offset)
 {
    VOID_REF dst = OFFSET(args.output_bvh, block * HK_G15_BLOCK);
+   vk_ir_triangle_node src =
+      DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, offset)));
    bool opaque = (src.geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0;
    uint32_t type = opaque ? HK_G15_LEAF_QUAD_OPAQUE : HK_G15_LEAF_QUAD;
 
@@ -147,6 +148,12 @@ write_leaf_from(uint32_t block, vk_ir_triangle_node src,
       v[k] = vec3(src.coords[k][0], src.coords[k][1], src.coords[k][2]);
    v[3] = v[2];
 
+   /* the pair read beside the triangle, from inside the triangle without
+    * pairs (unused then)
+    */
+   vk_ir_triangle_node_quad q = DEREF(REF(vk_ir_triangle_node_quad)(
+      OFFSET(args.intermediate_bvh,
+             offset + (pairs() ? SIZEOF(vk_ir_triangle_node) : 0))));
    if (pairs()) {
       if (q.triangle_id != VK_QUAD_TRIANGLE_ID_UNUSED) {
          r0 = (((q.triangle_id >> 28) & 3u) + 2) % 3;
@@ -168,32 +175,6 @@ write_leaf_from(uint32_t block, vk_ir_triangle_node src,
       (src.triangle_id & 0x3fffffffu) | (r0 << 30);
    DEREF(INDEX(uint32_t, dst, 15)) = id1;
    return type;
-}
-
-/* The triangle and, beside it, its pair (read from inside the triangle
- * without pairs: unused then)
- */
-vk_ir_triangle_node
-ir_triangle(uint32_t offset)
-{
-   return DEREF(
-      REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, offset)));
-}
-
-vk_ir_triangle_node_quad
-ir_quad(uint32_t offset)
-{
-   return DEREF(REF(vk_ir_triangle_node_quad)(
-      OFFSET(args.intermediate_bvh,
-             offset + (pairs() ? SIZEOF(vk_ir_triangle_node) : 0))));
-}
-
-uint32_t
-write_leaf(uint32_t block, uint32_t offset)
-{
-   vk_ir_triangle_node src = ir_triangle(offset);
-   vk_ir_triangle_node_quad q = ir_quad(offset);
-   return write_leaf_from(block, src, q);
 }
 
 bool
@@ -222,9 +203,11 @@ entry_size()
  * force it)
  */
 uint32_t
-write_box_leaf_from(uint32_t at, vk_ir_aabb_node src)
+write_box_leaf(uint32_t at, uint32_t offset)
 {
    VOID_REF dst = OFFSET(args.output_bvh, at);
+   vk_ir_aabb_node src =
+      DEREF(REF(vk_ir_aabb_node)(OFFSET(args.intermediate_bvh, offset)));
    for (uint32_t i = 0; i < 12; i++)
       DEREF(INDEX(uint32_t, dst, i)) = 0;
    DEREF(INDEX(uint32_t, dst, 0)) = HK_G15_LEAF_BOX;
@@ -238,18 +221,6 @@ write_box_leaf_from(uint32_t at, vk_ir_aabb_node src)
    return HK_G15_LEAF_BOX;
 }
 
-vk_ir_aabb_node
-ir_box(uint32_t offset)
-{
-   return DEREF(REF(vk_ir_aabb_node)(OFFSET(args.intermediate_bvh, offset)));
-}
-
-uint32_t
-write_box_leaf(uint32_t at, uint32_t offset)
-{
-   return write_box_leaf_from(at, ir_box(offset));
-}
-
 uint32_t
 leaf_count_bound()
 {
@@ -261,10 +232,11 @@ leaf_count_bound()
  * options'.
  */
 uint32_t
-write_instance_leaf_from(uint32_t block, vk_ir_instance_node src,
-                         uint32_t slot, vk_aabb box)
+write_instance_leaf(uint32_t block, uint32_t offset)
 {
    VOID_REF dst = OFFSET(args.output_bvh, block * HK_G15_BLOCK);
+   vk_ir_instance_node src =
+      DEREF(REF(vk_ir_instance_node)(OFFSET(args.intermediate_bvh, offset)));
    uint32_t n = leaf_count_bound();
    uint32_t entry = block * HK_G15_BLOCK;
    uint32_t xform = HK_G15_INST_TRANSFORMS(n) + src.instance_id * 48;
@@ -277,7 +249,11 @@ write_instance_leaf_from(uint32_t block, vk_ir_instance_node src,
    for (uint32_t i = 0; i < 32; i++)
       DEREF(INDEX(uint32_t, dst, i)) = 0;
    DEREF(INDEX(uint32_t, dst, 0)) = HK_G15_LEAF_INSTANCE;
-   DEREF(INDEX(uint32_t, dst, 1)) = slot;
+   /* the bottom level's slot in the BVH heap, which the push hands to
+    * update_bvh
+    */
+   DEREF(INDEX(uint32_t, dst, 1)) =
+      DEREF(REF(hk_g15_unit)(OFFSET(src.base_ptr, HK_G15_UNIT))).slot;
    DEREF(INDEX(uint32_t, dst, 2)) = ((src.sbt_offset_and_flags & 0xffffffu) << 4) |
                                     ((src.sbt_offset_and_flags >> 24) & 0xfu);
    DEREF(INDEX(uint32_t, dst, 3)) = src.custom_instance_and_mask >> 24;
@@ -288,7 +264,8 @@ write_instance_leaf_from(uint32_t block, vk_ir_instance_node src,
             otw[c][r];
       }
    }
-   DEREF(REF(vk_aabb)(OFFSET(dst, 0x40))) = box;
+   DEREF(REF(vk_aabb)(OFFSET(dst, 0x40))) =
+      DEREF(REF(vk_aabb)(src.base_ptr));
    DEREF(REF(uint64_t)(OFFSET(dst, 0x58))) = hk_g15_tree(src.base_ptr);
    DEREF(INDEX(uint32_t, dst, 0x60 / 4)) = src.instance_id;
    DEREF(INDEX(uint32_t, dst, 0x64 / 4)) =
@@ -302,36 +279,6 @@ write_instance_leaf_from(uint32_t block, vk_ir_instance_node src,
    DEREF(INDEX(uint32_t, map, 2)) = 1;
    DEREF(INDEX(uint32_t, map, 3)) = 0;
    return HK_G15_LEAF_INSTANCE;
-}
-
-vk_ir_instance_node
-ir_instance(uint32_t offset)
-{
-   return DEREF(
-      REF(vk_ir_instance_node)(OFFSET(args.intermediate_bvh, offset)));
-}
-
-/* The bottom level's slot in the BVH heap, which the push hands to
- * update_bvh, and its box, at the address bp
- */
-uint32_t
-blas_slot(uint64_t bp)
-{
-   return DEREF(REF(hk_g15_unit)(OFFSET(bp, HK_G15_UNIT))).slot;
-}
-
-vk_aabb
-blas_box(uint64_t bp)
-{
-   return DEREF(REF(vk_aabb)(bp));
-}
-
-uint32_t
-write_instance_leaf(uint32_t block, uint32_t offset)
-{
-   vk_ir_instance_node src = ir_instance(offset);
-   return write_instance_leaf_from(block, src, blas_slot(src.base_ptr),
-                                   blas_box(src.base_ptr));
 }
 
 uint32_t
@@ -394,77 +341,47 @@ load_kid(uint32_t o, out float a, out uvec2 ch)
    a = is_leaf(o) ? -1.0 : area(b);
 }
 
-uint32_t
-leaf_type(uint32_t type, uint32_t t)
-{
-   return type == HK_G15_LEAF_NONE ? t : type == t ? t : HK_G15_LEAF_MIXED;
-}
-
-/* The leaves in slots g to g + 3 (slots inner to n - 1 hold the node's
- * leaves, sorted), their entries from block base + inner on (es bytes each):
- * the four's reads issued together, then their writes. One leaf after
- * another, each leaf's reads come after the last one's writes in program
- * order, a round trip a leaf (an instance's two: the bottom level's slot
- * and box behind its pointer). A slot without a leaf reads IR leaf 0 (a
- * node with a leaf is in a build with one) and the bottom level at the
- * structure's own address, and writes nothing.
+/* A node's leaves' lines requested together, beside its children's box
+ * reads, ahead of its leaf writes, which take a leaf at a time: each leaf's
+ * reads come after the last one's writes in program order, a round trip a
+ * leaf (an instance's two, its bottom level's slot and box behind the
+ * pointer), where they then find their lines on the way. The box reads
+ * bring each leaf's first line; touch_leaves reads each leaf's last word
+ * (a slot without a leaf, IR leaf 0: a node with a leaf is in a build with
+ * one) and, for instances, the bottom levels' pointers into bp (the
+ * structure's own address for a slot without one); touch_blas then reads
+ * the slot and the box's first word behind each. Both return the words
+ * xored, for a use the compiler cannot drop.
  */
 uint32_t
-write_leaves4(uint32_t g, uint32_t inner, uint32_t n, uint32_t base,
-              uint32_t es, uint32_t sorted[HK_G15_FANOUT], uint32_t type)
+touch_leaves(uint32_t inner, uint32_t n, uint32_t sorted[HK_G15_FANOUT],
+             out uint64_t bp[HK_G15_FANOUT])
 {
-   bool use[4];
-   uint32_t off[4], at[4];
-   [[unroll]] for (uint32_t k = 0; k < 4; k++) {
-      use[k] = g + k >= inner && g + k < n;
-      off[k] = use[k] ? sorted[g + k] : 0;
-      at[k] = (base + inner) * HK_G15_BLOCK + (g + k - inner) * es;
+   uint32_t t = 0, last = ir_leaf_size() - 4;
+   [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+      bool u = j >= inner && j < n;
+      t ^= DEREF(REF(uint32_t)(
+         OFFSET(args.intermediate_bvh, (u ? sorted[j] : 0) + last)));
+      bp[j] = uint64_t(args.output_header);
+      if (instances() && u) {
+         bp[j] = DEREF(REF(vk_ir_instance_node)(
+                    OFFSET(args.intermediate_bvh, sorted[j]))).base_ptr;
+      }
    }
-   if (!(use[0] || use[1] || use[2] || use[3]))
-      return type;
+   return t;
+}
 
+uint32_t
+touch_blas(uint64_t bp[HK_G15_FANOUT])
+{
+   uint32_t t = 0;
    if (instances()) {
-      vk_ir_instance_node src[4];
-      [[unroll]] for (uint32_t k = 0; k < 4; k++)
-         src[k] = ir_instance(off[k]);
-      uint32_t slot[4];
-      vk_aabb box[4];
-      [[unroll]] for (uint32_t k = 0; k < 4; k++) {
-         uint64_t bp =
-            use[k] ? src[k].base_ptr : uint64_t(args.output_header);
-         slot[k] = blas_slot(bp);
-         box[k] = blas_box(bp);
-      }
-      [[unroll]] for (uint32_t k = 0; k < 4; k++) {
-         if (use[k]) {
-            type = leaf_type(type, write_instance_leaf_from(
-                                      at[k] / HK_G15_BLOCK, src[k],
-                                      slot[k], box[k]));
-         }
-      }
-   } else if (aabbs()) {
-      vk_ir_aabb_node src[4];
-      [[unroll]] for (uint32_t k = 0; k < 4; k++)
-         src[k] = ir_box(off[k]);
-      [[unroll]] for (uint32_t k = 0; k < 4; k++) {
-         if (use[k])
-            type = leaf_type(type, write_box_leaf_from(at[k], src[k]));
-      }
-   } else {
-      vk_ir_triangle_node src[4];
-      vk_ir_triangle_node_quad q[4];
-      [[unroll]] for (uint32_t k = 0; k < 4; k++) {
-         src[k] = ir_triangle(off[k]);
-         q[k] = ir_quad(off[k]);
-      }
-      [[unroll]] for (uint32_t k = 0; k < 4; k++) {
-         if (use[k]) {
-            type = leaf_type(
-               type, write_leaf_from(at[k] / HK_G15_BLOCK, src[k], q[k]));
-         }
+      [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
+         t ^= DEREF(REF(hk_g15_unit)(OFFSET(bp[j], HK_G15_UNIT))).slot ^
+              DEREF(REF(uint32_t)(bp[j]));
       }
    }
-   return type;
+   return t;
 }
 
 /* An inner node: its IR node, its block, its level and its parent link
@@ -637,6 +554,13 @@ encode_node(uint32_t ir_offset, uint32_t block, uint32_t level,
    vk_aabb boxes[HK_G15_FANOUT];
    [[unroll]] for (uint32_t i = 0; i < HK_G15_FANOUT; i++)
       boxes[i] = ir_aabb(sorted[i]);
+   /* the leaves' lines with the boxes, the bottom levels' after them */
+   uint32_t touch = 0;
+   if ((args.build_flags & HK_G15_LEAF_READS) != 0 && leaves > 0) {
+      uint64_t bp[HK_G15_FANOUT];
+      touch = touch_leaves(inner, n, sorted, bp);
+      touch ^= touch_blas(bp);
+   }
 
    /* An updatable structure's node table (the bound is never reached) */
    if (args.updatable != 0 && index < HK_G15_REFIT_NODES(leaf_count_bound())) {
@@ -687,19 +611,15 @@ encode_node(uint32_t ir_offset, uint32_t block, uint32_t level,
                      : leaves == 8 ? (7u | (7u << 3))
                                    : (inner | (leaves << 3));
    uint32_t type = HK_G15_LEAF_NONE;
-   if ((args.build_flags & HK_G15_LEAF_READS) != 0) {
-      [[unroll]] for (uint32_t g = 0; g < HK_G15_FANOUT; g += 4)
-         type = write_leaves4(g, inner, n, base, es, sorted, type);
-   } else {
-      for (uint32_t i = inner; i < n; i++) {
-         uint32_t at = (base + inner) * HK_G15_BLOCK + (i - inner) * es;
-         uint32_t t = instances() ? write_instance_leaf(at / HK_G15_BLOCK, sorted[i])
-                      : aabbs()   ? write_box_leaf(at, sorted[i])
-                                  : write_leaf(at / HK_G15_BLOCK, sorted[i]);
-         type = leaf_type(type, t);
-      }
+   for (uint32_t i = inner; i < n; i++) {
+      uint32_t at = (base + inner) * HK_G15_BLOCK + (i - inner) * es;
+      uint32_t t = instances() ? write_instance_leaf(at / HK_G15_BLOCK, sorted[i])
+                   : aabbs()   ? write_box_leaf(at, sorted[i])
+                               : write_leaf(at / HK_G15_BLOCK, sorted[i]);
+      type = type == HK_G15_LEAF_NONE ? t : type == t ? t : HK_G15_LEAF_MIXED;
    }
-   w[7] |= uint64_t(counts | (type << 8));
+   /* the touched words kept: a level's index is under 2^24 */
+   w[7] |= uint64_t(counts | (type << 8) | (touch & (args.level >> 24)));
    store_block(block, w);
 
    /* Deeper than the levels dispatched: the subtrees are left unwritten
