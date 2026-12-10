@@ -178,7 +178,8 @@ uint32_t agx_g15_minlod(void);
  * phi's constant source written to its slot on the edge (do_copy); far, a
  * join does not reload what is stored already and used late
  * (compute_w_entry); top, the register file to r93 where no value is wider
- * than 8 halves (agx_register_allocate) */
+ * than 8 halves (agx_register_allocate); join, a join's live-in values where
+ * its dominator had them (reserve_live_in) */
 enum agx_g15_spill {
    AGX_G15_SPILL_ST   = BITFIELD_BIT(0),
    AGX_G15_SPILL_SWAP = BITFIELD_BIT(1),
@@ -188,12 +189,13 @@ enum agx_g15_spill {
    AGX_G15_SPILL_IMMPHI = BITFIELD_BIT(5),
    AGX_G15_SPILL_FAR = BITFIELD_BIT(6),
    AGX_G15_SPILL_TOP = BITFIELD_BIT(7),
+   AGX_G15_SPILL_JOIN = BITFIELD_BIT(8),
 };
 
 #define AGX_G15_SPILL_DEFAULT                                                  \
    (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP | AGX_G15_SPILL_PHI |               \
     AGX_G15_SPILL_WANT | AGX_G15_SPILL_PACK | AGX_G15_SPILL_IMMPHI |          \
-    AGX_G15_SPILL_FAR | AGX_G15_SPILL_TOP)
+    AGX_G15_SPILL_FAR | AGX_G15_SPILL_TOP | AGX_G15_SPILL_JOIN)
 
 /* AGX_G15_PRE, the preamble's code beside Apple's constant programs (default
  * all four; none turns them off): scal, a uniform store of each element, not of a vector gathered into
