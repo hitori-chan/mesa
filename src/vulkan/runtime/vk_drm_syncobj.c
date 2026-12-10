@@ -325,6 +325,16 @@ vk_drm_syncobj_wait_many(struct vk_device *device,
    if (!(wait_flags & VK_SYNC_WAIT_ANY))
       syncobj_wait_flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
 
+   /* A thread that blocks on the GPU's work wants it now: give the fences a
+    * deadline already past (libdrm leaves deadline_nsec 0), which the
+    * kernel's dma_fence_set_deadline passes to the driver as a hint to raise
+    * the GPU's clock (drm/asahi: the clock floor; msm: a boost). A poll does
+    * not block, nor does a wait for submission alone.
+    */
+   if (!(wait_flags & VK_SYNC_WAIT_PENDING) &&
+       abs_timeout_ns > (uint64_t)os_time_get_nano())
+      syncobj_wait_flags |= DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE;
+
    int err;
    if (wait_count == 0) {
       err = 0;
