@@ -104,6 +104,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_XTHRU = BITFIELD64_BIT(32),
    AGX_G15_LAT_SRWAIT = BITFIELD64_BIT(33),
    AGX_G15_LAT_CRXBLK = BITFIELD64_BIT(34),
+   AGX_G15_LAT_ONEGROUP = BITFIELD64_BIT(35),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
@@ -117,7 +118,7 @@ enum agx_g15_lat {
     AGX_G15_LAT_TG | AGX_G15_LAT_CRGRAD |                                      \
     AGX_G15_LAT_LOOPTHRU | AGX_G15_LAT_SRED | AGX_G15_LAT_SPACES |           \
     AGX_G15_LAT_FITSPILL | AGX_G15_LAT_CR64 | AGX_G15_LAT_XTHRU |             \
-    AGX_G15_LAT_SRWAIT | AGX_G15_LAT_CRXBLK)
+    AGX_G15_LAT_SRWAIT | AGX_G15_LAT_CRXBLK | AGX_G15_LAT_ONEGROUP)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
  * agx_nir_opt_preamble.c; default every arm) */
