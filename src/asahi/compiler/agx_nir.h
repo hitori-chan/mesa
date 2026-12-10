@@ -33,7 +33,7 @@ bool agx_nir_lower_clip_distance(struct nir_shader *s);
 bool agx_nir_lower_subgroups(struct nir_shader *s, bool g15);
 bool agx_nir_insert_yields(struct nir_shader *s);
 bool agx_nir_opt_one_trip_loops(struct nir_shader *s, bool unroll_outer,
-                                bool flagged);
+                                bool flagged, bool left_undef);
 bool agx_nir_lower_fminmax(struct nir_shader *s);
 bool agx_nir_lower_tile_raw(struct nir_shader *s, unsigned nr_samples);
 struct nir_def *agx_nir_unpack_isa_format(struct nir_builder *b,
