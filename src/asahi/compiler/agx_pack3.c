@@ -3669,6 +3669,16 @@ a3_reads_reg(const agx_instr *I, unsigned r, unsigned n)
    return false;
 }
 
+/* AGX_G15_LAT=crxblock: a texture read that reads its coordinates from an
+ * earlier one's crs (agx3_share_crs) does not read its coordinate vector
+ * (source 0; its handles it does): no mov to a cr is made for it, so a copy
+ * into the vector that only such reads took goes (a3_tex_nocollect) */
+static bool
+a3_cr_shared(const agx_instr *I)
+{
+   return I->g15_cr_from && (agx_g15_latency() & AGX_G15_LAT_CRXBLK);
+}
+
 /* The registers live after I in its block, from the block's live-out */
 static void
 a3_live_after(agx_block *block, const agx_instr *I, BITSET_WORD *live)
@@ -3682,9 +3692,12 @@ a3_live_after(agx_block *block, const agx_instr *I, BITSET_WORD *live)
       agx_foreach_reg_dest(J, d)
          BITSET_CLEAR_COUNT(live, J->dest[d].value,
                             agx_index_size_16(J->dest[d]));
-      agx_foreach_reg_src(J, s)
-         BITSET_SET_COUNT(live, J->src[s].value, agx_index_size_16(J->src[s]));
-      for (unsigned k = 0; k < AGX_G15_CR_SLOTS; ++k) {
+      agx_foreach_reg_src(J, s) {
+         if (s != 0 || !a3_cr_shared(J))
+            BITSET_SET_COUNT(live, J->src[s].value,
+                             agx_index_size_16(J->src[s]));
+      }
+      for (unsigned k = 0; k < AGX_G15_CR_SLOTS && !a3_cr_shared(J); ++k) {
          agx_index S = J->g15_cr_src[k];
          if (S.type == AGX_INDEX_REGISTER)
             BITSET_SET_COUNT(live, S.value, agx_index_size_16(S));
@@ -4373,16 +4386,118 @@ a3_drop_copy(agx_block *block, agx_instr *I, unsigned r)
    }
 }
 
-static void
-agx3_share_crs(agx_block *block)
+/* The first cr a3_crs_block keeps a shared read's crs from: cr8, or cr12 in a
+ * block with a texture that may take more than four from cr0 */
+static unsigned
+a3_block_share_lo(agx_block *block)
 {
-   struct {
-      agx_instr *last;
-      unsigned at, n;
-      struct a3_word w[4];
-   } open[32];
+   agx_foreach_instr_in_block(block, I) {
+      if (a3_is_tex(I) && (a3_tex_crs(I) > 4 || !a3_tex_flat(I)))
+         return 12;
+   }
+
+   return 8;
+}
+
+/* Whether block ends with an if (and the jump over its then side), which the
+ * block after it, its then side, follows for the lanes that take it */
+static bool
+a3_block_ends_if(agx_block *block)
+{
+   agx_foreach_instr_in_block_rev(block, I) {
+      if (I->op == AGX_OPCODE_JMP_EXEC_NONE ||
+          I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER)
+         continue;
+
+      return I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP;
+   }
+
+   return false;
+}
+
+/* A texture read whose crs a later one may read (agx3_share_crs) */
+struct a3_share_open {
+   agx_instr *last;
+   unsigned at, n;
+   struct a3_word w[4];
+};
+
+/* AGX_G15_LAT=crxblock: a block's open reads at its end, for the block after
+ * it in layout order: busy counts the shares open at each of its positions
+ * (1-based, n of them) */
+struct a3_share_carry {
+   agx_block *block;
+   unsigned n, nopen;
+   uint8_t *busy;
+   struct a3_share_open open[32];
+};
+
+/* Whether register r is written in block from F on (from its start for a
+ * null F; past F alone with after) */
+static bool
+a3_reg_written_from(agx_block *block, const agx_instr *F, bool after,
+                    unsigned r)
+{
+   bool on = F == NULL;
+
+   agx_foreach_instr_in_block(block, J) {
+      if (J == F) {
+         on = true;
+         if (after)
+            continue;
+      }
+
+      if (on && a3_writes_reg(J, r, 2))
+         return true;
+   }
+
+   return false;
+}
+
+/* Whether I, a read of block, takes the coordinates o (a read of the block
+ * before, cy's) took: each word of I's (w, this block's) is either a uniform
+ * or a constant o's is too, or a register nothing in this block wrote before
+ * I, which holds o's word at the end of the block before: the register o
+ * named, or the one o's word came through, unwritten since */
+static bool
+a3_share_carried(const struct a3_share_carry *cy,
+                 const struct a3_share_open *o, const agx_instr *I,
+                 const struct a3_word *w, unsigned nw)
+{
+   if (!o->last || o->n != nw || o->last->dim != I->dim)
+      return false;
+
+   for (unsigned c = 0; c < nw; ++c) {
+      if (w[c].def)
+         return false;
+
+      if (w[c].type != AGX_INDEX_REGISTER) {
+         if (o->w[c].def || o->w[c].type != w[c].type ||
+             o->w[c].value != w[c].value)
+            return false;
+         continue;
+      }
+
+      unsigned v = w[c].value;
+      bool named = v == o->last->src[0].value + 2 * c &&
+                   !a3_reg_written_from(cy->block, o->last, false, v);
+      bool through = o->w[c].type == AGX_INDEX_REGISTER &&
+                     o->w[c].value == v &&
+                     !a3_reg_written_from(cy->block, o->w[c].def, true, v);
+      if (!named && !through)
+         return false;
+   }
+
+   return true;
+}
+
+static void
+agx3_share_crs(agx_block *block, struct a3_share_carry *cy)
+{
+   struct a3_share_open open[32];
    unsigned nopen = 0, n = 0;
-   unsigned max = a3_share_pairs(block) ? 2 * A3_SHARE_MAX : A3_SHARE_MAX;
+   bool pairs = a3_share_pairs(block);
+   unsigned max = pairs ? 2 * A3_SHARE_MAX : A3_SHARE_MAX;
 
    agx_foreach_instr_in_block(block, I)
       n++;
@@ -4390,13 +4505,32 @@ agx3_share_crs(agx_block *block)
    uint8_t *busy = calloc(n + 1, 1);
    unsigned at = 0;
 
+   /* AGX_G15_LAT=crxblock: the reads still open at the end of the block
+    * before, where this block is the then side of the if that block ends
+    * with (its only predecessor; Apple's denoisers read a tap's crs again
+    * there), and keeps shared crs as that block does (a3_crs_block) */
+   struct a3_share_open xo[32];
+   unsigned nx = 0;
+   if (cy && cy->block && cy->nopen && agx_num_predecessors(block) == 1 &&
+       *util_dynarray_element(&block->predecessors, agx_block *, 0) ==
+          cy->block &&
+       a3_block_ends_if(cy->block) &&
+       a3_share_pairs(cy->block) == pairs &&
+       a3_block_share_lo(cy->block) == a3_block_share_lo(block)) {
+      nx = cy->nopen;
+      memcpy(xo, cy->open, nx * sizeof(xo[0]));
+   }
+
    agx_foreach_instr_in_block_safe(block, I) {
       ++at;
 
       if (!a3_tex_sharable(I)) {
          /* its crs may be anywhere */
          if (agx3_cr_count(I) && !a3_is_tex(I))
-            nopen = 0;
+            nopen = nx = 0;
+         /* a fragment's crs from before its pixel fence are not kept */
+         if (I->op == AGX_OPCODE_WAIT_PIX)
+            nx = 0;
          continue;
       }
 
@@ -4442,6 +4576,39 @@ agx3_share_crs(agx_block *block)
          continue;
       }
 
+      /* A read of the block before at the same coordinates: its crs stay
+       * reserved to that block's end and here up to I */
+      for (unsigned k = 0; k < nx; ++k) {
+         struct a3_share_open *o = &xo[k];
+         if (!a3_share_carried(cy, o, I, w, nw))
+            continue;
+
+         unsigned first = o->at + (o->last->g15_cr_from != NULL);
+         bool room = true;
+         for (unsigned i = first; i <= cy->n; ++i)
+            room &= cy->busy[i] < max;
+         for (unsigned i = 1; i <= at; ++i)
+            room &= busy[i] < max;
+
+         if (room) {
+            for (unsigned i = first; i <= cy->n; ++i)
+               cy->busy[i]++;
+            for (unsigned i = 1; i <= at; ++i)
+               busy[i]++;
+
+            agx_instr *P = o->last;
+            I->g15_cr_from = P;
+            P->g15_cr_keep = true;
+            P->g15_cr_xkeep = true;
+            for (unsigned c = 0; c < nw; ++c)
+               a3_drop_copy(block, I, I->src[0].value + 2 * c);
+            I->src[0].discard = false;
+            o->last = NULL;
+         }
+         break;
+      }
+
+      /* a new share, or one that goes on from I in this block's words */
       unsigned k = nopen < ARRAY_SIZE(open) ? nopen++ : at % ARRAY_SIZE(open);
       open[k].last = I;
       open[k].at = at;
@@ -4449,7 +4616,16 @@ agx3_share_crs(agx_block *block)
       memcpy(open[k].w, w, sizeof(w));
    }
 
-   free(busy);
+   if (cy) {
+      free(cy->busy);
+      cy->block = block;
+      cy->n = n;
+      cy->busy = busy;
+      cy->nopen = nopen;
+      memcpy(cy->open, open, nopen * sizeof(open[0]));
+   } else {
+      free(busy);
+   }
 }
 
 /* The crs a texture read may name: 64 with AGX_G15_LAT=cr64 (its cr field's
@@ -4466,24 +4642,22 @@ a3_tex_cr_limit(const agx_instr *I)
 
 /* One block's crs: pending holds the crs still being read per group on entry
  * and on return. With emit, the waits are inserted and the direct crs set;
- * the crs are assigned either way. */
+ * the crs are assigned either way. keep holds the crs a read of the block
+ * before keeps for one of this block on entry (AGX_G15_LAT=crxblock), and on
+ * return those this block's keep for the next. */
 static void
 a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
-             struct a3_crs *c, bool emit)
+             struct a3_crs *c, bool emit, uint64_t *keep)
 {
    /* crs a later texture of the block reads (agx3_share_crs): the quads from
     * share_lo up, clear of what another texture may take at cr0 */
-   uint64_t reserved = 0;
+   uint64_t reserved = *keep;
    unsigned share_lo = 8;
    unsigned share_step = 4;
 
    if (agx_g15_latency() & AGX_G15_LAT_CRSHARE) {
       share_step = a3_share_pairs(block) ? 2 : 4;
-
-      agx_foreach_instr_in_block(block, I) {
-         if (a3_is_tex(I) && (a3_tex_crs(I) > 4 || !a3_tex_flat(I)))
-            share_lo = 12;
-      }
+      share_lo = a3_block_share_lo(block);
    }
 
    agx_foreach_instr_in_block(block, I) {
@@ -4644,6 +4818,12 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
       else if (tex && agx3_cr_count(I) && a3_tex_group(I) != A3_SYNC_G)
          pending[a3_tex_group(I)] |= crs;
    }
+
+   *keep = 0;
+   agx_foreach_instr_in_block(block, I) {
+      if (I->g15_cr_xkeep)
+         *keep |= BITFIELD64_RANGE(I->g15_cr, a3_tex_crs(I));
+   }
 }
 
 /* One pass over the blocks in layout order. Without in, a loop header starts
@@ -4658,8 +4838,15 @@ a3_crs_pass(agx_context *ctx, const unsigned *order,
    struct a3_crs c = {.last_tex = ~0u};
    agx_block *prev = NULL;
    bool grew = false;
+   uint64_t keep = 0;
 
    agx_foreach_block(ctx, block) {
+      /* crs kept for a read of this block's (agx3_share_crs), which falls
+       * through from prev alone */
+      if (!prev || agx_num_predecessors(block) != 1 ||
+          *util_dynarray_element(&block->predecessors, agx_block *, 0) != prev)
+         keep = 0;
+
       uint64_t pending[A3_GROUPS] = {0};
       for (unsigned g = 0; g < A3_GROUPS; g++) {
          pending[g] = prev ? out[prev->index][g] : 0;
@@ -4677,12 +4864,57 @@ a3_crs_pass(agx_context *ctx, const unsigned *order,
          }
       }
 
-      a3_crs_block(ctx, block, pending, &c, emit);
+      a3_crs_block(ctx, block, pending, &c, emit, &keep);
       memcpy(out[block->index], pending, sizeof(pending));
       prev = block;
    }
 
    return grew;
+}
+
+/* agx_compute_postra_liveness, a shared read's coordinate vector unread
+ * (a3_cr_shared) */
+static void
+a3_shared_liveness(agx_context *ctx)
+{
+   u_worklist worklist;
+   agx_worklist_init(ctx, &worklist);
+
+   agx_foreach_block(ctx, block) {
+      BITSET_ZERO(block->reg_live_in);
+      BITSET_ZERO(block->reg_live_out);
+      agx_worklist_push_tail(&worklist, block);
+   }
+
+   while (!u_worklist_is_empty(&worklist)) {
+      agx_block *blk = agx_worklist_pop_tail(&worklist);
+
+      agx_foreach_successor(blk, succ)
+         BITSET_OR(blk->reg_live_out, blk->reg_live_out, succ->reg_live_in);
+
+      BITSET_DECLARE(live, AGX_NUM_REGS);
+      memcpy(live, blk->reg_live_out, sizeof(live));
+
+      agx_foreach_instr_in_block_rev(blk, I) {
+         agx_foreach_reg_dest(I, d)
+            BITSET_CLEAR_COUNT(live, I->dest[d].value,
+                               agx_index_size_16(I->dest[d]));
+         agx_foreach_reg_src(I, s) {
+            if (s != 0 || !a3_cr_shared(I))
+               BITSET_SET_COUNT(live, I->src[s].value,
+                                agx_index_size_16(I->src[s]));
+         }
+      }
+
+      if (BITSET_EQUAL(blk->reg_live_in, live))
+         continue;
+
+      memcpy(blk->reg_live_in, live, sizeof(live));
+      agx_foreach_predecessor(blk, pred)
+         agx_worklist_push_head(&worklist, *pred);
+   }
+
+   u_worklist_fini(&worklist);
 }
 
 void
@@ -4693,10 +4925,23 @@ agx3_assign_crs(agx_context *ctx)
    unsigned *order = calloc(ctx->num_blocks, sizeof(unsigned));
    unsigned n = 0;
 
+   struct a3_share_carry *cy = NULL;
+   if ((agx_g15_latency() & AGX_G15_LAT_CRSHARE) &&
+       (agx_g15_latency() & AGX_G15_LAT_CRXBLK))
+      cy = calloc(1, sizeof(*cy));
+
    agx_foreach_block(ctx, block) {
       order[block->index] = n++;
       if (agx_g15_latency() & AGX_G15_LAT_CRSHARE)
-         agx3_share_crs(block);
+         agx3_share_crs(block, cy);
+   }
+
+   /* a shared read's coordinates are not read (a3_cr_shared): the registers'
+    * liveness again without them */
+   if (cy) {
+      free(cy->busy);
+      free(cy);
+      a3_shared_liveness(ctx);
    }
 
    /* AGX_G15_LAT=crloop: the back edges' state to a fixed point, the
