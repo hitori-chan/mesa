@@ -3795,6 +3795,20 @@ a3_cr_producer(const agx_instr *J, bool direct)
    }
 }
 
+/* AGX_G15_TEXOPS=sdirect: J, an integer select (or its min/max form: smin,
+ * umin, smax, umax), writes its texture's cr even right before the texture,
+ * as Apple's do (smin cr2, ^r8, u26; smin cr3, ^r7, u27, then texture_load
+ * on cr2 in Cyberpunk 2077's d06dfb8f; 19 cmpsel and 6 smin right before a
+ * texture over the 33 ray-tracing kernels matched with ours, never an fmul,
+ * ffma, fmin or iadd). Its cr form is the vdst one (bit 15), Apple's bit for
+ * bit (smin cr2, ^r8, u26 is 22112e354702) */
+static bool
+a3_cr_snext(const agx_instr *J)
+{
+   return (agx_g15_texops() & AGX_G15_TEXOPS_SDIRECT) &&
+          J->op == AGX_OPCODE_ICMPSEL;
+}
+
 /* Whether J packs with its result in cr (a trial pack, as a3_takes_wait) */
 static bool
 a3_takes_cr(const agx_instr *J, unsigned cr, unsigned scratch_B)
@@ -3891,7 +3905,7 @@ a3_tex_direct(agx_context *ctx, agx_block *block, agx_instr *I, unsigned slot,
          unsigned cr = I->g15_cr + slot;
 
          if (a3_cr_producer(J, direct) && J->dest[0].value == R &&
-             (between > 0 || a3_cr_iproducer(J)) &&
+             (between > 0 || a3_cr_iproducer(J) || a3_cr_snext(J)) &&
              a3_takes_cr(J, cr, ctx->scratch_size_B)) {
             J->g15_cr_dst = cr + 1;
             I->g15_cr_direct |= BITFIELD_BIT(slot);
