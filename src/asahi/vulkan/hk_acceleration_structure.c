@@ -481,6 +481,14 @@ hk_encode_g15_args(struct hk_device *dev,
    uint64_t va = vk_acceleration_structure_get_va(dst);
    uint64_t st = scratch + hk_g15_state_offset(state);
 
+   /* [tr] rt5: the arm's proof, once a process */
+   static bool hk_tr_leafreads_said;
+   if (!hk_tr_leafreads_said) {
+      hk_tr_leafreads_said = true;
+      fprintf(stderr, "hk-exp: leafreads: %s\n",
+              HK_PERF(dev, NOLEAFREADS) ? "off" : "on");
+   }
+
    return (struct hk_encode_g15_args){
       .intermediate_bvh = scratch + state->scratch.ir_offset,
       .output_header = va,
