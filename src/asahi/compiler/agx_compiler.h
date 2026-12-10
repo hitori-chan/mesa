@@ -526,6 +526,8 @@ enum agx_tr_cause {
    AGX_TR_SHUFA,
    AGX_TR_IFREP,
    AGX_TR_BACKREP,
+   AGX_TR_SHUFX,
+   AGX_TR_SPJOIN,
    AGX_TR_N,
 };
 #ifdef __cplusplus

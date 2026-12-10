@@ -7234,7 +7234,7 @@ agx_tr_count_copies(agx_context *ctx)
    static const char *names[AGX_TR_N] = {
       "other", "shuf", "shufphi", "collect", "split", "export",
       "ifjoin", "entry", "back", "irmov", "spiller", "shufa", "ifrep",
-      "backrep",
+      "backrep", "shufx", "spjoin",
    };
    unsigned reg[AGX_TR_N][2] = {0}, uni[AGX_TR_N][2] = {0};
    unsigned swaps[2] = {0}, total = 0;

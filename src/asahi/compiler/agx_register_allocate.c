@@ -877,6 +877,34 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
                break;
             }
          }
+
+         /* ...or with every live value at its own size, its padding free */
+         if (tr_shuf == AGX_TR_SHUF) {
+            BITSET_DECLARE(real, AGX_NUM_REGS) = {0};
+            unsigned res = reserved_size(rctx->shader);
+            BITSET_SET_COUNT(real, 0, res);
+            for (unsigned p = res; p < rctx->bound[RA_GPR];) {
+               if (!BITSET_TEST(rctx->used_regs[RA_GPR], p)) {
+                  p++;
+                  continue;
+               }
+               unsigned w = rctx->reg_to_ssa[p];
+               if (w < rctx->shader->alloc && rctx->ssa_to_reg[w] == p &&
+                   rctx->ncomps[w]) {
+                  BITSET_SET_COUNT(real, p, rctx->ncomps_unrounded[w]);
+                  p += rctx->ncomps[w];
+               } else {
+                  BITSET_SET(real, p);
+                  p++;
+               }
+            }
+            for (unsigned r = 0; r + n <= bnd; r += a) {
+               if (!BITSET_TEST_COUNT(real, r, n)) {
+                  tr_shuf = AGX_TR_SHUFX;
+                  break;
+               }
+            }
+         }
       }
 
       reg = assign_regs_by_copying(rctx, I->dest[dest_idx], I, &copies);
@@ -1862,6 +1890,7 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
                               ? (!succ->loop_header ? AGX_TR_IFREP
                                  : block->index >= succ->index ? AGX_TR_BACKREP
                                                                : AGX_TR_ENTRY)
+                           : phi->tr_cause == AGX_TR_SPILLER ? AGX_TR_SPJOIN
                            : !succ->loop_header       ? AGX_TR_IFJOIN
                            : block->index >= succ->index ? AGX_TR_BACK
                                                          : AGX_TR_ENTRY,
