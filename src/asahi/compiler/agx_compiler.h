@@ -525,7 +525,11 @@ enum agx_tr_cause {
    AGX_TR_SPILLER,
    AGX_TR_N,
 };
+#ifdef __cplusplus
+extern thread_local unsigned agx_tr_cause;
+#else
 extern _Thread_local unsigned agx_tr_cause;
+#endif
 
 static inline void
 agx_replace_src(agx_instr *I, unsigned src_index, agx_index replacement)
