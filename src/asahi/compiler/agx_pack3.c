@@ -527,19 +527,35 @@ a3_reg(struct a3 *a, unsigned op, agx_index idx, uint32_t mods, uint32_t prefer,
    return v;
 }
 
-/* The destination of an ALU instruction in the variable-length forms (vdst):
- * its register, or the texture coordinate register agx3_assign_crs gave it
- * (g15_cr_dst, AGX_G15_TEXOPS=direct), 32-bit: the cr case with its s bit,
- * as a3_mov_cr's and fmul_cf's, whose group is 0 where the form has one */
+/* The destination of an ALU instruction: its register, or the texture
+ * coordinate register agx3_assign_crs gave it (g15_cr_dst,
+ * AGX_G15_TEXOPS=direct), 32-bit. In the variable-length forms (vdst) the cr
+ * case with its s bit, carry bit 15, as a3_mov_cr's and fmul_cf's, whose
+ * group is 0 where the form has one. In the fixed ones (fdst: the integer
+ * arithmetic, shifts, field extracts, conversions; AGX_G15_TEXOPS=idirect)
+ * the cr case's carries 0, 8, 9, 11 and 12 are bit 11 alone, as Apple's
+ * asr, bfeil and convert f_to_s32 have them (a3_cr_iproducer): asr cr0,
+ * $r9.sx, 4, group 0 is a7115400002412387000 in Cyberpunk 2077's d552892e
+ * (its operand 0x800, bit 59 the operand's bit 11) */
 static uint64_t a3_kind_value(struct a3 *a, unsigned op, enum a3_kind kind,
                               uint32_t value, uint32_t mods);
+static bool a3_cr_iproducer(const agx_instr *J);
 
 static uint64_t
 a3_dst(struct a3 *a, unsigned op, const agx_instr *I)
 {
-   if (I->g15_cr_dst)
-      return a3_kind_value(a, op, A3_CR, I->g15_cr_dst - 1, 0) |
-             BITFIELD64_BIT(15);
+   if (I->g15_cr_dst) {
+      const struct agx3_case *c = a3_case(a, op, A3_CR, 0, 0, 0);
+      uint64_t v = a3_kind_value(a, op, A3_CR, I->g15_cr_dst - 1, 0);
+
+      if (c->carry_mask & BITFIELD64_BIT(15))
+         return v | BITFIELD64_BIT(15);
+
+      if ((c->carry_mask & BITFIELD64_BIT(11)) && a3_cr_iproducer(I))
+         return (v & ~c->carry_mask) | BITFIELD64_BIT(11);
+
+      a3_fail(a, "no 32-bit cr destination");
+   }
 
    return a3_reg(a, op, I->dest[0], 0, 0, 0);
 }
@@ -1693,7 +1709,7 @@ a3_iadd_op(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 
       const struct a3_alu *d = sub ? &a3_isub_sh : &a3_iadd_sh;
       a3_begin(a, I, d->instr, d->tmpl);
-      a3_set(a, 0, a3_reg(a, 0, I->dest[0], 0, 0, 0));
+      a3_set(a, 0, a3_dst(a, 0, I));
       a3_set(a, 3, a3_ext_src(a, 3, srcs[0]));
       a3_set(a, 4, a3_ext_src(a, 4, srcs[1]));
       a3_set(a, IADD_SHIFT, I->shift & 3);
@@ -1816,7 +1832,7 @@ a3_convert(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_begin(a, I, to_int ? AGX3_CONVERT_F2I : AGX3_CONVERT_I2F,
             to_int ? T_F2I : T_I2F);
    a3_set(a, CONVERT_MODE, to_int ? f2i[mode] : i2f[mode]);
-   a3_set(a, CONVERT_DST, a3_reg(a, CONVERT_DST, I->dest[0], 0, 0, 0));
+   a3_set(a, CONVERT_DST, a3_dst(a, CONVERT_DST, I));
    a3_set(a, CONVERT_SRC, a3_src(a, CONVERT_SRC, I->src[1], !to_int));
    if (!to_int)
       a3_set(a, CONVERT_RND, I->round == AGX_ROUND_RTZ ? 1 : 0);
@@ -3724,8 +3740,39 @@ a3_is_mov32(const agx_instr *J)
           y.type == AGX_INDEX_IMMEDIATE && y.value == 0;
 }
 
+/* AGX_G15_TEXOPS=idirect: J is an integer op or a conversion that writes a
+ * texture's cr in place of its register (its fdst cr form, a3_dst): those
+ * whose cr form is Apple's bit for bit (Cyberpunk 2077's D3DMetal cache):
+ * asr, bfeil, and a float's conversion to a 32-bit integer. Apple's iadd to a
+ * cr leaves the cr case's carries clear (iadd cr0, u12, r4 is
+ * 9f115400203020a08304), not bit 11 as these, so it is not taken. Apple's put
+ * such a write right before the texture too (asr cr1, r15.sx, 4 then
+ * texture_load in 89ae9a81; convert f_to_s32, cr3 then texture_load): the
+ * texture waits for the crs' group 0 (TEX_WAIT), as after its own movs */
+static bool
+a3_cr_iproducer(const agx_instr *J)
+{
+   if (!(agx_g15_texops() & AGX_G15_TEXOPS_IDIRECT))
+      return false;
+
+   switch (J->op) {
+   case AGX_OPCODE_ASR:
+   case AGX_OPCODE_BFEIL:
+      return true;
+   case AGX_OPCODE_CONVERT:
+      return J->src[0].type == AGX_INDEX_IMMEDIATE &&
+             (J->src[0].value == AGX_CONVERT_F_TO_S32 ||
+              J->src[0].value == AGX_CONVERT_F_TO_U32);
+   default:
+      return false;
+   }
+}
+
 /* Whether J may write a texture's cr in place of its register: the vdst
- * forms (fmul_cf's own, the float arithmetic, bitops, selects) */
+ * forms (fmul_cf's own, the float arithmetic, bitops, selects; with
+ * AGX_G15_TEXOPS=idirect the integer arithmetic, shifts, field extracts and
+ * conversions, whose cr forms Apple's denoisers write: asr cr0, r11.sx, 4 and
+ * convert f_to_s32, cr2, r6 in Cyberpunk 2077's 793) */
 static bool
 a3_cr_producer(const agx_instr *J, bool direct)
 {
@@ -3744,7 +3791,7 @@ a3_cr_producer(const agx_instr *J, bool direct)
    case AGX_OPCODE_FCMPSEL:
       return direct;
    default:
-      return false;
+      return direct && a3_cr_iproducer(J);
    }
 }
 
@@ -3844,7 +3891,8 @@ a3_tex_direct(agx_context *ctx, agx_block *block, agx_instr *I, unsigned slot,
          unsigned cr = I->g15_cr + slot;
 
          if (a3_cr_producer(J, direct) && J->dest[0].value == R &&
-             between > 0 && a3_takes_cr(J, cr, ctx->scratch_size_B)) {
+             (between > 0 || a3_cr_iproducer(J)) &&
+             a3_takes_cr(J, cr, ctx->scratch_size_B)) {
             J->g15_cr_dst = cr + 1;
             I->g15_cr_direct |= BITFIELD_BIT(slot);
             I->g15_cr_src[slot] = agx_null();
@@ -6635,7 +6683,7 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
                                : I->op == AGX_OPCODE_BFEIL ? &a3_bfeil
                                                            : &a3_extr;
       a3_begin(&a, I, d->instr, d->tmpl);
-      a3_set(&a, 0, a3_reg(&a, 0, I->dest[0], 0, 0, 0));
+      a3_set(&a, 0, a3_dst(&a, 0, I));
       for (unsigned i = 0; i < 3; i++)
          a3_set(&a, d->srcs[i], a3_src(&a, d->srcs[i], I->src[i], true));
       a3_set(&a, BFI_MASK, I->bfi_mask);
@@ -6651,7 +6699,7 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
        * out unsigned. The shift amount has no sx bit.
        */
       a3_begin(&a, I, a3_asr.instr, a3_asr.tmpl);
-      a3_set(&a, 0, a3_reg(&a, 0, I->dest[0], 0, 0, 0));
+      a3_set(&a, 0, a3_dst(&a, 0, I));
       a3_set(&a, 2, a3_ext_src(&a, 2, I->src[0]));
       a3_set(&a, 3, a3_src(&a, 3, I->src[1], true));
       if (I->saturate)
