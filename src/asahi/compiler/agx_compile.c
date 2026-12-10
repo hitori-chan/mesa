@@ -250,6 +250,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"pack", AGX_G15_SPILL_PACK, "a value takes the free register in the fullest group of 8 halves, which keeps whole groups free (find_regs_packed)"},
    {"immphi", AGX_G15_SPILL_IMMPHI, "G15: a spilled phi's constant or uniform source is written to its slot on the edge, not copied there from a slot the program's start fills (agx_spill, do_copy)"},
    {"far", AGX_G15_SPILL_FAR, "G15: a join does not reload a value that only some of its predecessors hold in a register when its next use is 200 instructions or more away and every predecessor holding it has stored it already; it is filled at its use (compute_w_entry)"},
+   {"join", AGX_G15_SPILL_JOIN, "G15: a join's live-in values take the registers of the predecessor that kept the most of them where the join's dominator had them, not always the first predecessor's: a value moved inside an if is moved back once at that side's end, not at every enclosing if's other side and the loop's back edge (reserve_live_in)"},
    {"top", AGX_G15_SPILL_TOP, "G15: where no value is wider than 8 halves, the register file ends at r93 as Apple's, not at r91, the last multiple of 8 halves: r92 and r93 hold values of 4 halves or fewer (agx_g15_file_align), in a program with no value bound below the file (live range splitting's fallback for one can find no region for what it moves: Elden Ring)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -339,7 +340,7 @@ uint64_t
 agx_g15_latency_key(void)
 {
    uint64_t key = (agx_g15_latency() & 0xff) |
-                  ((uint64_t)agx_g15_spill() << 8) |
+                  ((uint64_t)(agx_g15_spill() & 0xff) << 8) |
                   ((uint64_t)(agx_g15_texops() & 0xff) << 16) |
                   ((uint64_t)agx_g15_minlod() << 24) |
                   ((uint64_t)(uint32_t)agx_g15_tex_budget() << 32);
@@ -350,6 +351,10 @@ agx_g15_latency_key(void)
    /* AGX_G15_TEXOPS past its 8 bits */
    if (agx_g15_texops() >> 8)
       key ^= 0x8cb92ba72f3d8dd7ull * (1 + (uint64_t)(agx_g15_texops() >> 8));
+
+   /* AGX_G15_SPILL past its 8 bits */
+   if (agx_g15_spill() >> 8)
+      key ^= 0xe7037ed1a0b428dbull * (1 + (uint64_t)(agx_g15_spill() >> 8));
 
    /* AGX_G15_LAT past its 8 bits */
    if (agx_g15_latency() >> 8)
