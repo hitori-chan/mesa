@@ -512,6 +512,8 @@ enum hk_g15_robust {
     HK_G15_ROB_UBOW | HK_G15_ROB_AMUL | HK_G15_ROB_ADDR)
 
 uint32_t hk_g15_robust(void);
+float hk_g15_guard_band(void);
+bool hk_g15_cull2_apple(void);
 
 struct agx_device;
 struct agx_bo;

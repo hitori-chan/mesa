@@ -2886,8 +2886,8 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 
          /* G15's guard band (hk_shader.c) */
          if (hk_cmd_buffer_device(cmd)->dev.params.gpu_generation >= 15) {
-            cfg.scale_x *= HK_GUARD_BAND;
-            cfg.scale_y *= HK_GUARD_BAND;
+            cfg.scale_x *= hk_g15_guard_band();
+            cfg.scale_y *= hk_g15_guard_band();
          }
       }
    }
@@ -3262,7 +3262,8 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    if (dirty.cull_2) {
       agx_ppp_push(&ppp, CULL_2, cfg) {
          cfg.needs_primitive_id = gfx->generate_primitive_id;
-         cfg.clamp_w = true;
+         cfg.clamp_w = !(g15 && hk_g15_cull2_apple());
+         cfg.metal_7 = g15 && hk_g15_cull2_apple();
       }
    }
 

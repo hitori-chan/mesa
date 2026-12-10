@@ -2488,7 +2488,7 @@ lower_guard_band(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    b->cursor = nir_before_instr(&intr->instr);
    nir_src_rewrite(&intr->src[0],
-                   nir_fmul_imm(b, intr->src[0].ssa, 1.0 / HK_GUARD_BAND));
+                   nir_fmul_imm(b, intr->src[0].ssa, 1.0 / hk_g15_guard_band()));
    return true;
 }
 
@@ -2509,7 +2509,7 @@ hk_lower_hw_vs(nir_shader *nir, struct hk_shader *shader, bool kill_psiz,
    }
 
    NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_out, NULL, NULL);
-   if (g15) {
+   if (g15 && hk_g15_guard_band() != 1.0f) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_guard_band,
                nir_metadata_control_flow, NULL);
    }

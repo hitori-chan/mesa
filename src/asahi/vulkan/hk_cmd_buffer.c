@@ -2286,6 +2286,29 @@ hk_g15_mdi_mode(void)
    return debug_get_option_hk_g15_mdi();
 }
 
+/* Probes for the TA's clip and cull, read once: HK_G15_GUARD=N, the guard
+ * band's factor (HK_GUARD_BAND by default; 1 none: the hardware clips at the
+ * viewport), and HK_G15_CULL2=1, Metal's clip words on every draw: Cull 2 bit
+ * 7 with no W clamp (0x80, AGXMetalG15X_M1_272 RenderPipeline's constructor
+ * 0x24c04a260; G13X's the same) where ours set G13's bit 5 with W clamp 1e-10.
+ * The factor changes the compiled vertex programs, so an arm needs a shader
+ * cache of its own. */
+DEBUG_GET_ONCE_NUM_OPTION(hk_g15_guard, "HK_G15_GUARD", HK_GUARD_BAND)
+DEBUG_GET_ONCE_BOOL_OPTION(hk_g15_cull2, "HK_G15_CULL2", false)
+
+float
+hk_g15_guard_band(void)
+{
+   int64_t f = debug_get_option_hk_g15_guard();
+   return f == 1 || f == 2 || f == 4 || f == 8 || f == 16 ? f : HK_GUARD_BAND;
+}
+
+bool
+hk_g15_cull2_apple(void)
+{
+   return debug_get_option_hk_g15_cull2();
+}
+
 unsigned
 hk_g15_stub_mode(void)
 {
@@ -2675,7 +2698,12 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       agx_vdm_ptr(&hk_cmd_buffer_device(cmd)->dev, T), size, &present);
 
    /* clang-format off */
-   agx_ppp_push(&ppp, W_CLAMP, cfg) cfg.w_clamp = 1e-10;
+   agx_ppp_push(&ppp, W_CLAMP, cfg) {
+      cfg.w_clamp = hk_cmd_buffer_device(cmd)->dev.params.gpu_generation >= 15 &&
+                          hk_g15_cull2_apple()
+                       ? 0.0f
+                       : 1e-10;
+   }
    agx_ppp_push(&ppp, FRAGMENT_OCCLUSION_QUERY_2, cfg);
    cmd->state.gfx.tib_written = 0;
    agx_ppp_push(&ppp, OUTPUT_UNKNOWN, cfg);
