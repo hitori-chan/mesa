@@ -33,6 +33,13 @@ struct hk_queue {
        * syncobj's value equals timeline_value, then all work is complete.
        */
       uint64_t timeline_value;
+
+      /* The waits of submissions with no command (queue_submit_empty), which
+       * hold back the commands submitted after them: a timeline syncobj
+       * whose point wait_value follows them all, and the point the queue's
+       * commands last waited for */
+      uint32_t wait_syncobj;
+      uint64_t wait_value, wait_taken;
    } drm;
 
    /* G15: the queue's last render stored from its vertex stage, and no compute
