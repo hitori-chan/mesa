@@ -110,9 +110,81 @@ g15_barrier_retire(struct hk_device *dev)
    return dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, HOSTBARRIER);
 }
 
+/* A BO a submission holds: a render chain's arrays, or a scratch buffer
+ * (hk_queue_hold_scratch) */
+struct hk_held_bo {
+   struct agx_bo *bo;
+
+   /* The queue's timeline point after which the BO is free */
+   uint64_t point;
+};
+
+/*
+ * The base of scratch s for a command of queue's submission, its buffer held
+ * until the submission is done. A shader bound at record time can grow a
+ * scratch buffer (hk_device_alloc_scratch), which frees the old one while the
+ * jobs submitted before still spill into it, and the BO cache hands it out
+ * again (agx_bo_cache_fetch does not wait). The device's scratch lock is held.
+ */
+static uint64_t
+hk_queue_hold_scratch(struct hk_device *dev, struct hk_queue *queue,
+                      struct agx_scratch *s)
+{
+   struct agx_bo *bo = s->buf;
+   uint64_t point = queue->drm.timeline_value;
+
+   util_dynarray_foreach_reverse(&queue->held_bos, struct hk_held_bo, it) {
+      if (it->point != point)
+         break;
+      if (it->bo == bo)
+         return bo->va->addr;
+   }
+
+   agx_bo_reference(bo);
+   struct hk_held_bo held = {.bo = bo, .point = point};
+   util_dynarray_append(&queue->held_bos, held);
+   return bo->va->addr;
+}
+
+/*
+ * The compute scratch for a command of queue. The helper program hands out a
+ * core's spill blocks with plain loads and stores (libagx/helper.cl): one job
+ * at a time per buffer, as the render's stages each have one. The kernel runs
+ * a compute-family queue's jobs beside the graphics queue's
+ * (asahi/g15_cl_order 2), whose helpers could then give out the same
+ * blocks. So such a queue has its own, as each of Asahi's GL contexts does,
+ * grown to the device's need.
+ */
+static uint64_t
+hk_queue_scratch_cs(struct hk_device *dev, struct hk_queue *queue)
+{
+   simple_mtx_lock(&dev->scratch.lock);
+
+   struct agx_scratch *s = &dev->scratch.cs;
+   if (queue->own_scratch) {
+      agx_scratch_alloc(&queue->scratch_cs, s->size_dwords, s->subgroups);
+      s = &queue->scratch_cs;
+   }
+
+   uint64_t va = hk_queue_hold_scratch(dev, queue, s);
+   simple_mtx_unlock(&dev->scratch.lock);
+   return va;
+}
+
+/* The device's scratch s for a render of queue */
+static uint64_t
+hk_queue_scratch(struct hk_device *dev, struct hk_queue *queue,
+                 struct agx_scratch *s)
+{
+   simple_mtx_lock(&dev->scratch.lock);
+   uint64_t va = hk_queue_hold_scratch(dev, queue, s);
+   simple_mtx_unlock(&dev->scratch.lock);
+   return va;
+}
+
 static void
-asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
-                       struct drm_asahi_cmd_compute *cmd)
+asahi_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
+                       struct hk_cs *cs, struct drm_asahi_cmd_compute *cmd)
 {
    size_t len = cs->stream_linked ? 65536 /* XXX */ : (cs->current - cs->start);
 
@@ -130,7 +202,7 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
    }
 
    if (cs->scratch.cs.main || cs->scratch.cs.preamble) {
-      cmd->helper.data = dev->scratch.cs.buf->va->addr;
+      cmd->helper.data = hk_queue_scratch_cs(dev, queue);
       cmd->helper.cfg = cs->scratch.cs.preamble ? (1 << 16) : 0;
       cmd->helper.binary = agx_helper_program(&dev->bg_eot);
    }
@@ -264,13 +336,13 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
 
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
-      c->vertex_helper.data = dev->scratch.vs.buf->va->addr;
+      c->vertex_helper.data = hk_queue_scratch(dev, queue, &dev->scratch.vs);
       c->vertex_helper.cfg = cs->scratch.vs.preamble ? (1 << 16) : 0;
       c->vertex_helper.binary = agx_helper_program(&dev->bg_eot);
    }
 
    if (cs->scratch.fs.main || cs->scratch.fs.preamble) {
-      c->fragment_helper.data = dev->scratch.fs.buf->va->addr;
+      c->fragment_helper.data = hk_queue_scratch(dev, queue, &dev->scratch.fs);
       c->fragment_helper.cfg = cs->scratch.fs.preamble ? (1 << 16) : 0;
       c->fragment_helper.binary = agx_helper_program(&dev->bg_eot);
    }
@@ -903,43 +975,36 @@ struct hk_chain_span {
    uint64_t scissor, zbias;
 };
 
-struct hk_chain_bo {
-   struct agx_bo *bo;
-
-   /* The queue's timeline point after which the BO is free */
-   uint64_t point;
-};
-
-/* The chains' arrays of the submissions the GPU has finished */
+/* The held BOs of the submissions the GPU has finished */
 static void
-hk_queue_reclaim_chain_bos(struct hk_device *dev, struct hk_queue *queue)
+hk_queue_reclaim_held(struct hk_device *dev, struct hk_queue *queue)
 {
-   if (!queue->chain_bos.size)
+   if (!queue->held_bos.size)
       return;
 
    uint64_t point = 0;
    if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &point, 1))
       return;
 
-   struct hk_chain_bo *kept = queue->chain_bos.data;
-   util_dynarray_foreach(&queue->chain_bos, struct hk_chain_bo, it) {
+   struct hk_held_bo *kept = queue->held_bos.data;
+   util_dynarray_foreach(&queue->held_bos, struct hk_held_bo, it) {
       if (it->point <= point)
          agx_bo_unreference(&dev->dev, it->bo);
       else
          *(kept++) = *it;
    }
 
-   queue->chain_bos.size =
-      (uint8_t *)kept - (uint8_t *)queue->chain_bos.data;
+   queue->held_bos.size =
+      (uint8_t *)kept - (uint8_t *)queue->held_bos.data;
 }
 
 void
-hk_queue_free_chain_bos(struct hk_device *dev, struct hk_queue *queue)
+hk_queue_free_held(struct hk_device *dev, struct hk_queue *queue)
 {
-   util_dynarray_foreach(&queue->chain_bos, struct hk_chain_bo, it)
+   util_dynarray_foreach(&queue->held_bos, struct hk_held_bo, it)
       agx_bo_unreference(&dev->dev, it->bo);
 
-   util_dynarray_fini(&queue->chain_bos);
+   util_dynarray_fini(&queue->held_bos);
 }
 
 /* A stream that a render chain may continue: one that suspends its pass, or
@@ -1264,9 +1329,9 @@ hk_patch_chains(struct hk_device *dev, struct hk_queue *queue,
       if (!bo)
          return false;
 
-      struct hk_chain_bo record = {.bo = bo,
+      struct hk_held_bo record = {.bo = bo,
                                    .point = queue->drm.timeline_value};
-      util_dynarray_append(&queue->chain_bos, record);
+      util_dynarray_append(&queue->held_bos, record);
 
       map = agx_bo_map(bo);
       va = bo->va->addr;
@@ -1571,7 +1636,7 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
              cs->timestamp.end.handle);
 
       struct drm_asahi_cmd_compute cmd;
-      asahi_fill_cdm_command(dev, cs, &cmd);
+      asahi_fill_cdm_command(dev, queue, cs, &cmd);
 
       /* A wait for the render before it, across kinds, lasts until the
        * firmware's post-process, which the frames of a game with dozens
@@ -1724,7 +1789,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
    unsigned nr_vdm = 0, nr_cdm = 0;
 
-   hk_queue_reclaim_chain_bos(dev, queue);
+   hk_queue_reclaim_held(dev, queue);
 
    struct hk_cs **all = malloc(sizeof(*all) * command_count);
    struct hk_chain_span *spans = malloc(sizeof(*spans) * command_count);
@@ -1962,6 +2027,11 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
    queue->vk.driver_submit = hk_queue_submit;
    queue->drm.virt_ring_idx = drm_priority + 1;
 
+   queue->own_scratch =
+      !(pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags &
+        VK_QUEUE_GRAPHICS_BIT);
+   agx_scratch_init(&dev->dev, &queue->scratch_cs);
+
    if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj)) {
       mesa_loge("drmSyncobjCreate() failed %d\n", errno);
       agx_destroy_command_queue(&dev->dev, queue->drm.id);
@@ -1988,7 +2058,8 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    if (!queue->video) {
       drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
       agx_destroy_command_queue(&dev->dev, queue->drm.id);
-      hk_queue_free_chain_bos(dev, queue);
+      hk_queue_free_held(dev, queue);
+      agx_scratch_fini(&queue->scratch_cs);
    }
    vk_queue_finish(&queue->vk);
    vk_free(&dev->vk.alloc, queue);
