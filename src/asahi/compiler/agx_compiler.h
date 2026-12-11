@@ -35,6 +35,11 @@ extern "C" {
 #define AGX_NUM_MODELED_REGS_LOG2 (16)
 #define AGX_NUM_MODELED_REGS      (1 << AGX_NUM_MODELED_REGS_LOG2)
 
+/* Spill slots RA models at the least: what every shader had before the memory
+ * file followed the spiller's demand
+ */
+#define AGX_MIN_SPILL_SLOTS (2048)
+
 /* Limit on number of sources for non-phi instructions */
 #define AGX_MAX_NORMAL_SOURCES (16)
 
@@ -597,6 +602,12 @@ typedef struct {
 
    /* Max used registers, either physical registers or spill slots */
    unsigned max_used_register_slots;
+
+   /* The memory slots of the values the spiller adds that copy nothing live
+    * before it: a spilled phi's constant or uniform source, and the memory
+    * copy of a rematerialized one, both written at the program's start
+    * (agx_spill) */
+   unsigned spill_phi_temp_slots;
 
    /* Promoted constants. These will be appended to the binary at the end. */
    uint16_t rodata[512];
