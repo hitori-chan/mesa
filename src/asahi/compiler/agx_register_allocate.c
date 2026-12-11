@@ -2313,7 +2313,21 @@ agx_ra(agx_context *ctx)
       remat = true;
    }
 
-   unsigned num_spill_slots = (spilling ? effective_demand : 0);
+   /* The memory file's size, the spill slots RA may assign. What the spiller
+    * holds in memory was live before it, so the demand bounds it, in halves;
+    * G15 gives each memory value a whole word (ncomps below), so twice that.
+    * With everything spilled (AGX_MESA_DEBUG=spill) the public fossils' 1,796
+    * spilling shaders took up to 1.64 times their demand, 411 of them more
+    * than it, and CubeCL's attention shader (mesa#16529) 1.22 times with only
+    * its own spills. Never below the 2048 slots every shader had before: what
+    * fitted then fits now. A rematerialization's spiller may spill as well.
+    */
+   unsigned num_spill_slots = 0;
+   if (spilling || remat) {
+      num_spill_slots =
+         MAX2(AGX_MIN_SPILL_SLOTS, (g15 ? 2 : 1) * effective_demand);
+   }
+
    ctx->max_used_register_slots = MAX2(AGX_NUM_REGS, num_spill_slots);
 
    if (spilling || remat) {
