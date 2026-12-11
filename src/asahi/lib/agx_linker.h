@@ -172,6 +172,11 @@ struct agx_vs_prolog_key {
     * for each attribute slot, instead of from attribs.
     */
    uint16_t dynamic_strides_B;
+
+   /* The stack offset of the slots past AGX_ABI_VIN_REG_SLOTS
+    * (agx_nir_lower_vs_input_to_prolog's), 0 with none
+    */
+   uint16_t vin_stack_B;
 };
 
 /* Fragment test of conservative rasterization, against what the widened
@@ -404,7 +409,7 @@ void agx_nir_fs_prolog(struct nir_builder *b, const void *key_);
 bool agx_nir_gather_vs_inputs(nir_shader *s,
                               BITSET_WORD *attrib_components_read);
 
-bool agx_nir_lower_vs_input_to_prolog(nir_shader *s);
+bool agx_nir_lower_vs_input_to_prolog(nir_shader *s, unsigned *vin_stack_B);
 
 bool agx_nir_lower_fs_output_to_epilog(nir_shader *s,
                                        struct agx_fs_epilog_link_info *out);
