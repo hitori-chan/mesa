@@ -203,9 +203,14 @@ setup_xfb_buffer(global struct poly_geometry_params *p, uint i, uint stride,
     *    floor(P) <= (stride + size - xfb_offset - output_end)
     *                 // (stride * verts_per_prim)
     */
-   int numer_s = p->xfb_size[i] + (stride - max_output_end) - xfb_offset;
-   uint numer = max(numer_s, 0);
-   return numer / (stride * vertices_per_prim);
+   /* In 64 bits, unsigned: a size of 2 GiB or more made the sum negative as
+    * an int, and a buffer that large captured nothing (mesa#16779). Where it
+    * would be below zero, no primitive fits.
+    */
+   uint64_t room = (uint64_t)p->xfb_size[i] + stride;
+   uint64_t used = (uint64_t)xfb_offset + max_output_end;
+   uint64_t numer = room > used ? room - used : 0;
+   return (uint)(numer / (stride * vertices_per_prim));
 }
 
 void
