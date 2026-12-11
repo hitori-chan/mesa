@@ -40,6 +40,11 @@ extern "C" {
 #define AGX_NUM_MODELED_REGS_LOG2 (16)
 #define AGX_NUM_MODELED_REGS      (1 << AGX_NUM_MODELED_REGS_LOG2)
 
+/* Spill slots RA models at the least: what every shader had before the memory
+ * file followed the spiller's demand
+ */
+#define AGX_MIN_SPILL_SLOTS (2048)
+
 /* Limit on number of sources for non-phi instructions */
 #define AGX_MAX_NORMAL_SOURCES (16)
 
