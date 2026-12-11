@@ -1758,7 +1758,7 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
          NIR_PASS(_, nir, poly_nir_lower_tes, key->hw);
       } else {
          NIR_PASS(_, nir, agx_nir_gather_vs_inputs, attrib_components_read);
-         NIR_PASS(_, nir, agx_nir_lower_vs_input_to_prolog);
+         NIR_PASS(_, nir, agx_nir_lower_vs_input_to_prolog, NULL);
       }
 
       if (key->hw) {
