@@ -1742,13 +1742,14 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * its own, whose compute jobs the firmware runs beside the graphics
     * queue's renders. vkd3d-proton gives Direct3D 12's compute and copy
     * queues a family with compute and no graphics, each to its least used
-    * queue. One queue by default (HK_COMPUTE_QUEUES, 0 for none, at most 4):
-    * four stopped the GPU in Cyberpunk 2077 (spec/agx-g15c/stalls.md), one
-    * gives its raster +2.7 % and RT Ultra +4.7 % with the kernel keeping a
-    * ray query alone among a process's compute (asahi/g15_cl_order 2).
+    * queue. None by default (HK_COMPUTE_QUEUES, at most 4): one gives
+    * Cyberpunk 2077's raster +2.7 % and RT Ultra +4.7 % with the kernel
+    * keeping a ray query alone among a process's compute (asahi/g15_cl_order
+    * 2), but its lighting flashes and glitches on the panel (r357 on r249),
+    * and four stopped the GPU (spec/agx-g15c/stalls.md).
     */
    unsigned compute_queues =
-      MIN2(debug_get_num_option("HK_COMPUTE_QUEUES", 1), HK_COMPUTE_QUEUES);
+      MIN2(debug_get_num_option("HK_COMPUTE_QUEUES", 0), HK_COMPUTE_QUEUES);
    if (compute_queues) {
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
          .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
