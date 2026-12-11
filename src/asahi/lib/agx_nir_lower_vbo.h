@@ -14,8 +14,13 @@
 extern "C" {
 #endif
 
-#define AGX_MAX_ATTRIBS (16)
-#define AGX_MAX_VBUFS   (16)
+/* Vertex attribute slots and buffer bindings: Direct3D's 32 input slots. A
+ * vertex prolog hands its first AGX_ABI_VIN_REG_SLOTS slots over in registers
+ * and the rest through the stack, which only G15's main program allocates
+ * before the prolog runs: G13 exposes AGX_ABI_VIN_REG_SLOTS attributes.
+ */
+#define AGX_MAX_ATTRIBS (32)
+#define AGX_MAX_VBUFS   (32)
 
 enum agx_robustness_level {
    /* No robustness */
