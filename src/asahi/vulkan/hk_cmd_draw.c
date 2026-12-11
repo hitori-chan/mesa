@@ -1609,7 +1609,10 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    if (gfx->xfb_enabled) {
       for (unsigned i = 0; i < ARRAY_SIZE(gfx->xfb); ++i) {
          params.xfb_base_original[i] = gfx->xfb[i].addr;
-         params.xfb_size[i] = gfx->xfb[i].range;
+         /* The pre-GS kernel's size is 32-bit: a buffer of 4 GiB or more (a
+          * whole one bound with no size) would wrap to a small size
+          */
+         params.xfb_size[i] = MIN2(gfx->xfb[i].range, UINT32_MAX);
          params.xfb_offs_ptrs[i] = gfx->xfb_offsets + i * sizeof(uint32_t);
       }
    } else {
