@@ -8,6 +8,7 @@
 #pragma once
 
 #include "hk_private.h"
+#include "agx_scratch.h"
 #include "vk_queue.h"
 #include "util/u_dynarray.h"
 
@@ -42,6 +43,11 @@ struct hk_queue {
       uint64_t timeline_value;
    } drm;
 
+   /* A compute-family queue's compute scratch, its own (hk_queue_scratch_cs);
+    * the graphics queue takes the device's */
+   bool own_scratch;
+   struct agx_scratch scratch_cs;
+
    /* G15: the queue's last render stored from its vertex stage, and no compute
     * command has waited for those stores yet */
    bool vertex_stores;
@@ -66,8 +72,8 @@ struct hk_queue {
     * render not counted */
    bool compute_pending;
 
-   /* The arrays of render chains in flight (struct hk_chain_bo, hk_queue.c) */
-   struct util_dynarray chain_bos;
+   /* The BOs the submissions in flight hold (struct hk_held_bo, hk_queue.c) */
+   struct util_dynarray held_bos;
 };
 
 static inline struct hk_device *
@@ -82,4 +88,4 @@ VkResult hk_queue_init(struct hk_device *dev,
 
 void hk_queue_finish(struct hk_device *dev, struct hk_queue *queue);
 
-void hk_queue_free_chain_bos(struct hk_device *dev, struct hk_queue *queue);
+void hk_queue_free_held(struct hk_device *dev, struct hk_queue *queue);
