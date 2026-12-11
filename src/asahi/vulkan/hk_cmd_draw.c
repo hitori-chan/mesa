@@ -3735,8 +3735,9 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .prolog.static_vi = !sw_vs->info.vs.use_prolog,
          .prolog.dynamic_strides_B =
             gfx->dgc.dynamic_strides
-               ? hk_root_descriptor_offset(draw.attrib_strides)
+               ? hk_root_attrib_strides_B(hk_vi32(hk_vs_attrib_slots(sw_vs)))
                : 0,
+         .prolog.vin_stack_B = sw_vs->info.vs.vin_stack_B,
       };
 
       enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
@@ -3789,12 +3790,26 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_update_fast_linked(cmd, sw_vs, &key);
    }
 
+   gfx->vi32 = !mesh && hk_vi32(hk_vs_attrib_slots(sw_vs));
+
    if (!mesh && (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
                  IS_DIRTY(VI_BINDING_STRIDES) || vgt_dirty ||
                  (gfx->dirty & HK_DIRTY_VB))) {
 
+      uint64_t *bases =
+         gfx->vi32 ? desc->root.vi32.base : desc->root.draw.attrib_base;
+      uint32_t *clamps =
+         gfx->vi32 ? desc->root.vi32.clamps : desc->root.draw.attrib_clamps;
+      uint32_t *strides =
+         gfx->vi32 ? desc->root.vi32.strides : desc->root.draw.attrib_strides;
+      unsigned nr_slots = gfx->vi32 ? AGX_MAX_ATTRIBS : HK_ROOT_ATTRIBS;
+
       unsigned slot = 0;
       u_foreach_bit(a, sw_vs->info.vs.attribs_read) {
+         /* Past the shader's last read slot */
+         if (slot >= nr_slots)
+            break;
+
          if (dyn->vi->attributes_valid & BITFIELD_BIT(a)) {
             struct vk_vertex_attribute_state attr = dyn->vi->attributes[a];
             struct hk_addr_range vb = gfx->vb[attr.binding];
@@ -3803,16 +3818,16 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             unsigned interchange_align =
                util_format_get_blocksize(interchange_format);
 
-            desc->root.draw.attrib_clamps[slot] = agx_calculate_vbo_clamp(
+            clamps[slot] = agx_calculate_vbo_clamp(
                vb.addr, fmt, vb.range, dyn->vi_binding_strides[attr.binding],
-               attr.offset, &desc->root.draw.attrib_base[slot]);
+               attr.offset, &bases[slot]);
 
-            desc->root.draw.attrib_strides[slot] =
+            strides[slot] =
                dyn->vi_binding_strides[attr.binding] / interchange_align;
          } else {
-            desc->root.draw.attrib_base[slot] = AGX_ZERO_PAGE_ADDRESS;
-            desc->root.draw.attrib_clamps[slot] = 0;
-            desc->root.draw.attrib_strides[slot] = 0;
+            bases[slot] = AGX_ZERO_PAGE_ADDRESS;
+            clamps[slot] = 0;
+            strides[slot] = 0;
          }
 
          ++slot;

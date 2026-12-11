@@ -2065,6 +2065,12 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
    struct hk_root_descriptor_table *root = &desc->root;
 
+   /* The vi32 arrays, last, only for a vertex shader that reads them */
+   size_t size =
+      bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.gfx.vi32
+         ? sizeof(*root)
+         : offsetof(struct hk_root_descriptor_table, vi32);
+
    struct agx_ptr root_ptr;
 
    if (cmd->state.dgc_roots_left) {
@@ -2073,7 +2079,7 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
       cmd->state.dgc_roots.gpu += sizeof(*root);
       cmd->state.dgc_roots_left--;
    } else {
-      root_ptr = hk_pool_alloc(cmd, sizeof(*root), 8);
+      root_ptr = hk_pool_alloc(cmd, size, 8);
    }
 
    if (!root_ptr.gpu)
@@ -2082,7 +2088,7 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
    root->root_desc_addr = root_ptr.gpu;
    root->atomic64_locks = hk_cmd_buffer_device(cmd)->atomic64_locks->va->addr;
 
-   memcpy(root_ptr.cpu, root, sizeof(*root));
+   memcpy(root_ptr.cpu, root, size);
    return root_ptr.gpu;
 }
 
@@ -2408,7 +2414,10 @@ hk_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 
    unsigned constant_push_ranges = DIV_ROUND_UP(s->b.info.rodata.size_16, 64);
    unsigned push_ranges = 2;
-   unsigned stage_ranges = 3;
+
+   /* More than 16 vertex slots' bases take a second word */
+   unsigned stage_ranges =
+      sw_stage == MESA_SHADER_VERTEX && hk_vi32(hk_vs_attrib_slots(s)) ? 4 : 3;
 
    size_t usc_size =
       agx_usc_size(constant_push_ranges + push_ranges + stage_ranges + 4);
@@ -2454,13 +2463,17 @@ hk_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
          DIV_ROUND_UP(BITSET_LAST_BIT(s->info.vs.attrib_components_read), 4);
 
       if (count) {
-         agx_usc_uniform(
-            &b, AGX_ABI_VUNI_VBO_BASE(0), 4 * count,
-            root_ptr + hk_root_descriptor_offset(draw.attrib_base));
+         bool vi32 = hk_vi32(count);
+         uint64_t bases = root_ptr + hk_root_attrib_base_B(vi32);
 
-         agx_usc_uniform(
-            &b, AGX_ABI_VUNI_VBO_CLAMP(count, 0), 2 * count,
-            root_ptr + hk_root_descriptor_offset(draw.attrib_clamps));
+         /* A word loads 64 halves at most: 16 slots' bases */
+         for (unsigned i = 0; i < count; i += 16) {
+            agx_usc_uniform(&b, AGX_ABI_VUNI_VBO_BASE(i),
+                            4 * MIN2(count - i, 16), bases + 8 * i);
+         }
+
+         agx_usc_uniform(&b, AGX_ABI_VUNI_VBO_CLAMP(count, 0), 2 * count,
+                         root_ptr + hk_root_attrib_clamps_B(vi32));
       }
 
       /* A stub's ranges are in its registers: their buffer is not read, and

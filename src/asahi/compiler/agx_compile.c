@@ -6969,8 +6969,14 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    };
    NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &lower_mem_access_options);
 
-   /* Optimize scratch access for silly internal CL shaders */
-   if (nir->info.internal) {
+   /* Optimize scratch access for silly internal CL shaders. A vertex prolog's
+    * scratch is the main shader's stack, read there (agx_nir_vs_prolog).
+    */
+   bool vs_prolog_stack = key->secondary &&
+                          nir->info.stage == MESA_SHADER_VERTEX &&
+                          nir->scratch_size;
+
+   if (nir->info.internal && !vs_prolog_stack) {
       NIR_PASS(_, nir, nir_lower_scratch_to_var);
       NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
                glsl_get_natural_size_align_bytes,

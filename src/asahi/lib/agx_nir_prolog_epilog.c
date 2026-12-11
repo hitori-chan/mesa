@@ -226,6 +226,21 @@ sink_exports(nir_shader *nir)
    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
+/* The read components (mask) of slot a, past AGX_ABI_VIN_REG_SLOTS, to the
+ * main shader's stack */
+static void
+store_vin_stack(nir_builder *b, const struct agx_vs_prolog_key *key,
+                nir_def *vec, unsigned a, unsigned mask)
+{
+   if (!mask)
+      return;
+
+   assert(a >= AGX_ABI_VIN_REG_SLOTS);
+   nir_store_scratch(
+      b, vec, nir_imm_int(b, AGX_ABI_VIN_STACK_B(key->vin_stack_B, 4 * a)),
+      .align_mul = 16, .write_mask = mask);
+}
+
 void
 agx_nir_vs_prolog(nir_builder *b, const void *key_)
 {
@@ -235,22 +250,39 @@ agx_nir_vs_prolog(nir_builder *b, const void *key_)
 
    /* First, construct a passthrough shader reading each attribute and exporting
     * the value. We also need to export vertex/instance ID in their usual regs.
+    * A slot past the registers' goes to the main shader's stack instead.
     */
    if (!key->static_vi) {
       unsigned i = 0;
       nir_def *vec = NULL;
       unsigned vec_idx = ~0;
+      unsigned stack_mask = 0;
       BITSET_FOREACH_SET(i, key->component_mask, AGX_MAX_ATTRIBS * 4) {
          unsigned a = i / 4;
          unsigned c = i % 4;
 
          if (vec_idx != a) {
+            store_vin_stack(b, key, vec, vec_idx, stack_mask);
+            stack_mask = 0;
+
             vec = nir_load_input(b, 4, 32, nir_imm_int(b, 0), .base = a);
             vec_idx = a;
          }
 
-         nir_export_agx(b, nir_channel(b, vec, c),
-                        .base = AGX_ABI_VIN_ATTRIB(i));
+         if (a < AGX_ABI_VIN_REG_SLOTS) {
+            nir_export_agx(b, nir_channel(b, vec, c),
+                           .base = AGX_ABI_VIN_ATTRIB(i));
+         } else {
+            stack_mask |= BITFIELD_BIT(c);
+         }
+      }
+
+      store_vin_stack(b, key, vec, vec_idx, stack_mask);
+
+      unsigned nr = DIV_ROUND_UP(BITSET_LAST_BIT(key->component_mask), 4);
+      if (nr > AGX_ABI_VIN_REG_SLOTS) {
+         b->shader->scratch_size =
+            AGX_ABI_VIN_STACK_B(key->vin_stack_B, 4 * nr);
       }
    }
 
@@ -330,8 +362,12 @@ agx_nir_gather_vs_inputs(nir_shader *s, BITSET_WORD *attrib_components_read)
       s, gather_inputs, nir_metadata_control_flow, attrib_components_read);
 }
 
+struct vin_stack {
+   unsigned base_B, end_B;
+};
+
 static bool
-lower_input_to_prolog(nir_builder *b, nir_intrinsic_instr *intr, void *_data)
+lower_input_to_prolog(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_input)
       return false;
@@ -343,19 +379,51 @@ lower_input_to_prolog(nir_builder *b, nir_intrinsic_instr *intr, void *_data)
    unsigned base = 4 * idx + comp;
 
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *val =
-      nir_load_exported_agx(b, intr->def.num_components, intr->def.bit_size,
-                            .base = AGX_ABI_VIN_ATTRIB(base));
+   struct vin_stack *st = data;
+   nir_def *val;
+
+   /* Without a stack (G13, GL: 16 attributes at most) every slot is a
+    * register's */
+   if (idx < AGX_ABI_VIN_REG_SLOTS || !st) {
+      val =
+         nir_load_exported_agx(b, intr->def.num_components, intr->def.bit_size,
+                               .base = AGX_ABI_VIN_ATTRIB(base));
+   } else {
+      unsigned offs_B = AGX_ABI_VIN_STACK_B(st->base_B, base);
+      st->end_B = MAX2(st->end_B, AGX_ABI_VIN_STACK_B(st->base_B, 4 * idx + 4));
+
+      val = nir_load_scratch(b, intr->def.num_components, intr->def.bit_size,
+                             nir_imm_int(b, offs_B), .align_mul = 16,
+                             .align_offset = offs_B % 16);
+   }
 
    nir_def_replace(&intr->def, val);
    return true;
 }
 
+/*
+ * The main vertex shader's inputs from its prolog: registers for the first
+ * AGX_ABI_VIN_REG_SLOTS slots, the stack after the shader's own scratch for
+ * the rest (G15, whose main program allocates its stack before the prolog
+ * runs), at *vin_stack_B: 0 when there are none. vin_stack_B NULL: no slot
+ * past the registers.
+ */
 bool
-agx_nir_lower_vs_input_to_prolog(nir_shader *s)
+agx_nir_lower_vs_input_to_prolog(nir_shader *s, unsigned *vin_stack_B)
 {
-   return nir_shader_intrinsics_pass(s, lower_input_to_prolog,
-                                     nir_metadata_control_flow, NULL);
+   struct vin_stack st = {.base_B = ALIGN_POT(s->scratch_size, 16)};
+
+   bool progress = nir_shader_intrinsics_pass(s, lower_input_to_prolog,
+                                              nir_metadata_control_flow,
+                                              vin_stack_B ? &st : NULL);
+
+   if (st.end_B)
+      s->scratch_size = MAX2(s->scratch_size, st.end_B);
+
+   if (vin_stack_B)
+      *vin_stack_B = st.end_B ? st.base_B : 0;
+
+   return progress;
 }
 
 static bool

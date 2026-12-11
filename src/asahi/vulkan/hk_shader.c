@@ -3375,6 +3375,16 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    shader->code_ptr = shader->b.binary;
    shader->code_size = shader->b.info.binary_size;
 
+   /* The prolog stores every read slot past the registers' to the stack
+    * (agx_nir_lower_vs_input_to_prolog), read by the main shader or not: its
+    * stack holds them all */
+   if (sw_stage == MESA_SHADER_VERTEX && shader->info.vs.use_prolog &&
+       nr_vbos > AGX_ABI_VIN_REG_SLOTS) {
+      shader->b.info.stack_size =
+         MAX2(shader->b.info.stack_size,
+              AGX_ABI_VIN_STACK_B(shader->info.vs.vin_stack_B, 4 * nr_vbos));
+   }
+
    shader->info.stage = sw_stage;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
@@ -3876,7 +3886,12 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                nir->info.inputs_read >> VERT_ATTRIB_GENERIC0;
 
             if (shader->info.vs.use_prolog) {
-               NIR_PASS(_, clone, agx_nir_lower_vs_input_to_prolog);
+               /* G15 only takes a slot past the registers' (its stack) */
+               unsigned vin_stack_B = 0;
+               NIR_PASS(
+                  _, clone, agx_nir_lower_vs_input_to_prolog,
+                  dev->dev.params.gpu_generation >= 15 ? &vin_stack_B : NULL);
+               shader->info.vs.vin_stack_B = vin_stack_B;
             } else {
                /* key->vs.attribs holds the 32 locations
                 * (agx_fill_velem_keys): the read ones go to the shader's
