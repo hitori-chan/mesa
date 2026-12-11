@@ -83,8 +83,12 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
 
-      drmSyncobjTransfer(fd, queue->drm.syncobj, ++queue->drm.timeline_value,
-                         syncobj->syncobj, wait->wait_value, 0);
+      /* A transfer lost leaves a point nothing signals (the main timeline's)
+       * or a wait nothing honours: the queue is not what it says */
+      if (drmSyncobjTransfer(fd, queue->drm.syncobj,
+                             ++queue->drm.timeline_value, syncobj->syncobj,
+                             wait->wait_value, 0))
+         return vk_queue_set_lost(&queue->vk, "a wait's transfer failed: %m");
 
       /* A wait holds back every command after it in submission order
        * (Vulkan's semaphore wait, its second synchronization scope), and
@@ -93,8 +97,10 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
        * waits were for its own work; with a compute queue beside it, a
        * copy that waited for the compute queue this way read the words
        * before they were written (tools/clients/vkqwait.c). */
-      drmSyncobjTransfer(fd, queue->drm.wait_syncobj, ++queue->drm.wait_value,
-                         syncobj->syncobj, wait->wait_value, 0);
+      if (drmSyncobjTransfer(fd, queue->drm.wait_syncobj,
+                             ++queue->drm.wait_value, syncobj->syncobj,
+                             wait->wait_value, 0))
+         return vk_queue_set_lost(&queue->vk, "a wait's transfer failed: %m");
    }
 
    /* Transfer the queue timeline into each out fence. They will all be
@@ -107,8 +113,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       const struct vk_drm_syncobj *syncobj =
          vk_sync_as_drm_syncobj(signal->sync);
 
-      drmSyncobjTransfer(fd, syncobj->syncobj, signal->signal_value,
-                         queue->drm.syncobj, queue->drm.timeline_value, 0);
+      if (drmSyncobjTransfer(fd, syncobj->syncobj, signal->signal_value,
+                             queue->drm.syncobj, queue->drm.timeline_value, 0))
+         return vk_queue_set_lost(&queue->vk, "a signal's transfer failed: %m");
    }
 
    return VK_SUCCESS;
@@ -2052,23 +2059,14 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
         VK_QUEUE_GRAPHICS_BIT);
    agx_scratch_init(&dev->dev, &queue->scratch_cs);
 
-   if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj)) {
-      mesa_loge("drmSyncobjCreate() failed %d\n", errno);
-      agx_destroy_command_queue(&dev->dev, queue->drm.id);
-      vk_queue_finish(&queue->vk);
-
-      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
-   }
-
-   if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.wait_syncobj)) {
-      mesa_loge("drmSyncobjCreate() failed %d\n", errno);
-      drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
-      agx_destroy_command_queue(&dev->dev, queue->drm.id);
-      vk_queue_finish(&queue->vk);
-
-      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
+   /* hk_queue_finish frees the queue: a syncobj not made is 0, which
+    * drmSyncobjDestroy refuses */
+   if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj) ||
+       drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.wait_syncobj)) {
+      VkResult result = vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                                  "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
+      hk_queue_finish(dev, queue);
+      return result;
    }
 
    uint64_t initial_value = 1;
