@@ -47,6 +47,13 @@ struct hk_linked_shader;
 struct agx_usc_builder;
 struct vk_shader;
 
+/* The vertex attribute slots of the root's draw arrays. A vertex shader
+ * reading more (to AGX_MAX_ATTRIBS) takes every slot from the vi32 arrays at
+ * the root's end instead, which the root's upload copies only then
+ * (hk_cmd_buffer_upload_root): the draw arrays and every offset after them
+ * stay, and with them every other shader's code. */
+#define HK_ROOT_ATTRIBS 16
+
 /** Root descriptor table. */
 struct hk_root_descriptor_table {
    /* Address of this descriptor itself. Must be first for reflection. */
@@ -63,9 +70,9 @@ struct hk_root_descriptor_table {
          uint32_t ppp_multisamplectl;
 
          /* Vertex input state */
-         uint64_t attrib_base[AGX_MAX_VBUFS];
-         uint32_t attrib_clamps[AGX_MAX_VBUFS];
-         uint32_t attrib_strides[AGX_MAX_VBUFS];
+         uint64_t attrib_base[HK_ROOT_ATTRIBS];
+         uint32_t attrib_clamps[HK_ROOT_ATTRIBS];
+         uint32_t attrib_strides[HK_ROOT_ATTRIBS];
 
          /* Mask of outputs flowing VS->TCS, VS->GS, or TES->GS . */
          uint64_t vertex_outputs;
@@ -148,11 +155,47 @@ struct hk_root_descriptor_table {
 
    /* Start index in dynamic_buffers where each set starts */
    uint8_t set_dynamic_buffer_start[HK_MAX_SETS];
+
+   /* The vertex input of a vertex shader reading more than HK_ROOT_ATTRIBS
+    * slots, last */
+   struct {
+      uint64_t base[AGX_MAX_ATTRIBS];
+      uint32_t clamps[AGX_MAX_ATTRIBS];
+      uint32_t strides[AGX_MAX_ATTRIBS];
+   } vi32;
 };
 
 /* helper macro for computing root descriptor byte offsets */
 #define hk_root_descriptor_offset(member)                                      \
    offsetof(struct hk_root_descriptor_table, member)
+
+/* The root's vertex input arrays a vertex shader of nr_slots reads */
+static inline bool
+hk_vi32(unsigned nr_slots)
+{
+   return nr_slots > HK_ROOT_ATTRIBS;
+}
+
+static inline unsigned
+hk_root_attrib_base_B(bool wide)
+{
+   return wide ? hk_root_descriptor_offset(vi32.base)
+               : hk_root_descriptor_offset(draw.attrib_base);
+}
+
+static inline unsigned
+hk_root_attrib_clamps_B(bool wide)
+{
+   return wide ? hk_root_descriptor_offset(vi32.clamps)
+               : hk_root_descriptor_offset(draw.attrib_clamps);
+}
+
+static inline unsigned
+hk_root_attrib_strides_B(bool wide)
+{
+   return wide ? hk_root_descriptor_offset(vi32.strides)
+               : hk_root_descriptor_offset(draw.attrib_strides);
+}
 
 struct hk_descriptor_state {
    bool root_dirty;
@@ -413,6 +456,10 @@ struct hk_graphics_state {
 
    /* Vertex buffers */
    struct hk_addr_range vb[AGX_MAX_VBUFS];
+
+   /* The bound vertex shader reads more than HK_ROOT_ATTRIBS slots: the root
+    * holds them in vi32 */
+   bool vi32;
 
    /* Transform feedback buffers */
    struct hk_addr_range xfb[4];
