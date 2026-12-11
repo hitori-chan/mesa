@@ -9,6 +9,7 @@
 #include "asahi/compiler/agx_debug.h"
 #include "util/u_debug.h"
 #include "asahi/compiler/agx_nir_texture.h"
+#include "asahi/lib/agx_abi.h"
 #include "asahi/lib/agx_device.h"
 #include "asahi/lib/agx_nir_lower_vbo.h"
 #include "asahi/libagx/libagx_dgc.h"
@@ -898,8 +899,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxDescriptorSetSampledImages = HK_MAX_DESCRIPTORS,
       .maxDescriptorSetStorageImages = HK_MAX_DESCRIPTORS,
       .maxDescriptorSetInputAttachments = HK_MAX_DESCRIPTORS,
-      .maxVertexInputAttributes = AGX_MAX_VBUFS,
-      .maxVertexInputBindings = AGX_MAX_ATTRIBS,
+      .maxVertexInputAttributes = dev->params.gpu_generation >= 15
+                                     ? AGX_MAX_ATTRIBS
+                                     : AGX_ABI_VIN_REG_SLOTS,
+      .maxVertexInputBindings = AGX_MAX_VBUFS,
       .maxVertexInputAttributeOffset = 65535,
       .maxVertexInputBindingStride = 2048,
 
