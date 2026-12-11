@@ -149,8 +149,19 @@ hk_dgc_attribs(struct hk_cmd_buffer *cmd,
       &cmd->vk.dynamic_graphics_state;
    struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
 
+   /* The arrays the shader's prolog reads (hk_vi32) */
+   bool vi32 = hk_vi32(hk_vs_attrib_slots(sw_vs));
+   unsigned nr_slots = vi32 ? AGX_MAX_ATTRIBS : HK_ROOT_ATTRIBS;
+   p->attrib_base_B = hk_root_attrib_base_B(vi32);
+   p->attrib_clamps_B = hk_root_attrib_clamps_B(vi32);
+   p->attrib_strides_B = hk_root_attrib_strides_B(vi32);
+
    unsigned slot = 0;
    u_foreach_bit(a, sw_vs->info.vs.attribs_read) {
+      /* Past the shader's last read slot */
+      if (slot >= nr_slots)
+         break;
+
       if (dyn->vi->attributes_valid & BITFIELD_BIT(a)) {
          struct vk_vertex_attribute_state attr = dyn->vi->attributes[a];
 
