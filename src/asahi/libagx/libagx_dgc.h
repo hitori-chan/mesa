@@ -705,7 +705,7 @@ agx_usc_words_precomp(GLOBAL uint32_t *out, CONST struct agx_shader *s,
 
 /* VK_EXT_device_generated_commands (hk_cmd_dgc.c) */
 #define LIBAGX_DGC_MAX_COPIES  (32)
-#define LIBAGX_DGC_MAX_ATTRIBS (16)
+#define LIBAGX_DGC_MAX_ATTRIBS (32)
 
 /* DXGI_FORMAT_R16_UINT and R32_UINT, or VkIndexType */
 static inline uint32_t
