@@ -8,7 +8,16 @@
 
 /* See compiler/README.md for the ABI */
 
+/* A vertex prolog hands component i (4 * slot + component) of the first
+ * AGX_ABI_VIN_REG_SLOTS attribute slots to the main shader in r(8 + i), and a
+ * later slot's at AGX_ABI_VIN_STACK_B in the thread's stack, 16 bytes a slot
+ * from the main shader's base: 32 slots' vec4s would need r8-r135, past the
+ * register file and the main shader's room (agx_nir_lower_vs_input_to_prolog).
+ */
 #define AGX_ABI_VIN_ATTRIB(i)           (2 * (8 + i))
+#define AGX_ABI_VIN_REG_SLOTS           (16)
+#define AGX_ABI_VIN_STACK_B(base_B, i)                                         \
+   ((base_B) + 4 * ((i) - 4 * AGX_ABI_VIN_REG_SLOTS))
 #define AGX_ABI_VIN_VERTEX_ID_ZERO_BASE (2 * 4)
 #define AGX_ABI_VIN_VERTEX_ID           (2 * 5)
 #define AGX_ABI_VIN_INSTANCE_ID         (2 * 6)

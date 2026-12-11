@@ -111,7 +111,12 @@ struct hk_shader_info {
          bool use_prolog;
          /* The shader samples, reads or writes an image */
          bool accesses_images;
-         uint8_t _pad[6];
+
+         /* With the prolog, the stack offset of the slots past
+          * AGX_ABI_VIN_REG_SLOTS (agx_nir_lower_vs_input_to_prolog), 0 with
+          * none */
+         uint16_t vin_stack_B;
+         uint8_t _pad[4];
       } vs;
 
       struct {
@@ -426,6 +431,13 @@ hk_only_variant(struct hk_api_shader *obj)
 
    assert(hk_num_variants(obj->vk.stage) == 1);
    return &obj->variants[0];
+}
+
+/* A vertex shader's attribute slots: the last one read, plus one */
+static inline unsigned
+hk_vs_attrib_slots(const struct hk_shader *s)
+{
+   return DIV_ROUND_UP(BITSET_LAST_BIT(s->info.vs.attrib_components_read), 4);
 }
 
 static struct hk_shader *
