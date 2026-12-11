@@ -59,8 +59,24 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
       const struct vk_drm_syncobj *syncobj = vk_sync_as_drm_syncobj(wait->sync);
 
-      drmSyncobjTransfer(fd, queue->drm.syncobj, ++queue->drm.timeline_value,
-                         syncobj->syncobj, wait->wait_value, 0);
+      /* A transfer lost leaves a point nothing signals (the main timeline's)
+       * or a wait nothing honours: the queue is not what it says */
+      if (drmSyncobjTransfer(fd, queue->drm.syncobj,
+                             ++queue->drm.timeline_value, syncobj->syncobj,
+                             wait->wait_value, 0))
+         return vk_queue_set_lost(&queue->vk, "a wait's transfer failed: %m");
+
+      /* A wait holds back every command after it in submission order
+       * (Vulkan's semaphore wait, its second synchronization scope), and
+       * no command of the queue's waits on its own timeline: the next
+       * submission's commands wait for this point. With one queue the
+       * waits were for its own work; with a compute queue beside it, a
+       * copy that waited for the compute queue this way read the words
+       * before they were written (tools/clients/vkqwait.c). */
+      if (drmSyncobjTransfer(fd, queue->drm.wait_syncobj,
+                             ++queue->drm.wait_value, syncobj->syncobj,
+                             wait->wait_value, 0))
+         return vk_queue_set_lost(&queue->vk, "a wait's transfer failed: %m");
    }
 
    /* Transfer the queue timeline into each out fence. They will all be
@@ -73,8 +89,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       const struct vk_drm_syncobj *syncobj =
          vk_sync_as_drm_syncobj(signal->sync);
 
-      drmSyncobjTransfer(fd, syncobj->syncobj, signal->signal_value,
-                         queue->drm.syncobj, queue->drm.timeline_value, 0);
+      if (drmSyncobjTransfer(fd, syncobj->syncobj, signal->signal_value,
+                             queue->drm.syncobj, queue->drm.timeline_value, 0))
+         return vk_queue_set_lost(&queue->vk, "a signal's transfer failed: %m");
    }
 
    return VK_SUCCESS;
@@ -827,8 +844,18 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
    unsigned wait_count = 0;
    struct drm_asahi_sync *syncs =
-      alloca((submit->wait_count + submit->signal_count + 1) *
+      alloca((submit->wait_count + submit->signal_count + 2) *
              sizeof(struct drm_asahi_sync));
+
+   /* The waits of the submissions with no command before this one */
+   if (queue->drm.wait_value != queue->drm.wait_taken) {
+      syncs[wait_count++] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+         .handle = queue->drm.wait_syncobj,
+         .timeline_value = queue->drm.wait_value,
+      };
+      queue->drm.wait_taken = queue->drm.wait_value;
+   }
 
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       /* The kernel rejects the submission if we try to wait on the same
@@ -840,9 +867,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
        */
       bool skip = false;
       if (submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE) {
-         uint32_t v1 = submit->waits[i].wait_value;
+         uint64_t v1 = submit->waits[i].wait_value;
          for (unsigned j = 0; j < submit->wait_count; ++j) {
-            uint32_t v2 = submit->waits[j].wait_value;
+            uint64_t v2 = submit->waits[j].wait_value;
             if (i != j && submit->waits[i].sync == submit->waits[j].sync &&
                 (v1 < v2 || (v1 == v2 && i < j))) {
                skip = true;
@@ -1128,13 +1155,14 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
    queue->vk.driver_submit = hk_queue_submit;
    queue->drm.virt_ring_idx = drm_priority + 1;
 
-   if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj)) {
-      mesa_loge("drmSyncobjCreate() failed %d\n", errno);
-      agx_destroy_command_queue(&dev->dev, queue->drm.id);
-      vk_queue_finish(&queue->vk);
-
-      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
+   /* hk_queue_finish frees the queue: a syncobj not made is 0, which
+    * drmSyncobjDestroy refuses */
+   if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj) ||
+       drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.wait_syncobj)) {
+      VkResult result = vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                                  "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
+      hk_queue_finish(dev, queue);
+      return result;
    }
 
    uint64_t initial_value = 1;
@@ -1153,6 +1181,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
    if (!queue->video) {
       drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
+      drmSyncobjDestroy(dev->dev.fd, queue->drm.wait_syncobj);
       agx_destroy_command_queue(&dev->dev, queue->drm.id);
    }
    vk_queue_finish(&queue->vk);
