@@ -3,8 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/os_time.h"
 #include "util/u_memory.h"
 #include "util/u_sync_provider.h"
+#include <errno.h>
 #include <xf86drm.h>
 
 struct util_sync_provider_drm {
@@ -55,11 +57,31 @@ drm_syncobj_export_sync_file(struct util_sync_provider *p, uint32_t handle, int 
    return drmSyncobjExportSyncFile(drm_fd(p), handle, out_sync_file_fd);
 }
 
+/* A wait with DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE gives the fences the
+ * wait's start as their deadline (CLOCK_MONOTONIC, the kernel's), which
+ * libdrm's calls leave 0: due at once either way, and the driver learns
+ * when the thread began to wait, though the deadline reaches the job's
+ * hardware fence only once the job runs. Returns as libdrm does.
+ */
 static int
 drm_syncobj_wait(struct util_sync_provider *p, uint32_t *handles, unsigned num_handles,
                  int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled)
 {
-   return drmSyncobjWait(drm_fd(p), handles, num_handles, timeout_nsec, flags, first_signaled);
+   if (!(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE))
+      return drmSyncobjWait(drm_fd(p), handles, num_handles, timeout_nsec, flags, first_signaled);
+
+   struct drm_syncobj_wait args = {
+      .handles = (uintptr_t)handles,
+      .timeout_nsec = timeout_nsec,
+      .count_handles = num_handles,
+      .flags = flags,
+      .deadline_nsec = os_time_get_nano(),
+   };
+   if (drmIoctl(drm_fd(p), DRM_IOCTL_SYNCOBJ_WAIT, &args) < 0)
+      return -errno;
+   if (first_signaled)
+      *first_signaled = args.first_signaled;
+   return 0;
 }
 
 static int
@@ -86,7 +108,23 @@ drm_syncobj_timeline_wait(struct util_sync_provider *p, uint32_t *handles, uint6
                           unsigned num_handles, int64_t timeout_nsec, unsigned flags,
                           uint32_t *first_signaled)
 {
-   return drmSyncobjTimelineWait(drm_fd(p), handles, points, num_handles, timeout_nsec, flags, first_signaled);
+   if (!(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE))
+      return drmSyncobjTimelineWait(drm_fd(p), handles, points, num_handles, timeout_nsec, flags,
+                                    first_signaled);
+
+   struct drm_syncobj_timeline_wait args = {
+      .handles = (uintptr_t)handles,
+      .points = (uintptr_t)points,
+      .timeout_nsec = timeout_nsec,
+      .count_handles = num_handles,
+      .flags = flags,
+      .deadline_nsec = os_time_get_nano(),
+   };
+   if (drmIoctl(drm_fd(p), DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &args) < 0)
+      return -errno;
+   if (first_signaled)
+      *first_signaled = args.first_signaled;
+   return 0;
 }
 
 static int
