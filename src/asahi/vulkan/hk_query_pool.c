@@ -234,6 +234,10 @@ hk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    uint64_t address = pInfo->dstRange.address;
+
+   /* [tr] the probe: no marker written at all */
+   if (HK_PERF(hk_cmd_buffer_device(cmd), NOMARKER))
+      return;
    bool after_gfx = cmd->current_cs.gfx != NULL;
 
    if (after_gfx && cmd->current_cs.post_gfx) {
