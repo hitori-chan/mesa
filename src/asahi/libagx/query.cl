@@ -137,6 +137,15 @@ libagx_write_u32s(constant struct libagx_imm_write *p)
    *(p[id].address) = p[id].value;
 }
 
+KERNEL(LIBAGX_IMM_WRITES_MAX)
+libagx_write_u32s_n(constant struct libagx_imm_writes *p)
+{
+   uint id = cl_global_id.x;
+
+   if (id < p->count)
+      *(p->w[id].address) = p->w[id].value;
+}
+
 /*
  * We set the source as volatile since the caching situation around timestamps
  * is a bit unclear. It might not be necessary but - absent hardware/firmware

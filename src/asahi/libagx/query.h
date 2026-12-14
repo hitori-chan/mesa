@@ -23,4 +23,19 @@ struct libagx_imm_write {
 };
 static_assert(sizeof(struct libagx_imm_write) == 16);
 
+/* Buffer markers' writes out of a render pass, one right after another: one
+ * launch of LIBAGX_IMM_WRITES_MAX threads writes the first count. Markers
+ * recorded after the launch may still raise count: the launch reads it when
+ * it runs.
+ */
+#define LIBAGX_IMM_WRITES_MAX 32
+
+struct libagx_imm_writes {
+   uint32_t count;
+   uint32_t pad[3];
+   struct libagx_imm_write w[LIBAGX_IMM_WRITES_MAX];
+};
+static_assert(sizeof(struct libagx_imm_writes) ==
+              16 + 16 * LIBAGX_IMM_WRITES_MAX);
+
 #define LIBAGX_QUERY_UNAVAILABLE (uint64_t)((int64_t)-1)

@@ -130,6 +130,10 @@ enum hk_rpm {
    HK_RPM_MFREE,
    HK_RPM_MWAIT,
    HK_RPM_MFRAG,
+   /* Markers' writes out of a pass, and those that joined an earlier one's
+    * launch */
+   HK_RPM_MWRITE,
+   HK_RPM_MJOIN,
    HK_RPM_COUNT,
 };
 
@@ -316,6 +320,7 @@ enum hk_perftest {
    HK_PERF_AHULOOP = BITFIELD64_BIT(38),
    HK_PERF_AHUSTATS = BITFIELD64_BIT(39),
    HK_PERF_MARKERWAIT = BITFIELD64_BIT(40),
+   HK_PERF_MARKERONE = BITFIELD64_BIT(41),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

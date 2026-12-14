@@ -218,6 +218,75 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
    libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL, address, value);
 }
 
+/* A marker's write out of a pass. One right after another, with nothing
+ * recorded between, joins the launch that writes the one before: a launch
+ * costs its stream a wait for a slot, long beside another queue's long
+ * kernel. The writes run in parallel, so a later marker to an address takes
+ * the earlier one's place. The launch is ordered after the stream's work
+ * before it and before the work after it, as each marker's own was.
+ */
+static void
+hk_marker_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_cs *cs = cmd->current_cs.cs;
+   struct libagx_imm_writes *b = cs ? cs->mark_batch : NULL;
+
+   hk_rp_merge_count(dev, HK_RPM_MWRITE);
+
+   if (b && cs->current == cs->mark_end) {
+      for (unsigned i = 0; i < b->count; ++i) {
+         if (b->w[i].address == address) {
+            b->w[i].value = value;
+            hk_rp_merge_count(dev, HK_RPM_MJOIN);
+            return;
+         }
+      }
+
+      if (b->count < LIBAGX_IMM_WRITES_MAX) {
+         b->w[b->count++] =
+            (struct libagx_imm_write){.address = address, .value = value};
+         hk_rp_merge_count(dev, HK_RPM_MJOIN);
+         return;
+      }
+   }
+
+   cs = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
+   if (!cs)
+      return;
+
+   uint32_t cmds = cs->stats.cmds;
+
+   /* Outside a pass the write is a launch of its own, which may run later: a
+    * stream of these alone moves behind a render chain (hk_queue.c) */
+   if (HK_PERF(dev, MARKERONE)) {
+      hk_queue_write(cmd, address, value, false);
+      cs->movable_cmds += cs->stats.cmds - cmds;
+      return;
+   }
+
+   struct agx_ptr t = hk_pool_alloc(cmd, sizeof(*b), 16);
+   if (!t.cpu)
+      return;
+
+   b = t.cpu;
+   *b = (struct libagx_imm_writes){
+      .count = 1,
+      .w[0] = {.address = address, .value = value},
+   };
+
+   hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
+   hk_cdm_cache_flush(dev, cs);
+
+   perf_debug(cmd, "Marker writes");
+   libagx_write_u32s_n(cmd, agx_1d(LIBAGX_IMM_WRITES_MAX), AGX_BARRIER_ALL,
+                       t.gpu);
+
+   cs->movable_cmds += cs->stats.cmds - cmds;
+   cs->mark_batch = b;
+   cs->mark_end = cs->current;
+}
+
 /* VK_AMD_buffer_marker (vkCmdWriteBufferMarker{,2}AMD reach this through the
  * runtime). A marker orders only after the earlier commands' stage and the
  * earlier markers, and its write is a transfer write that nothing inside a
@@ -236,7 +305,12 @@ hk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
    uint64_t address = pInfo->dstRange.address;
    bool after_gfx = cmd->current_cs.gfx != NULL;
 
-   if (after_gfx && cmd->current_cs.post_gfx) {
+   if (!after_gfx) {
+      hk_marker_write(cmd, address, pInfo->marker);
+      return;
+   }
+
+   if (cmd->current_cs.post_gfx) {
       util_dynarray_foreach(&cmd->current_cs.post_gfx->imm_writes,
                             struct libagx_imm_write, w) {
          if (w->address == address) {
@@ -247,19 +321,10 @@ hk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
       }
    }
 
-   struct hk_cs *before = after_gfx ? NULL : cmd->current_cs.cs;
-   uint32_t cmds = before ? before->stats.cmds : 0;
+   hk_queue_write(cmd, address, pInfo->marker, true);
 
-   hk_queue_write(cmd, address, pInfo->marker, after_gfx);
-
-   if (after_gfx && cmd->current_cs.post_gfx)
+   if (cmd->current_cs.post_gfx)
       cmd->current_cs.post_gfx->marker = true;
-
-   /* Outside a pass the write is a launch of its own, which may run later: a
-    * stream of these alone moves behind a render chain (hk_queue.c) */
-   struct hk_cs *cs = after_gfx ? NULL : cmd->current_cs.cs;
-   if (cs)
-      cs->movable_cmds += cs->stats.cmds - (cs == before ? cmds : 0);
 }
 
 static void

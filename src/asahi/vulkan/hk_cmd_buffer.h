@@ -622,6 +622,8 @@ struct hk_vp_word {
    uint32_t value;
 };
 
+struct libagx_imm_writes;
+
 struct hk_cs {
    struct list_head node;
 
@@ -695,6 +697,12 @@ struct hk_cs {
     * the end of the control stream. This accelerates queries. Implies CDM.
     */
    struct util_dynarray imm_writes;
+
+   /* Out of a pass: the launch writing the last markers, and where the stream
+    * ended after it. A marker with nothing recorded since joins its list.
+    */
+   struct libagx_imm_writes *mark_batch;
+   uint8_t *mark_end;
 
    /* G15: a stream of what queries report behind a render. Only later compute
     * streams read it, so the next render need not wait for it. Implies CDM.

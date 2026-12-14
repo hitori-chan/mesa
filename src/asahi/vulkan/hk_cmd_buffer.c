@@ -926,7 +926,8 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
            " candidates; refused: head %" PRIu64 " barrier %" PRIu64
            " pass %" PRIu64 " render %" PRIu64 " release %" PRIu64
            "; after markers: free %" PRIu64 " waited %" PRIu64
-           " (fragment alone %" PRIu64 ")%s\n",
+           " (fragment alone %" PRIu64 "); markers out of a pass %" PRIu64
+           " (joined %" PRIu64 ")%s\n",
            c[HK_RPM_JOINED], c[HK_RPM_CANDIDATE], c[HK_RPM_RESUMED],
            c[HK_RPM_BARRIER],
            c[HK_RPM_EVENT], c[HK_RPM_PASS], c[HK_RPM_TARGETS], c[HK_RPM_CLEAR],
@@ -935,7 +936,7 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
            c[HK_RPM_XHEAD], c[HK_RPM_XBARRIER], c[HK_RPM_XPASS],
            c[HK_RPM_XSTREAM], c[HK_RPM_XRELEASE], c[HK_RPM_MFREE],
            c[HK_RPM_MWAIT] + c[HK_RPM_MFRAG], c[HK_RPM_MFRAG],
-           final ? " (end)" : "");
+           c[HK_RPM_MWRITE], c[HK_RPM_MJOIN], final ? " (end)" : "");
 }
 
 /* The pass that ended last is not continued by the next one */
