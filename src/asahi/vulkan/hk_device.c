@@ -74,6 +74,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"ahuloop",   HK_PERF_AHULOOP,  "G15: a ray's non-opaque leaves tested and their any-hits run one after another on its first lane in the user slot's program, not a lane each, and a payload word written back as read stays a store"},
    {"ahustats",  HK_PERF_AHUSTATS, "G15: each user slot's program on stderr as it is built (hk-exp: ahu:)"},
    {"norpmerge2", HK_PERF_NORPMERGE2, "G15: a barrier between two passes on the same attachments splits them into two renders whenever it concerns the attachments (rp-merge's rule only)"},
+   {"markerwait", HK_PERF_MARKERWAIT, "G15: a render after a buffer marker's write waits for it, whatever the barriers between"},
    {"headwait",  HK_PERF_HEADWAIT, "G15: a command buffer's first render waits for the renders before it, whatever the command buffers before left"},
    {"nomfcomp",  HK_PERF_NOMFCOMP, "G15: leave B10G11R11 images uncompressed (Metal compresses a Direct3D render target of that format)"},
    {"noxrpmerge", HK_PERF_NOXRPMERGE, "G15: rpmerge neither continues a suspended pass that a pass resumed with no draws ended (vkd3d-proton ends each so) nor joins a command buffer's last pass to a later one's first"},

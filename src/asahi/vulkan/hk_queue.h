@@ -15,10 +15,12 @@
 struct hk_device;
 
 /* G15: what a command buffer's first render takes from the command buffers
- * submitted before it: a dependency, or one through images or of execution
- * only (hk_queue_head) */
-#define HK_HEAD_DEP  (1 << 0)
-#define HK_HEAD_SOFT (1 << 1)
+ * submitted before it: a dependency, one through images or of execution
+ * only, or a barrier that may order a marker's write before it
+ * (hk_queue_head) */
+#define HK_HEAD_DEP    (1 << 0)
+#define HK_HEAD_SOFT   (1 << 1)
+#define HK_HEAD_MARKER (1 << 2)
 
 struct hk_queue {
    struct vk_queue vk;
@@ -70,14 +72,17 @@ struct hk_queue {
     * execution only (tail_soft), and the stages that the writes they made
     * available reach since a render last waited (avail); the next render's
     * share of it (head_carry, HK_HEAD_*), set while it is submitted
-    * (hk_queue_head) */
-   bool tail_dep, tail_soft;
+    * (hk_queue_head); a barrier that may order a marker's write before it
+    * (tail_marker) */
+   bool tail_dep, tail_soft, tail_marker;
    VkPipelineStageFlags2 avail;
    uint8_t head_carry;
 
    /* G15: compute work no later render has waited for, a report behind a
-    * render not counted */
-   bool compute_pending;
+    * render and a buffer marker's write not counted; streams of markers'
+    * writes no render has waited for (marker_pending), which a render waits
+    * for only behind a barrier that may order them before it (marker_dep) */
+   bool compute_pending, marker_pending;
 
    /* The BOs the submissions in flight hold (struct hk_held_bo, hk_queue.c) */
    struct util_dynarray held_bos;

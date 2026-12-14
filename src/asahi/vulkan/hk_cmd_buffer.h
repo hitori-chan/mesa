@@ -275,6 +275,12 @@ struct hk_render_registers {
     * stores (vertex_stores) */
    bool vertex_dep_image, vertex_dep_exec;
 
+   /* G15: a barrier that may order a buffer marker's write before the pass
+    * came before it in its command buffer (hk_marker_dependency), so it waits
+    * for the marker streams no render has waited for (hk_queue.c,
+    * marker_pending) */
+   bool marker_dep;
+
    /* G15: a draw's vertex side samples, reads or writes an image, or runs
     * stages before the hardware vertex shader (tessellation, geometry, mesh),
     * whose accesses are not followed */
@@ -690,7 +696,8 @@ struct hk_cs {
 
    /* A post_gfx stream with a buffer marker's write
     * (hk_CmdWriteMarkerToMemoryAMD): a barrier may order it before a later
-    * render's writes, so the next render waits for it.
+    * render's writes, so a render after such a barrier waits for it
+    * (marker_dep).
     */
    bool marker;
 
@@ -943,9 +950,9 @@ struct hk_cmd_buffer {
     */
    bool simultaneous;
 
-   /* The next render's vertex_dep, vertex_dep_image and vertex_dep_exec
-    * (struct hk_render_registers) */
-   bool vertex_dep, vertex_dep_image, vertex_dep_exec;
+   /* The next render's vertex_dep, vertex_dep_image, vertex_dep_exec and
+    * marker_dep (struct hk_render_registers) */
+   bool vertex_dep, vertex_dep_image, vertex_dep_exec, marker_dep;
 
    /* G15: no render recorded yet: the next is the command buffer's first
     * (head); no render whose vertex stage waits recorded yet (head_live), and
@@ -960,9 +967,10 @@ struct hk_cmd_buffer {
    /* G15: at the end, what the barriers after the last render leave for the
     * next command buffer's first render: a dependency (tail_dep) or one
     * through images or of execution only (tail_soft), and the stages that
-    * avail_mem and avail_img reach (tail_avail); whether it recorded a render
+    * avail_mem and avail_img reach (tail_avail); one that may order a
+    * marker's write before it (tail_marker); whether it recorded a render
     * (rendered) */
-   bool tail_dep, tail_soft, rendered;
+   bool tail_dep, tail_soft, tail_marker, rendered;
    VkPipelineStageFlags2 tail_avail;
 
    /* rpmerge: the render pass instance that ended last, which

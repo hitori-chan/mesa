@@ -123,6 +123,11 @@ enum hk_rpm {
    HK_RPM_XPASS,
    HK_RPM_XSTREAM,
    HK_RPM_XRELEASE,
+
+   /* After a marker stream no render waited for: a render free of it, one
+    * that waited for it behind a barrier (marker_dep) */
+   HK_RPM_MFREE,
+   HK_RPM_MWAIT,
    HK_RPM_COUNT,
 };
 
@@ -308,6 +313,7 @@ enum hk_perftest {
    HK_PERF_NOXRPMERGE = BITFIELD64_BIT(37),
    HK_PERF_AHULOOP = BITFIELD64_BIT(38),
    HK_PERF_AHUSTATS = BITFIELD64_BIT(39),
+   HK_PERF_MARKERWAIT = BITFIELD64_BIT(40),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

@@ -1491,7 +1491,8 @@ hk_join_zls(struct agx_zls_control_packed *out, struct hk_cs **all,
  * memory is a dependency, through an image one through images.
  * A render that waited at recording follows every render before it, so the
  * writes made available before it end there; one that waits only for the
- * carried dependency leaves them, which is no less safe.
+ * carried dependency leaves them, which is no less safe. A barrier that may
+ * order a marker's write before the next render (tail_marker) stands too.
  */
 static uint8_t
 hk_queue_head(struct hk_queue *queue, const struct hk_cmd_buffer *cmd)
@@ -1503,19 +1504,23 @@ hk_queue_head(struct hk_queue *queue, const struct hk_cmd_buffer *cmd)
 
    bool dep = queue->tail_dep || (avail & cmd->head_mem);
    bool soft = queue->tail_soft || (avail & cmd->head_img);
+   bool marker = queue->tail_marker;
 
    if (cmd->rendered) {
       queue->avail = (cmd->head_live ? avail : 0) | cmd->tail_avail;
       queue->tail_dep = cmd->tail_dep;
       queue->tail_soft = cmd->tail_soft;
+      queue->tail_marker = cmd->tail_marker;
    } else {
       /* No render: what it leaves adds to what was left before it */
       queue->avail = avail | cmd->tail_avail;
       queue->tail_dep = dep || cmd->tail_dep;
       queue->tail_soft = soft || cmd->tail_soft;
+      queue->tail_marker = marker || cmd->tail_marker;
    }
 
-   return (dep ? HK_HEAD_DEP : 0) | (soft ? HK_HEAD_SOFT : 0);
+   return (dep ? HK_HEAD_DEP : 0) | (soft ? HK_HEAD_SOFT : 0) |
+          (marker ? HK_HEAD_MARKER : 0);
 }
 
 static void
@@ -1559,6 +1564,7 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
       merged->cr.wait_stores |= cs->cr.wait_stores;
       merged->cr.vertex_stores |= cs->cr.vertex_stores;
       merged->cr.vertex_images |= cs->cr.vertex_images;
+      merged->cr.marker_dep |= cs->cr.marker_dep;
 
       /* A joined pass's vertex stage waited for the renders before it, but
        * for the passes it joins: the render waits for those (rpmerge; a
@@ -1613,10 +1619,22 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
    }
 
    /* A report behind the last render would hold this one back until that
-    * render's post-process, and this one cannot read it.
+    * render's post-process, and this one cannot read it. Nor a marker's
+    * write, unless a barrier may order it before this render (marker_dep):
+    * then the render waits for every compute command before it, and the
+    * markers' writes no longer hold a later one.
     */
-   if (g15_render && g15_barrier_retire(dev) && !queue->compute_pending)
+   bool markers = queue->marker_pending &&
+                  (cs->cr.marker_dep || (queue->head_carry & HK_HEAD_MARKER) ||
+                   HK_PERF(dev, MARKERWAIT));
+   if (g15_render && g15_barrier_retire(dev) && queue->marker_pending &&
+       !queue->compute_pending)
+      hk_rp_merge_count(dev, markers ? HK_RPM_MWAIT : HK_RPM_MFREE);
+   if (g15_render && g15_barrier_retire(dev) && !queue->compute_pending &&
+       !markers)
       header.cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+   if (g15_render && header.cdm_barrier != DRM_ASAHI_BARRIER_NONE)
+      queue->marker_pending = false;
 
    /* The ray unit's state follows the compute command, in its size */
    bool ray_unit = cs->type == HK_CS_CDM && cs->uses_ray_unit;
@@ -1675,7 +1693,16 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
          cmd.flags |= DRM_ASAHI_COMPUTE_RAY_QUERY;
 
       queue->vertex_stores = false;
-      queue->compute_pending |= !cs->post_gfx || cs->marker;
+      /* A stream of markers' writes alone, in a pass (post_gfx) or out of
+       * one (movable_cmds), holds back only a render behind a barrier that
+       * may order it (marker_dep) */
+      bool markers_only =
+         cs->post_gfx ? cs->marker
+                      : cs->stats.cmds && cs->movable_cmds == cs->stats.cmds;
+      if (markers_only)
+         queue->marker_pending = true;
+      else
+         queue->compute_pending |= !cs->post_gfx;
       util_dynarray_append(payload, cmd);
       if (ray_unit) {
          struct drm_asahi_cmd_compute_ray_query rq =

@@ -300,7 +300,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    bool headwait = HK_PERF(dev, HEADWAIT);
 
-   cmd->vertex_dep = headwait;
+   cmd->vertex_dep = cmd->marker_dep = headwait;
    cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
    cmd->avail_mem = cmd->avail_img = 0;
    cmd->head = cmd->head_live = !headwait;
@@ -354,6 +354,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
     * command buffer's first render (hk_queue_head) */
    cmd->tail_dep = cmd->vertex_dep;
    cmd->tail_soft = cmd->vertex_dep_image || cmd->vertex_dep_exec;
+   cmd->tail_marker = cmd->marker_dep;
    cmd->tail_avail = cmd->avail_mem | cmd->avail_img;
    cmd->rendered = false;
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node)
@@ -574,6 +575,28 @@ hk_head_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
 }
 
 /*
+ * Whether a dependency may order a buffer marker's write before the next
+ * render: its first scope holds the write if it names the transfer stage, the
+ * marker's write being a transfer write (CTS's buffer_marker memory_dep tests
+ * order one by the marker's stage and VK_PIPELINE_STAGE_TRANSFER_BIT), here
+ * any transfer stage, all commands or the bottom of the pipe; its second
+ * reaches render work. Only then does the render wait for the markers'
+ * streams (hk_queue.c, marker_pending); later compute follows them anyway.
+ */
+static bool
+hk_marker_dependency(VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst)
+{
+   const VkPipelineStageFlags2 transfer =
+      VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+      VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+      VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+      VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+
+   return (src & transfer) &&
+          hk_render_stages(dst, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+}
+
+/*
  * G15: a dependency from render work to render work keeps the next render's
  * vertex stage behind the previous render's fragment stage, as without
  * DRM_ASAHI_RENDER_OVERLAP_VERTEX every render's is. The fragment stages run
@@ -585,6 +608,19 @@ void
 hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info)
 {
+   for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
+      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
+      cmd->marker_dep |= hk_marker_dependency(b->srcStageMask, b->dstStageMask);
+   }
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      cmd->marker_dep |= hk_marker_dependency(b->srcStageMask, b->dstStageMask);
+   }
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      cmd->marker_dep |= hk_marker_dependency(b->srcStageMask, b->dstStageMask);
+   }
+
    if (cmd->head_live) {
       for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
          const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
@@ -882,14 +918,16 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
            " release %" PRIu64
            "; across command buffers joined %" PRIu64 " of %" PRIu64
            " candidates; refused: head %" PRIu64 " barrier %" PRIu64
-           " pass %" PRIu64 " render %" PRIu64 " release %" PRIu64 "%s\n",
+           " pass %" PRIu64 " render %" PRIu64 " release %" PRIu64
+           "; after markers: free %" PRIu64 " waited %" PRIu64 "%s\n",
            c[HK_RPM_JOINED], c[HK_RPM_CANDIDATE], c[HK_RPM_RESUMED],
            c[HK_RPM_BARRIER],
            c[HK_RPM_EVENT], c[HK_RPM_PASS], c[HK_RPM_TARGETS], c[HK_RPM_CLEAR],
            c[HK_RPM_STORE_NONE], c[HK_RPM_STREAM], c[HK_RPM_STORES],
            c[HK_RPM_RELEASE], c[HK_RPM_XJOINED], c[HK_RPM_XCANDIDATE],
            c[HK_RPM_XHEAD], c[HK_RPM_XBARRIER], c[HK_RPM_XPASS],
-           c[HK_RPM_XSTREAM], c[HK_RPM_XRELEASE],
+           c[HK_RPM_XSTREAM], c[HK_RPM_XRELEASE], c[HK_RPM_MFREE],
+           c[HK_RPM_MWAIT],
            final ? " (end)" : "");
 }
 
@@ -2648,6 +2686,7 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.vertex_dep = cmd->vertex_dep;
    cs->cr.vertex_dep_image = cmd->vertex_dep_image;
    cs->cr.vertex_dep_exec = cmd->vertex_dep_exec;
+   cs->cr.marker_dep = cmd->marker_dep;
    cs->cr.vertex_dep_head = cmd->head;
    cmd->head = false;
    /* A vertex stage that waits follows every render before it; one in the
@@ -2657,6 +2696,7 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       cmd->head_live = false;
    }
    cmd->vertex_dep = cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
+   cmd->marker_dep = false;
    cs->cr.bg.main = render->cr.bg.partial;
    cs->cr.eot.main = render->cr.eot.partial;
    cs->cr.zls_control = render->cr.zls_control_partial;
