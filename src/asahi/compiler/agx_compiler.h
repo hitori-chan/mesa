@@ -575,13 +575,14 @@ typedef struct {
    bool ra_failed;
 
    /* G15, AGX_G15_LAT=fitspill: early_cap (-1 none) caps the early issue's
-    * budget in halves, never under the program's own occupancy tier
-    * (agx_pressure_schedule), which sets early_past_own when the budget it
-    * took (early_budget) went past that tier in a program whose pressure fits
-    * the registers.
+    * budget in halves, never under the program's own occupancy tier's
+    * (early_own, -1 when not computed: agx_pressure_schedule), which sets
+    * early_past_own when the budget it took (early_budget) went past that
+    * tier in a program whose pressure fits the registers.
     */
    signed early_cap;
    signed early_budget;
+   signed early_own;
    bool early_past_own;
 
    struct list_head blocks; /* list of agx_block */

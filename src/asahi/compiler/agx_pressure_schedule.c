@@ -1136,6 +1136,9 @@ agx_pressure_schedule(agx_context *ctx)
        * spill (agx_compile_function_nir), so it is scheduled with a lower
        * budget (early_cap), never under that tier's
        */
+      if (early_tex && !over)
+         ctx->early_own = own;
+
       if (early_tex && !over && budget > own) {
          if (ctx->early_cap >= 0)
             budget = MAX2(own, MIN2(budget, ctx->early_cap));

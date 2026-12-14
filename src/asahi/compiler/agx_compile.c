@@ -6496,18 +6496,35 @@ agx_should_dump(nir_shader *nir, unsigned agx_dbg_bit)
       agx_validate(ctx, #pass);                                                \
    } while (0)
 
+/* AGX_G15_LAT=fitspill's attempts (agx_compile_function_nir): in, the early
+ * issue's cap (-1 none) and whether the disassembly is left out (an attempt
+ * that may not be kept); out, the next attempt's cap (-1: none, the program is
+ * compiled) and the own tier's budget (-1 not computed)
+ */
+struct agx_fit {
+   signed cap;
+   bool quiet;
+   signed again;
+   signed own;
+};
+
 static unsigned
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
                               struct util_dynarray *binary,
-                              struct agx_shader_info *out, signed cap,
-                              signed *again)
+                              struct agx_shader_info *out, struct agx_fit *fit)
 {
    nir_index_blocks(impl);
    nir_index_ssa_defs(impl);
 
    agx_context *ctx = rzalloc(NULL, agx_context);
-   ctx->early_cap = cap;
+   ctx->early_cap = fit ? fit->cap : -1;
+   ctx->early_own = -1;
+   bool quiet = fit && fit->quiet;
+   if (fit) {
+      fit->again = -1;
+      fit->own = -1;
+   }
    ctx->nir = nir;
    ctx->is_preamble = impl->function->is_preamble;
    ctx->out = out;
@@ -6614,17 +6631,17 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
     * spill: Cyberpunk 2077's G-buffer shader (8677a4a3) went to 175 halves
     * with 11 spills and 11 fills, 692 instructions, where within its tier it
     * takes 159 halves, no spill, 616 instructions (Apple's fc060c36: 156
-    * halves, none). Such a program is compiled again with the budget
-    * AGX_G15_FIT_STEP halves (default 8) lower, down to its own tier (0: at
-    * once): the own tier's budget can be under the program's peak, which
-    * then waits for each load as it issues it, past the tier all the same
-    * (Cyberpunk 2077's 168fd1e2: peak 146, its tier's budget 144, its 61
-    * loads one at a time, 176 halves).
+    * halves, none). Such a program is compiled again within its own tier
+    * (agx_compile_function_nir), the budget AGX_G15_FIT_STEP halves lower
+    * next.
     */
-   if (again && ctx->early_past_own && ctx->scratch_size_B > ctx->spill_base_B &&
+   if (fit)
+      fit->own = ctx->early_own;
+
+   if (fit && ctx->early_past_own && ctx->scratch_size_B > ctx->spill_base_B &&
        (agx_g15_latency() & AGX_G15_LAT_FITSPILL)) {
       signed step = agx_g15_fit_step();
-      *again = step > 0 ? MAX2(ctx->early_budget - step, 0) : 0;
+      fit->again = step > 0 ? MAX2(ctx->early_budget - step, 0) : 0;
       ralloc_free(ctx);
       return 0;
    }
@@ -6706,7 +6723,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       memcpy(ro, ctx->rodata, size_16 * 2);
 
       /* The code names them by their uniform alone */
-      if (agx_should_dump(nir, AGX_DBG_SHADERS)) {
+      if (!quiet && agx_should_dump(nir, AGX_DBG_SHADERS)) {
          printf("constants: %u", (unsigned)ctx->out->rodata.base_uniform);
          for (unsigned i = 0; i < size_16; ++i)
             printf(" %x", (unsigned)((const uint16_t *)ctx->rodata)[i]);
@@ -6743,7 +6760,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
     * /dev/null in debug builds as a smoke test - a legally encoded shader
     * should not hit any disassembler errors.
     */
-   bool dump_shaders = agx_should_dump(nir, AGX_DBG_SHADERS);
+   bool dump_shaders = !quiet && agx_should_dump(nir, AGX_DBG_SHADERS);
    FILE *fp = dump_shaders ? stdout : NULL;
 #ifndef NDEBUG
    /* A sandbox may refuse /dev/null (Chromium's GPU process): no self-test
@@ -6886,21 +6903,86 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct agx_shader_info *out)
 {
    bool g15 = key->dev.gpu_generation >= 15 && !impl->function->is_preamble;
+   if (!g15)
+      return agx_compile_function_nir_impl(nir, impl, key, binary, out, NULL);
+
    struct agx_shader_info before = *out;
-   signed cap = -1;
+   struct agx_fit fit = {.cap = -1};
+   unsigned offset =
+      agx_compile_function_nir_impl(nir, impl, key, binary, out, &fit);
+   if (fit.again < 0)
+      return offset;
 
-   /* Each attempt's budget is under the last one's, and one within the own
-    * tier sets no early_past_own: the loop ends */
-   for (;;) {
-      signed again = -1;
-      unsigned offset = agx_compile_function_nir_impl(
-         nir, impl, key, binary, out, cap, g15 ? &again : NULL);
-      if (again < 0)
-         return offset;
+   /* The early issue's budget past the program's own tier made it spill: it
+    * is compiled within that tier, as it was before the steps. Where that
+    * program lands past the tier all the same (the tier's budget under its
+    * peak waits for each load as it issues it), a budget AGX_G15_FIT_STEP
+    * halves lower a time, down to that tier's, is taken if its program does
+    * not spill and runs as many threads: Cyberpunk 2077's 168fd1e2 (peak
+    * 146, its tier's budget 144) waited for its 61 loads one at a time at 176
+    * halves, where 160 batches them at 184, both 576 threads. Where the own
+    * tier's program keeps its tier, it is kept (134 of the RT corpus' 4,848
+    * programs went from 640 threads to 576 with the steps alone).
+    */
+   signed next = fit.again;
+   bool dump = agx_should_dump(nir, AGX_DBG_SHADERS);
+   unsigned base = binary->size;
 
-      *out = before;
-      cap = again;
+   *out = before;
+   fit = (struct agx_fit){.cap = 0, .quiet = true};
+   offset = agx_compile_function_nir_impl(nir, impl, key, binary, out, &fit);
+   signed own = fit.own;
+   unsigned gprs = out->nr_gprs;
+   signed kept = 0;
+
+   if (next > 0 && own >= 0 &&
+       gprs > agx_occupancy_for_register_count(own + 16).max_registers) {
+      unsigned tier = agx_occupancy_for_register_count(gprs).max_registers;
+      struct agx_shader_info own_info = *out;
+      unsigned own_offset = offset;
+      void *own_code = malloc(binary->size - base);
+      memcpy(own_code, (uint8_t *)binary->data + base, binary->size - base);
+      unsigned own_size = binary->size - base;
+
+      /* Each cap is under the last one's, and one within the own tier is
+       * not tried: the loop ends */
+      for (signed cap = next; cap > own; cap = fit.again) {
+         binary->size = base;
+         *out = before;
+         fit = (struct agx_fit){.cap = cap, .quiet = true};
+         offset =
+            agx_compile_function_nir_impl(nir, impl, key, binary, out, &fit);
+         if (fit.again < 0) {
+            if (out->nr_gprs <= tier) {
+               kept = cap;
+               break;
+            }
+
+            /* compiled, past the own tier's program's tier */
+            fit.again = cap - agx_g15_fit_step();
+         }
+      }
+
+      if (!kept) {
+         binary->size = base;
+         memcpy(util_dynarray_grow_bytes(binary, 1, own_size), own_code,
+                own_size);
+         *out = own_info;
+         offset = own_offset;
+      }
+
+      free(own_code);
    }
+
+   /* The program kept, its disassembly printed */
+   if (dump) {
+      binary->size = base;
+      *out = before;
+      fit = (struct agx_fit){.cap = kept};
+      offset = agx_compile_function_nir_impl(nir, impl, key, binary, out, &fit);
+   }
+
+   return offset;
 }
 
 static void
