@@ -1133,13 +1133,15 @@ agx_pressure_schedule(agx_context *ctx)
       early_tex = budget >= 0;
 
       /* AGX_G15_LAT=fitspill: a budget past the program's own tier made it
-       * spill (agx_compile_function_nir), so it is scheduled within that tier
+       * spill (agx_compile_function_nir), so it is scheduled with a lower
+       * budget (early_cap), never under that tier's
        */
       if (early_tex && !over && budget > own) {
-         if (ctx->early_own_tier)
-            budget = own;
-         else
-            ctx->early_past_own = true;
+         if (ctx->early_cap >= 0)
+            budget = MAX2(own, MIN2(budget, ctx->early_cap));
+
+         ctx->early_past_own = budget > own;
+         ctx->early_budget = budget;
       }
    }
 

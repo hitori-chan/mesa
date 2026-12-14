@@ -242,6 +242,7 @@ DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_cs_tex_budget, "AGX_G15_CS_TEX_BUDGET", -8)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_spill_budget, "AGX_G15_SPILL_BUDGET", 0)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_fit_step, "AGX_G15_FIT_STEP", 8)
 
 /* clang-format off */
 static const struct debug_named_value agx_g15_spill_options[] = {
@@ -316,6 +317,12 @@ agx_g15_spill_budget(void)
    return debug_get_option_agx_g15_spill_budget();
 }
 
+int32_t
+agx_g15_fit_step(void)
+{
+   return debug_get_option_agx_g15_fit_step();
+}
+
 uint32_t
 agx_g15_spill(void)
 {
@@ -369,6 +376,9 @@ agx_g15_latency_key(void)
    if (agx_g15_spill_budget())
       key ^= 0xc4ceb9fe1a85ec53ull *
              (1 + (uint64_t)(uint32_t)agx_g15_spill_budget());
+
+   /* AGX_G15_FIT_STEP */
+   key ^= 0x2545f4914f6cdd1dull * (1 + (uint64_t)(uint32_t)agx_g15_fit_step());
 
    if (!agx_g15_wg_cap())
       key ^= 0xc2b2ae3d27d4eb4full;
@@ -6490,14 +6500,14 @@ static unsigned
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
                               struct util_dynarray *binary,
-                              struct agx_shader_info *out, bool own_tier,
-                              bool *again)
+                              struct agx_shader_info *out, signed cap,
+                              signed *again)
 {
    nir_index_blocks(impl);
    nir_index_ssa_defs(impl);
 
    agx_context *ctx = rzalloc(NULL, agx_context);
-   ctx->early_own_tier = own_tier;
+   ctx->early_cap = cap;
    ctx->nir = nir;
    ctx->is_preamble = impl->function->is_preamble;
    ctx->out = out;
@@ -6604,11 +6614,17 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
     * spill: Cyberpunk 2077's G-buffer shader (8677a4a3) went to 175 halves
     * with 11 spills and 11 fills, 692 instructions, where within its tier it
     * takes 159 halves, no spill, 616 instructions (Apple's fc060c36: 156
-    * halves, none). Such a program is compiled again within its own tier.
+    * halves, none). Such a program is compiled again with the budget
+    * AGX_G15_FIT_STEP halves (default 8) lower, down to its own tier (0: at
+    * once): the own tier's budget can be under the program's peak, which
+    * then waits for each load as it issues it, past the tier all the same
+    * (Cyberpunk 2077's 168fd1e2: peak 146, its tier's budget 144, its 61
+    * loads one at a time, 176 halves).
     */
    if (again && ctx->early_past_own && ctx->scratch_size_B > ctx->spill_base_B &&
        (agx_g15_latency() & AGX_G15_LAT_FITSPILL)) {
-      *again = true;
+      signed step = agx_g15_fit_step();
+      *again = step > 0 ? MAX2(ctx->early_budget - step, 0) : 0;
       ralloc_free(ctx);
       return 0;
    }
@@ -6869,18 +6885,22 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out)
 {
-   bool again = false;
    bool g15 = key->dev.gpu_generation >= 15 && !impl->function->is_preamble;
    struct agx_shader_info before = *out;
+   signed cap = -1;
 
-   unsigned offset = agx_compile_function_nir_impl(
-      nir, impl, key, binary, out, false, g15 ? &again : NULL);
-   if (!again)
-      return offset;
+   /* Each attempt's budget is under the last one's, and one within the own
+    * tier sets no early_past_own: the loop ends */
+   for (;;) {
+      signed again = -1;
+      unsigned offset = agx_compile_function_nir_impl(
+         nir, impl, key, binary, out, cap, g15 ? &again : NULL);
+      if (again < 0)
+         return offset;
 
-   *out = before;
-   return agx_compile_function_nir_impl(nir, impl, key, binary, out, true,
-                                        NULL);
+      *out = before;
+      cap = again;
+   }
 }
 
 static void
