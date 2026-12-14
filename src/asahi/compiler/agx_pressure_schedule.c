@@ -1132,6 +1132,16 @@ agx_pressure_schedule(agx_context *ctx)
       budget = early_tex_budget(ctx, size, memctx, &own, &over, &peak);
       early_tex = budget >= 0;
 
+      /* [tr] gbvs: each program's budget */
+      if (getenv("GBVS_TR"))
+         fprintf(stderr, "[tr] gbvs %s 0x%08x pre=%d peak=%d own=%d budget=%d over=%d cap=%d\n",
+                 mesa_shader_stage_name(ctx->stage),
+                 (unsigned)ctx->nir->info.source_blake3[0] |
+                    (unsigned)ctx->nir->info.source_blake3[1] << 8 |
+                    (unsigned)ctx->nir->info.source_blake3[2] << 16 |
+                    (unsigned)ctx->nir->info.source_blake3[3] << 24,
+                 ctx->is_preamble, peak, own, budget, over, ctx->early_cap);
+
       /* AGX_G15_LAT=fitspill: a budget past the program's own tier made it
        * spill (agx_compile_function_nir), so it is scheduled with a lower
        * budget (early_cap), never under that tier's

@@ -6638,6 +6638,17 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    if (fit)
       fit->own = ctx->early_own;
 
+   /* [tr] gbvs: each pass's registers and spill */
+   if (getenv("GBVS_TR") && !ctx->is_preamble)
+      fprintf(stderr, "[tr] gbvs-ra %s 0x%08x cap=%d past_own=%d budget=%d max_reg=%u spill=%d quiet=%d\n",
+              mesa_shader_stage_name(ctx->stage),
+              (unsigned)nir->info.source_blake3[0] |
+                 (unsigned)nir->info.source_blake3[1] << 8 |
+                 (unsigned)nir->info.source_blake3[2] << 16 |
+                 (unsigned)nir->info.source_blake3[3] << 24,
+              ctx->early_cap, ctx->early_past_own, ctx->early_budget, ctx->max_reg,
+              ctx->scratch_size_B > ctx->spill_base_B, quiet);
+
    if (fit && ctx->early_past_own && ctx->scratch_size_B > ctx->spill_base_B &&
        (agx_g15_latency() & AGX_G15_LAT_FITSPILL)) {
       signed step = agx_g15_fit_step();
@@ -6973,6 +6984,16 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
 
       free(own_code);
    }
+
+   /* [tr] gbvs: the program kept */
+   if (getenv("GBVS_TR"))
+      fprintf(stderr, "[tr] gbvs-keep %s 0x%08x kept=%d own=%d next=%d gprs=%u\n",
+              mesa_shader_stage_name(nir->info.stage),
+              (unsigned)nir->info.source_blake3[0] |
+                 (unsigned)nir->info.source_blake3[1] << 8 |
+                 (unsigned)nir->info.source_blake3[2] << 16 |
+                 (unsigned)nir->info.source_blake3[3] << 24,
+              kept, own, next, out->nr_gprs);
 
    /* The program kept, its disassembly printed */
    if (dump) {
