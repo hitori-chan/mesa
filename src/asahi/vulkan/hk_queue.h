@@ -16,11 +16,12 @@ struct hk_device;
 
 /* G15: what a command buffer's first render takes from the command buffers
  * submitted before it: a dependency, one through images or of execution
- * only, or a barrier that may order a marker's write before it
- * (hk_queue_head) */
+ * only, or a barrier that may order a marker's write before it, before its
+ * vertex stage or its fragment stage alone (hk_queue_head) */
 #define HK_HEAD_DEP    (1 << 0)
 #define HK_HEAD_SOFT   (1 << 1)
 #define HK_HEAD_MARKER (1 << 2)
+#define HK_HEAD_MARKER_FS (1 << 3)
 
 struct hk_queue {
    struct vk_queue vk;
@@ -73,16 +74,18 @@ struct hk_queue {
     * available reach since a render last waited (avail); the next render's
     * share of it (head_carry, HK_HEAD_*), set while it is submitted
     * (hk_queue_head); a barrier that may order a marker's write before it
-    * (tail_marker) */
-   bool tail_dep, tail_soft, tail_marker;
+    * (tail_marker, HK_MDEP_*) */
+   bool tail_dep, tail_soft;
+   uint8_t tail_marker;
    VkPipelineStageFlags2 avail;
    uint8_t head_carry;
 
    /* G15: compute work no later render has waited for, a report behind a
     * render and a buffer marker's write not counted; streams of markers'
-    * writes no render has waited for (marker_pending), which a render waits
-    * for only behind a barrier that may order them before it (marker_dep) */
-   bool compute_pending, marker_pending;
+    * writes no render's vertex stage (marker_pending) or fragment stage
+    * (marker_pending_fs) has waited for, which a render waits for only behind
+    * a barrier that may order them before it (marker_dep) */
+   bool compute_pending, marker_pending, marker_pending_fs;
 
    /* The BOs the submissions in flight hold (struct hk_held_bo, hk_queue.c) */
    struct util_dynarray held_bos;

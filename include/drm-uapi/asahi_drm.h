@@ -860,6 +860,16 @@ enum drm_asahi_render_flags {
 	DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT = (1U << 8),
 
 	/**
+	 * @DRM_ASAHI_RENDER_CDM_FRAGMENT: The render's barrier on the queue's
+	 * compute work (the header's cdm_barrier) holds only its fragment stage:
+	 * its vertex stage reads nothing that work wrote, so it may run before
+	 * that work is done. Metal's 3D job alone waits for a barrier into the
+	 * fragment stages. Kernels that do not know it ignore it on G15, and
+	 * the barrier holds the vertex stage too.
+	 */
+	DRM_ASAHI_RENDER_CDM_FRAGMENT = (1U << 9),
+
+	/**
 	 * @DRM_ASAHI_RENDER_DBIAS_IS_INT: Use integer depth bias formula.
 	 *
 	 * Graphics specifications contain two alternate formulas for depth

@@ -1504,7 +1504,7 @@ hk_queue_head(struct hk_queue *queue, const struct hk_cmd_buffer *cmd)
 
    bool dep = queue->tail_dep || (avail & cmd->head_mem);
    bool soft = queue->tail_soft || (avail & cmd->head_img);
-   bool marker = queue->tail_marker;
+   uint8_t marker = queue->tail_marker;
 
    if (cmd->rendered) {
       queue->avail = (cmd->head_live ? avail : 0) | cmd->tail_avail;
@@ -1516,11 +1516,12 @@ hk_queue_head(struct hk_queue *queue, const struct hk_cmd_buffer *cmd)
       queue->avail = avail | cmd->tail_avail;
       queue->tail_dep = dep || cmd->tail_dep;
       queue->tail_soft = soft || cmd->tail_soft;
-      queue->tail_marker = marker || cmd->tail_marker;
+      queue->tail_marker = marker | cmd->tail_marker;
    }
 
    return (dep ? HK_HEAD_DEP : 0) | (soft ? HK_HEAD_SOFT : 0) |
-          (marker ? HK_HEAD_MARKER : 0);
+          ((marker & HK_MDEP_VS) ? HK_HEAD_MARKER : 0) |
+          ((marker & HK_MDEP_FS) ? HK_HEAD_MARKER_FS : 0);
 }
 
 static void
@@ -1621,20 +1622,36 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
    /* A report behind the last render would hold this one back until that
     * render's post-process, and this one cannot read it. Nor a marker's
     * write, unless a barrier may order it before this render (marker_dep):
-    * then the render waits for every compute command before it, and the
-    * markers' writes no longer hold a later one.
+    * then the render waits for every compute command before it, from its
+    * vertex stage, or from its fragment stage alone when the barriers reach
+    * no earlier stage (DRM_ASAHI_RENDER_CDM_FRAGMENT). The markers' writes
+    * then no longer hold a later render's stage that follows it.
     */
-   bool markers = queue->marker_pending &&
-                  (cs->cr.marker_dep || (queue->head_carry & HK_HEAD_MARKER) ||
-                   HK_PERF(dev, MARKERWAIT));
-   if (g15_render && g15_barrier_retire(dev) && queue->marker_pending &&
-       !queue->compute_pending)
-      hk_rp_merge_count(dev, markers ? HK_RPM_MWAIT : HK_RPM_MFREE);
-   if (g15_render && g15_barrier_retire(dev) && !queue->compute_pending &&
-       !markers)
-      header.cdm_barrier = DRM_ASAHI_BARRIER_NONE;
-   if (g15_render && header.cdm_barrier != DRM_ASAHI_BARRIER_NONE)
-      queue->marker_pending = false;
+   uint8_t mdep = g15_render ? cs->cr.marker_dep : 0;
+   if (queue->head_carry & HK_HEAD_MARKER)
+      mdep |= HK_MDEP_VS;
+   if (queue->head_carry & HK_HEAD_MARKER_FS)
+      mdep |= HK_MDEP_FS;
+   if (HK_PERF(dev, MARKERWAIT))
+      mdep |= HK_MDEP_VS;
+   bool markers_vs = queue->marker_pending && (mdep & HK_MDEP_VS);
+   bool markers_fs = queue->marker_pending_fs && (mdep & HK_MDEP_FS);
+   bool cdm_fragment = false;
+   if (g15_render && g15_barrier_retire(dev) && !queue->compute_pending) {
+      if (queue->marker_pending) {
+         hk_rp_merge_count(dev, markers_vs   ? HK_RPM_MWAIT
+                                : markers_fs ? HK_RPM_MFRAG
+                                             : HK_RPM_MFREE);
+      }
+      if (!markers_vs && !markers_fs)
+         header.cdm_barrier = DRM_ASAHI_BARRIER_NONE;
+      cdm_fragment = !markers_vs && markers_fs;
+   }
+   if (g15_render && header.cdm_barrier != DRM_ASAHI_BARRIER_NONE) {
+      queue->marker_pending_fs = false;
+      if (!cdm_fragment)
+         queue->marker_pending = false;
+   }
 
    /* The ray unit's state follows the compute command, in its size */
    bool ray_unit = cs->type == HK_CS_CDM && cs->uses_ray_unit;
@@ -1700,7 +1717,7 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
          cs->post_gfx ? cs->marker
                       : cs->stats.cmds && cs->movable_cmds == cs->stats.cmds;
       if (markers_only)
-         queue->marker_pending = true;
+         queue->marker_pending = queue->marker_pending_fs = true;
       else
          queue->compute_pending |= !cs->post_gfx;
       util_dynarray_append(payload, cmd);
@@ -1722,6 +1739,9 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
 
       if (g15_barrier_retire(dev))
          cmd.flags |= DRM_ASAHI_RENDER_BARRIER_RETIRE;
+
+      if (cdm_fragment)
+         cmd.flags |= DRM_ASAHI_RENDER_CDM_FRAGMENT;
 
       cmd.flags |= ray_stages;
 

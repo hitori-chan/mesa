@@ -125,9 +125,11 @@ enum hk_rpm {
    HK_RPM_XRELEASE,
 
    /* After a marker stream no render waited for: a render free of it, one
-    * that waited for it behind a barrier (marker_dep) */
+    * that waited for it behind a barrier (marker_dep), from its vertex
+    * stage or from its fragment stage alone */
    HK_RPM_MFREE,
    HK_RPM_MWAIT,
+   HK_RPM_MFRAG,
    HK_RPM_COUNT,
 };
 

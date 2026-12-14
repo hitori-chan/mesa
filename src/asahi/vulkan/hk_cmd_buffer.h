@@ -237,6 +237,12 @@ struct hk_slc_range {
 
 #define HK_SLC_RANGES (HK_MAX_RTS + 2)
 
+/* What a barrier that may order a buffer marker's write before a render holds
+ * of it (hk_marker_dependency): its fragment stage alone, or its vertex stage
+ * too */
+#define HK_MDEP_FS (1 << 0)
+#define HK_MDEP_VS (1 << 1)
+
 struct hk_render_registers {
    uint32_t width, height, layers;
    uint32_t zls_width, zls_height;
@@ -275,11 +281,12 @@ struct hk_render_registers {
     * stores (vertex_stores) */
    bool vertex_dep_image, vertex_dep_exec;
 
-   /* G15: a barrier that may order a buffer marker's write before the pass
+   /* G15: barriers that may order a buffer marker's write before the pass
     * came before it in its command buffer (hk_marker_dependency), so it waits
     * for the marker streams no render has waited for (hk_queue.c,
-    * marker_pending) */
-   bool marker_dep;
+    * marker_pending): from its fragment stage (HK_MDEP_FS) or its vertex
+    * stage (HK_MDEP_VS) */
+   uint8_t marker_dep;
 
    /* G15: a draw's vertex side samples, reads or writes an image, or runs
     * stages before the hardware vertex shader (tessellation, geometry, mesh),
@@ -952,7 +959,8 @@ struct hk_cmd_buffer {
 
    /* The next render's vertex_dep, vertex_dep_image, vertex_dep_exec and
     * marker_dep (struct hk_render_registers) */
-   bool vertex_dep, vertex_dep_image, vertex_dep_exec, marker_dep;
+   bool vertex_dep, vertex_dep_image, vertex_dep_exec;
+   uint8_t marker_dep;
 
    /* G15: no render recorded yet: the next is the command buffer's first
     * (head); no render whose vertex stage waits recorded yet (head_live), and
@@ -968,9 +976,10 @@ struct hk_cmd_buffer {
     * next command buffer's first render: a dependency (tail_dep) or one
     * through images or of execution only (tail_soft), and the stages that
     * avail_mem and avail_img reach (tail_avail); one that may order a
-    * marker's write before it (tail_marker); whether it recorded a render
-    * (rendered) */
-   bool tail_dep, tail_soft, tail_marker, rendered;
+    * marker's write before it (tail_marker, HK_MDEP_*); whether it recorded
+    * a render (rendered) */
+   bool tail_dep, tail_soft, rendered;
+   uint8_t tail_marker;
    VkPipelineStageFlags2 tail_avail;
 
    /* rpmerge: the render pass instance that ended last, which
