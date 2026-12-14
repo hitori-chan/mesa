@@ -2032,6 +2032,20 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
     * EACCES otherwise.
     */
    enum drm_asahi_priority drm_priority = translate_priority(priority);
+
+   /* HK_PERFTEST=asynclow: an async compute or copy queue at the default
+    * priority runs a stage below the graphics queues (a probe of the
+    * firmware's pick between two queues' work)
+    */
+   if (HK_PERF(dev, ASYNCLOW) &&
+       !(pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags &
+         VK_QUEUE_GRAPHICS_BIT) &&
+       drm_priority == DRM_ASAHI_PRIORITY_MEDIUM) {
+      drm_priority = DRM_ASAHI_PRIORITY_LOW;
+      fprintf(stderr, "hk-exp: asynclow: family %u queue %u LOW\n",
+              pCreateInfo->queueFamilyIndex, index_in_family);
+   }
+
    int ret =
       agx_create_command_queue(&dev->dev, drm_priority, &queue->drm.id);
    if (ret) {
