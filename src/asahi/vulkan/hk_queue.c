@@ -2046,6 +2046,16 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
               pCreateInfo->queueFamilyIndex, index_in_family);
    }
 
+   /* HK_PERFTEST=gfxlow: the converse, the graphics queues a stage below */
+   if (HK_PERF(dev, GFXLOW) &&
+       (pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags &
+        VK_QUEUE_GRAPHICS_BIT) &&
+       drm_priority == DRM_ASAHI_PRIORITY_MEDIUM) {
+      drm_priority = DRM_ASAHI_PRIORITY_LOW;
+      fprintf(stderr, "hk-exp: gfxlow: family %u queue %u LOW\n",
+              pCreateInfo->queueFamilyIndex, index_in_family);
+   }
+
    int ret =
       agx_create_command_queue(&dev->dev, drm_priority, &queue->drm.id);
    if (ret) {
