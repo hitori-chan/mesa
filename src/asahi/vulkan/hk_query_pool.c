@@ -322,8 +322,8 @@ host_zero_queries(struct hk_device *dev, struct hk_query_pool *pool,
  * records only occlusion queries (EndQuery, ResolveQueryData), and each
  * compute timestamp here ends its compute stream and each reset or copy of a
  * timestamp pool ends both streams. A skipped pool's queries are written 0 at
- * its creation and never reset, so they read 0 and stay available: a wait on
- * one returns at once.
+ * its creation and never reset, so they read and copy as 0 and stay
+ * available: a wait on one returns at once.
  */
 static bool
 hk_skips_timestamps(struct hk_device *dev, const struct hk_query_pool *pool)
@@ -853,11 +853,10 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* As D3DMetal's ResolveQueryData of a timestamp: nothing written */
-   if (hk_skips_timestamps(dev, pool))
-      return;
-
-   hk_flush_if_timestamp(cmd, pool);
+   /* A skipped pool's queries never change: the copy needs no flush or wait */
+   bool skipped = hk_skips_timestamps(dev, pool);
+   if (!skipped)
+      hk_flush_if_timestamp(cmd, pool);
 
    perf_debug(cmd, "Query pool copy");
 
@@ -880,7 +879,7 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
     * and a timestamp pool's compute end timestamps, which land after the
     * compute stream retires: hk_flush_if_timestamp ended that stream.
     */
-   if (cmd->current_cs.cs) {
+   if (cmd->current_cs.cs && !skipped) {
       cmd->current_cs.cs->cr.wait_stores = true;
       cmd->current_cs.cs->cr.wait_cdm_ts |=
          pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
