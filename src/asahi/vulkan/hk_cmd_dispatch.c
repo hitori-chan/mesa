@@ -196,6 +196,19 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
    }
    if (k == ARRAY_SIZE(cs->stats.tr_cs))
       cs->stats.tr_cs_other++;
+
+   /* [tr] HK_TR_CSPLIT: each dispatch ends its compute stream, so with
+    * ASAHI_MESA_DEBUG=nomerge it is a job of its own and the pass log times
+    * it apart
+    */
+   static int csplit = -1;
+   if (unlikely(csplit < 0)) {
+      csplit = getenv("HK_TR_CSPLIT") != NULL;
+      if (csplit)
+         fprintf(stderr, "hk: [tr] csplit: each dispatch its own stream\n");
+   }
+   if (csplit)
+      hk_cmd_buffer_end_compute(cmd);
 }
 
 VKAPI_ATTR void VKAPI_CALL
