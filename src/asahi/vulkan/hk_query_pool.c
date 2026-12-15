@@ -551,6 +551,19 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
          .handle = pool->handle,
          .offset_B = hk_query_offset(pool, query),
       };
+
+      /* [tr] HK_TR_PASSTS: the application's timestamp takes the stream's
+       * end, so the pass log has none of its own for it. Ended here, the
+       * stream holds only what came before the timestamp, and the next
+       * stream, which starts when it ends, bounds it; the commands after the
+       * timestamp (its availability writes among them) get a stream and an
+       * end of their own. One more kick a compute timestamp.
+       */
+      static int tr_split = -1;
+      if (unlikely(tr_split < 0))
+         tr_split = getenv("HK_TR_PASSTS") != NULL;
+      if (!after_gfx && tr_split)
+         hk_cmd_buffer_end_compute(cmd);
    }
 
    /* From the Vulkan spec:
