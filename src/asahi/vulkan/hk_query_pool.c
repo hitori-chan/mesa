@@ -12,6 +12,8 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_instance.h"
+#include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "hk_video.h"
 #include "vk_acceleration_structure.h"
@@ -235,6 +237,15 @@ hk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    uint64_t address = pInfo->dstRange.address;
    bool after_gfx = cmd->current_cs.gfx != NULL;
+
+   /* hk_skip_buffer_markers, by driconf for a game that runs without them:
+    * D3DMetal drops WriteBufferImmediate for every game but one (its
+    * application table's EnableWriteBufferImmediate), and each marker is a
+    * launch of its own here.
+    */
+   if (hk_physical_device_instance(hk_device_physical(hk_cmd_buffer_device(cmd)))
+          ->drirc.misc.skip_buffer_markers)
+      return;
 
    if (after_gfx && cmd->current_cs.post_gfx) {
       util_dynarray_foreach(&cmd->current_cs.post_gfx->imm_writes,
