@@ -49,6 +49,9 @@ def declare_options():
         B("hk_fake_fp32_denorm_preserve", False,
           "Fake support for preserving fp32 denormals (they are flushed)",
           c_name="fake_fp32_denorm_preserve"),
+        B("hk_skip_buffer_markers", False,
+          "Skip VK_AMD_buffer_marker writes: Direct3D 12's WriteBufferImmediate markers, which D3DMetal drops for nearly every game",
+          c_name="skip_buffer_markers"),
     ]
 
     debug_options = []
