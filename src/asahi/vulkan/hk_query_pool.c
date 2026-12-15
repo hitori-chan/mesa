@@ -318,6 +318,21 @@ host_zero_queries(struct hk_device *dev, struct hk_query_pool *pool,
    }
 }
 
+/* hk_skip_timestamps, by driconf for a game that runs without them: D3DMetal
+ * records only occlusion queries (EndQuery, ResolveQueryData), and each
+ * compute timestamp here ends its compute stream and each reset or copy of a
+ * timestamp pool ends both streams. A skipped pool's queries are written 0 at
+ * its creation and never reset, so they read 0 and stay available: a wait on
+ * one returns at once.
+ */
+static bool
+hk_skips_timestamps(struct hk_device *dev, const struct hk_query_pool *pool)
+{
+   return pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP &&
+          hk_physical_device_instance(hk_device_physical(dev))
+             ->drirc.misc.skip_timestamps;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
                    const VkAllocationCallbacks *pAllocator,
@@ -399,7 +414,9 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
       oq_index[pool->oq_queries++] = index;
    }
 
-   if (pCreateInfo->flags & VK_QUERY_POOL_CREATE_RESET_BIT_KHR)
+   if (hk_skips_timestamps(dev, pool))
+      host_zero_queries(dev, pool, 0, pool->vk.query_count, true);
+   else if (pCreateInfo->flags & VK_QUERY_POOL_CREATE_RESET_BIT_KHR)
       host_zero_queries(dev, pool, 0, pool->vk.query_count, false);
 
    *pQueryPool = hk_query_pool_to_handle(pool);
@@ -454,6 +471,9 @@ hk_ResetQueryPool(VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(hk_device, dev, device);
 
+   if (hk_skips_timestamps(dev, pool))
+      return;
+
    host_zero_queries(dev, pool, firstQuery, queryCount, false);
 }
 
@@ -468,6 +488,9 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
       hk_video_cmd_reset_query_pool(cmd, queryPool, firstQuery, queryCount);
       return;
    }
+
+   if (hk_skips_timestamps(hk_cmd_buffer_device(cmd), pool))
+      return;
 
    hk_flush_if_timestamp(cmd, pool);
 
@@ -525,6 +548,9 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (hk_skips_timestamps(dev, pool))
+      return;
 
    uint64_t report_addr = hk_query_report_addr(dev, pool, query);
    bool after_gfx = cmd->current_cs.gfx != NULL;
@@ -826,6 +852,11 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   /* As D3DMetal's ResolveQueryData of a timestamp: nothing written */
+   if (hk_skips_timestamps(dev, pool))
+      return;
+
    hk_flush_if_timestamp(cmd, pool);
 
    perf_debug(cmd, "Query pool copy");
