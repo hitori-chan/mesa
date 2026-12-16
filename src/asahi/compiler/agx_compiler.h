@@ -584,6 +584,11 @@ typedef struct {
    bool early_own_tier;
    bool early_past_own;
 
+   /* G15, AGX_G15_LAT=pretry: the halves a preamble's level schedule may
+    * take, 0 for the default (agx_pressure_schedule)
+    */
+   unsigned preamble_halfregs;
+
    struct list_head blocks; /* list of agx_block */
    struct agx_shader_info *out;
    struct agx_shader_key *key;
