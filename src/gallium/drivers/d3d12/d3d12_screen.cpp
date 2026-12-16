@@ -1923,7 +1923,6 @@ d3d12_init_screen(struct d3d12_screen *screen, IUnknown *adapter)
       if (FAILED(screen->dev->CheckFeatureSupport(D3D12_FEATURE_FENCE_BARRIERS, &caps, sizeof(caps))))
       {
          caps.FenceBarriersTier = D3D12_FENCE_BARRIERS_TIER_NOT_SUPPORTED;
-         caps.SupportFlags = D3D12_FENCE_BARRIERS_SUPPORT_FLAG_NONE;
       }
    }
 #endif // !_GAMING_XBOX
