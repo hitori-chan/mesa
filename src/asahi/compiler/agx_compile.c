@@ -233,6 +233,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"onegroup", AGX_G15_LAT_ONEGROUP, "G15: with xblock, a read whose first reader is that of a group's reads in flight joins that group, as Apple's, so the reader waits for one group in its own field, not for two in a wait instruction (agx_insert_waits)"},
    {"cr64", AGX_G15_LAT_CR64, "G15: a texture read (not a gather) whose coordinates find cr0-cr31 held by reads in flight takes crs up to cr63, as Apple's, not a wait (agx3_assign_crs)"},
    {"pretry", AGX_G15_LAT_PRETRY, "G15: a preamble the allocator cannot fit is scheduled again with less of the file (120, then 88 halves) before it is dropped"},
+   {"licm", AGX_G15_LAT_LICM, "G15: a loop-invariant instruction in a block every iteration runs moves ahead of the loop (nir_opt_licm), not on by default"},
    {"shrink", AGX_G15_LAT_SHRINK, "a vector load reads only the words its readers use, from the first of them, as Apple's (nir_opt_shrink_vectors in agx_optimize_loop_nir)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
@@ -5788,6 +5789,19 @@ agx_nir_hoist_tile_loads_g15(nir_shader *s)
    return any;
 }
 
+/* AGX_G15_LAT=licm: an ALU instruction or a reorderable load in a block that
+ * dominates the loop's exit */
+static bool
+agx_licm_filter(nir_instr *instr, nir_loop *loop, bool dominates_exit)
+{
+   if (!dominates_exit)
+      return false;
+
+   return instr->type == nir_instr_type_alu ||
+          instr->type == nir_instr_type_load_const ||
+          instr->type == nir_instr_type_intrinsic;
+}
+
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                  uint8_t *ts_count, uint8_t *ss_count, bool g15)
@@ -6051,6 +6065,12 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                                nir_move_load_input | nir_move_load_frag_coord |
                                nir_move_comparisons | nir_move_copies |
                                nir_move_load_ssbo | nir_move_alu;
+
+   /* AGX_G15_LAT=licm: what a loop computes the same each iteration, from
+    * values defined ahead of it, is computed once ahead of it. Only from
+    * blocks every iteration runs: nothing is speculated. */
+   if (g15 && (agx_g15_latency() & AGX_G15_LAT_LICM))
+      NIR_PASS(_, nir, nir_opt_licm, agx_licm_filter);
 
    NIR_PASS(_, nir, nir_opt_sink, move_all);
    NIR_PASS(_, nir, nir_opt_move, move_all);
