@@ -308,6 +308,8 @@ enum hk_perftest {
    HK_PERF_NOXRPMERGE = BITFIELD64_BIT(37),
    HK_PERF_AHULOOP = BITFIELD64_BIT(38),
    HK_PERF_AHUSTATS = BITFIELD64_BIT(39),
+   /* [tr] a probe */
+   HK_PERF_NONOP = BITFIELD64_BIT(40),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

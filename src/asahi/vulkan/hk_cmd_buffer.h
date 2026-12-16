@@ -1359,7 +1359,7 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
        * Not needed for macOS 14's firmware, harmless there.
        */
       if (ptr == &cmd->current_cs.cs && cs->timestamp.end.addr &&
-          !cs->stats.cmds)
+          !cs->stats.cmds && !HK_PERF(hk_cmd_buffer_device(cmd), NONOP))
          hk_dispatch_timestamp_nop(cmd);
 
       /* This control stream may write immediates as it ends. Queue the writes
