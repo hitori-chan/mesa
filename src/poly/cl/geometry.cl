@@ -283,15 +283,17 @@ poly_previous_xfb_primitives(global struct poly_geometry_params *p,
       return unrolled_id * static_count;
    } else {
       /* Otherwise, load from the count buffer buffer. Note that the sums are
-       * inclusive, so index 0 is nonzero. This requires a little fixup here. We
-       * use a saturating unsigned subtraction so we don't read out-of-bounds.
+       * inclusive, so index 0 is nonzero: primitive 0 starts at 0 and reads
+       * nothing, as an indirect draw of nothing has no count buffer
+       * (mesa#17106: the load came first and its value was discarded).
        *
        * If we didn't prefix sum, there's only one element.
        */
-      uint prim_minus_1 = prefix_sum ? sub_sat(unrolled_id, 1u) : 0;
-      uint count = p->count_buffer[(prim_minus_1 * count_words) + count_index];
+      if (unrolled_id == 0)
+         return 0;
 
-      return unrolled_id == 0 ? 0 : count;
+      uint prim_minus_1 = prefix_sum ? unrolled_id - 1 : 0;
+      return p->count_buffer[(prim_minus_1 * count_words) + count_index];
    }
 }
 

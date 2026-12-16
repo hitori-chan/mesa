@@ -1254,6 +1254,10 @@ lower_gs_instancing(nir_shader *gs)
    unsigned nr_invocations = gs->info.gs.invocations;
    nir_function_impl *impl = nir_shader_get_entrypoint(gs);
 
+   /* The streams the shader emits to, for the end of each invocation below */
+   nir_shader_gather_info(gs, impl);
+   unsigned streams = gs->info.gs.active_stream_mask ?: 1;
+
    /* Each invocation can produce up to the shader-declared max_vertices, so
     * multiply it up for proper bounds check. Emitting more than the declared
     * max_vertices per invocation results in undefined behaviour, so erroneously
@@ -1283,10 +1287,13 @@ lower_gs_instancing(nir_shader *gs)
       b.cursor = nir_cf_reinsert(&list, b.cursor);
       nir_store_var(&b, i, nir_iadd_imm(&b, index, 1), ~0);
 
-      /* Make sure we end the primitive between invocations. If the geometry
-       * shader already ended the primitive, this will get optimized out.
+      /* Make sure we end the primitive between invocations, on every stream
+       * the shader emits to (mesa#17106: stream 0's alone let a strip run on
+       * across invocations on the others). If the geometry shader already
+       * ended the primitive, this will get optimized out.
        */
-      nir_end_primitive(&b);
+      u_foreach_bit(stream, streams)
+         nir_end_primitive(&b, .stream_id = stream);
    }
    nir_pop_loop(&b, loop);
 
