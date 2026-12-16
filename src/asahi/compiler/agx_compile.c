@@ -232,6 +232,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"crxblock", AGX_G15_LAT_CRXBLK, "G15: with crshare, a texture read in a block that follows its only predecessor reads the crs of one there at the same coordinates (a branch side's read, as Apple's), and a shared read's coordinate registers count as unread, so their copies go (agx3_share_crs)"},
    {"onegroup", AGX_G15_LAT_ONEGROUP, "G15: with xblock, a read whose first reader is that of a group's reads in flight joins that group, as Apple's, so the reader waits for one group in its own field, not for two in a wait instruction (agx_insert_waits)"},
    {"cr64", AGX_G15_LAT_CR64, "G15: a texture read (not a gather) whose coordinates find cr0-cr31 held by reads in flight takes crs up to cr63, as Apple's, not a wait (agx3_assign_crs)"},
+   {"pretry", AGX_G15_LAT_PRETRY, "G15: a preamble the allocator cannot fit is scheduled again with less of the file (120, then 88 halves) before it is dropped"},
    {"shrink", AGX_G15_LAT_SHRINK, "a vector load reads only the words its readers use, from the first of them, as Apple's (nir_opt_shrink_vectors in agx_optimize_loop_nir)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
@@ -6481,13 +6482,14 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
                               struct util_dynarray *binary,
                               struct agx_shader_info *out, bool own_tier,
-                              bool *again)
+                              bool *again, unsigned preamble_halfregs)
 {
    nir_index_blocks(impl);
    nir_index_ssa_defs(impl);
 
    agx_context *ctx = rzalloc(NULL, agx_context);
    ctx->early_own_tier = own_tier;
+   ctx->preamble_halfregs = preamble_halfregs;
    ctx->nir = nir;
    ctx->is_preamble = impl->function->is_preamble;
    ctx->out = out;
@@ -6864,13 +6866,36 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    struct agx_shader_info before = *out;
 
    unsigned offset = agx_compile_function_nir_impl(
-      nir, impl, key, binary, out, false, g15 ? &again : NULL);
+      nir, impl, key, binary, out, false, g15 ? &again : NULL, 0);
+
+   /* AGX_G15_LAT=pretry: a preamble cannot spill, and one the allocator
+    * cannot fit was dropped whole, its work moved into the main program. The
+    * level schedule keeps its reads under 152 halves by its own count, but
+    * the allocator's vectors leave holes. Five of Cyberpunk 2077's compute
+    * kernels lost their preambles so (one 898 instructions and 21:56 spills
+    * without, 613 and none with), and with the vector loads narrowed
+    * (AGX_G15_LAT=shrink) 42 of its lighting fragment shaders too (4,412
+    * instructions and 288:289 spills against 3,645 and 132:104). Scheduled
+    * again with less of the file, the preamble stays.
+    */
+   if (key->dev.gpu_generation >= 15 && impl->function->is_preamble &&
+       (agx_g15_latency() & AGX_G15_LAT_PRETRY)) {
+      static const unsigned halfregs[] = {120, 88};
+
+      for (unsigned i = 0; i < ARRAY_SIZE(halfregs) && out->preamble_too_big;
+           ++i) {
+         *out = before;
+         offset = agx_compile_function_nir_impl(nir, impl, key, binary, out,
+                                                false, NULL, halfregs[i]);
+      }
+   }
+
    if (!again)
       return offset;
 
    *out = before;
    return agx_compile_function_nir_impl(nir, impl, key, binary, out, true,
-                                        NULL);
+                                        NULL, 0);
 }
 
 static void
