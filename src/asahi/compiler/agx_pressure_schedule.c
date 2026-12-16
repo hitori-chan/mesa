@@ -1253,8 +1253,10 @@ agx_pressure_schedule(agx_context *ctx)
          sctx.ldfree = ldfree && ctx->is_preamble;
 
          if (plevel) {
+            signed halfregs = ctx->preamble_halfregs ? ctx->preamble_halfregs
+                                                     : PREAMBLE_HALFREGS;
             if (schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
-                                  PREAMBLE_HALFREGS, UINT32_MAX))
+                                  halfregs, UINT32_MAX))
                continue;
 
             sctx.target = budget;
