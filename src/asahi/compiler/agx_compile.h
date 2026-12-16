@@ -335,6 +335,13 @@ agx_compact_kernel_info(struct agx_shader_info *info)
  * (in the same steps; the disk cache ignores it). */
 #define AGX_G15_MAX_HALFREGS 188
 
+/* A main program's, with AGX_G15_SPILL=r95: r0-r95. Apple's compiler's limit
+ * of 96 registers is the file r0-r95; D3DMetal's Cyberpunk 2077 lighting
+ * shader uses r95 as a full register in its main program, and vkcompute's
+ * reg96, reg104 and reg112 run with the file ending there (r95probe). r97 is
+ * past it. */
+#define AGX_G15_MAX_MAIN_HALFREGS 192
+
 /* store_uvb_agx's BASE (G15's uvst, mesh.md): the kind in bits 1:0 (0 the
  * indices, 2 a vertex slot), and a wait for every load group after it */
 #define AGX_UVB_STORE_KIND    0x3

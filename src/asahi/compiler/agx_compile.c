@@ -255,6 +255,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"far", AGX_G15_SPILL_FAR, "G15: a join does not reload a value that only some of its predecessors hold in a register when its next use is 200 instructions or more away and every predecessor holding it has stored it already; it is filled at its use (compute_w_entry)"},
    {"join", AGX_G15_SPILL_JOIN, "G15: a join's live-in values take the registers of the predecessor that kept the most of them where the join's dominator had them, not always the first predecessor's: a value moved inside an if is moved back once at that side's end, not at every enclosing if's other side and the loop's back edge (reserve_live_in)"},
    {"top", AGX_G15_SPILL_TOP, "G15: where no value is wider than 8 halves, the register file ends at r93 as Apple's, not at r91, the last multiple of 8 halves: r92 and r93 hold values of 4 halves or fewer (agx_g15_file_align), in a program with no value bound below the file (live range splitting's fallback for one can find no region for what it moves: Elden Ring)"},
+   {"r95", AGX_G15_SPILL_R95, "G15: a main program's register file ends at r95, as Apple's (Cyberpunk 2077's lighting shader uses r95), not r93; a constant program's stays at r93 (agx_g15_file_halfregs)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -321,6 +322,17 @@ uint32_t
 agx_g15_spill(void)
 {
    return debug_get_option_agx_g15_spill();
+}
+
+/* The halves a G15 program may allocate: a main program's file ends at r95
+ * with AGX_G15_SPILL=r95, a constant program's at r93 (agx_compile.h) */
+unsigned
+agx_g15_file_halfregs(bool preamble)
+{
+   if (!preamble && (agx_g15_spill() & AGX_G15_SPILL_R95))
+      return AGX_G15_MAX_MAIN_HALFREGS;
+
+   return AGX_G15_MAX_HALFREGS;
 }
 
 /* The arms in force, for the drivers' cache keys: AGX_G15_LAT in bits 0 up,

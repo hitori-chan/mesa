@@ -782,6 +782,7 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
                  signed *own, bool *over, signed *peak)
 {
    BITSET_WORD *live = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
+   const signed file = agx_g15_file_halfregs(ctx->is_preamble);
    signed max = 0;
 
    agx_foreach_block(ctx, block) {
@@ -802,9 +803,11 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
       return -1;
 
    /* A shader that will spill has no tier of its own: its blocks under the
-    * register file still have room, and a block over it keeps its own peak
-    * (pressure_schedule_block), so the early issue adds no demand there */
-   if (max > AGX_G15_MAX_HALFREGS) {
+    * register file (a main program's to r95 with AGX_G15_SPILL=r95) still
+    * have room, and a block over it keeps its own peak
+    * (pressure_schedule_block), so the early issue adds no demand there. The
+    * tiers the early issue may take below stay within r93. */
+   if (max > file) {
       if (!(agx_g15_latency() & AGX_G15_LAT_SPILLED))
          return -1;
 
@@ -813,7 +816,7 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
       /* AGX_G15_SPILL_BUDGET=N sets the target, past the registers too: the
        * spiller then pays for it. 0 keeps it within them. */
       signed n = agx_g15_spill_budget();
-      *own = (n > 0 ? n : AGX_G15_MAX_HALFREGS) - 16;
+      *own = (n > 0 ? n : file) - 16;
       return *own;
    }
 
@@ -952,7 +955,7 @@ loop_through_over(agx_context *ctx, BITSET_WORD **thru, const uint8_t *size,
          }
       }
 
-      bool over = max > AGX_G15_MAX_HALFREGS;
+      bool over = max > (signed)agx_g15_file_halfregs(ctx->is_preamble);
       any |= over;
 
       if (over)
@@ -1154,7 +1157,7 @@ agx_pressure_schedule(agx_context *ctx)
                 (agx_g15_latency() & AGX_G15_LAT_XTHRU) &&
                 (over || peak + (ctx->g15_tex_base ? AGX_G15_TEX_BASE_REG + 8
                                                    : 0) >
-                            AGX_G15_MAX_HALFREGS);
+                            (signed)agx_g15_file_halfregs(false));
    BITSET_WORD **thru =
       loopthru ? loop_through(ctx, memctx)
       : xthru  ? rzalloc_array(memctx, BITSET_WORD *, ctx->num_blocks)

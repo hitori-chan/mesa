@@ -194,12 +194,14 @@ enum agx_g15_spill {
    AGX_G15_SPILL_FAR = BITFIELD_BIT(6),
    AGX_G15_SPILL_TOP = BITFIELD_BIT(7),
    AGX_G15_SPILL_JOIN = BITFIELD_BIT(8),
+   AGX_G15_SPILL_R95 = BITFIELD_BIT(9),
 };
 
 #define AGX_G15_SPILL_DEFAULT                                                  \
    (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP | AGX_G15_SPILL_PHI |               \
     AGX_G15_SPILL_WANT | AGX_G15_SPILL_PACK | AGX_G15_SPILL_IMMPHI |          \
-    AGX_G15_SPILL_FAR | AGX_G15_SPILL_TOP | AGX_G15_SPILL_JOIN)
+    AGX_G15_SPILL_FAR | AGX_G15_SPILL_TOP | AGX_G15_SPILL_JOIN |              \
+    AGX_G15_SPILL_R95)
 
 /* AGX_G15_PRE, the preamble's code beside Apple's constant programs (default
  * all four; none turns them off): scal, a uniform store of each element, not of a vector gathered into
@@ -287,6 +289,7 @@ int32_t agx_g15_cs_tex_budget(void);
 int32_t agx_g15_spill_budget(void);
 uint32_t agx_g15_texops(void);
 uint32_t agx_g15_spill(void);
+unsigned agx_g15_file_halfregs(bool preamble);
 
 /* G15: the end, in 16-bit units, of the uniforms a q5.6 level or bias reaches.
  * F42's (a read beside an immediate layer, AGX_G15_TEXOPS=layer0) is a 9-bit

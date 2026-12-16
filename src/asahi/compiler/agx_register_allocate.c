@@ -1964,7 +1964,7 @@ lower_exports(agx_context *ctx)
    agx_emit_parallel_copies(&b, copies, nr, ctx->max_used_register_slots);
 }
 
-/* G15: the register file ends at AGX_G15_MAX_HALFREGS (or at AGX_G15_MAX_REG),
+/* G15: the register file ends at agx_g15_file_halfregs (or at AGX_G15_MAX_REG),
  * past any preloaded or exported register, rounded down to a multiple of the
  * widest vector and of 8 halves, as the register file must be
  * (reg_file_alignment in agx_ra) */
@@ -2043,7 +2043,7 @@ agx_g15_file_align(agx_context *ctx, unsigned max_ncomps)
 static unsigned
 agx_g15_max_regs(agx_context *ctx)
 {
-   unsigned halfregs = AGX_G15_MAX_HALFREGS;
+   unsigned halfregs = agx_g15_file_halfregs(ctx->is_preamble);
    unsigned max_ncomps = 8;
 
    unsigned max_reg = agx_g15_max_reg();
