@@ -232,6 +232,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"crxblock", AGX_G15_LAT_CRXBLK, "G15: with crshare, a texture read in a block that follows its only predecessor reads the crs of one there at the same coordinates (a branch side's read, as Apple's), and a shared read's coordinate registers count as unread, so their copies go (agx3_share_crs)"},
    {"onegroup", AGX_G15_LAT_ONEGROUP, "G15: with xblock, a read whose first reader is that of a group's reads in flight joins that group, as Apple's, so the reader waits for one group in its own field, not for two in a wait instruction (agx_insert_waits)"},
    {"cr64", AGX_G15_LAT_CR64, "G15: a texture read (not a gather) whose coordinates find cr0-cr31 held by reads in flight takes crs up to cr63, as Apple's, not a wait (agx3_assign_crs)"},
+   {"shrink", AGX_G15_LAT_SHRINK, "a vector load reads only the words its readers use, from the first of them, as Apple's (nir_opt_shrink_vectors in agx_optimize_loop_nir)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -5362,6 +5363,13 @@ agx_optimize_loop_nir(nir_shader *nir)
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_copy_prop);
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_remove_phis);
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_dce);
+
+      /* A vector load of which only some words are read loads those alone,
+       * its start moved to the first: Cyberpunk 2077's lighting shader read
+       * 61 of the 80 words its light loop loaded, all Apple's loaded */
+      if (agx_g15_latency() & AGX_G15_LAT_SHRINK)
+         NIR_LOOP_PASS(progress, skip, nir, nir_opt_shrink_vectors, true);
+
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_dead_cf);
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_cse);
 
