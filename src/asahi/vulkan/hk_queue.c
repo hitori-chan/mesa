@@ -1808,7 +1808,7 @@ hk_tr_submit_end(void)
  * other times only, its end printed 0) and its line
  */
 static struct hk_tr_slot
-hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
+hk_tr_cs(struct hk_device *dev, struct hk_tr_sub *s, const struct hk_cs *cs)
 {
    struct hk_tr_slot r = {0};
 
@@ -1844,6 +1844,13 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
       fprintf(tr_passlog, " zls=%x", zls);
       if (cs->cr.tr_bar)
          fprintf(tr_passlog, " bar=%u", cs->cr.tr_bar);
+      /* the render's primitives (? where a draw's count is not known on the
+       * CPU) and its small-render flags (hk_small_render_flags) */
+      if (cs->cr.prims_unknown)
+         fprintf(tr_passlog, " prims=?");
+      else
+         fprintf(tr_passlog, " prims=%u", cs->cr.prims);
+      fprintf(tr_passlog, " sm=%x", hk_small_render_flags(dev, cs));
    }
    fprintf(tr_passlog, " cmds=%u calls=%u", cs->stats.cmds, cs->stats.calls);
    if (cs->type == HK_CS_VDM)
@@ -1919,7 +1926,7 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
              unsigned *nr_cdm, struct hk_tr_sub *tr)
 {
    /* [tr] HK_TR_PASSLOG */
-   struct hk_tr_slot tr_slot = hk_tr_cs(tr, cs);
+   struct hk_tr_slot tr_slot = hk_tr_cs(dev, tr, cs);
 
    /* Barrier on previous command */
    struct drm_asahi_cmd_header header =
