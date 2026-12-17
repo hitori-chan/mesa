@@ -773,12 +773,11 @@ struct hk_cs {
       uint32_t calls, cmds, flushes, merged;
    } stats;
 
-   /* Timestamp writes. Currently just compute end / fragment end. We could
-    * flesh this out later if we want finer info. (We will, but it's not
-    * required for conformance.)
+   /* Timestamp writes: compute end / fragment end, and a compute stream's
+    * start, written before its first launch
     */
    struct {
-      struct agx_timestamp_req end;
+      struct agx_timestamp_req start, end;
    } timestamp;
 
    /* Remaining state is for graphics only, ignored for compute */
@@ -815,7 +814,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
 {
    assert(a->type == HK_CS_CDM && b->type == HK_CS_CDM);
    assert(a->cmd == b->cmd);
-   assert(!a->timestamp.end.handle);
+   assert(!a->timestamp.end.handle && !b->timestamp.start.handle);
    assert(!a->cdm_unordered && "a stream ends ordered (hk_cdm_order)");
 
    agx_cdm_jump(a->current, b->addr);
@@ -828,7 +827,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->scratch.cs.main |= b->scratch.cs.main;
    a->scratch.cs.preamble |= b->scratch.cs.preamble;
 
-   a->timestamp = b->timestamp;
+   a->timestamp.end = b->timestamp.end;
 
    a->cr.wait_stores |= b->cr.wait_stores;
    a->cr.wait_cdm_ts |= b->cr.wait_cdm_ts;
@@ -1271,7 +1270,8 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
        * (hk_CmdWriteTimestamp2): such a stream gets one thread to launch.
        * Not needed for macOS 14's firmware, harmless there.
        */
-      if (ptr == &cmd->current_cs.cs && cs->timestamp.end.addr &&
+      if (ptr == &cmd->current_cs.cs &&
+          (cs->timestamp.start.addr || cs->timestamp.end.addr) &&
           !cs->stats.cmds)
          hk_dispatch_timestamp_nop(cmd);
 
