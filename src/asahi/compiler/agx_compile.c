@@ -334,6 +334,13 @@ agx_g15_spill(void)
 /* The ALU instructions of an if's two sides that are run on every lane, a
  * select picking the result (nir_opt_peephole_select); a G15 arm */
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_if_limit, "AGX_G15_IF_LIMIT", 8)
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_roc_dist, "AGX_G15_ROCDIST", 0)
+
+unsigned
+agx_g15_roc_dist(void)
+{
+   return debug_get_option_agx_g15_roc_dist();
+}
 
 unsigned
 agx_g15_if_limit(void)
@@ -367,6 +374,9 @@ agx_g15_latency_key(void)
 
    if (agx_g15_max_reg())
       key ^= 0x9e3779b97f4a7c15ull * (1 + (uint64_t)agx_g15_max_reg());
+
+   if (agx_g15_roc_dist())
+      key ^= 0xd6e8feb86659fd93ull * (1 + (uint64_t)agx_g15_roc_dist());
 
    if (agx_g15_spill_budget())
       key ^= 0xc4ceb9fe1a85ec53ull *

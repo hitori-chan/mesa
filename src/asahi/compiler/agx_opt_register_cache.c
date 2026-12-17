@@ -118,7 +118,14 @@ agx_opt_register_cache(agx_context *ctx)
        */
       BITSET_DECLARE(alu_reads, AGX_NUM_REGS) = {0};
 
+      /* AGX_G15_ROCDIST=N: a hint only for a read at most N instructions
+       * ahead, the position counted from the block's end */
+      const unsigned dist = agx_g15_roc_dist();
+      unsigned at[AGX_NUM_REGS], pos = 0;
+
       agx_foreach_instr_in_block_rev(block, I) {
+         pos++;
+
          /* agx_opt_break_if moves a break into the block after its if, which is
           * not a predecessor of the loop's end: what the end reads is live here.
           */
@@ -130,12 +137,14 @@ agx_opt_register_cache(agx_context *ctx)
             uint64_t reg = I->dest[d].value;
             unsigned nr = agx_index_size_16(I->dest[d]);
 
-            I->dest[d].cache = BITSET_TEST(alu_reads, I->dest[d].value);
+            I->dest[d].cache = BITSET_TEST(alu_reads, I->dest[d].value) &&
+                               (!dist || pos - at[reg] <= dist);
             BITSET_CLEAR_COUNT(alu_reads, reg, nr);
          }
 
          agx_foreach_reg_src(I, s) {
-            I->src[s].cache = BITSET_TEST(alu_reads, I->src[s].value);
+            I->src[s].cache = BITSET_TEST(alu_reads, I->src[s].value) &&
+                              (!dist || pos - at[I->src[s].value] <= dist);
          }
 
          agx_foreach_reg_src(I, s) {
@@ -161,8 +170,12 @@ agx_opt_register_cache(agx_context *ctx)
              * probably good enough, though, and it's not clear how to do much
              * better given our limited understanding of the hardware.
              */
-            if (agx_is_alu(I))
+            if (agx_is_alu(I)) {
                BITSET_SET_COUNT(alu_reads, reg, nr);
+
+               for (unsigned h = 0; h < nr; ++h)
+                  at[reg + h] = pos;
+            }
 
             assert(!(I->src[s].discard && I->src[s].cache));
          }
