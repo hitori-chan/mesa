@@ -201,7 +201,19 @@ struct spill_ctx {
 
    /* If true, we cannot use scratch and must only rematerialize. */
    bool remat_only;
+
+   /* The rematerializable values whose memory copy the program's start writes
+    * for a spilled phi (insert_coupling_code), each counted once in the file */
+   BITSET_WORD *remat_mem;
 };
+
+/* A memory value's slots as agx_ra counts them: a word at least on G15 */
+static unsigned
+mem_slots(agx_context *ctx, agx_index mem)
+{
+   unsigned slots = util_next_power_of_two(agx_index_size_16(mem));
+   return ctx->key->dev.gpu_generation >= 15 ? MAX2(slots, 2) : slots;
+}
 
 static inline struct spill_block *
 spill_block(struct spill_ctx *ctx, agx_block *block)
@@ -506,6 +518,9 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          agx_index mem = agx_temp_like(ctx->shader, I->dest[0]);
          assert(mem.memory);
 
+         /* Live from the program's start: agx_ra sizes the file for it */
+         ctx->shader->spill_phi_temp_slots += mem_slots(ctx->shader, mem);
+
          agx_index gpr = agx_temp_like(ctx->shader, I->dest[0]);
          gpr.memory = false;
 
@@ -542,6 +557,14 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
 
          remat_to(&b, tmp, ctx, node);
          agx_mov_to(&b, agx_index_as_mem(idx, ctx->spill_base), tmp);
+
+         /* Its memory copy is written at the program's start too, so it is
+          * live from there, which the demand did not count */
+         if (!BITSET_TEST(ctx->remat_mem, node)) {
+            BITSET_SET(ctx->remat_mem, node);
+            ctx->shader->spill_phi_temp_slots +=
+               mem_slots(ctx->shader, agx_index_as_mem(idx, ctx->spill_base));
+         }
       }
 
       /* Use the spilled version */
@@ -1422,6 +1445,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    }
 
    /* Now that all blocks are processed separately, stitch it together */
+   BITSET_WORD *remat_mem = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    agx_foreach_block(ctx, block) {
       struct spill_ctx sctx = {
          .memctx = memctx,
@@ -1436,6 +1460,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .W = W,
          .S = S,
          .spill_base = n,
+         .remat_mem = remat_mem,
       };
 
       agx_foreach_predecessor(block, pred) {

@@ -2334,7 +2334,15 @@ agx_ra(agx_context *ctx)
    if (spilling || remat) {
       assert((remat || can_spill) && "this shader cannot spill");
 
+      ctx->spill_phi_temp_slots = 0;
       agx_spill(ctx, max_possible_regs, remat);
+
+      /* The spiller's constant-source temporaries and the memory copies of
+       * rematerialized phi sources, written at the program's start, were not
+       * live there before it, so the demand does not bound them: the file
+       * takes their slots too */
+      num_spill_slots += ctx->spill_phi_temp_slots;
+      ctx->max_used_register_slots = MAX2(AGX_NUM_REGS, num_spill_slots);
 
       /* After spilling, recalculate liveness and demand */
       agx_compute_liveness(ctx);
