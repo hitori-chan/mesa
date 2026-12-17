@@ -1047,7 +1047,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (result != VK_SUCCESS)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
 
-   if (dev->dev.debug & AGX_DBG_SYNC) {
+   /* A failed submission may have taken a timeline point it never armed */
+   if (result == VK_SUCCESS && (dev->dev.debug & AGX_DBG_SYNC)) {
       /* Wait for completion */
       int err = drmSyncobjTimelineWait(
          dev->dev.fd, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
