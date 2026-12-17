@@ -6193,6 +6193,14 @@ a3_hints(const agx_instr *I)
    }
 }
 
+/* Whether the packer gives I's register operands the cache hint: G15's
+ * operand cache model (agx_opt_register_cache) takes these as its users */
+bool
+agx3_takes_cache_hint(const agx_instr *I)
+{
+   return a3_hints(I) & BITFIELD_BIT(A3_CACHE);
+}
+
 static void a3_pack_instr(struct util_dynarray *emission,
                           struct util_dynarray *fixups, const agx_instr *I,
                           unsigned scratch_B, uint32_t hints, unsigned *emitted,

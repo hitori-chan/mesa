@@ -344,6 +344,14 @@ agx_g15_roc_dist(void)
 
 DEBUG_GET_ONCE_BOOL_OPTION(agx_g15_roc_across, "AGX_G15_ROCX", false)
 
+DEBUG_GET_ONCE_BOOL_OPTION(agx_g15_roc_model, "AGX_G15_ROCM", false)
+
+bool
+agx_g15_roc_model(void)
+{
+   return debug_get_option_agx_g15_roc_model();
+}
+
 bool
 agx_g15_roc_across(void)
 {
@@ -388,6 +396,9 @@ agx_g15_latency_key(void)
 
    if (agx_g15_roc_across())
       key ^= 0x94d049bb133111ebull;
+
+   if (agx_g15_roc_model())
+      key ^= 0xbf58476d1ce4e5b9ull;
 
    if (agx_g15_spill_budget())
       key ^= 0xc4ceb9fe1a85ec53ull *
