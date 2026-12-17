@@ -131,16 +131,6 @@ can_lower_list(struct exec_list *list, nir_block *header)
    return true;
 }
 
-static bool
-is_one_trip(nir_loop *loop)
-{
-   nir_block *header = nir_loop_first_block(loop);
-
-   return !nir_loop_has_continue_construct(loop) &&
-          nir_block_num_preds(header) == 1 && !falls_through(&loop->body) &&
-          can_lower_list(&loop->body, header);
-}
-
 /* Whether a break to this loop sits in the list, at any depth */
 static bool
 list_breaks(struct exec_list *list)
@@ -157,6 +147,19 @@ list_breaks(struct exec_list *list)
    }
 
    return false;
+}
+
+static bool
+is_one_trip(nir_loop *loop)
+{
+   nir_block *header = nir_loop_first_block(loop);
+
+   /* A loop no break leaves halts on every path, so nothing after it runs;
+    * where its body's last block ends in that halt, nir_cf_reinsert could not
+    * join it to the code after the loop */
+   return !nir_loop_has_continue_construct(loop) &&
+          nir_block_num_preds(header) == 1 && !falls_through(&loop->body) &&
+          list_breaks(&loop->body) && can_lower_list(&loop->body, header);
 }
 
 /* Whether lowering the list puts code under if (go): lower_if's last case.
