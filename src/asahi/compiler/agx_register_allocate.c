@@ -1231,6 +1231,14 @@ try_coalesce_with(struct ra_ctx *rctx, agx_index ssa, unsigned count,
    return true;
 }
 
+/* AGX_G15_SPILL=split */
+static bool
+ra_split_arm(const agx_context *ctx)
+{
+   return ctx->key->dev.gpu_generation >= 15 &&
+          (agx_g15_spill() & AGX_G15_SPILL_SPLIT);
+}
+
 /* AGX_G15_SPILL=phi */
 static bool
 ra_phi_arm(const agx_context *ctx)
@@ -1385,6 +1393,34 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
                 (reg % align) == 0 && reg + align <= bound)
                return reg;
          }
+      }
+   }
+
+   /* G15: a vector split into a join's sources goes where the join's other
+    * sources are, each component at its own offset from the vector's base */
+   if (collect_phi && collect_phi->op == AGX_OPCODE_SPLIT &&
+       ra_split_arm(rctx->shader)) {
+      unsigned width = agx_size_align_16(agx_split_width(collect_phi));
+
+      agx_foreach_ssa_dest(collect_phi, s) {
+         unsigned v = collect_phi->dest[s].value;
+         unsigned web = phi_web_find(rctx->phi_web, v);
+         unsigned reg;
+
+         if (rctx->want && rctx->want[v])
+            reg = rctx->want[v] - 1;
+         else if (rctx->phi_web[web].assigned)
+            reg = rctx->phi_web[web].reg;
+         else
+            continue;
+
+         if (reg < s * width)
+            continue;
+
+         unsigned base = reg - s * width;
+         if ((base % align) == 0 && base + count <= bound &&
+             !BITSET_TEST_COUNT(rctx->used_regs[cls], base, count))
+            return base;
       }
    }
 
