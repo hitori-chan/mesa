@@ -107,6 +107,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_ONEGROUP = BITFIELD64_BIT(35),
    AGX_G15_LAT_SHRINK = BITFIELD64_BIT(36),
    AGX_G15_LAT_PRETRY = BITFIELD64_BIT(37),
+   AGX_G15_LAT_FILLEARLY = BITFIELD64_BIT(38),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
