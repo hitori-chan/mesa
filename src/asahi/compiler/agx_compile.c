@@ -350,6 +350,15 @@ agx_g15_pad(void)
    return debug_get_option_agx_g15_pad();
 }
 
+/* [tr] AGX_G15_PADENTRY=N: the same at the program's start (agx_pad_loops) */
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_pad_entry, "AGX_G15_PADENTRY", 0)
+
+unsigned
+agx_g15_pad_entry(void)
+{
+   return debug_get_option_agx_g15_pad_entry();
+}
+
 uint64_t
 agx_g15_latency_key(void)
 {
@@ -408,6 +417,8 @@ agx_g15_latency_key(void)
 
    if (agx_g15_pad())
       key ^= 0x2545f4914f6cdd1dull * (1 + (uint64_t)agx_g15_pad());
+   if (agx_g15_pad_entry())
+      key ^= 0x9e6c63d0676a9a99ull * (1 + (uint64_t)agx_g15_pad_entry());
 
    return key;
 }
@@ -419,10 +430,75 @@ agx_g15_latency_key(void)
  * what N more instructions an iteration cost. A probe; never on by default.
  */
 static void
-agx_pad_loops(agx_context *ctx, unsigned n)
+agx_pad_copies(agx_context *ctx, agx_cursor cursor, const BITSET_WORD *live,
+               unsigned n)
 {
    unsigned halves = MIN2(ctx->max_reg + 1, AGX_NUM_REGS);
+   unsigned dead[AGX_NUM_REGS / 2], nr_dead = 0;
 
+   for (unsigned r = 2; r + 2 <= halves; r += 2) {
+      if (!BITSET_TEST_COUNT(live, r, 2))
+         dead[nr_dead++] = r;
+   }
+
+   if (!nr_dead)
+      return;
+
+   agx_builder b = agx_init_builder(ctx, cursor);
+
+   for (unsigned i = 0; i < n; ++i) {
+      agx_index r = agx_register(dead[i % nr_dead], AGX_SIZE_32);
+      agx_mov_to(&b, r, r);
+   }
+}
+
+/* AGX_G15_PADENTRY: at the start of a program with a loop, after the
+ * preloads; the registers live there are the start block's live-in, which the
+ * preloads define */
+static void
+agx_pad_entry(agx_context *ctx, unsigned n)
+{
+   bool loop = false;
+   agx_foreach_block(ctx, block)
+      loop |= block->loop_header;
+
+   if (!loop)
+      return;
+
+   agx_compute_postra_liveness(ctx);
+   agx_block *start = agx_start_block(ctx);
+   agx_cursor cursor = agx_before_function(ctx);
+
+   BITSET_DECLARE(live, AGX_NUM_REGS);
+   memcpy(live, start->reg_live_out, sizeof(live));
+
+   agx_foreach_instr_in_block_rev(start, I) {
+      if (I->op == AGX_OPCODE_PRELOAD)
+         break;
+
+      agx_foreach_reg_dest(I, d)
+         BITSET_CLEAR_COUNT(live, I->dest[d].value,
+                            agx_index_size_16(I->dest[d]));
+      agx_foreach_reg_src(I, s)
+         BITSET_SET_COUNT(live, I->src[s].value, agx_index_size_16(I->src[s]));
+   }
+
+   /* The preloads' registers are live after them */
+   agx_foreach_instr_in_block(start, I) {
+      if (I->op != AGX_OPCODE_PRELOAD)
+         break;
+
+      agx_foreach_reg_dest(I, d)
+         BITSET_SET_COUNT(live, I->dest[d].value,
+                          agx_index_size_16(I->dest[d]));
+   }
+
+   agx_pad_copies(ctx, cursor, live, n);
+}
+
+static void
+agx_pad_loops(agx_context *ctx, unsigned n)
+{
    /* Only registers dead at the pad: none has a read in flight, and the copy
     * changes nothing a later instruction reads
     */
@@ -454,21 +530,7 @@ agx_pad_loops(agx_context *ctx, unsigned n)
                              agx_index_size_16(I->src[s]));
       }
 
-      unsigned dead[AGX_NUM_REGS / 2], nr_dead = 0;
-      for (unsigned r = 2; r + 2 <= halves; r += 2) {
-         if (!BITSET_TEST_COUNT(live, r, 2))
-            dead[nr_dead++] = r;
-      }
-
-      if (!nr_dead)
-         continue;
-
-      agx_builder b = agx_init_builder(ctx, agx_after_block_logical(block));
-
-      for (unsigned i = 0; i < n; ++i) {
-         agx_index r = agx_register(dead[i % nr_dead], AGX_SIZE_32);
-         agx_mov_to(&b, r, r);
-      }
+      agx_pad_copies(ctx, agx_after_block_logical(block), live, n);
    }
 }
 
@@ -6733,6 +6795,10 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    if (agx_g15_pad() && ctx->key->dev.gpu_generation >= 15 &&
        ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
       agx_pad_loops(ctx, agx_g15_pad());
+
+   if (agx_g15_pad_entry() && ctx->key->dev.gpu_generation >= 15 &&
+       ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble)
+      agx_pad_entry(ctx, agx_g15_pad_entry());
 
    agx_lower_pseudo(ctx);
 
