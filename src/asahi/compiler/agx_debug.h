@@ -242,7 +242,9 @@ uint32_t agx_g15_pre(void);
  * around one may then be unrolled, not kept rolled as it was; otflag (on),
  * with onetrip, also the loops whose breaks need a flag; otundef (on), with
  * otflag in a loop, the body's variables undefined where the flag says a
- * break was taken, not carried round the loop around */
+ * break was taken, not carried round the loop around; selhoist (on), a min,
+ * max, and or or of two selects on one condition that pick one value on the
+ * same side is one select of the op (agx_nir_hoist_selects) */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
@@ -251,11 +253,13 @@ enum agx_g15_cf {
    AGX_G15_CF_OTUNROLL = BITFIELD_BIT(4),
    AGX_G15_CF_OTFLAG = BITFIELD_BIT(5),
    AGX_G15_CF_OTUNDEF = BITFIELD_BIT(6),
+   AGX_G15_CF_SELHOIST = BITFIELD_BIT(7),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
    (AGX_G15_CF_JMP | AGX_G15_CF_TGBAR | AGX_G15_CF_ELSEC |                    \
-    AGX_G15_CF_ONETRIP | AGX_G15_CF_OTFLAG | AGX_G15_CF_OTUNDEF)
+    AGX_G15_CF_ONETRIP | AGX_G15_CF_OTFLAG | AGX_G15_CF_OTUNDEF |             \
+    AGX_G15_CF_SELHOIST)
 
 uint32_t agx_g15_cf(void);
 
