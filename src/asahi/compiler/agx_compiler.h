@@ -668,6 +668,10 @@ typedef struct {
    /* Max used registers, either physical registers or spill slots */
    unsigned max_used_register_slots;
 
+   /* The memory slots of the values the spiller adds that copy nothing live
+    * before it: a spilled phi's constant or uniform source (agx_spill) */
+   unsigned spill_phi_temp_slots;
+
    /* Promoted constants. These will be appended to the binary at the end. */
    uint16_t rodata[512];
 } agx_context;
