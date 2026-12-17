@@ -1429,34 +1429,16 @@ hk_patch_chains(struct hk_device *dev, struct hk_queue *queue,
    return true;
 }
 
-/* The depth and stencil loads of a chain's first stream, the rest of its
- * last's (genxml's ZLS Control) */
+/* The depth and stencil loads and stores of a chain, of joined passes or of
+ * one pass's suspended parts: the first stream's loads and the last one's
+ * stores (genxml's ZLS Control), each aspect loaded only if a stream of the
+ * chain reads or writes it, and stored only if one writes it, as hk_trim_zls
+ * does for one stream. The streams' words before that trim, which knew only
+ * their own part: a part that only wrote depth and a later one that only
+ * tested stencil left neither the depth's store nor the stencil's load. */
 static void
-hk_chain_zls(struct agx_zls_control_packed *out,
-             const struct agx_zls_control_packed *first,
-             const struct agx_zls_control_packed *last)
-{
-   agx_unpack(NULL, first, ZLS_CONTROL, f);
-   agx_unpack(NULL, last, ZLS_CONTROL, l);
-
-   l.z_load = f.z_load;
-   l.z_load_tiling = f.z_load_tiling;
-   l.z_load_compress = f.z_load_compress;
-   l.s_load = f.s_load;
-   l.s_load_tiling = f.s_load_tiling;
-   l.s_load_compress = f.s_load_compress;
-
-   AGX_ZLS_CONTROL_pack((uint32_t *)out, &l);
-}
-
-/* The depth and stencil loads and stores of a chain that joins passes: the
- * first stream's loads and the last one's stores as hk_chain_zls, each aspect
- * loaded only if a pass of the chain reads or writes it, and stored only if
- * one writes it, as hk_trim_zls does for one pass's stream. The streams'
- * words before that trim, which knew only their own pass. */
-static void
-hk_join_zls(struct agx_zls_control_packed *out, struct hk_cs **all,
-            const struct hk_chain_span *span)
+hk_chain_zls(struct agx_zls_control_packed *out, struct hk_cs **all,
+             const struct hk_chain_span *span)
 {
    const struct hk_cs *first = all[span->first], *last = all[span->last];
    uint8_t use = 0;
@@ -1528,12 +1510,7 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
 
    *merged = *first;
    merged->cr.eot.main = last->cr.eot.main;
-   if (span->joins) {
-      hk_join_zls(&merged->cr.zls_control, all, span);
-   } else {
-      hk_chain_zls(&merged->cr.zls_control, &first->cr.zls_control,
-                   &last->cr.zls_control);
-   }
+   hk_chain_zls(&merged->cr.zls_control, all, span);
 
    /* G15: depth-only (bit 0) only if each of its passes' streams is */
    bool depth_only = true;
