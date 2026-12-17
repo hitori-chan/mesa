@@ -3543,12 +3543,16 @@ static void dump_shader_ir(
       struct hk_api_shader *obj, struct hk_shader* shader, nir_shader* nir,
       FILE *debug_nir_stream, FILE *debug_agx_stream);
 
-VkResult
-hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
-                  const struct vk_graphics_pipeline_state *state,
-                  const struct vk_features *vk_features,
-                  const VkAllocationCallbacks *pAllocator,
-                  struct hk_api_shader **shader_out)
+/* RT_KERNEL: a ray-tracing pipeline's kernel, which hk_rt_pipeline.c runs as
+ * the dispatcher when its stack passes what a thread can have, so its stack
+ * is not refused here
+ */
+static VkResult
+hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info,
+                      const struct vk_graphics_pipeline_state *state,
+                      const struct vk_features *vk_features,
+                      const VkAllocationCallbacks *pAllocator, bool rt_kernel,
+                      struct hk_api_shader **shader_out)
 {
    VkResult result;
    enum hk_feature_key features = hk_make_feature_key(vk_features);
@@ -3706,13 +3710,10 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                               NULL, info->set_layout_count);
 
             if (result != VK_SUCCESS) {
-               ralloc_free(variants[v].in);
+               /* Each variant before v was freed once it compiled */
+               for (unsigned w = v; w < ARRAY_SIZE(variants); ++w)
+                  ralloc_free(variants[w].in);
                hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
-               ralloc_free(nir);
-               ralloc_free(pre_gs);
-               ralloc_free(count);
-               ralloc_free(rast);
-               ralloc_free(rast_cons);
                return result;
             }
 
@@ -3986,6 +3987,26 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
       }
 
       ralloc_free(nir);
+
+      /* A G15 compute program's stack is what its entry program's specTPR
+       * word count can say, as a graphics one's (hk_compile_nir)
+       */
+      if (sw_stage == MESA_SHADER_COMPUTE && !rt_kernel &&
+          dev->dev.params.gpu_generation >= 15 &&
+          shader->b.info.stack_size > AGX_ESL_MAX_STACK_B) {
+         result = vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                            "the compute program's stack takes %u B of the %u "
+                            "a thread can have",
+                            shader->b.info.stack_size, AGX_ESL_MAX_STACK_B);
+         if (dump_vk) {
+            fclose(debug_agx_stream);
+            fclose(debug_nir_stream);
+            free(debug_agx_buffer);
+            free(debug_nir_buffer);
+         }
+         hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+         return result;
+      }
    }
 
    if (dump_vk) {
@@ -3999,6 +4020,17 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
 
    *shader_out = obj;
    return VK_SUCCESS;
+}
+
+VkResult
+hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
+                  const struct vk_graphics_pipeline_state *state,
+                  const struct vk_features *vk_features,
+                  const VkAllocationCallbacks *pAllocator,
+                  struct hk_api_shader **shader_out)
+{
+   return hk_compile_shader_any(dev, info, state, vk_features, pAllocator,
+                                false, shader_out);
 }
 
 static void
@@ -4523,7 +4555,8 @@ hk_compile_rt_kernel(struct hk_device *dev, struct vk_shader_compile_info *info,
    hk_lower_nir(dev, info->nir, info->robustness, false, info->set_layout_count,
                 info->set_layouts, hk_make_feature_key(features));
 
-   return hk_compile_shader(dev, info, NULL, features, pAllocator, shader_out);
+   return hk_compile_shader_any(dev, info, NULL, features, pAllocator, true,
+                                shader_out);
 }
 
 static VkResult
