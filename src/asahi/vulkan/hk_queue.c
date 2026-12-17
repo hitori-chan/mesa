@@ -1946,7 +1946,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    hk_clear_fast_report(dev, false);
 
-   if (dev->dev.debug & AGX_DBG_SYNC) {
+   /* A failed submission may have taken a timeline point it never armed */
+   if (result == VK_SUCCESS && (dev->dev.debug & AGX_DBG_SYNC)) {
       /* Wait for completion */
       int err = drmSyncobjTimelineWait(
          dev->dev.fd, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
