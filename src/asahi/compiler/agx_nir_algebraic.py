@@ -146,6 +146,21 @@ opt_selects.extend([
          ('ixor', b, ('bcsel', a, 0, 1 << 31))),
 ])
 
+# op(select(c, x, y), select(c, x, z)) is select(c, x, op(y, z)) for an op
+# whose op(x, x) is x, bit for bit: one select, not two. A chain folds to one
+# select (a uniform condition's choice of zero or each gathered texel, then
+# their max: Cyberpunk 2077's longest compute kernel, 4 selects and 3 maxes a
+# gather, 1 and 3 in Apple's).
+hoist_selects = []
+for op in ['fmin_agx', 'fmax_agx', 'fmin', 'fmax', 'imin', 'imax', 'umin',
+           'umax', 'iand', 'ior']:
+    hoist_selects.extend([
+        ((op, ('bcsel(is_used_once)', a, b, c), ('bcsel(is_used_once)', a, b, d)),
+         ('bcsel', a, b, (op, c, d))),
+        ((op, ('bcsel(is_used_once)', a, c, b), ('bcsel(is_used_once)', a, d, b)),
+         ('bcsel', a, (op, c, d), b)),
+    ])
+
 fuse_extr = []
 for start in range(32):
     fuse_extr.extend([
@@ -397,6 +412,8 @@ def run():
                                       lower_selects).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_selects",
                                       opt_selects).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_hoist_selects",
+                                      hoist_selects).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_distribute_fmul",
                                       distribute_fmul).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_algebraic_late",
