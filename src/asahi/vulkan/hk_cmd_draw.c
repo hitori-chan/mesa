@@ -646,9 +646,10 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
                     struct ail_layout *z_layout, struct ail_layout *s_layout,
                     const VkRenderingAttachmentInfo *z,
                     const VkRenderingAttachmentInfo *s,
-                    bool incomplete_render_area, bool partial_render)
+                    bool incomplete_render_area, bool partial_render,
+                    bool depth_only)
 {
-   struct agx_zls zls = {0};
+   struct agx_zls zls = {.depth_only = z && depth_only};
 
    if (z) {
       /* XXX: Dropping Z stores is wrong if the render pass gets split into
@@ -979,14 +980,22 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       }
    }
 
+   /* G15: a pass with depth and no colour output, as Metal's framebuffer
+    * marks one (fb+0x135F: a depth buffer, no colour attachment; Framebuffer
+    * <G15> 0x24bf31fd8). Its draws may still take it away (hk_zls_draw). */
+   bool depth_only = dev->dev.params.gpu_generation >= 15;
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      depth_only &= !render->color_att[i].iview;
+
    render->zls_args =
       hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout, attach_z,
-                          attach_s, incomplete_render_area, false);
+                          attach_s, incomplete_render_area, false, depth_only);
    render->z_layout = z_layout;
    render->s_layout = s_layout;
 
    hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
-                       attach_z, attach_s, incomplete_render_area, true);
+                       attach_z, attach_s, incomplete_render_area, true,
+                       depth_only);
 
    /* If multiview is disabled, always read 0. If multiview is enabled,
     * hk_set_view_index will dirty the root each draw.
@@ -4682,6 +4691,44 @@ hk_tess_use_hw(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    return true;
 }
 
+static void
+hk_zls_drop_depth_only(struct agx_zls_control_packed *zls)
+{
+   agx_unpack(NULL, zls, ZLS_CONTROL, z);
+   z.unknown_0 = false;
+   AGX_ZLS_CONTROL_pack((uint32_t *)zls, &z);
+}
+
+/*
+ * G15: a draw whose fragment shader may write memory takes the depth-only bit
+ * away from its stream and from the pass's streams after it, as Metal clears
+ * it for a pass where a draw's fragment program has its flag +0x58A
+ * (setRenderPipelineStateCommon 0x24c3f273c): the OR of the code generator's
+ * has_global_stores, has_texture_stores, has_local_stores and
+ * has_generic_stores (FragmentProgramVariant 0x24bf6a5f0). A discard, a depth
+ * or stencil output, a sample mask and alpha to coverage keep it.
+ */
+static void
+hk_zls_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   if (!render->zls_args.depth_only)
+      return;
+
+   struct hk_shader *fs =
+      hk_only_variant(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]);
+
+   if (!fs || !fs->info.fs.writes_memory)
+      return;
+
+   render->zls_args.depth_only = false;
+   hk_zls_drop_depth_only(&render->cr.zls_control);
+   hk_zls_drop_depth_only(&render->cr.zls_control_partial);
+   hk_zls_drop_depth_only(&cs->cr.zls_control);
+   hk_zls_drop_depth_only(&cs->zls_full);
+}
+
 static struct hk_cs *
 hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                    struct agx_draw draw)
@@ -4699,6 +4746,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
 
    hk_update_ds(cmd);
    gfx->render.zs_access |= hk_zs_access(cmd);
+   hk_zls_draw(cmd, cs);
 
    /* Annoyingly,
     * VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT is
