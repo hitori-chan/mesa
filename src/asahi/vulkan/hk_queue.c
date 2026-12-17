@@ -1444,6 +1444,17 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
    *merged = *first;
    merged->cr.eot.main = last->cr.eot.main;
    hk_chain_zls(&merged->cr.zls_control, all, span);
+
+   /* G15: depth-only (bit 0) only if each of its passes' streams is */
+   bool depth_only = true;
+   for (unsigned j = span->first; j <= span->last; ++j) {
+      if (all[j]->type == HK_CS_VDM)
+         depth_only &= !!(all[j]->cr.zls_control.opaque[0] & 1);
+   }
+
+   if (!depth_only)
+      merged->cr.zls_control.opaque[0] &= ~1;
+
    merged->timestamp = last->timestamp;
    merged->uploaded_scissor = span->scissor;
    merged->uploaded_zbias = span->zbias;
