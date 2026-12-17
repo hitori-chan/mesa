@@ -112,6 +112,10 @@ fail_pop:
 fail_push:
    mtx_destroy(&queue->submit.mutex);
 fail_mutex:
+   /* The caller frees the queue: it leaves the device's list */
+   list_del(&queue->link);
+   simple_mtx_destroy(&queue->lock);
+   vk_object_base_finish(&queue->base);
    return result;
 }
 
