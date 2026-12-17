@@ -292,6 +292,10 @@ agx_translate_zls_tiling(enum ail_tiling tiling)
 struct agx_zls {
    bool z_load, z_store;
    bool s_load, s_store;
+
+   /* G15: a pass with depth and no colour output (bit 0, "Unknown 0"), as
+    * Metal sets it (AGXMetalG15X_M1 endRenderPassCommon 0x24c3ed58c) */
+   bool depth_only;
 };
 
 static inline void
@@ -301,6 +305,7 @@ agx_pack_zls_control(struct agx_zls_control_packed *packed,
 {
    agx_pack(packed, ZLS_CONTROL, cfg) {
       if (z) {
+         cfg.unknown_0 = args->depth_only;
          cfg.z_store = args->z_store;
          cfg.z_load = args->z_load;
          cfg.z_load_compress = cfg.z_store_compress = z->compressed;
