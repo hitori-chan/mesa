@@ -209,6 +209,8 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
       .cdm_ctrl_stream_base = cs->addr,
       .cdm_ctrl_stream_end = cs->addr + len,
 
+      .ts.start.handle = cs->timestamp.start.handle,
+      .ts.start.offset = cs->timestamp.start.offset_B,
       .ts.end.handle = cs->timestamp.end.handle,
       .ts.end.offset = cs->timestamp.end.offset_B,
    };
@@ -1050,7 +1052,7 @@ hk_chain_movable(const struct hk_cs *cs)
 {
    return cs->type == HK_CS_CDM && cs->stats.cmds &&
           cs->movable_cmds == cs->stats.cmds && !cs->timestamp.end.handle &&
-          !cs->uses_ray_unit;
+          !cs->timestamp.start.handle && !cs->uses_ray_unit;
 }
 
 /* Whether cs resumes the render pass instance whose chain starts at first, of
@@ -1644,7 +1646,7 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
          cs->stats.merged);
 
       assert(cs->stats.cmds > 0 || cs->stats.flushes > 0 ||
-             cs->timestamp.end.handle);
+             cs->timestamp.start.handle || cs->timestamp.end.handle);
 
       struct drm_asahi_cmd_compute cmd;
       asahi_fill_cdm_command(dev, queue, cs, &cmd);
