@@ -289,7 +289,7 @@ int32_t agx_g15_spill_budget(void);
 unsigned agx_g15_roc_dist(void);
 bool agx_g15_roc_across(void);
 bool agx_g15_roc_model(void);
-bool agx_g15_ra_bank(void);
+unsigned agx_g15_ra_bank(void);
 uint32_t agx_g15_texops(void);
 uint32_t agx_g15_spill(void);
 

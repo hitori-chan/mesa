@@ -121,6 +121,9 @@ struct ra_ctx {
    agx_instr **bank_uses;
    unsigned avoid_banks;
 
+   /* AGX_G15_RABANK=2: a free bank before the fullest group of 8 */
+   bool bank_first;
+
    /* AGX_G15_SPILL=join, or NULL: each block's immediate dominator, by index */
    agx_block **idom;
 
@@ -553,7 +556,9 @@ find_regs_packed(struct ra_ctx *rctx, unsigned count, unsigned align,
       for (unsigned i = group; i < MIN2(group + 8, bound); ++i)
          free += !BITSET_TEST(rctx->used_regs[RA_GPR], i);
 
-      unsigned score = (free * 2 + wanted) * 2 + !ra_bank_ok(rctx, reg, count);
+      unsigned score = rctx->bank_first
+                          ? free * 2 + wanted + 64 * !ra_bank_ok(rctx, reg, count)
+                          : (free * 2 + wanted) * 2 + !ra_bank_ok(rctx, reg, count);
 
       if (score < best) {
          best = score;
@@ -2628,6 +2633,7 @@ agx_ra(agx_context *ctx)
          .pack = g15 && !ctx->is_preamble &&
                  (agx_g15_spill() & AGX_G15_SPILL_PACK),
          .bank_uses = bank_uses,
+         .bank_first = agx_g15_ra_bank() >= 2,
          .idom = idom,
          .ncomps = ncomps,
          .ncomps_unrounded = ncomps_unrounded,
