@@ -529,39 +529,50 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    uint64_t report_addr = hk_query_report_addr(dev, pool, query);
    bool after_gfx = cmd->current_cs.gfx != NULL;
 
-   /* When writing timestamps for compute, we split the control stream at each
-    * write. This ensures we never need to copy compute timestamps, which would
-    * require an extra control stream anyway. Unlike graphics, splitting compute
-    * control streams is inexpensive so there's not a strong performance reason
-    * to do otherwise. Finally, batching multiple timestamp writes (like we do
-    * for graphics) would destroy the ability to profile individual compute
-    * dispatches. While that's allowed by the Vulkan spec, it's pretty mean to
-    * apps. So.. don't do that.
+   /* A compute timestamp before any launch of its stream is the stream's
+    * start, which the firmware writes once the commands before it are done;
+    * one after a launch is the stream's end and ends the stream, so what
+    * follows gets a stream of its own. A region between two timestamps is one
+    * kick, and each dispatch between two can be profiled. A stream with a
+    * timestamp and no launch gets one thread (hk_dispatch_timestamp_nop): the
+    * firmware times no empty stream.
     */
-   if (!after_gfx && cmd->current_cs.cs &&
-       cmd->current_cs.cs->timestamp.end.addr) {
+   if (!after_gfx) {
+      struct hk_cs *cs =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.cs, true);
+      if (!cs)
+         return;
 
-      perf_debug(cmd, "Splitting for compute timestamp");
-      hk_cmd_buffer_end_compute(cmd);
-   }
-
-   struct hk_cs *cs = hk_cmd_buffer_get_cs_general(
-      cmd, after_gfx ? &cmd->current_cs.gfx : &cmd->current_cs.cs, true);
-   if (!cs)
-      return;
-
-   if (cs->timestamp.end.addr) {
-      assert(after_gfx && "compute is handled above");
-
-      libagx_copy_timestamp(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
-                            report_addr, cs->timestamp.end.addr);
-      hk_post_gfx_wait_stores(cmd);
-   } else {
-      cs->timestamp.end = (struct agx_timestamp_req){
+      struct agx_timestamp_req req = {
          .addr = report_addr,
          .handle = pool->handle,
          .offset_B = hk_query_offset(pool, query),
       };
+
+      if (!cs->stats.cmds && !cs->timestamp.start.handle) {
+         cs->timestamp.start = req;
+      } else {
+         assert(!cs->timestamp.end.handle && "a compute end ends its stream");
+         cs->timestamp.end = req;
+         hk_cmd_buffer_end_compute(cmd);
+      }
+   } else {
+      struct hk_cs *cs =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.gfx, true);
+      if (!cs)
+         return;
+
+      if (cs->timestamp.end.addr) {
+         libagx_copy_timestamp(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
+                               report_addr, cs->timestamp.end.addr);
+         hk_post_gfx_wait_stores(cmd);
+      } else {
+         cs->timestamp.end = (struct agx_timestamp_req){
+            .addr = report_addr,
+            .handle = pool->handle,
+            .offset_B = hk_query_offset(pool, query),
+         };
+      }
    }
 
    /* From the Vulkan spec:
