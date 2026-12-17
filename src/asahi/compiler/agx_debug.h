@@ -302,6 +302,7 @@ agx_g15_q56_reach(bool layer0)
 unsigned agx_g15_max_reg(void);
 int agx_g15_tex_slack(void);
 unsigned agx_g15_if_limit(void);
+unsigned agx_g15_pad(void);
 
 /* No fence after an image atomic or store that no read follows; off with
  * AGX_IMG_FENCE=all (agx_nir_lower_texture.c) */
