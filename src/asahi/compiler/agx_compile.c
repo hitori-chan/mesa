@@ -151,6 +151,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"otunroll", AGX_G15_CF_OTUNROLL, "G15: with onetrip, a loop around a one-trip loop may be unrolled once the one-trip loop is gone (nir_opt_loop_unroll's own rule), not kept as it was (dont_unroll)"},
    {"otflag", AGX_G15_CF_OTFLAG, "G15: with onetrip, also the one-trip loops whose breaks need the flag (a break inside an if whose side does not always leave); without it those stay loops"},
    {"otundef", AGX_G15_CF_OTUNDEF, "G15: with otflag, in a loop, the one-trip body's variables are undefined on the side of an if (flag) that a lane which broke takes, so that none is carried round the loop around for that lane (agx_nir_opt_one_trip_loops)"},
+   {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -5974,6 +5975,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     */
    NIR_PASS(_, nir, agx_nir_lower_algebraic_late);
    NIR_PASS(_, nir, agx_nir_fuse_selects);
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_SELHOIST))
+      NIR_PASS(_, nir, agx_nir_hoist_selects);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
    NIR_PASS(_, nir, nir_opt_copy_prop);
