@@ -506,6 +506,13 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          agx_index mem = agx_temp_like(ctx->shader, I->dest[0]);
          assert(mem.memory);
 
+         /* Live from the program's start: agx_ra sizes the file for it (a
+          * memory value's slots as it counts them, a word at least on G15) */
+         unsigned slots = util_next_power_of_two(agx_index_size_16(mem));
+         if (ctx->shader->key->dev.gpu_generation >= 15)
+            slots = MAX2(slots, 2);
+         ctx->shader->spill_phi_temp_slots += slots;
+
          agx_index gpr = agx_temp_like(ctx->shader, I->dest[0]);
          gpr.memory = false;
 
