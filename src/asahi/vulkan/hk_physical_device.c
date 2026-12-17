@@ -1753,8 +1753,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * +0.3 % and 1.1 % fewer joules a frame, the kernel keeping a ray query
     * alone among a process's compute (asahi/g15_cl_order 2).
     */
-   unsigned compute_queues =
-      MIN2(debug_get_num_option("HK_COMPUTE_QUEUES", 1), HK_COMPUTE_QUEUES);
+   unsigned compute_queues = CLAMP(debug_get_num_option("HK_COMPUTE_QUEUES", 1),
+                                   0, HK_COMPUTE_QUEUES);
    if (compute_queues) {
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
          .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
