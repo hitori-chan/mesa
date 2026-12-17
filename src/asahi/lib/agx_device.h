@@ -287,6 +287,9 @@ agx_lookup_bo(struct agx_device *dev, uint32_t handle)
    return util_sparse_array_get(&dev->bo_map, handle);
 }
 
+int agx_create_command_queue_flags(struct agx_device *dev,
+                                   enum drm_asahi_priority priority,
+                                   uint32_t flags, uint32_t *queue_id);
 int agx_create_command_queue(struct agx_device *dev,
                              enum drm_asahi_priority priority,
                              uint32_t *queue_id);

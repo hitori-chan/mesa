@@ -67,6 +67,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"instcull",  HK_PERF_INSTCULL, "G15: a ray tested against an instance's box before it enters the instance"},
    {"varclamp",  HK_PERF_VARCLAMP, "a descriptor index of a variable-count binding is clamped to the layout's count, an upper bound of the set's, as other bindings' are"},
    {"norpmerge", HK_PERF_NORPMERGE, "G15: a render pass and the next one on its attachments run as two renders, not one"},
+   {"gfxcl",     HK_PERF_GFXCL,    "G15: the graphics queues' compute one firmware stage above the compute-only queues' (DRM_ASAHI_QUEUE_GRAPHICS)"},
    {"rpmstats",  HK_PERF_RPMSTATS, "G15: the render passes joined and refused on stderr (hk-exp: rpmerge:)"},
    {"noclearfast", HK_PERF_NOCLEARFAST, "G15: a render pass with no draw whose stored clears are all on compressed levels runs as a render, not as Metal's fast clear (its tiles set solid by compute)"},
    {"clearfill", HK_PERF_CLEARFILL, "G15: such a pass's clears on uncompressed levels are filled by compute too"},

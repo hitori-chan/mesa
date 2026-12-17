@@ -2023,8 +2023,11 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
     * EACCES otherwise.
     */
    enum drm_asahi_priority drm_priority = translate_priority(priority);
-   int ret =
-      agx_create_command_queue(&dev->dev, drm_priority, &queue->drm.id);
+   const bool gfx = pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags &
+                    VK_QUEUE_GRAPHICS_BIT;
+   uint32_t qflags = gfx && HK_PERF(dev, GFXCL) ? DRM_ASAHI_QUEUE_GRAPHICS : 0;
+   int ret = agx_create_command_queue_flags(&dev->dev, drm_priority, qflags,
+                                            &queue->drm.id);
    if (ret) {
       vk_free(&dev->vk.alloc, queue);
       if (ret == -EACCES)

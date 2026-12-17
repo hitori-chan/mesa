@@ -574,11 +574,24 @@ enum drm_asahi_priority {
 };
 
 /**
+ * enum drm_asahi_queue_create_flags - Flags for queue creation
+ */
+enum drm_asahi_queue_create_flags {
+	/**
+	 * @DRM_ASAHI_QUEUE_GRAPHICS: The queue also renders. On G15 a MEDIUM
+	 * queue's compute jobs then run one firmware stage above a compute-only
+	 * queue's, whose running compute work they displace; its renders keep
+	 * the priority's stage.
+	 */
+	DRM_ASAHI_QUEUE_GRAPHICS = (1 << 0),
+};
+
+/**
  * struct drm_asahi_queue_create - Arguments passed to
  * DRM_IOCTL_ASAHI_QUEUE_CREATE
  */
 struct drm_asahi_queue_create {
-	/** @flags: MBZ */
+	/** @flags: Combination of enum drm_asahi_queue_create_flags */
 	__u32 flags;
 
 	/** @vm_id: The ID of the VM this queue is bound to */

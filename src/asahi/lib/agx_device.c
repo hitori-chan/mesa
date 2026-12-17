@@ -819,6 +819,15 @@ int
 agx_create_command_queue(struct agx_device *dev,
                          enum drm_asahi_priority priority, uint32_t *queue_id)
 {
+   return agx_create_command_queue_flags(dev, priority, 0, queue_id);
+}
+
+/* FLAGS: drm_asahi_queue_create_flags */
+int
+agx_create_command_queue_flags(struct agx_device *dev,
+                               enum drm_asahi_priority priority, uint32_t flags,
+                               uint32_t *queue_id)
+{
 
    if (dev->debug & AGX_DBG_1QUEUE) {
       // Abuse this lock for this, it's debug only anyway
@@ -831,6 +840,7 @@ agx_create_command_queue(struct agx_device *dev,
    }
 
    struct drm_asahi_queue_create queue_create = {
+      .flags = flags,
       .vm_id = dev->vm_id,
       .priority = priority,
       .usc_exec_base = dev->shader_base,
