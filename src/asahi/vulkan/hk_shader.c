@@ -3387,6 +3387,22 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
               AGX_ABI_VIN_STACK_B(shader->info.vs.vin_stack_B, 4 * nr_vbos));
    }
 
+   /* A G15 thread's stack is what its entry program's specTPR word count can
+    * say (AGX_ESL_MAX_STACK_B): a graphics program past it, by its own
+    * scratch or by the prolog's slots above, cannot run. A ray-tracing kernel
+    * past it takes the dispatcher instead (hk_rt_pipeline.c), so compute is
+    * left to its caller.
+    */
+   if (dev->dev.params.gpu_generation >= 15 &&
+       sw_stage != MESA_SHADER_COMPUTE &&
+       shader->b.info.stack_size > AGX_ESL_MAX_STACK_B) {
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "the %s program's stack takes %u B of the %u a "
+                       "thread can have",
+                       _mesa_shader_stage_to_abbrev(sw_stage),
+                       shader->b.info.stack_size, AGX_ESL_MAX_STACK_B);
+   }
+
    shader->info.stage = sw_stage;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
