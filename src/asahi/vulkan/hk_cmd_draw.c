@@ -4967,7 +4967,7 @@ hk_ia_update_multi(struct hk_cmd_buffer *cmd, uint64_t draws, uint32_t stride_B,
    bool tess = gfx->shaders[MESA_SHADER_TESS_EVAL];
 
    /* hk_draw counts nothing for a draw it drops */
-   if (tess && HK_PERF(dev, NOTESS))
+   if ((tess && HK_PERF(dev, NOTESS)) || (geom && HK_PERF(dev, NOGS)))
       return true;
 
    /* As hk_ia_update: the clipper's counters go with the geometry or
@@ -5216,8 +5216,14 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
       uint8_t *out = cs->current;
       assert(cs->current + 0x1000 < cs->end);
 
-      if (tess && HK_PERF(dev, NOTESS))
+      if ((tess && HK_PERF(dev, NOTESS)) || (geom && HK_PERF(dev, NOGS))) {
+         static bool tr_once;
+         if (geom && !tr_once) {
+            tr_once = true;
+            fprintf(stderr, "[tr] nogs: a geometry draw skipped\n");
+         }
          continue;
+      }
 
       cs->stats.calls++;
 

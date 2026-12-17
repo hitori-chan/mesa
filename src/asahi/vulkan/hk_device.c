@@ -40,6 +40,7 @@
 /* clang-format off */
 static const struct debug_named_value hk_perf_options[] = {
    {"notess",    HK_PERF_NOTESS,   "Skip draws with tessellation"},
+   {"nogs",      HK_PERF_NOGS,     "[tr] Skip draws with a geometry shader (a probe: their cost's ceiling, the picture wrong)"},
    {"noborder",  HK_PERF_NOBORDER, "Disable custom border colour emulation"},
    {"nobarrier", HK_PERF_NOBARRIER,"Ignore pipeline barriers"},
    {"batch",     HK_PERF_BATCH,    "Batch submissions"},
