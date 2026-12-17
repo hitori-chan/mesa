@@ -115,6 +115,12 @@ struct ra_ctx {
    /* AGX_G15_SPILL=pack */
    bool pack;
 
+   /* AGX_G15_RABANK, or NULL: each variable's first two reads in the block
+    * (bank_uses[2 v], [2 v + 1]); and the banks the value being placed should
+    * not take, a bit each */
+   agx_instr **bank_uses;
+   unsigned avoid_banks;
+
    /* AGX_G15_SPILL=join, or NULL: each block's immediate dominator, by index */
    agx_block **idom;
 
@@ -436,6 +442,96 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
 
 /* AGX_G15_SPILL=pack: the free registers in the fullest group of 8 halves, of
  * those the ones nothing else wants */
+/*
+ * AGX_G15_RABANK: G15's register file reads an instruction's sources from 3
+ * banks, a 32-bit register's bank its number mod 3; two sources in one bank
+ * take a cycle more (Apple's compiler's static model, libLLVM 32023
+ * sub_22224CED0, and its allocator: 7.7 % of Cyberpunk 2077's lighting
+ * shader's two-source instructions read one bank, against 33 % at random). A
+ * value is placed, where it has the choice, outside the banks its first reads
+ * share with the sources placed already.
+ */
+static unsigned
+ra_banks(unsigned reg, unsigned count)
+{
+   unsigned m = 0;
+
+   for (unsigned r = reg / 2; r < DIV_ROUND_UP(reg + count, 2); ++r)
+      m |= BITFIELD_BIT(r % 3);
+
+   return m;
+}
+
+static bool
+ra_bank_ok(const struct ra_ctx *rctx, unsigned reg, unsigned count)
+{
+   return !(ra_banks(reg, count) & rctx->avoid_banks);
+}
+
+/* The instructions whose sources' banks count: not those lowered to copies */
+static bool
+ra_bank_reader(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_PHI:
+   case AGX_OPCODE_COLLECT:
+   case AGX_OPCODE_SPLIT:
+   case AGX_OPCODE_EXPORT:
+   case AGX_OPCODE_MOV:
+      return false;
+   default:
+      return true;
+   }
+}
+
+static void
+ra_bank_uses(struct ra_ctx *rctx)
+{
+   agx_foreach_instr_in_block(rctx->block, I) {
+      agx_foreach_ssa_src(I, s) {
+         rctx->bank_uses[2 * I->src[s].value] = NULL;
+         rctx->bank_uses[2 * I->src[s].value + 1] = NULL;
+      }
+   }
+
+   agx_foreach_instr_in_block(rctx->block, I) {
+      if (!ra_bank_reader(I))
+         continue;
+
+      agx_foreach_ssa_src(I, s) {
+         agx_instr **u = &rctx->bank_uses[2 * I->src[s].value];
+
+         if (!u[0])
+            u[0] = I;
+         else if (!u[1] && u[0] != I)
+            u[1] = I;
+      }
+   }
+}
+
+static unsigned
+ra_bank_avoid(struct ra_ctx *rctx, unsigned v)
+{
+   unsigned m = 0;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      agx_instr *U = rctx->bank_uses[2 * v + i];
+      if (!U)
+         break;
+
+      agx_foreach_ssa_src(U, s) {
+         unsigned w = U->src[s].value;
+
+         if (w != v && !U->src[s].memory && BITSET_TEST(rctx->visited, w) &&
+             rctx->classes[w] == RA_GPR)
+            m |= ra_banks(rctx->ssa_to_reg[w], rctx->ncomps[w]);
+      }
+   }
+
+   /* Every bank taken: no choice to make */
+   return m == BITFIELD_MASK(3) ? 0 : m;
+}
+
 static bool
 find_regs_packed(struct ra_ctx *rctx, unsigned count, unsigned align,
                  unsigned bound, unsigned *out)
@@ -457,7 +553,7 @@ find_regs_packed(struct ra_ctx *rctx, unsigned count, unsigned align,
       for (unsigned i = group; i < MIN2(group + 8, bound); ++i)
          free += !BITSET_TEST(rctx->used_regs[RA_GPR], i);
 
-      unsigned score = free * 2 + wanted;
+      unsigned score = (free * 2 + wanted) * 2 + !ra_bank_ok(rctx, reg, count);
 
       if (score < best) {
          best = score;
@@ -489,13 +585,29 @@ find_regs_simple(struct ra_ctx *rctx, enum ra_class cls, unsigned count,
       unsigned end =
          MIN2(bound, agx_occupancy_for_register_count(used).max_registers);
 
+      for (unsigned pass = !rctx->avoid_banks; pass < 2; ++pass) {
+         for (unsigned reg = 0; reg + count <= end; reg += align) {
+            bool wanted = false;
+
+            for (unsigned i = 0; i < count; ++i)
+               wanted |= rctx->wanted[reg + i] != 0;
+
+            if (!wanted && (pass || ra_bank_ok(rctx, reg, count)) &&
+                !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
+               *out = reg;
+               return true;
+            }
+         }
+      }
+   }
+
+   /* Within the registers in use, a bank the value's reads leave free */
+   if (rctx->avoid_banks && cls == RA_GPR) {
+      unsigned end = MIN2(bound, *(rctx->count[cls]));
+
       for (unsigned reg = 0; reg + count <= end; reg += align) {
-         bool wanted = false;
-
-         for (unsigned i = 0; i < count; ++i)
-            wanted |= rctx->wanted[reg + i] != 0;
-
-         if (!wanted && !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
+         if (ra_bank_ok(rctx, reg, count) &&
+             !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
             *out = reg;
             return true;
          }
@@ -1304,6 +1416,10 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
    unsigned align = count;
    unsigned bound = ra_bound(rctx, cls, idx.value);
 
+   rctx->avoid_banks = rctx->bank_uses && cls == RA_GPR
+                          ? ra_bank_avoid(rctx, idx.value)
+                          : 0;
+
    if (rctx->want && rctx->want[idx.value]) {
       unsigned reg = rctx->want[idx.value] - 1;
 
@@ -1565,6 +1681,9 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    rctx->ssa_to_reg = ssa_to_reg;
 
    reserve_live_in(rctx);
+
+   if (rctx->bank_uses)
+      ra_bank_uses(rctx);
 
    /* Force the nesting counter r0l live throughout shaders using control flow.
     * This could be optimized (sync with agx_calc_register_demand).
@@ -2365,6 +2484,9 @@ agx_ra(agx_context *ctx)
     */
    struct phi_web_node *phi_web = calloc(ctx->alloc, sizeof(*phi_web));
    uint16_t *last_reg = calloc(ctx->alloc, sizeof(*last_reg));
+   agx_instr **bank_uses =
+      g15 && agx_g15_ra_bank() ? calloc(2 * ctx->alloc, sizeof(*bank_uses))
+                               : NULL;
    bool want_arm = g15 && !ctx->is_preamble &&
                    (agx_g15_spill() & AGX_G15_SPILL_WANT);
    uint16_t *want = want_arm ? calloc(ctx->alloc, sizeof(*want)) : NULL;
@@ -2505,6 +2627,7 @@ agx_ra(agx_context *ctx)
          .phi_def = phi_def,
          .pack = g15 && !ctx->is_preamble &&
                  (agx_g15_spill() & AGX_G15_SPILL_PACK),
+         .bank_uses = bank_uses,
          .idom = idom,
          .ncomps = ncomps,
          .ncomps_unrounded = ncomps_unrounded,
@@ -2670,6 +2793,7 @@ agx_ra(agx_context *ctx)
    free(idom);
    free(phi_web);
    free(last_reg);
+   free(bank_uses);
    free(want);
    free(wanted);
    free(phi_def);

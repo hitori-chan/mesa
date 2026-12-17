@@ -346,6 +346,14 @@ DEBUG_GET_ONCE_BOOL_OPTION(agx_g15_roc_across, "AGX_G15_ROCX", false)
 
 DEBUG_GET_ONCE_BOOL_OPTION(agx_g15_roc_model, "AGX_G15_ROCM", false)
 
+DEBUG_GET_ONCE_BOOL_OPTION(agx_g15_ra_bank, "AGX_G15_RABANK", false)
+
+bool
+agx_g15_ra_bank(void)
+{
+   return debug_get_option_agx_g15_ra_bank();
+}
+
 bool
 agx_g15_roc_model(void)
 {
@@ -399,6 +407,9 @@ agx_g15_latency_key(void)
 
    if (agx_g15_roc_model())
       key ^= 0xbf58476d1ce4e5b9ull;
+
+   if (agx_g15_ra_bank())
+      key ^= 0x2545f4914f6cdd1dull;
 
    if (agx_g15_spill_budget())
       key ^= 0xc4ceb9fe1a85ec53ull *
