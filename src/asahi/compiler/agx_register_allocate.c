@@ -115,6 +115,10 @@ struct ra_ctx {
    /* AGX_G15_SPILL=pack */
    bool pack;
 
+   /* AGX_G15_SPILL=vany, or NULL: the vectors placed at any word, which hold
+    * their own size, not the power of two */
+   BITSET_WORD *vany;
+
    /* AGX_G15_LAT=fillearly, or NULL: the last instruction of the block, by its
     * index plus one, that read or wrote each register */
    uint32_t *touched;
@@ -154,6 +158,16 @@ struct ra_ctx {
  * (a3_tex_index in agx_pack3.c), so below 128 halves of the 188 it has
  */
 #define AGX_G15_TEX_INDEX_REGS (128)
+
+/* The registers a value holds: its size rounded to a power of two, or its own
+ * for a vector placed at any word (AGX_G15_SPILL=vany) */
+static unsigned
+ra_held(const struct ra_ctx *rctx, unsigned ssa)
+{
+   return (rctx->vany && BITSET_TEST(rctx->vany, ssa))
+             ? rctx->ncomps_unrounded[ssa]
+             : rctx->ncomps[ssa];
+}
 
 static bool
 ra_low_only(struct ra_ctx *rctx, agx_index idx)
@@ -306,6 +320,30 @@ agx_split_width(const agx_instr *I)
 
    assert(width != ~0 && "should have been DCE'd");
    return width;
+}
+
+/* The values a source bound below the register file reads (the RA's
+ * low_only, whatever the bound) */
+static BITSET_WORD *
+agx_low_only_srcs(agx_context *ctx)
+{
+   BITSET_WORD *low = BITSET_CALLOC(ctx->alloc);
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_RCP_CF || I->op == AGX_OPCODE_FMUL_CF) {
+         agx_foreach_ssa_src(I, s)
+            BITSET_SET(low, I->src[s].value);
+      } else if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                 I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                 I->op == AGX_OPCODE_IMAGE_LOAD) {
+         for (unsigned s = 3; s <= 4; ++s) {
+            if (I->src[s].type == AGX_INDEX_NORMAL)
+               BITSET_SET(low, I->src[s].value);
+         }
+      }
+   }
+
+   return low;
 }
 
 /*
@@ -649,7 +687,7 @@ static void
 set_ssa_to_reg(struct ra_ctx *rctx, unsigned ssa, unsigned reg)
 {
    enum ra_class cls = rctx->classes[ssa];
-   *(rctx->count[cls]) = MAX2(*(rctx->count[cls]), reg + rctx->ncomps[ssa]);
+   *(rctx->count[cls]) = MAX2(*(rctx->count[cls]), reg + ra_held(rctx, ssa));
 
    rctx->ssa_to_reg[ssa] = reg;
    rctx->last_reg[ssa] = reg;
@@ -850,6 +888,68 @@ agx_emit_move_before_phi(agx_context *ctx, agx_block *block,
    }
 }
 
+/* AGX_G15_SPILL=vany: a load's or sample's vector of 32-bit words whose last
+ * use is a split at the next instruction takes free words at any register, as
+ * Apple's do (their 3- and 4-word loads start at every register mod 4), where
+ * no aligned block is free. The split takes them in place, so no value off its
+ * natural alignment outlives this instruction for a live range split to meet,
+ * and nothing moves out of a block and back for it */
+static bool
+find_regs_any(struct ra_ctx *rctx, agx_instr *I, unsigned d, unsigned *out)
+{
+   agx_index dest = I->dest[d];
+
+   if (!rctx->vany || rctx->early_killed || I->nr_dests != 1 ||
+       dest.size != AGX_SIZE_32 || ra_class_for_index(dest) != RA_GPR ||
+       rctx->ncomps_unrounded[dest.value] < 4)
+      return false;
+
+   if (I->op != AGX_OPCODE_DEVICE_LOAD && I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+       I->op != AGX_OPCODE_TEXTURE_LOAD && I->op != AGX_OPCODE_LOCAL_LOAD)
+      return false;
+
+   if (I->link.next == &rctx->block->instructions)
+      return false;
+
+   agx_instr *split = agx_next_op(I);
+   if (split->op != AGX_OPCODE_SPLIT ||
+       split->src[0].type != AGX_INDEX_NORMAL ||
+       split->src[0].value != dest.value || !split->src[0].kill ||
+       agx_split_width(split) != AGX_SIZE_32)
+      return false;
+
+   unsigned n = rctx->ncomps_unrounded[dest.value];
+   unsigned bound = ra_bound(rctx, RA_GPR, dest.value);
+   unsigned used = MAX2(*(rctx->count[RA_GPR]), 1);
+   unsigned tier =
+      MIN2(bound, agx_occupancy_for_register_count(used).max_registers);
+
+   /* The thread tier's registers first, as find_regs_simple */
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      unsigned end = pass ? bound : tier;
+
+      for (unsigned reg = 0; reg + n <= end; reg += 2) {
+         if (BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], reg, n))
+            continue;
+
+         /* The split's destinations in place (split_in_place_fits) */
+         bool fits = true;
+         agx_foreach_ssa_dest(split, s) {
+            fits &= reg + (s + 1) * 2 <=
+                    ra_bound(rctx, RA_GPR, split->dest[s].value);
+         }
+
+         if (fits) {
+            BITSET_SET(rctx->vany, dest.value);
+            *out = reg;
+            return true;
+         }
+      }
+   }
+
+   return false;
+}
+
 static unsigned
 find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
           unsigned align)
@@ -861,6 +961,8 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
 
    if (find_regs_simple(rctx, cls, count, align,
                         ra_bound(rctx, cls, I->dest[dest_idx].value), &reg)) {
+      return reg;
+   } else if (find_regs_any(rctx, I, dest_idx, &reg)) {
       return reg;
    } else {
       assert(!rctx->early_killed && "no live range splits with early kill");
@@ -1147,7 +1249,7 @@ assign_regs(struct ra_ctx *rctx, agx_index v, unsigned reg)
    assert(!BITSET_TEST(rctx->visited, v.value) && "SSA violated");
    BITSET_SET(rctx->visited, v.value);
 
-   unsigned nr = rctx->ncomps[v.value];
+   unsigned nr = ra_held(rctx, v.value);
    assert(nr >= 1);
    assert(!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, nr) &&
           "no interference");
@@ -1574,7 +1676,7 @@ touch_value(struct ra_ctx *rctx, agx_index v)
    if (ra_class_for_index(v) != RA_GPR || !BITSET_TEST(rctx->visited, v.value))
       return;
 
-   unsigned r = rctx->ssa_to_reg[v.value], n = rctx->ncomps[v.value];
+   unsigned r = rctx->ssa_to_reg[v.value], n = ra_held(rctx, v.value);
 
    for (unsigned i = 0; i < n && r + i < AGX_NUM_REGS; ++i)
       rctx->touched[r + i] = rctx->tick;
@@ -1598,7 +1700,7 @@ kill_source(struct ra_ctx *rctx, const agx_instr *I, unsigned s)
 {
    enum ra_class cls = ra_class_for_index(I->src[s]);
    unsigned reg = rctx->ssa_to_reg[I->src[s].value];
-   unsigned count = rctx->ncomps[I->src[s].value];
+   unsigned count = ra_held(rctx, I->src[s].value);
 
    assert(I->op != AGX_OPCODE_PHI && "phis don't use .kill");
    assert(count >= 1);
@@ -1740,7 +1842,8 @@ agx_ra_assign_local(struct ra_ctx *rctx)
                assign_regs(rctx, I->dest[d], offset_reg);
          }
 
-         unsigned trail = rctx->ncomps[I->src[0].value] - (I->nr_dests * width);
+         unsigned trail =
+            ra_held(rctx, I->src[0].value) - (I->nr_dests * width);
          BITSET_CLEAR_COUNT(used_regs_gpr, reg + (I->nr_dests * width), trail);
 
          agx_set_sources(rctx, I);
@@ -2267,6 +2370,74 @@ agx_max_operand_demand(agx_context *ctx)
    return max;
 }
 
+static bool
+agx_split_early_def(const agx_instr *I)
+{
+   return (I->op == AGX_OPCODE_DEVICE_LOAD ||
+           I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+           I->op == AGX_OPCODE_TEXTURE_LOAD ||
+           I->op == AGX_OPCODE_LOCAL_LOAD) &&
+          I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL;
+}
+
+/* AGX_G15_SPILL=vany: the split of a load's or sample's vector, its one use,
+ * moves to just after it in its block. The vector then lives for one
+ * instruction (find_regs_any may place it at any word) and its words are
+ * values of their own from the start: the ones nothing reads are free at
+ * once, and no block of 4 is held for the rest. Not where a word goes to a
+ * source bound below the register file, whose split may need moves, which
+ * would wait for the load at once. */
+static void
+agx_split_early(agx_context *ctx)
+{
+   unsigned *uses = calloc(ctx->alloc, sizeof(*uses));
+   agx_instr **def = calloc(ctx->alloc, sizeof(*def));
+   BITSET_WORD *low = agx_low_only_srcs(ctx);
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_src(I, s)
+         uses[I->src[s].value]++;
+   }
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (agx_split_early_def(I)) {
+            def[I->dest[0].value] = I;
+            continue;
+         }
+
+         if (I->op != AGX_OPCODE_SPLIT || I->src[0].type != AGX_INDEX_NORMAL ||
+             uses[I->src[0].value] != 1 || agx_split_width(I) != AGX_SIZE_32)
+            continue;
+
+         /* Defined earlier in this block: def[] is filled block by block */
+         agx_instr *L = def[I->src[0].value];
+         if (!L || agx_next_op(L) == I)
+            continue;
+
+         bool low_dest = false;
+         agx_foreach_ssa_dest(I, d)
+            low_dest |= BITSET_TEST(low, I->dest[d].value);
+
+         if (low_dest)
+            continue;
+
+         list_del(&I->link);
+         list_add(&I->link, &L->link);
+      }
+
+      /* Only this block's loads qualify */
+      agx_foreach_instr_in_block(block, I) {
+         if (agx_split_early_def(I))
+            def[I->dest[0].value] = NULL;
+      }
+   }
+
+   free(uses);
+   free(def);
+   free(low);
+}
+
 void
 agx_ra(agx_context *ctx)
 {
@@ -2367,6 +2538,9 @@ agx_ra(agx_context *ctx)
     */
    if (ctx->key->ray_program)
       max_possible_regs = MIN2(max_possible_regs, 128);
+
+   if (g15 && !ctx->is_preamble && (agx_g15_spill() & AGX_G15_SPILL_VANY))
+      agx_split_early(ctx);
 
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.
@@ -2607,6 +2781,11 @@ agx_ra(agx_context *ctx)
 
    unsigned reg_count = 0, mem_slot_count = 0;
    unsigned reserved_temp = pcopy_reserved_temp(ctx);
+   BITSET_WORD *vany = g15 && !ctx->is_preamble &&
+                             (agx_g15_spill() & AGX_G15_SPILL_VANY)
+                          ? BITSET_CALLOC(ctx->alloc)
+                          : NULL;
+
    agx_block **idom = g15 && (agx_g15_spill() & AGX_G15_SPILL_JOIN)
                          ? agx_idoms(ctx)
                          : NULL;
@@ -2626,6 +2805,7 @@ agx_ra(agx_context *ctx)
          .phi_def = phi_def,
          .pack = g15 && !ctx->is_preamble &&
                  (agx_g15_spill() & AGX_G15_SPILL_PACK),
+         .vany = vany,
          .fillearly = g15 && (agx_g15_latency() & AGX_G15_LAT_FILLEARLY),
          .idom = idom,
          .ncomps = ncomps,
@@ -2798,6 +2978,7 @@ agx_ra(agx_context *ctx)
    free(src_to_collect_phi);
    free(ncomps);
    free(ncomps_unrounded);
+   free(vany);
    free(sizes);
    free(classes);
    free(visited);

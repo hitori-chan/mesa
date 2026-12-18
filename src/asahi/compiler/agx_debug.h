@@ -200,6 +200,7 @@ enum agx_g15_spill {
    AGX_G15_SPILL_SPLIT = BITFIELD_BIT(9),
    AGX_G15_SPILL_WAR = BITFIELD_BIT(10),
    AGX_G15_SPILL_NEARPHI = BITFIELD_BIT(11),
+   AGX_G15_SPILL_VANY = BITFIELD_BIT(12),
 };
 
 #define AGX_G15_SPILL_DEFAULT                                                  \
