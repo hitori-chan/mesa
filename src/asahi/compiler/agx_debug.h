@@ -269,13 +269,18 @@ uint32_t agx_g15_cf(void);
 /* AGX_G15_UNPACK, NIR's unpack_unorm_4x8 in the hardware's unpack (Apple's
  * normflt), not four extracts, conversions and multiplies (agx_emit_alu;
  * Honeykrisp keeps the op past NIR's lowering, hk_get_nir_options; default
- * f32, none turns it off): f32, two unpack rg8unorm to 32-bit pairs, as
- * Apple's G15 code has */
+ * f32,vtx, none turns it off): f32, two unpack rg8unorm to 32-bit pairs, as
+ * Apple's G15 code has; vtx, a 16-bit normalized load (a vertex attribute's)
+ * loaded as halves and converted by unpack rg16snorm or rg16unorm a pair, as
+ * Apple's vertex code, not a conversion, multiply and clamp a channel
+ * (lower_load_format_g15), with NIR's unpack_snorm_2x16 and unpack_unorm_2x16
+ * kept for it */
 enum agx_g15_unpack {
    AGX_G15_UNPACK_F32 = BITFIELD_BIT(0),
+   AGX_G15_UNPACK_VTX = BITFIELD_BIT(1),
 };
 
-#define AGX_G15_UNPACK_DEFAULT AGX_G15_UNPACK_F32
+#define AGX_G15_UNPACK_DEFAULT (AGX_G15_UNPACK_F32 | AGX_G15_UNPACK_VTX)
 
 uint32_t agx_g15_unpack(void);
 
