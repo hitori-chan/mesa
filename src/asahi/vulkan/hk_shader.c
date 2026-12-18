@@ -167,15 +167,21 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
           rq_knobs;
 }
 
-/* agx_nir_options keeping unpack_unorm_4x8 for G15's hardware unpack
- * (AGX_G15_UNPACK; agx_emit_alu, which lowers it as NIR would on G13) */
+/* agx_nir_options keeping unpack_unorm_4x8, unpack_snorm_2x16 and
+ * unpack_unorm_2x16 for G15's hardware unpack (AGX_G15_UNPACK's f32 and vtx;
+ * agx_emit_alu, which lowers them as NIR would on G13) */
 static nir_shader_compiler_options hk_unpack_options;
 
 static void
 hk_unpack_options_init(void)
 {
    hk_unpack_options = agx_nir_options;
-   hk_unpack_options.lower_unpack_unorm_4x8 = false;
+   hk_unpack_options.lower_unpack_unorm_4x8 =
+      !(agx_g15_unpack() & AGX_G15_UNPACK_F32);
+   hk_unpack_options.lower_unpack_snorm_2x16 =
+      !(agx_g15_unpack() & AGX_G15_UNPACK_VTX);
+   hk_unpack_options.lower_unpack_unorm_2x16 =
+      !(agx_g15_unpack() & AGX_G15_UNPACK_VTX);
 }
 
 const nir_shader_compiler_options *
@@ -1341,7 +1347,12 @@ hk_rob_options_init(void)
 {
    hk_rob_options = agx_nir_options;
    hk_rob_options.has_load_global_bounded_vectors = true;
-   hk_rob_options.lower_unpack_unorm_4x8 = !agx_g15_unpack();
+   hk_rob_options.lower_unpack_unorm_4x8 =
+      !(agx_g15_unpack() & AGX_G15_UNPACK_F32);
+   hk_rob_options.lower_unpack_snorm_2x16 =
+      !(agx_g15_unpack() & AGX_G15_UNPACK_VTX);
+   hk_rob_options.lower_unpack_unorm_2x16 =
+      !(agx_g15_unpack() & AGX_G15_UNPACK_VTX);
 }
 
 static const nir_shader_compiler_options *
