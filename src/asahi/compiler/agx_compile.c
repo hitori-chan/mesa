@@ -6606,7 +6606,8 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
     * takes 159 halves, no spill, 616 instructions (Apple's fc060c36: 156
     * halves, none). Such a program is compiled again within its own tier.
     */
-   if (again && ctx->early_past_own && ctx->scratch_size_B > ctx->spill_base_B &&
+   if (again && ctx->early_past_own &&
+       (ctx->scratch_size_B > ctx->spill_base_B || ctx->vany_aligned_spill) &&
        (agx_g15_latency() & AGX_G15_LAT_FITSPILL)) {
       *again = true;
       ralloc_free(ctx);
