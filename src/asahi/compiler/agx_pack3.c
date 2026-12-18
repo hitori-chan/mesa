@@ -3574,6 +3574,7 @@ agx3_assign_groups(agx_context *ctx)
 }
 
 #define A3_VARY_CRS    8
+#define A3_VARY_CRS_DIRECT 32
 #define A3_IMGW_TUPLES 2
 #define A3_TEX_CRS     32
 #define A3_GROUPS      6
@@ -3991,6 +3992,104 @@ a3_tex_direct(agx_context *ctx, agx_block *block, agx_instr *I, unsigned slot,
       }
 
       if (a3_reads_reg(J, R, 2))
+         return;
+   }
+}
+
+/* AGX_G15_TEXOPS=vdirect, a st_var's flags (g15_cr_direct): its value's
+ * writer wrote its cr; it reads an earlier st_var's cr (vary_cr set by that
+ * one), with no mov; a later st_var reads its cr again (no last-use mark) */
+#define A3_VARY_DIRECT BITFIELD_BIT(0)
+#define A3_VARY_SHARED BITFIELD_BIT(1)
+#define A3_VARY_AGAIN  BITFIELD_BIT(2)
+
+/* AGX_G15_TEXOPS=vdirect: a value two outputs take goes to one cr that both
+ * st_vars read, as Apple's vertex shaders (st_var cr20, 3, 1 then st_var
+ * ^cr20, 19, 4 in D3DMetal's b18462f1), and the last writer of a varying's
+ * value writes its st_var's cr, as Apple's (fadd cr3, ^r0, u27, group 3, then
+ * st_var ^cr3, 3, 3, wait 3 in 911cc26a), so that a3_st_vary makes no mov.
+ *
+ * The later st_vars of the value: in the block, before the value's register
+ * is written, with no texture or image write between (they take crs from
+ * cr0), and within A3_VARY_CRS_DIRECT - 1 st_vars, so that none between takes
+ * the cr in its turn. A read of a cr after a read needs no wait.
+ *
+ * The writer, as a3_tex_direct: the value dies at its last st_var (its
+ * liveness) and no other instruction reads it after the writer; nothing
+ * between the writer and the st_var writes its register, waits, or uses a cr
+ * but another st_var's own (one with another cr: the crs pending at the
+ * writer are the st_var's, and the caller has found none due for the
+ * st_var's); and the writer packs with the cr as its destination. The
+ * writer's cr write is in group 0, as the mov's, which the st_var waits for.
+ */
+static void
+a3_vary_direct(agx_context *ctx, agx_block *block, agx_instr *I)
+{
+   agx_index value = I->src[1];
+   unsigned cr = I->vary_cr;
+
+   if (value.type != AGX_INDEX_REGISTER || value.size != AGX_SIZE_32 ||
+       (I->g15_cr_direct & A3_VARY_SHARED))
+      return;
+
+   agx_instr *last = I;
+   bool other = false;
+   unsigned turns = 0;
+
+   for (agx_instr *K = list_entry(I->link.next, agx_instr, link);
+        &K->link != &block->instructions;
+        K = list_entry(K->link.next, agx_instr, link)) {
+      if (K->op == AGX_OPCODE_ST_VARY) {
+         if (++turns >= A3_VARY_CRS_DIRECT - 1)
+            break;
+
+         agx_index v = K->src[1];
+         if (v.type == AGX_INDEX_REGISTER && v.size == AGX_SIZE_32 &&
+             v.value == value.value && !(K->g15_cr_direct & A3_VARY_SHARED)) {
+            K->g15_cr_direct = A3_VARY_SHARED;
+            K->vary_cr = cr;
+            last->g15_cr_direct |= A3_VARY_AGAIN;
+            last = K;
+            continue;
+         }
+      } else if (agx3_cr_count(K)) {
+         break;
+      }
+
+      if (a3_writes_reg(K, value.value, 2))
+         break;
+
+      other |= a3_reads_reg(K, value.value, 2);
+   }
+
+   /* The value dies at its last st_var: the registers' liveness, not the
+    * last-use hint, which a divergent block's sources do not get */
+   BITSET_DECLARE(live, AGX_NUM_REGS);
+   a3_live_after(block, last, live);
+   if (other || BITSET_TEST_RANGE(live, value.value, value.value + 1))
+      return;
+
+   for (agx_instr *J = list_entry(I->link.prev, agx_instr, link);
+        &J->link != &block->instructions;
+        J = list_entry(J->link.prev, agx_instr, link)) {
+      if (J->op == AGX_OPCODE_WAIT || J->op == AGX_OPCODE_WAIT_PIX)
+         return;
+
+      if (agx3_cr_count(J) &&
+          !(J->op == AGX_OPCODE_ST_VARY && J->vary_cr != cr))
+         return;
+
+      if (a3_writes_reg(J, value.value, 2)) {
+         if (a3_cr_producer(J, true) && J->dest[0].value == value.value &&
+             a3_takes_cr(J, cr, ctx->scratch_size_B)) {
+            J->g15_cr_dst = cr + 1;
+            I->g15_cr_direct |= A3_VARY_DIRECT;
+         }
+
+         return;
+      }
+
+      if (a3_reads_reg(J, value.value, 2))
          return;
    }
 }
@@ -4812,7 +4911,18 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
                  I->op == AGX_OPCODE_IMAGE_LOAD;
 
       if (I->op == AGX_OPCODE_ST_VARY || I->op == AGX_OPCODE_ST_CHILD_COUNT) {
-         I->vary_cr = (c->next_vary++) % A3_VARY_CRS;
+         /* AGX_G15_TEXOPS=vdirect: a cr an output up to 32, as Apple's
+          * vertex shaders (cr0-cr23 for D3DMetal's b18462f1's 25 outputs),
+          * so that the ninth needs no wait for the first's and its writer
+          * can write it (a3_vary_direct). A st_var that reads an earlier
+          * one's cr keeps it, its turn passing */
+         unsigned n = (agx_g15_texops() & AGX_G15_TEXOPS_VDIRECT)
+                         ? A3_VARY_CRS_DIRECT
+                         : A3_VARY_CRS;
+         unsigned turn = (c->next_vary++) % n;
+         if (!(I->op == AGX_OPCODE_ST_VARY &&
+               (I->g15_cr_direct & A3_VARY_SHARED)))
+            I->vary_cr = turn;
          crs = BITFIELD64_BIT(I->vary_cr);
       } else if (I->op == AGX_OPCODE_IMAGE_WRITE) {
          unsigned t = c->next_imgw++;
@@ -4933,13 +5043,20 @@ a3_crs_block(agx_context *ctx, agx_block *block, uint64_t *pending,
          agx3_texops_crs(ctx, block, I, due);
       else if (emit && tex && !due && !(agx_compiler_debug & AGX_DBG_OLDBODY))
          agx3_direct_crs(block, I);
+      else if (emit && I->op == AGX_OPCODE_ST_VARY && !due &&
+               (agx_g15_texops() & AGX_G15_TEXOPS_VDIRECT))
+         a3_vary_direct(ctx, block, I);
       else if (emit && I->op == AGX_OPCODE_IMAGE_WRITE &&
                !(agx_compiler_debug & AGX_DBG_OLDBODY) &&
                (agx_g15_texops() & AGX_G15_TEXOPS_NOCOLLECT) &&
                (agx_g15_texops() & AGX_G15_TEXOPS_IMGW))
          agx3_imgw_nocollect(block, I);
 
-      for (unsigned g = 0; g < A3_GROUPS; g++) {
+      /* a st_var reading another's cr writes none: no wait for its reads */
+      bool shared =
+         I->op == AGX_OPCODE_ST_VARY && (I->g15_cr_direct & A3_VARY_SHARED);
+
+      for (unsigned g = 0; g < A3_GROUPS && !shared; g++) {
          if (pending[g] & crs) {
             if (emit) {
                agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
@@ -5125,11 +5242,17 @@ a3_st_vary(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    if (value.size != AGX_SIZE_32)
       a3_fail(a, "st_vary of a value that is not 32-bit");
 
-   a3_mov_cr(a, I, cr, value, emission);
+   /* AGX_G15_TEXOPS=vdirect (a3_vary_direct): the value's writer wrote the
+    * cr, or an earlier st_var's mov or writer did; a later st_var reads it
+    * again, so this one does not free it */
+   if (!(I->g15_cr_direct & (A3_VARY_DIRECT | A3_VARY_SHARED)))
+      a3_mov_cr(a, I, cr, value, emission);
 
    a3_begin(a, I, AGX3_ST_VAR, T_ST_VAR);
    a3_set(a, ST_VAR_CR,
-          a3_kind_value(a, ST_VAR_CR, A3_CR, cr, BITFIELD_BIT(A3_LU)));
+          a3_kind_value(
+             a, ST_VAR_CR, A3_CR, cr,
+             (I->g15_cr_direct & A3_VARY_AGAIN) ? 0 : BITFIELD_BIT(A3_LU)));
    a3_set(a, ST_VAR_SLOT, a3_src9(a, ST_VAR_SLOT, slot));
    a3_set(a, ST_VAR_G, A3_VARY_G);
    a3_set(a, ST_VAR_WAIT, BITFIELD_BIT(0));
