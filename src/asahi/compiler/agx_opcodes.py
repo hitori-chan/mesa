@@ -399,6 +399,9 @@ op("convert", (0x3E | L, 6, _), srcs = 2, imms = [ROUND])
 # sRGB and leaves the second linear (an sRGB target's blue and alpha).
 PACK_MODE = enum("pack_mode", {
    1: 'rg8unorm_srgb',
+   2: 'rg16snorm',
+   3: 'rg8snorm',
+   4: 'rg16unorm',
    5: 'rg8unorm_srgb_linear',
    6: 'rg8unorm',
 })
@@ -406,7 +409,9 @@ op("pack_unorm", _, srcs = 2, imms = [PACK_MODE])
 
 # G15: the reverse (Apple's normflt, unpack rg8unorm, after its tile loads):
 # the two bytes of a 16-bit source to two 16-bit floats, the halves of the
-# 32-bit result, in the same modes
+# 32-bit result, or two 32-bit floats, a 64-bit pair, in the same modes; the
+# 16-bit modes (rg16snorm, rg16unorm) take the two halves of a 32-bit source
+# to a 64-bit pair
 op("unpack_unorm", _, srcs = 1, imms = [PACK_MODE])
 
 # Sources are the coeffient register and the sample index (if applicable).
