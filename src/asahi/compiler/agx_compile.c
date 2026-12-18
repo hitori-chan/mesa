@@ -255,6 +255,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"join", AGX_G15_SPILL_JOIN, "G15: a join's live-in values take the registers of the predecessor that kept the most of them where the join's dominator had them, not always the first predecessor's: a value moved inside an if is moved back once at that side's end, not at every enclosing if's other side and the loop's back edge (reserve_live_in)"},
    {"split", AGX_G15_SPILL_SPLIT, "G15: a vector whose split gives a join's sources (a texture's result on one side of an if) takes the registers the join's other sources are in, as the scalars would: the side's copies before the join go (pick_regs)"},
    {"war", AGX_G15_SPILL_WAR, "G15: a spill to a stack register waits for the fills of it still in flight, as Apple's (agx3_wait_fills)"},
+   {"nearphi", AGX_G15_SPILL_NEARPHI, "G15: a phi used soon after its join stays a register candidate when a predecessor has its source in memory: that edge fills the source (once for every phi it feeds) instead of every predecessor storing its own and the join filling them all (compute_w_entry)"},
    {"top", AGX_G15_SPILL_TOP, "G15: where no value is wider than 8 halves, the register file ends at r93 as Apple's, not at r91, the last multiple of 8 halves: r92 and r93 hold values of 4 halves or fewer (agx_g15_file_align), in a program with no value bound below the file (live range splitting's fallback for one can find no region for what it moves: Elden Ring)"},
    DEBUG_NAMED_VALUE_END
 };
