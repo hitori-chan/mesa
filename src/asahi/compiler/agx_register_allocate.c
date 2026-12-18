@@ -115,6 +115,12 @@ struct ra_ctx {
    /* AGX_G15_SPILL=pack */
    bool pack;
 
+   /* AGX_G15_LAT=fillearly, or NULL: the last instruction of the block, by its
+    * index plus one, that read or wrote each register */
+   uint32_t *touched;
+   uint32_t tick;
+   bool fillearly;
+
    /* AGX_G15_SPILL=join, or NULL: each block's immediate dominator, by index */
    agx_block **idom;
 
@@ -1524,8 +1530,68 @@ pick_regs(struct ra_ctx *rctx, agx_instr *I, unsigned d)
       }
    }
 
+   /* AGX_G15_LAT=fillearly: a fill takes the free register its block left
+    * untouched the longest, so agx_opt_hoist_fills can issue it that far ahead
+    * of its reader; within the registers the shader already holds a thread's
+    * share of, as find_regs_simple, so no thread is lost */
+   if (rctx->touched && cls == RA_GPR && I->op == AGX_OPCODE_MOV &&
+       I->src[0].memory && !I->dest[0].memory) {
+      unsigned used = MAX2(*(rctx->count[cls]), 1);
+      unsigned end =
+         MIN2(bound, agx_occupancy_for_register_count(used).max_registers);
+      unsigned best = ~0u;
+      uint32_t best_t = UINT32_MAX;
+
+      for (unsigned reg = 0; reg + count <= end; reg += align) {
+         if (BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count))
+            continue;
+
+         bool wanted = false;
+         uint32_t t = 0;
+
+         for (unsigned i = 0; i < count; ++i) {
+            wanted |= rctx->wanted && rctx->wanted[reg + i];
+            t = MAX2(t, rctx->touched[reg + i]);
+         }
+
+         if (!wanted && t < best_t) {
+            best_t = t;
+            best = reg;
+         }
+      }
+
+      if (best != ~0u)
+         return best;
+   }
+
    /* Default to any contiguous sequence of registers */
    return find_regs(rctx, I, d, count, align);
+}
+
+/* AGX_G15_LAT=fillearly: the registers of I's assigned values are touched now */
+static void
+touch_value(struct ra_ctx *rctx, agx_index v)
+{
+   if (ra_class_for_index(v) != RA_GPR || !BITSET_TEST(rctx->visited, v.value))
+      return;
+
+   unsigned r = rctx->ssa_to_reg[v.value], n = rctx->ncomps[v.value];
+
+   for (unsigned i = 0; i < n && r + i < AGX_NUM_REGS; ++i)
+      rctx->touched[r + i] = rctx->tick;
+}
+
+static void
+touch_regs(struct ra_ctx *rctx, const agx_instr *I)
+{
+   if (!rctx->touched)
+      return;
+
+   agx_foreach_ssa_src(I, s)
+      touch_value(rctx, I->src[s]);
+
+   agx_foreach_ssa_dest(I, d)
+      touch_value(rctx, I->dest[d]);
 }
 
 static void
@@ -1639,8 +1705,20 @@ agx_ra_assign_local(struct ra_ctx *rctx)
       }
    }
 
+   /* AGX_G15_LAT=fillearly */
+   uint32_t touched[AGX_NUM_REGS] = {0};
+   agx_instr *prev = NULL;
+   rctx->touched = rctx->fillearly ? touched : NULL;
+   rctx->tick = 1;
+
    agx_foreach_instr_in_block(block, I) {
       rctx->instr = I;
+
+      /* The instruction before, whose values all have registers now */
+      if (prev)
+         touch_regs(rctx, prev);
+      prev = I;
+      rctx->tick++;
 
       /* Optimization: if a split contains the last use of a vector, the split
        * can be removed by assigning the destinations overlapping the source.
@@ -1792,6 +1870,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
 
    free(rctx->ssa_to_reg);
    free(rctx->used_regs[RA_MEM]);
+   rctx->touched = NULL;
 }
 
 /*
@@ -2550,6 +2629,7 @@ agx_ra(agx_context *ctx)
          .phi_def = phi_def,
          .pack = g15 && !ctx->is_preamble &&
                  (agx_g15_spill() & AGX_G15_SPILL_PACK),
+         .fillearly = g15 && (agx_g15_latency() & AGX_G15_LAT_FILLEARLY),
          .idom = idom,
          .ncomps = ncomps,
          .ncomps_unrounded = ncomps_unrounded,

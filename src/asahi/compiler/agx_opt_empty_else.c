@@ -244,3 +244,74 @@ agx_opt_else_copies(agx_context *ctx)
       }
    }
 }
+
+/*
+ * G15 (AGX_G15_LAT=fillearly): a fill, a stack load the spiller put just before
+ * its reader, issued as early in its block as its registers allow, so its
+ * latency passes under the instructions it moves above, as Apple's code
+ * issues its fills: in Cyberpunk 2077's lighting shader each fill was read
+ * 5-7 instructions after it issued, against about 100 in D3DMetal's
+ * (44cbed4c). It moves up past instructions that neither read nor write any
+ * of its registers and stops at any other, at a stack store (a spill to its
+ * slot), at anything that changes the execution mask, ends the block or
+ * orders memory (every scheduling class but none and load), and at the
+ * block's start. Its registers are free all the way up, so the register file
+ * the allocator gave is kept; the waits come after (agx_insert_waits).
+ */
+static bool
+fill_stops_at(const agx_instr *J, unsigned reg, unsigned n)
+{
+   enum agx_schedule_class c = agx_opcodes_info[J->op].schedule_class;
+
+   if ((c != AGX_SCHEDULE_CLASS_NONE && c != AGX_SCHEDULE_CLASS_LOAD) ||
+       J->op == AGX_OPCODE_STACK_STORE)
+      return true;
+
+   agx_foreach_reg_dest(J, d) {
+      if (overlaps(J->dest[d], reg, n))
+         return true;
+   }
+
+   agx_foreach_reg_src(J, s) {
+      if (overlaps(J->src[s], reg, n))
+         return true;
+   }
+
+   return false;
+}
+
+void
+agx_opt_hoist_fills(agx_context *ctx)
+{
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (I->op != AGX_OPCODE_STACK_LOAD || I->dest[0].type != AGX_INDEX_REGISTER ||
+             I->src[0].type != AGX_INDEX_IMMEDIATE)
+            continue;
+
+         unsigned reg = I->dest[0].value, n = agx_index_size_16(I->dest[0]);
+         agx_instr *after = NULL;
+         bool moved = false;
+
+         if (I != agx_first_instr(block)) {
+            agx_foreach_instr_in_block_from_rev(block, J, agx_prev_op(I)) {
+               if (fill_stops_at(J, reg, n)) {
+                  after = J;
+                  break;
+               }
+
+               moved = true;
+            }
+         }
+
+         if (!moved)
+            continue;
+
+         list_del(&I->link);
+         if (after)
+            list_add(&I->link, &after->link);
+         else
+            list_add(&I->link, &block->instructions);
+      }
+   }
+}
