@@ -129,6 +129,7 @@ static const struct debug_named_value agx_g15_pre_options[] = {
    {"scal", AGX_G15_PRE_SCAL, "G15: the preamble stores each element of a vector to its uniform, not the vector gathered into registers first (G15 moves each element anyway)"},
    {"heap32", AGX_G15_PRE_HEAP32, "G15: a uniform texture handle's descriptor address for a crawl is the table plus the entries' bytes in 32 bits, which the load takes as its index, not a 64-bit product"},
    {"udst", AGX_G15_PRE_UDST, "G15: in the preamble, an ALU result only a uniform store reads is written to the uniform by its own instruction, as Apple's constant programs (agx_opt_uniform_dest_g15)"},
+   {"loopw", AGX_G15_PRE_LOOPW, "G15: an ALU instruction in a loop is priced at four times its cost a loop level in the choice of the preamble's values (instr_cost_g15)"},
    {"regs", AGX_G15_PRE_REGS, "G15: the preamble is allocated in the whole register file, not the demand's occupancy step, and its constants are not rematerialized to save a wave"},
    DEBUG_NAMED_VALUE_END
 };
