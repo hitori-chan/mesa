@@ -753,6 +753,22 @@ g15_loop_depth(nir_instr *instr)
    return depth;
 }
 
+/* AGX_G15_PRE=loopw: an ALU instruction in a loop runs once an iteration, so
+ * moving it to the preamble saves that many: Cyberpunk 2077's lighting shader
+ * computed a buffer's bound from one uniform for each light (8 instructions),
+ * where Apple's reads it from its constant program's uniforms */
+static float
+instr_cost_g15(nir_instr *instr, const void *data)
+{
+   float cost = instr_cost(instr, data);
+
+   /* As if a loop ran four times: more weighs no more in the lighting shader */
+   if (instr->type == nir_instr_type_alu)
+      cost *= 1.0f + 3.0f * g15_loop_depth(instr);
+
+   return cost;
+}
+
 /* A handle's table and index as preamble uniforms, or false */
 static bool
 g15_pair_handle(nir_def *h, unsigned reserved, struct g15_pair_key *k)
@@ -1561,6 +1577,8 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
    if (g15) {
       options.avoid_instr_cb = avoid_instr_g15;
       options.can_move_instr_cb = can_move_instr_g15;
+      if (agx_g15_pre() & AGX_G15_PRE_LOOPW)
+         options.instr_cost_cb = instr_cost_g15;
       options.components_read = agx_g15_latency() & AGX_G15_LAT_PCOMP;
    }
 
