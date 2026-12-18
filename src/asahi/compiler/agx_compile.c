@@ -228,6 +228,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"crxblock", AGX_G15_LAT_CRXBLK, "G15: with crshare, a texture read in a block that follows its only predecessor reads the crs of one there at the same coordinates (a branch side's read, as Apple's), and a shared read's coordinate registers count as unread, so their copies go (agx3_share_crs)"},
    {"onegroup", AGX_G15_LAT_ONEGROUP, "G15: with xblock, a read whose first reader is that of a group's reads in flight joins that group, as Apple's, so the reader waits for one group in its own field, not for two in a wait instruction (agx_insert_waits)"},
    {"cr64", AGX_G15_LAT_CR64, "G15: a texture read (not a gather) whose coordinates find cr0-cr31 held by reads in flight takes crs up to cr63, as Apple's, not a wait (agx3_assign_crs)"},
+   {"fillearly", AGX_G15_LAT_FILLEARLY, "G15: a fill (a stack load after RA) takes the free register its block left untouched longest and issues as early in its block as that register allows, as Apple's are, not just before its reader (agx_opt_hoist_fills)"},
    {"pretry", AGX_G15_LAT_PRETRY, "G15: a preamble the allocator cannot fit is scheduled again with less of the file (120, then 88 halves) before it is dropped"},
    {"shrink", AGX_G15_LAT_SHRINK, "a vector load reads only the words its readers use, from the first of them, as Apple's (nir_opt_shrink_vectors in agx_optimize_loop_nir)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
@@ -252,6 +253,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"far", AGX_G15_SPILL_FAR, "G15: a join does not reload a value that only some of its predecessors hold in a register when its next use is 200 instructions or more away and every predecessor holding it has stored it already; it is filled at its use (compute_w_entry)"},
    {"join", AGX_G15_SPILL_JOIN, "G15: a join's live-in values take the registers of the predecessor that kept the most of them where the join's dominator had them, not always the first predecessor's: a value moved inside an if is moved back once at that side's end, not at every enclosing if's other side and the loop's back edge (reserve_live_in)"},
    {"split", AGX_G15_SPILL_SPLIT, "G15: a vector whose split gives a join's sources (a texture's result on one side of an if) takes the registers the join's other sources are in, as the scalars would: the side's copies before the join go (pick_regs)"},
+   {"war", AGX_G15_SPILL_WAR, "G15: a spill to a stack register waits for the fills of it still in flight, as Apple's (agx3_wait_fills)"},
    {"top", AGX_G15_SPILL_TOP, "G15: where no value is wider than 8 halves, the register file ends at r93 as Apple's, not at r91, the last multiple of 8 halves: r92 and r93 hold values of 4 halves or fewer (agx_g15_file_align), in a program with no value bound below the file (live range splitting's fallback for one can find no region for what it moves: Elden Ring)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -6995,6 +6997,11 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    if (ctx->key->dev.gpu_generation >= 15 && !ctx->is_preamble &&
        (agx_g15_cf() & AGX_G15_CF_ELSEC))
       agx_opt_else_copies(ctx);
+
+   /* G15: fills as early as their registers allow */
+   if (ctx->key->dev.gpu_generation >= 15 &&
+       (agx_g15_latency() & AGX_G15_LAT_FILLEARLY))
+      agx_opt_hoist_fills(ctx);
 
    agx_insert_waits(ctx);
    agx_opt_empty_else(ctx);
