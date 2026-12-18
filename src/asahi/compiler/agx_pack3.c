@@ -1733,25 +1733,47 @@ a3_pack_unorm(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
 }
 
 /* unpack_unorm: the mode, the destination (two 16-bit floats, the halves of
- * a 32-bit register, or two 32-bit floats, a 64-bit pair) and the 16-bit
- * source (AGX3.xml's unpack_unorm). The mode's bit 3 is the destination's
- * count, so the IR's mode replaces its bits 60:62 alone; the destination's
- * case of two 16-bit values is its second, of two 32-bit values its fourth
- * (bit 50, size32). */
+ * a 32-bit register, or two 32-bit floats, a 64-bit pair) and the source, 16
+ * bits for the 8-bit modes, the two halves of a 32-bit register for rg16snorm
+ * and rg16unorm (AGX3.xml's unpack_unorm; Apple's unpack rg16snorm,
+ * $r14_r15, ^r12l_r12h). The mode's bit 3 is the destination's count, so the
+ * IR's mode replaces its bits 60:62 alone; the destination's case of two
+ * 16-bit values is its second, of two 32-bit values its fourth (bit 50,
+ * size32). */
 static void
 a3_unpack_unorm(struct a3 *a, const agx_instr *I,
                 struct util_dynarray *emission)
 {
    bool size32 = I->dest[0].size == AGX_SIZE_64;
+   bool rg16 = I->pack_mode == AGX_PACK_MODE_RG16SNORM ||
+               I->pack_mode == AGX_PACK_MODE_RG16UNORM;
 
-   if ((I->dest[0].size != AGX_SIZE_32 && !size32) ||
-       I->src[0].size != AGX_SIZE_16 || I->dest[0].type != AGX_INDEX_REGISTER)
+   if ((I->dest[0].size != AGX_SIZE_32 && !size32) || (rg16 && !size32) ||
+       I->src[0].size != (rg16 ? AGX_SIZE_32 : AGX_SIZE_16) ||
+       I->dest[0].type != AGX_INDEX_REGISTER)
       a3_fail(a, "unpack_unorm's operands are not a 32- or 64-bit and a "
-                 "16-bit register");
+                 "16-bit register, or a 64-bit and a 32-bit one for rg16");
 
    a3_begin(a, I, AGX3_UNPACK_UNORM, T_UNPACK);
    a3_set(a, 0, (a->ops[0] & ~BITFIELD64_MASK(3)) | I->pack_mode);
-   a3_set(a, 2, a3_reg(a, 2, I->src[0], 0, 0, 0));
+
+   if (rg16) {
+      /* the source's case of two halves, its second (bit 10, count 2), a
+       * 32-bit register's number as the destination's below */
+      const struct agx3_case *sc = a->spec->cases + a->spec->case_start[2] + 1;
+      assert(a->spec->ncases[2] > 1 && sc->kind == A3_REG);
+      struct agx3_reg sr = {
+         .index = I->src[0].value >> 2,
+         .half = (I->src[0].value >> 1) & 1,
+      };
+      uint64_t sv = a3_fix_carry(a, 2, sc, agx3_reg_value(sc, &sr));
+      if (sv == UINT64_MAX)
+         a3_fail(a, "no carry bits select unpack_unorm's source");
+
+      a3_set(a, 2, sv);
+   } else {
+      a3_set(a, 2, a3_reg(a, 2, I->src[0], 0, 0, 0));
+   }
 
    const struct agx3_case *c =
       a->spec->cases + a->spec->case_start[1] + (size32 ? 3 : 1);
