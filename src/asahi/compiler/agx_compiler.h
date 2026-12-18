@@ -1206,6 +1206,7 @@ void agx3_wait_tile_loads(agx_context *ctx);
 void agx3_wait_srs(agx_context *ctx);
 void agx3_fold_waits(agx_context *ctx);
 void agx3_wait_spills(agx_context *ctx);
+void agx3_wait_fills(agx_context *ctx);
 void agx3_end_helpers(agx_context *ctx);
 void agx3_batch_reads(agx_context *ctx);
 
