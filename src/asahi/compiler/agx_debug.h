@@ -221,6 +221,7 @@ enum agx_g15_pre {
    AGX_G15_PRE_UDST = BITFIELD_BIT(1),
    AGX_G15_PRE_HEAP32 = BITFIELD_BIT(2),
    AGX_G15_PRE_REGS = BITFIELD_BIT(3),
+   AGX_G15_PRE_LOOPW = BITFIELD_BIT(4),
 };
 
 #define AGX_G15_PRE_DEFAULT                                                    \
