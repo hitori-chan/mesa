@@ -283,6 +283,14 @@ reconstruct_index(struct spill_ctx *ctx, unsigned node)
  * fewest spills and fills. */
 #define AGX_SPILL_FAR_DIST 200
 
+/* G15 under AGX_G15_SPILL=nearphi: the next-use distance under which a phi
+ * with a source in memory is still a register candidate (compute_w_entry).
+ * Cyberpunk 2077's ray-traced corpus on the shim: the lighting shader's
+ * variants gain alike from 8 on (12 spills and 11 fills fewer from 32);
+ * its compute kernels 775,537 instructions at off, 775,541 at 32, 775,513
+ * at 128 and 775,582 at 512 or with no bound. */
+#define AGX_SPILL_NEAR_DIST 128
+
 static bool
 can_remat(agx_instr *I)
 {
@@ -470,6 +478,10 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
 static ATTRIBUTE_NOINLINE void
 insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
 {
+   /* AGX_G15_SPILL=nearphi: what this edge has filled already */
+   bool near = ctx->shader->key->dev.gpu_generation >= 15 &&
+               (agx_g15_spill() & AGX_G15_SPILL_NEARPHI) && !ctx->remat_only;
+   BITSET_WORD *reloaded = BITSET_CALLOC(ctx->n);
    struct spill_block *sp = spill_block(ctx, pred);
    struct spill_block *ss = spill_block(ctx, succ);
 
@@ -611,6 +623,7 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
       /* Otherwise, inserting a reload defines the variable along the edge */
       agx_block *reload_block = agx_edge_to_block(pred, succ);
       insert_reload(ctx, reload_block, agx_along_edge(pred, succ), node);
+      BITSET_SET(reloaded, node);
    }
 
    agx_foreach_phi_in_block(succ, I) {
@@ -639,16 +652,20 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
          }
       }
 
-      /* Fill the phi source in the predecessor */
-      if (!live) {
+      /* Fill the phi source in the predecessor, once for all the phis it
+       * feeds (AGX_G15_SPILL=nearphi: one value into several phis) */
+      if (!live && !(near && BITSET_TEST(reloaded, I->src[s].value))) {
          agx_block *reload_block = agx_edge_to_block(pred, succ);
          insert_reload(ctx, reload_block, agx_along_edge(pred, succ),
                        I->src[s].value);
+         BITSET_SET(reloaded, I->src[s].value);
       }
 
       /* Leave as-is for the GPR version */
       assert(!I->src[s].memory);
    }
+
+   free(reloaded);
 }
 
 /*
@@ -1076,6 +1093,8 @@ compute_w_entry(struct spill_ctx *ctx)
 
    /* Usual blocks follow */
    unsigned *freq = calloc(ctx->n, sizeof(unsigned));
+   bool near = ctx->shader->key->dev.gpu_generation >= 15 &&
+               (agx_g15_spill() & AGX_G15_SPILL_NEARPHI) && !ctx->remat_only;
 
    /* Record what's written at the end of each predecessor */
    agx_foreach_predecessor(ctx->block, P) {
@@ -1123,16 +1142,28 @@ compute_w_entry(struct spill_ctx *ctx)
          all_found &= found;
       }
 
+      dist_t dist = search_next_uses(&sb->next_use_in, I->dest[0].value);
+
       /* Heuristic: if any phi source is spilled, spill the whole phi. This is
        * suboptimal, but it massively reduces pointless fill/spill chains with
        * massive phi webs.
+       *
+       * G15 under AGX_G15_SPILL=nearphi: not a phi the join's block uses
+       * soon. Spilled whole, every predecessor holding its source in a
+       * register stores it, one holding it in memory copies it slot to slot
+       * (a fill, its wait and a spill), and the block fills it again at once:
+       * in Cyberpunk 2077's lighting shader six phis of an if whose then side
+       * computes them and whose else side passes one value, 6 spills on the
+       * then side, 5 copies on the else side and 6 fills after the join. As a
+       * candidate, the edge with the source in memory fills it, once for
+       * every phi it feeds (insert_coupling_code).
        */
-      if (!all_found)
+      if (!all_found && !(near && dist < AGX_SPILL_NEAR_DIST))
          continue;
 
       candidates[j++] = (struct candidate){
          .node = I->dest[0].value,
-         .dist = search_next_uses(&sb->next_use_in, I->dest[0].value),
+         .dist = dist,
       };
    }
 
