@@ -584,6 +584,10 @@ typedef struct {
    bool early_own_tier;
    bool early_past_own;
 
+   /* AGX_G15_SPILL=vany: the program would have spilled with its vectors in
+    * aligned power-of-two blocks (agx_ra), for fitspill's retry */
+   bool vany_aligned_spill;
+
    /* G15, AGX_G15_LAT=pretry: the halves a preamble's level schedule may
     * take, 0 for the default (agx_pressure_schedule)
     */

@@ -2539,8 +2539,19 @@ agx_ra(agx_context *ctx)
    if (ctx->key->ray_program)
       max_possible_regs = MIN2(max_possible_regs, 128);
 
-   if (g15 && !ctx->is_preamble && (agx_g15_spill() & AGX_G15_SPILL_VANY))
+   if (g15 && !ctx->is_preamble && (agx_g15_spill() & AGX_G15_SPILL_VANY)) {
+      /* fitspill's retry (agx_compile_function_nir) as without vany: a
+       * program whose early issue went past its own tier is scheduled again
+       * within it where its aligned vectors would have spilled, not left a
+       * tier or two down because they now fit */
+      if (ctx->early_past_own) {
+         agx_compute_liveness(ctx);
+         ctx->vany_aligned_spill =
+            agx_calc_register_demand(ctx, false) > max_possible_regs;
+      }
+
       agx_split_early(ctx);
+   }
 
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.
