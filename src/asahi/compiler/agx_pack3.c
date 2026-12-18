@@ -6828,6 +6828,132 @@ agx3_wait_spills(agx_context *ctx)
    ralloc_free(out);
 }
 
+/* The groups an instruction waits for before it issues: its own wait field,
+ * and a wait instruction's group with those merged into it */
+static unsigned
+a3_waited(const agx_instr *I)
+{
+   return I->g15_wait |
+          (I->op == AGX_OPCODE_WAIT ? BITFIELD_BIT(I->scoreboard) : 0);
+}
+
+/* One instruction's effect on the fills in flight: cur holds, for each half
+ * of the stack registers, the groups of the fills reading it that no wait
+ * has ended. A spill to a half with a fill in flight must wait for that
+ * fill's groups first (with mark, it does); a wait ends its groups'. */
+static void
+a3_fill_step(agx_context *ctx, agx_instr *I, uint8_t *cur, unsigned n,
+             bool mark)
+{
+   unsigned waited = a3_waited(I), lo, hi;
+
+   if (I->g15_st && I->op == AGX_OPCODE_STACK_STORE) {
+      a3_st_halves(I, &lo, &hi);
+      assert(hi <= n);
+
+      unsigned m = 0;
+      for (unsigned h = lo; h < hi; ++h)
+         m |= cur[h];
+
+      m &= ~waited;
+      if (m) {
+         if (mark) {
+            if (!I->g15_wait && util_bitcount(m) == 1 &&
+                a3_takes_wait(I, m, ctx->scratch_size_B)) {
+               I->g15_wait = m;
+            } else {
+               agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+               u_foreach_bit(g, m)
+                  agx_wait(&b, g);
+            }
+         }
+
+         waited |= m;
+      }
+   }
+
+   if (waited) {
+      for (unsigned h = 0; h < n; ++h)
+         cur[h] &= ~waited;
+   }
+
+   if (I->g15_st && I->op == AGX_OPCODE_STACK_LOAD) {
+      a3_st_halves(I, &lo, &hi);
+      assert(hi <= n && I->scoreboard < A3_GROUPS);
+
+      for (unsigned h = lo; h < hi; ++h)
+         cur[h] |= BITFIELD_BIT(I->scoreboard);
+   }
+}
+
+/* AGX_G15_SPILL=st: a spill waits for the fills of its halves still in
+ * flight. A get_stack reads its stack register when it executes, after it
+ * issues, so a spill to that register right after it could land first and
+ * the fill return the new value: Apple's compiler waits for the fill's group
+ * before such a spill in 47,452 of D3DMetal's 47,509 Cyberpunk 2077 pairs
+ * (the rest 125 instructions apart or more), and Mesa's allocator hands a
+ * fill's slot to the next spill at once (a parallel copy's swap of two
+ * slots: `get_stack 3, 3, r3, st89` then `mov st89, ^r2`). A forward
+ * dataflow over the blocks, as agx3_wait_spills, to a fixed point: a fill is
+ * in flight at a block's start if it is at a predecessor's end; the sets
+ * only grow, so the rounds end, and once more the spills that must wait are
+ * given the wait, in their own field where it packs, else wait
+ * instructions. */
+void
+agx3_wait_fills(agx_context *ctx)
+{
+   unsigned n = 0;
+   bool any_fill = false;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->g15_st) {
+         unsigned lo, hi;
+         a3_st_halves(I, &lo, &hi);
+         n = MAX2(n, hi);
+         any_fill |= I->op == AGX_OPCODE_STACK_LOAD;
+      }
+   }
+
+   if (!n || !any_fill || !(agx_g15_spill() & AGX_G15_SPILL_WAR))
+      return;
+
+   uint8_t *out = rzalloc_array(ctx, uint8_t, n * ctx->num_blocks);
+   uint8_t *cur = ralloc_array(ctx, uint8_t, n);
+   bool progress, mark = false;
+
+   do {
+      progress = false;
+
+      agx_foreach_block(ctx, block) {
+         memset(cur, 0, n);
+
+         agx_foreach_predecessor(block, pred) {
+            for (unsigned h = 0; h < n; ++h)
+               cur[h] |= out[(*pred)->index * n + h];
+         }
+
+         agx_foreach_instr_in_block_safe(block, I)
+            a3_fill_step(ctx, I, cur, n, mark);
+
+         uint8_t *o = &out[block->index * n];
+         for (unsigned h = 0; h < n && !mark; ++h) {
+            progress |= (cur[h] & ~o[h]) != 0;
+            o[h] |= cur[h];
+         }
+      }
+
+      if (!progress && !mark) {
+         mark = true;
+         progress = true;
+      } else if (mark) {
+         progress = false;
+      }
+   } while (progress);
+
+   ralloc_free(cur);
+   ralloc_free(out);
+}
+
 /* Once, whichever thread compiles first: the others wait for the options */
 static void
 a3_init(void)
