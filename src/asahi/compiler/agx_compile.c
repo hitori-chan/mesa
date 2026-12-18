@@ -170,6 +170,7 @@ agx_g15_cf(void)
 /* clang-format off */
 static const struct debug_named_value agx_g15_unpack_options[] = {
    {"f32", AGX_G15_UNPACK_F32, "G15: unpackUnorm4x8 as two hardware unpacks to 32-bit pairs (unpack rg8unorm, Apple's normflt), not four extracts, conversions and multiplies"},
+   {"vtx", AGX_G15_UNPACK_VTX, "G15: a 16-bit normalized load (a vertex attribute's) as halves and one hardware unpack a pair (unpack rg16snorm, rg16unorm), as Apple's vertex code, not a conversion, multiply and clamp a channel; unpackSnorm2x16 and unpackUnorm2x16 the same"},
    DEBUG_NAMED_VALUE_END
 };
 
@@ -1992,6 +1993,14 @@ lower_load_format_g15(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    }
 
+   /* AGX_G15_UNPACK=vtx: a 16-bit normalized format's channels as halves,
+    * a pair to one hardware unpack (unpack_snorm_2x16, unpack_unorm_2x16) */
+   bool unpack16 =
+      (isa == AIL_ISA_FORMAT_S16NORM || isa == AIL_ISA_FORMAT_U16NORM) &&
+      (agx_g15_unpack() & AGX_G15_UNPACK_VTX);
+   if (unpack16)
+      raw_bits = 16;
+
    b->cursor = nir_before_instr(&intr->instr);
 
    nir_def *addr = intr->src[0].ssa, *index = intr->src[1].ssa;
@@ -2011,9 +2020,29 @@ lower_load_format_g15(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    /* The conversion of a tile load (agx_nir_lower_tile_raw) */
-   nir_def *value = isa == AIL_ISA_FORMAT_F16
-                       ? raw
-                       : agx_nir_unpack_isa_format(b, raw, isa, comps);
+   nir_def *value;
+   if (unpack16) {
+      nir_def *c[4];
+
+      for (unsigned i = 0; i < comps; i += 2) {
+         nir_def *hi = i + 1 < comps ? nir_channel(b, raw, i + 1)
+                                     : nir_imm_intN_t(b, 0, 16);
+         nir_def *w = nir_pack_32_2x16_split(b, nir_channel(b, raw, i), hi);
+         nir_def *f = isa == AIL_ISA_FORMAT_S16NORM
+                         ? nir_unpack_snorm_2x16(b, w)
+                         : nir_unpack_unorm_2x16(b, w);
+
+         c[i] = nir_channel(b, f, 0);
+         if (i + 1 < comps)
+            c[i + 1] = nir_channel(b, f, 1);
+      }
+
+      value = nir_vec(b, c, comps);
+   } else {
+      value = isa == AIL_ISA_FORMAT_F16
+                 ? raw
+                 : agx_nir_unpack_isa_format(b, raw, isa, comps);
+   }
 
    if (format != PIPE_FORMAT_R16_FLOAT || intr->def.bit_size != 16)
       value = nir_f2fN(b, value, intr->def.bit_size);
@@ -2113,6 +2142,35 @@ lower_unpack_unorm_4x8(nir_builder *b, nir_alu_instr *alu, void *data)
 
    nir_def_replace(&alu->def,
                    nir_fdiv_imm(b, nir_u2f32(b, nir_vec(b, c, 4)), 255.0));
+   return true;
+}
+
+/* unpack_snorm_2x16 and unpack_unorm_2x16 kept for G15's hardware unpack
+ * (AGX_G15_UNPACK=vtx, hk_get_nir_options) where it does not take them: NIR's
+ * own lowering (nir_opt_algebraic's) */
+static bool
+lower_unpack_2x16(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   bool snorm = alu->op == nir_op_unpack_snorm_2x16;
+   if (!snorm && alu->op != nir_op_unpack_unorm_2x16)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+
+   nir_def *v = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *f;
+   if (snorm) {
+      nir_def *c[2] = {nir_extract_i16(b, v, nir_imm_int(b, 0)),
+                       nir_extract_i16(b, v, nir_imm_int(b, 1))};
+      f = nir_fdiv_imm(b, nir_i2f32(b, nir_vec(b, c, 2)), 32767.0);
+      f = nir_fmin_imm(b, nir_fmax_imm(b, f, -1.0), 1.0);
+   } else {
+      nir_def *c[2] = {nir_extract_u16(b, v, nir_imm_int(b, 0)),
+                       nir_extract_u16(b, v, nir_imm_int(b, 1))};
+      f = nir_fdiv_imm(b, nir_u2f32(b, nir_vec(b, c, 2)), 65535.0);
+   }
+
+   nir_def_replace(&alu->def, f);
    return true;
 }
 
@@ -4322,7 +4380,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    ASSERTED unsigned comps = instr->def.num_components;
 
    assert(comps == 1 || nir_op_is_vec_or_mov(instr->op) ||
-          instr->op == nir_op_unpack_unorm_4x8);
+          instr->op == nir_op_unpack_unorm_4x8 ||
+          instr->op == nir_op_unpack_snorm_2x16 ||
+          instr->op == nir_op_unpack_unorm_2x16);
    assert(sz == 1 ||
           ((nir_op_is_vec_or_mov(instr->op) ||
             is_conversion_to_8bit(instr->op) || instr->op == nir_op_bcsel) &&
@@ -4627,7 +4687,8 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       /* G15 (AGX_G15_UNPACK; else lower_unpack_unorm_4x8): the hardware's
        * unpack, two channels from each 16-bit half to a 32-bit pair, as
        * Apple's normflt */
-      assert(b->shader->key->dev.gpu_generation >= 15 && agx_g15_unpack());
+      assert(b->shader->key->dev.gpu_generation >= 15 &&
+             (agx_g15_unpack() & AGX_G15_UNPACK_F32));
       agx_index halves[2], c[4];
 
       for (unsigned i = 0; i < 2; i++)
@@ -4650,6 +4711,27 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       }
 
       return agx_emit_collect_to(b, dst, 4, c);
+   }
+
+   case nir_op_unpack_snorm_2x16:
+   case nir_op_unpack_unorm_2x16: {
+      /* G15 (AGX_G15_UNPACK=vtx; else lower_unpack_2x16): the hardware's
+       * unpack of a 32-bit source's halves to a 32-bit pair, as Apple's
+       * vertex code (unpack rg16snorm, $r14_r15, ^r12l_r12h) */
+      assert(b->shader->key->dev.gpu_generation >= 15 &&
+             (agx_g15_unpack() & AGX_G15_UNPACK_VTX));
+      agx_index pair = agx_temp(b->shader, AGX_SIZE_64);
+      agx_unpack_unorm_to(b, pair, s0,
+                          instr->op == nir_op_unpack_snorm_2x16
+                             ? AGX_PACK_MODE_RG16SNORM
+                             : AGX_PACK_MODE_RG16UNORM);
+
+      agx_index c[2] = {agx_temp(b->shader, AGX_SIZE_32),
+                        agx_temp(b->shader, AGX_SIZE_32)};
+      agx_instr *ps = agx_split(b, 2, pair);
+      ps->dest[0] = c[0];
+      ps->dest[1] = c[1];
+      return agx_emit_collect_to(b, dst, 2, c);
    }
 
    case nir_op_unpack_64_2x32_split_x:
@@ -6983,8 +7065,12 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    if (key->dev.gpu_generation >= 15)
       NIR_PASS(_, nir, agx_nir_lower_ffma32_exact_g15);
 
-   if (key->dev.gpu_generation < 15 || !agx_g15_unpack())
+   if (key->dev.gpu_generation < 15 || !(agx_g15_unpack() & AGX_G15_UNPACK_F32))
       NIR_PASS(_, nir, nir_shader_alu_pass, lower_unpack_unorm_4x8,
+               nir_metadata_control_flow, NULL);
+
+   if (key->dev.gpu_generation < 15 || !(agx_g15_unpack() & AGX_G15_UNPACK_VTX))
+      NIR_PASS(_, nir, nir_shader_alu_pass, lower_unpack_2x16,
                nir_metadata_control_flow, NULL);
 
    /* Late sysval lowering creates large loads. Load lowering creates unpacks */
