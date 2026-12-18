@@ -105,6 +105,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_ONEGROUP = BITFIELD64_BIT(35),
    AGX_G15_LAT_SHRINK = BITFIELD64_BIT(36),
    AGX_G15_LAT_PRETRY = BITFIELD64_BIT(37),
+   AGX_G15_LAT_FILLEARLY = BITFIELD64_BIT(38),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \
@@ -119,7 +120,7 @@ enum agx_g15_lat {
     AGX_G15_LAT_LOOPTHRU | AGX_G15_LAT_SRED | AGX_G15_LAT_SPACES |           \
     AGX_G15_LAT_FITSPILL | AGX_G15_LAT_CR64 | AGX_G15_LAT_XTHRU |             \
     AGX_G15_LAT_SRWAIT | AGX_G15_LAT_CRXBLK | AGX_G15_LAT_ONEGROUP |          \
-    AGX_G15_LAT_SHRINK | AGX_G15_LAT_PRETRY)
+    AGX_G15_LAT_SHRINK | AGX_G15_LAT_PRETRY | AGX_G15_LAT_FILLEARLY)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
  * agx_nir_opt_preamble.c; default every arm) */
@@ -197,13 +198,14 @@ enum agx_g15_spill {
    AGX_G15_SPILL_TOP = BITFIELD_BIT(7),
    AGX_G15_SPILL_JOIN = BITFIELD_BIT(8),
    AGX_G15_SPILL_SPLIT = BITFIELD_BIT(9),
+   AGX_G15_SPILL_WAR = BITFIELD_BIT(10),
 };
 
 #define AGX_G15_SPILL_DEFAULT                                                  \
    (AGX_G15_SPILL_ST | AGX_G15_SPILL_SWAP | AGX_G15_SPILL_PHI |               \
     AGX_G15_SPILL_WANT | AGX_G15_SPILL_PACK | AGX_G15_SPILL_IMMPHI |          \
     AGX_G15_SPILL_FAR | AGX_G15_SPILL_TOP | AGX_G15_SPILL_JOIN |             \
-    AGX_G15_SPILL_SPLIT)
+    AGX_G15_SPILL_SPLIT | AGX_G15_SPILL_WAR)
 
 /* AGX_G15_PRE, the preamble's code beside Apple's constant programs (default
  * all; none turns them off): scal, a uniform store of each element, not of a

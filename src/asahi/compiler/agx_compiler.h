@@ -1184,6 +1184,7 @@ void agx_insert_waits(agx_context *ctx);
 unsigned agx_num_slots(const agx_context *ctx);
 void agx_opt_empty_else(agx_context *ctx);
 void agx_opt_else_copies(agx_context *ctx);
+void agx_opt_hoist_fills(agx_context *ctx);
 void agx_opt_register_cache(agx_context *ctx);
 void agx_compute_postra_liveness(agx_context *ctx);
 void agx_opt_uniform_dest_g15(agx_context *ctx);
@@ -1204,6 +1205,7 @@ void agx3_wait_tile_loads(agx_context *ctx);
 void agx3_wait_srs(agx_context *ctx);
 void agx3_fold_waits(agx_context *ctx);
 void agx3_wait_spills(agx_context *ctx);
+void agx3_wait_fills(agx_context *ctx);
 void agx3_end_helpers(agx_context *ctx);
 void agx3_batch_reads(agx_context *ctx);
 
