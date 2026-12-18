@@ -895,7 +895,8 @@ agx_emit_move_before_phi(agx_context *ctx, agx_block *block,
  * natural alignment outlives this instruction for a live range split to meet,
  * and nothing moves out of a block and back for it */
 static bool
-find_regs_any(struct ra_ctx *rctx, agx_instr *I, unsigned d, unsigned *out)
+find_regs_any(struct ra_ctx *rctx, agx_instr *I, unsigned d, bool tier_only,
+              unsigned *out)
 {
    agx_index dest = I->dest[d];
 
@@ -925,7 +926,7 @@ find_regs_any(struct ra_ctx *rctx, agx_instr *I, unsigned d, unsigned *out)
       MIN2(bound, agx_occupancy_for_register_count(used).max_registers);
 
    /* The thread tier's registers first, as find_regs_simple */
-   for (unsigned pass = 0; pass < 2; ++pass) {
+   for (unsigned pass = 0; pass < (tier_only ? 1 : 2); ++pass) {
       unsigned end = pass ? bound : tier;
 
       for (unsigned reg = 0; reg + n <= end; reg += 2) {
@@ -958,11 +959,24 @@ find_regs(struct ra_ctx *rctx, agx_instr *I, unsigned dest_idx, unsigned count,
    assert(count == align);
 
    enum ra_class cls = ra_class_for_index(I->dest[dest_idx]);
+   unsigned bound = ra_bound(rctx, cls, I->dest[dest_idx].value);
 
-   if (find_regs_simple(rctx, cls, count, align,
-                        ra_bound(rctx, cls, I->dest[dest_idx].value), &reg)) {
+   /* vany: a load's vector takes free words anywhere within the thread tier
+    * the registers so far reach before an aligned block past it costs threads
+    */
+   if (rctx->vany && cls == RA_GPR) {
+      unsigned used = MAX2(*(rctx->count[cls]), 1);
+      unsigned tier =
+         MIN2(bound, agx_occupancy_for_register_count(used).max_registers);
+
+      if (find_regs_simple(rctx, cls, count, align, tier, &reg) ||
+          find_regs_any(rctx, I, dest_idx, true, &reg))
+         return reg;
+   }
+
+   if (find_regs_simple(rctx, cls, count, align, bound, &reg)) {
       return reg;
-   } else if (find_regs_any(rctx, I, dest_idx, &reg)) {
+   } else if (find_regs_any(rctx, I, dest_idx, false, &reg)) {
       return reg;
    } else {
       assert(!rctx->early_killed && "no live range splits with early kill");
