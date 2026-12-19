@@ -155,6 +155,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"otflag", AGX_G15_CF_OTFLAG, "G15: with onetrip, also the one-trip loops whose breaks need the flag (a break inside an if whose side does not always leave); without it those stay loops"},
    {"otundef", AGX_G15_CF_OTUNDEF, "G15: with otflag, in a loop, the one-trip body's variables are undefined on the side of an if (flag) that a lane which broke takes, so that none is carried round the loop around for that lane (agx_nir_opt_one_trip_loops)"},
    {"arrsel", AGX_G15_CF_ARRSEL, "G15: a load of a local array of 8 elements or fewer at a computed index as a select tree of its elements (one cmpsel a node, as Apple's), not an if-ladder"},
+   {"cvthoist", AGX_G15_CF_CVTHOIST, "G15: a select of two conversions to float is the conversion of a select, and a select of two bytes of one word the byte at a selected offset, so an indexed local array of converted bytes converts and extracts once, not once an element (agx_nir_hoist_converts)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -6343,6 +6344,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     */
    NIR_PASS(_, nir, agx_nir_lower_algebraic_late);
    NIR_PASS(_, nir, agx_nir_fuse_selects);
+   /* (again until it stops: the algebraic pass does not revisit the selects
+    * its replacements build, the byte extracts' selects below a conversion's,
+    * whose replaced conversions must be gone for their sources to be used
+    * once) */
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_CVTHOIST)) {
+      bool hoisted;
+      do {
+         hoisted = false;
+         NIR_PASS(hoisted, nir, agx_nir_hoist_converts);
+         if (hoisted)
+            NIR_PASS(_, nir, nir_opt_dce);
+      } while (hoisted);
+   }
    if (g15 && (agx_g15_cf() & AGX_G15_CF_SELHOIST))
       NIR_PASS(_, nir, agx_nir_hoist_selects);
    NIR_PASS(_, nir, nir_opt_constant_folding);
