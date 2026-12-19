@@ -167,18 +167,21 @@ enum agx_g15_spill {
  * (lower_load_from_texture_handle); regs, the preamble allocated in the whole
  * register file (agx_ra); loopw, an ALU instruction in a loop priced at four
  * times its cost a loop level in the choice of the preamble's values
- * (instr_cost_g15) */
+ * (instr_cost_g15); loopc, a constant's use in a loop counted 16 times a
+ * loop level in the choice of the constants promoted to uniforms
+ * (agx_opt_promote_constants) */
 enum agx_g15_pre {
    AGX_G15_PRE_SCAL = BITFIELD_BIT(0),
    AGX_G15_PRE_UDST = BITFIELD_BIT(1),
    AGX_G15_PRE_HEAP32 = BITFIELD_BIT(2),
    AGX_G15_PRE_REGS = BITFIELD_BIT(3),
    AGX_G15_PRE_LOOPW = BITFIELD_BIT(4),
+   AGX_G15_PRE_LOOPC = BITFIELD_BIT(5),
 };
 
 #define AGX_G15_PRE_DEFAULT                                                    \
    (AGX_G15_PRE_SCAL | AGX_G15_PRE_UDST | AGX_G15_PRE_HEAP32 |                 \
-    AGX_G15_PRE_REGS | AGX_G15_PRE_LOOPW)
+    AGX_G15_PRE_REGS | AGX_G15_PRE_LOOPW | AGX_G15_PRE_LOOPC)
 
 uint32_t agx_g15_pre(void);
 
