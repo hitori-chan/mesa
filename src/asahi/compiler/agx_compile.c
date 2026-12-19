@@ -157,6 +157,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"arrsel", AGX_G15_CF_ARRSEL, "G15: a load of a local array of 8 elements or fewer at a computed index as a select tree of its elements (one cmpsel a node, as Apple's), not an if-ladder"},
    {"cvthoist", AGX_G15_CF_CVTHOIST, "G15: a select of two conversions to float is the conversion of a select, and a select of two bytes of one word the byte at a selected offset, so an indexed local array of converted bytes converts and extracts once, not once an element (agx_nir_hoist_converts)"},
    {"selaffine", AGX_G15_CF_SELAFFINE, "G15: a select tree over constants that step evenly over its index's whole range is the index's multiple and sum, {0, 8, 16, 24}[x & 3] the shift (x & 3) << 3, not three cmpsel (agx_nir_affine_selects); and (x & (2^n - 1)) << s one bitfield insert of n bits, not an and and a shift"},
+   {"addimm", AGX_G15_CF_ADDIMM, "G15: in a block, x + c for constants c past the ALU's 8-bit immediate and within 255 of the least is the least's sum plus the difference, an immediate, so one mov_imm serves them, not one each (agx_nir_share_add_imms: Cyberpunk 2077's lighting loop, a light's words at x * 6 + 0x103 to 0x106)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -6346,6 +6347,119 @@ agx_nir_affine_selects(nir_shader *nir)
    return progress;
 }
 
+/*
+ * AGX_G15_CF=addimm: x + c, for a constant c past the ALU's 8-bit immediate
+ * (or its negation), takes a mov_imm. Where one block adds several such
+ * constants within 255 of the least to one x, they are the least's sum plus
+ * their difference, an immediate: Cyberpunk 2077's lighting loop reads a
+ * light's descriptor words at x * 6 + 0x103 to 0x106, four mov_imm an
+ * iteration, one after. After the last algebraic pass, which would fold the
+ * constants together again.
+ */
+static bool
+add_imm_of(nir_alu_instr *alu, nir_scalar *x, uint32_t *c)
+{
+   if (alu->op != nir_op_iadd || alu->def.bit_size != 32 ||
+       alu->def.num_components != 1)
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      if (!nir_src_is_const(alu->src[i].src) ||
+          nir_src_is_const(alu->src[1 - i].src))
+         continue;
+
+      *c = nir_alu_src_as_uint(alu->src[i]);
+      *x = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1 - i);
+      return *c >= 256 && -*c >= 256;
+   }
+
+   return false;
+}
+
+static int
+add_imm_compare(const void *a, const void *b)
+{
+   const uint32_t *x = a, *y = b;
+   return x[0] < y[0] ? -1 : x[0] > y[0];
+}
+
+/* one group rewritten, or false: each leaves fewer such sums */
+static bool
+share_add_imms_block(nir_builder *b, nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      /* the first such sum of an x in the block, and the others after it */
+      nir_alu_instr *first = nir_instr_as_alu(instr);
+      nir_scalar x;
+      uint32_t c0;
+      if (!add_imm_of(first, &x, &c0))
+         continue;
+
+      nir_alu_instr *members[16];
+      uint32_t key[16][2];
+      unsigned n = 0;
+      for (nir_instr *it = instr; it && n < ARRAY_SIZE(members);
+           it = nir_instr_next(it)) {
+         nir_scalar y;
+         uint32_t c;
+         if (it->type == nir_instr_type_alu &&
+             add_imm_of(nir_instr_as_alu(it), &y, &c) &&
+             nir_scalar_equal(x, y)) {
+            members[n] = nir_instr_as_alu(it);
+            key[n][0] = c;
+            key[n][1] = n;
+            n++;
+         }
+      }
+
+      /* the least constant and those within 255 of it, two at least */
+      qsort(key, n, sizeof(key[0]), add_imm_compare);
+      unsigned k = 1;
+      while (k < n && key[k][0] - key[0][0] < 256)
+         k++;
+
+      if (k < 2 || key[k - 1][0] == key[0][0])
+         continue;
+
+      b->cursor = nir_before_instr(&first->instr);
+      nir_def *t =
+         nir_iadd_imm(b, nir_channel(b, x.def, x.comp), key[0][0]);
+
+      for (unsigned i = 0; i < k; i++) {
+         nir_alu_instr *m = members[key[i][1]];
+         b->cursor = nir_before_instr(&m->instr);
+         nir_def_replace(&m->def, nir_iadd_imm(b, t, key[i][0] - key[0][0]));
+      }
+
+      return true;
+   }
+
+   return false;
+}
+
+static bool
+agx_nir_share_add_imms(nir_shader *nir)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool p = false;
+
+      nir_foreach_block(block, impl) {
+         while (share_add_imms_block(&b, block))
+            p = true;
+      }
+
+      progress |= nir_progress(p, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
+}
+
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                  uint8_t *ts_count, uint8_t *ss_count, bool g15)
@@ -6619,6 +6733,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
    /* after the hoists, which build the byte offsets' trees */
    if (g15 && (agx_g15_cf() & AGX_G15_CF_SELAFFINE))
       NIR_PASS(_, nir, agx_nir_affine_selects);
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_ADDIMM))
+      NIR_PASS(_, nir, agx_nir_share_add_imms);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
    NIR_PASS(_, nir, nir_opt_copy_prop);
