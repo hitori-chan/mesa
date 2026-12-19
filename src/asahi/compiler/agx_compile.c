@@ -170,6 +170,7 @@ agx_g15_cf(void)
 /* clang-format off */
 static const struct debug_named_value agx_g15_unpack_options[] = {
    {"f32", AGX_G15_UNPACK_F32, "G15: unpackUnorm4x8 as two hardware unpacks to 32-bit pairs (unpack rg8unorm, Apple's normflt), not four extracts, conversions and multiplies"},
+   {"fields", AGX_G15_UNPACK_FIELDS, "G15: a shader's own unpacking of a 10:10:10:2 word, a byte or a 16-bit half (a field's extract, conversion and scale by a constant) by the hardware's unpack (unpack rgb10a2_unorm_to_float, rg8unorm, rg16unorm), as Apple's compiler does"},
    {"pkf", AGX_G15_UNPACK_PKF, "G15: a 10:10:10:2 normalized or 11:11:10 float word (a tile's, a vertex attribute's) unpacked and packed by one hardware instruction (unpack rgb10a2_unorm_to_float, rg11b10f_to_float; pack rgb10a2_unorm, rg11b10f), as Apple's, not a field's extract, conversion and scale each"},
    {"vtx", AGX_G15_UNPACK_VTX, "G15: a 16-bit normalized load (a vertex attribute's) as halves and one hardware unpack a pair (unpack rg16snorm, rg16unorm), as Apple's vertex code, not a conversion, multiply and clamp a channel; unpackSnorm2x16 and unpackUnorm2x16 the same"},
    DEBUG_NAMED_VALUE_END
@@ -2144,6 +2145,174 @@ lower_unpack_unorm_4x8(nir_builder *b, nir_alu_instr *alu, void *data)
 
    nir_def_replace(&alu->def,
                    nir_fdiv_imm(b, nir_u2f32(b, nir_vec(b, c, 4)), 255.0));
+   return true;
+}
+
+/* A 32-bit value's unsigned field: the iand of a low mask (of a ushr), the
+ * ushr (of an ishl), ubitfield_extract or extract_u8 and extract_u16, each by
+ * constants */
+static bool
+unsigned_field(nir_scalar s, nir_scalar *x, unsigned *off, unsigned *bits)
+{
+   if (!nir_scalar_is_alu(s) || s.def->bit_size != 32)
+      return false;
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (nir_op_infos[op].num_inputs < 2)
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+
+   switch (op) {
+   case nir_op_iand: {
+      if (nir_scalar_is_const(s0)) {
+         nir_scalar t = s0;
+         s0 = s1;
+         s1 = t;
+      }
+
+      if (!nir_scalar_is_const(s1))
+         return false;
+
+      uint32_t mask = nir_scalar_as_uint(s1);
+      if (!mask || (mask & (mask + 1)))
+         return false;
+
+      *off = 0;
+      *x = s0;
+      if (nir_scalar_is_alu(s0) && nir_scalar_alu_op(s0) == nir_op_ushr &&
+          nir_scalar_is_const(nir_scalar_chase_alu_src(s0, 1))) {
+         *off = nir_scalar_as_uint(nir_scalar_chase_alu_src(s0, 1)) & 31;
+         *x = nir_scalar_chase_alu_src(s0, 0);
+      }
+
+      *bits = MIN2(util_bitcount(mask), 32 - *off);
+      return true;
+   }
+
+   case nir_op_ushr: {
+      if (!nir_scalar_is_const(s1))
+         return false;
+
+      unsigned r = nir_scalar_as_uint(s1) & 31;
+      *off = r;
+      *x = s0;
+      if (nir_scalar_is_alu(s0) && nir_scalar_alu_op(s0) == nir_op_ishl &&
+          nir_scalar_is_const(nir_scalar_chase_alu_src(s0, 1))) {
+         unsigned l = nir_scalar_as_uint(nir_scalar_chase_alu_src(s0, 1)) & 31;
+         if (l > r)
+            return false;
+
+         *off = r - l;
+         *x = nir_scalar_chase_alu_src(s0, 0);
+      }
+
+      *bits = 32 - r;
+      return true;
+   }
+
+   case nir_op_ubitfield_extract: {
+      nir_scalar s2 = nir_scalar_chase_alu_src(s, 2);
+      if (!nir_scalar_is_const(s1) || !nir_scalar_is_const(s2))
+         return false;
+
+      *x = s0;
+      *off = nir_scalar_as_uint(s1) & 31;
+      *bits = MIN2(nir_scalar_as_uint(s2), 32 - *off);
+      return *bits > 0;
+   }
+
+   case nir_op_extract_u8:
+   case nir_op_extract_u16:
+      if (!nir_scalar_is_const(s1))
+         return false;
+
+      *x = s0;
+      *bits = op == nir_op_extract_u8 ? 8 : 16;
+      *off = *bits * (nir_scalar_as_uint(s1) & (op == nir_op_extract_u8 ? 3 : 1));
+      return true;
+
+   default:
+      return false;
+   }
+}
+
+/*
+ * AGX_G15_UNPACK=fields: a shader's own unpacking of a 10:10:10:2 word or of
+ * bytes (a field cut from a 32-bit value, converted and scaled by a constant)
+ * through the hardware's unpack, as Apple's compiler does (Cyberpunk 2077's
+ * G-buffer programs: unpack rgb10a2_unorm_to_float and rg8unorm where the DXIL
+ * shifts, masks, converts and scales). u2f32 of an n-bit field times K becomes
+ * the field's unorm times K * (2^n - 1): the unorm's rounding stands in for
+ * the integer conversion's, so only where every use is an fmul or an ffma
+ * multiplying it by a constant, neither exact nor kept from reassociation.
+ */
+static bool
+opt_unpack_fields(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_u2f32 || alu->def.num_components != 1)
+      return false;
+
+   nir_scalar x;
+   unsigned off, bits;
+   if (!unsigned_field(nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0),
+                       &x, &off, &bits))
+      return false;
+
+   unsigned ch;
+   if (bits == 10 && off < 30 && off % 10 == 0)
+      ch = off / 10;
+   else if (bits == 2 && off == 30)
+      ch = 3;
+   else if (bits == 8 && off % 8 == 0 &&
+            (agx_g15_unpack() & AGX_G15_UNPACK_F32))
+      ch = off / 8;
+   else if (bits == 16 && off % 16 == 0 &&
+            (agx_g15_unpack() & AGX_G15_UNPACK_VTX))
+      ch = off / 16;
+   else
+      return false;
+
+   nir_foreach_use_including_if(use, &alu->def) {
+      if (nir_src_is_if(use))
+         return false;
+
+      nir_instr *u = nir_src_use_instr(use);
+      if (u->type != nir_instr_type_alu)
+         return false;
+
+      nir_alu_instr *m = nir_instr_as_alu(u);
+      if ((m->op != nir_op_fmul && m->op != nir_op_ffma) ||
+          m->def.bit_size != 32 ||
+          (m->fp_math_ctrl & (nir_fp_exact | nir_fp_no_reassoc)))
+         return false;
+
+      unsigned i = container_of(use, nir_alu_src, src) - m->src;
+      if (i > 1 || m->src[1 - i].src.ssa == &alu->def ||
+          !nir_src_is_const(m->src[1 - i].src))
+         return false;
+   }
+
+   b->cursor = nir_after_instr(&alu->instr);
+   nir_def *w = nir_channel(b, x.def, x.comp);
+   nir_def *v = bits == 8    ? nir_unpack_unorm_4x8(b, w)
+                : bits == 16 ? nir_unpack_unorm_2x16(b, w)
+                             : nir_unpack_unorm_10_10_10_2_agx(b, w);
+   double n = (1u << bits) - 1;
+
+   nir_foreach_use_including_if_safe(use, &alu->def) {
+      nir_alu_instr *m = nir_instr_as_alu(nir_src_use_instr(use));
+      unsigned i = container_of(use, nir_alu_src, src) - m->src;
+      nir_alu_src *k = &m->src[1 - i];
+      double kv = nir_src_comp_as_float(k->src, k->swizzle[0]);
+
+      nir_src_rewrite(&k->src, nir_imm_float(b, kv * n));
+      k->swizzle[0] = 0;
+      nir_src_rewrite(use, v);
+      m->src[i].swizzle[0] = ch;
+   }
+
    return true;
 }
 
@@ -6137,6 +6306,11 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
 
       NIR_PASS(_, nir, nir_opt_16bit_tex_image, &opts);
    }
+
+   /* Before the shifts are fused or lowered */
+   if (g15 && (agx_g15_unpack() & AGX_G15_UNPACK_FIELDS))
+      NIR_PASS(_, nir, nir_shader_alu_pass, opt_unpack_fields,
+               nir_metadata_control_flow, NULL);
 
    /* Fuse add/sub/multiplies/shifts after running opt_algebraic_late to fuse
     * isub but before shifts are lowered.

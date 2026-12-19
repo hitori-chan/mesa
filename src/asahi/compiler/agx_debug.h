@@ -279,15 +279,19 @@ uint32_t agx_g15_cf(void);
  * kept for it; pkf, the 10:10:10:2 normalized and 11:11:10 float formats'
  * words (a tile's, a vertex attribute's) by the hardware's unpack_float and
  * pack_float, one instruction a word as Apple's, not a field's extract,
- * conversion and scale each (agx_nir_unpack_isa_format, lower_store) */
+ * conversion and scale each (agx_nir_unpack_isa_format, lower_store);
+ * fields, a shader's own unpacking of such a word or of bytes by the same
+ * instructions (opt_unpack_fields) */
 enum agx_g15_unpack {
    AGX_G15_UNPACK_F32 = BITFIELD_BIT(0),
    AGX_G15_UNPACK_VTX = BITFIELD_BIT(1),
    AGX_G15_UNPACK_PKF = BITFIELD_BIT(2),
+   AGX_G15_UNPACK_FIELDS = BITFIELD_BIT(3),
 };
 
 #define AGX_G15_UNPACK_DEFAULT                                                 \
-   (AGX_G15_UNPACK_F32 | AGX_G15_UNPACK_VTX | AGX_G15_UNPACK_PKF)
+   (AGX_G15_UNPACK_F32 | AGX_G15_UNPACK_VTX | AGX_G15_UNPACK_PKF |            \
+    AGX_G15_UNPACK_FIELDS)
 
 uint32_t agx_g15_unpack(void);
 
