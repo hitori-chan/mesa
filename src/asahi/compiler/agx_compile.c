@@ -6799,12 +6799,29 @@ agx_should_dump(nir_shader *nir, unsigned agx_dbg_bit)
       agx_validate(ctx, #pass);                                                \
    } while (0)
 
+/* AGX_G15_SPILL=vany, one compile's way (agx_compile_function_nir) */
+struct agx_vany_try {
+   /* In: loads' vectors split at their loads, placed at any word */
+   bool vany;
+
+   /* In: stop after the allocator where vany engaged, or unless the program
+    * gets more threads than emit_above */
+   bool stop_engaged;
+   unsigned emit_above;
+
+   /* Out: the threads at the allocated registers, whether vany engaged, and
+    * whether the compile stopped there, emitting nothing */
+   unsigned threads;
+   bool engaged, stopped;
+};
+
 static unsigned
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
                               struct util_dynarray *binary,
                               struct agx_shader_info *out, bool own_tier,
-                              bool *again, unsigned preamble_halfregs)
+                              bool *again, unsigned preamble_halfregs,
+                              struct agx_vany_try *vt)
 {
    nir_index_blocks(impl);
    nir_index_ssa_defs(impl);
@@ -6812,6 +6829,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    agx_context *ctx = rzalloc(NULL, agx_context);
    ctx->early_own_tier = own_tier;
    ctx->preamble_halfregs = preamble_halfregs;
+   ctx->vany = vt && vt->vany;
    ctx->nir = nir;
    ctx->is_preamble = impl->function->is_preamble;
    ctx->out = out;
@@ -6926,6 +6944,20 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       *again = true;
       ralloc_free(ctx);
       return 0;
+   }
+
+   /* AGX_G15_SPILL=vany: stop where agx_compile_function_nir compiles the
+    * other way too */
+   if (vt) {
+      vt->threads = agx_occupancy_for_register_count(ctx->max_reg).max_threads;
+      vt->engaged = ctx->vany_engaged;
+
+      if ((vt->stop_engaged && ctx->vany_engaged) ||
+          vt->threads <= vt->emit_above) {
+         vt->stopped = true;
+         ralloc_free(ctx);
+         return 0;
+      }
    }
 
    agx_validate(ctx, "agx_ra");
@@ -7281,8 +7313,21 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    bool g15 = key->dev.gpu_generation >= 15 && !impl->function->is_preamble;
    struct agx_shader_info before = *out;
 
-   unsigned offset = agx_compile_function_nir_impl(
-      nir, impl, key, binary, out, false, g15 ? &again : NULL, 0);
+   /* AGX_G15_SPILL=vany: a load's split moved up to it frees the vector's
+    * unread words at once, and scalars that take them can leave the aligned
+    * vectors after it (interpolations, collects, samples) no block within
+    * the thread tier: 78 fragment programs of Cyberpunk 2077's RT corpus went
+    * to 576 threads. Where vany engages, the program is compiled without it
+    * too, and vany kept unless that gets more threads.
+    */
+   struct agx_vany_try vt = {
+      .vany = g15 && (agx_g15_spill() & AGX_G15_SPILL_VANY),
+      .stop_engaged = true,
+   };
+
+   unsigned offset =
+      agx_compile_function_nir_impl(nir, impl, key, binary, out, false,
+                                    g15 ? &again : NULL, 0, vt.vany ? &vt : NULL);
 
    /* AGX_G15_LAT=pretry: a preamble cannot spill, and one the allocator
     * cannot fit was dropped whole, its work moved into the main program. The
@@ -7302,16 +7347,33 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
            ++i) {
          *out = before;
          offset = agx_compile_function_nir_impl(nir, impl, key, binary, out,
-                                                false, NULL, halfregs[i]);
+                                                false, NULL, halfregs[i], NULL);
       }
    }
 
-   if (!again)
+   /* fitspill: within the program's own tier, vany decided again there */
+   if (again) {
+      *out = before;
+      vt.stopped = false;
+      offset = agx_compile_function_nir_impl(nir, impl, key, binary, out, true,
+                                             NULL, 0, vt.vany ? &vt : NULL);
+   }
+
+   if (!vt.stopped)
       return offset;
 
+   /* Without vany, emitted if it gets more threads */
+   struct agx_vany_try aligned = {.emit_above = vt.threads};
    *out = before;
-   return agx_compile_function_nir_impl(nir, impl, key, binary, out, true,
-                                        NULL, 0);
+   offset = agx_compile_function_nir_impl(nir, impl, key, binary, out, again,
+                                          NULL, 0, &aligned);
+   if (!aligned.stopped)
+      return offset;
+
+   vt.stop_engaged = false;
+   *out = before;
+   return agx_compile_function_nir_impl(nir, impl, key, binary, out, again,
+                                        NULL, 0, &vt);
 }
 
 static void

@@ -2438,6 +2438,7 @@ agx_split_early(agx_context *ctx)
 
          list_del(&I->link);
          list_add(&I->link, &L->link);
+         ctx->vany_engaged = true;
       }
 
       /* Only this block's loads qualify */
@@ -2553,7 +2554,7 @@ agx_ra(agx_context *ctx)
    if (ctx->key->ray_program)
       max_possible_regs = MIN2(max_possible_regs, 128);
 
-   if (g15 && !ctx->is_preamble && (agx_g15_spill() & AGX_G15_SPILL_VANY)) {
+   if (ctx->vany) {
       /* fitspill's retry (agx_compile_function_nir) as without vany: a
        * program whose early issue went past its own tier is scheduled again
        * within it where its aligned vectors would have spilled, not left a
@@ -2806,10 +2807,7 @@ agx_ra(agx_context *ctx)
 
    unsigned reg_count = 0, mem_slot_count = 0;
    unsigned reserved_temp = pcopy_reserved_temp(ctx);
-   BITSET_WORD *vany = g15 && !ctx->is_preamble &&
-                             (agx_g15_spill() & AGX_G15_SPILL_VANY)
-                          ? BITSET_CALLOC(ctx->alloc)
-                          : NULL;
+   BITSET_WORD *vany = ctx->vany ? BITSET_CALLOC(ctx->alloc) : NULL;
 
    agx_block **idom = g15 && (agx_g15_spill() & AGX_G15_SPILL_JOIN)
                          ? agx_idoms(ctx)
@@ -3003,6 +3001,9 @@ agx_ra(agx_context *ctx)
    free(src_to_collect_phi);
    free(ncomps);
    free(ncomps_unrounded);
+   if (vany && !__bitset_is_empty(vany, BITSET_WORDS(ctx->alloc)))
+      ctx->vany_engaged = true;
+
    free(vany);
    free(sizes);
    free(classes);
