@@ -8,6 +8,7 @@
 #include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 #include "agx_opcodes.h"
 
 /*
@@ -60,7 +61,7 @@ priority_compare(const void *A_, const void *B_)
 
 static void
 record_use(void *memctx, struct hash_table_u64 *constants, uint64_t imm,
-           enum agx_size size)
+           enum agx_size size, unsigned weight)
 {
    struct constant_info *info = _mesa_hash_table_u64_search(constants, imm);
 
@@ -70,8 +71,39 @@ record_use(void *memctx, struct hash_table_u64 *constants, uint64_t imm,
       _mesa_hash_table_u64_insert(constants, imm, info);
    }
 
-   info->nr_promotable_uses++;
+   info->nr_promotable_uses += weight;
    info->align_16 = MAX2(info->align_16, agx_size_align_16(size));
+}
+
+/* G15, loopc: each block's loop depth. The control flow is structured, so a
+ * loop runs from its header to its latest predecessor in the block order. */
+static unsigned *
+loop_depths(agx_context *ctx, void *memctx)
+{
+   unsigned *pos = rzalloc_array(memctx, unsigned, ctx->num_blocks);
+   unsigned *depth = rzalloc_array(memctx, unsigned, ctx->num_blocks);
+   unsigned n = 0;
+
+   agx_foreach_block(ctx, block)
+      pos[block->index] = n++;
+
+   agx_foreach_block(ctx, header) {
+      if (!header->loop_header)
+         continue;
+
+      unsigned last = pos[header->index];
+      agx_foreach_predecessor(header, pred)
+         last = MAX2(last, pos[(*pred)->index]);
+
+      agx_foreach_block_from(ctx, header, block) {
+         if (pos[block->index] > last)
+            break;
+
+         depth[block->index]++;
+      }
+   }
+
+   return depth;
 }
 
 static void
@@ -86,20 +118,35 @@ pass(agx_context *ctx, void *memctx)
    /* Set of SSA indices that map to immediate values */
    BITSET_WORD *is_immediate = BITSET_RZALLOC(memctx, ctx->alloc);
 
-   /* Gather constant definitions and use */
-   agx_foreach_instr_global(ctx, I) {
-      if (I->op == AGX_OPCODE_MOV_IMM) {
-         assert(I->dest[0].type == AGX_INDEX_NORMAL);
-         BITSET_SET(is_immediate, I->dest[0].value);
-         values[I->dest[0].value] = I->imm;
-      } else {
-         agx_foreach_ssa_src(I, s) {
-            if (BITSET_TEST(is_immediate, I->src[s].value) &&
-                agx_instr_accepts_uniform(I->op, s, ctx->out->push_count,
-                                          I->src[s].size)) {
+   /* G15, loopc: a use in a loop weighs 16 times a loop level. Cyberpunk
+    * 2077's lighting shader reaches this with 480 of its 512 uniforms taken
+    * and 113 constants for the 16 that fit; by uses alone its light loops'
+    * luma weights and epsilons, one use a loop each, ranked 30th to 61st
+    * behind constants its straight code reads up to 45 times once a pixel,
+    * and stayed a mov_imm each a light. Four times a level (the preamble's
+    * loopw) promoted two of the five. */
+   unsigned *depth = NULL;
+   if (ctx->key->dev.gpu_generation >= 15 && (agx_g15_pre() & AGX_G15_PRE_LOOPC))
+      depth = loop_depths(ctx, memctx);
 
-               record_use(memctx, constants, values[I->src[s].value],
-                          I->src[s].size);
+   /* Gather constant definitions and use */
+   agx_foreach_block(ctx, block) {
+      unsigned weight = depth ? 1 + 15 * depth[block->index] : 1;
+
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_MOV_IMM) {
+            assert(I->dest[0].type == AGX_INDEX_NORMAL);
+            BITSET_SET(is_immediate, I->dest[0].value);
+            values[I->dest[0].value] = I->imm;
+         } else {
+            agx_foreach_ssa_src(I, s) {
+               if (BITSET_TEST(is_immediate, I->src[s].value) &&
+                   agx_instr_accepts_uniform(I->op, s, ctx->out->push_count,
+                                             I->src[s].size)) {
+
+                  record_use(memctx, constants, values[I->src[s].value],
+                             I->src[s].size, weight);
+               }
             }
          }
       }
