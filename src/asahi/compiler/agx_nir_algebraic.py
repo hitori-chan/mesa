@@ -161,6 +161,59 @@ for op in ['fmin_agx', 'fmax_agx', 'fmin', 'fmax', 'imin', 'imax', 'umin',
          ('bcsel', a, (op, c, d), b)),
     ])
 
+# A select of two conversions is the conversion of a select, and a select of
+# two bytes of one word is the byte at a selected offset: an indexed load of a
+# local array of converted bytes (Cyberpunk 2077's vertex shaders' float[4]
+# lookups, after AGX_G15_CF=arrsel) converts and extracts once, not once an
+# element.
+hoist_converts = []
+for op in ['u2f32', 'i2f32', 'u2f16', 'i2f16']:
+    for size in [8, 16, 32]:
+        hoist_converts.append(
+            (('bcsel', a, (op + '(is_used_once)', f'b@{size}'),
+              (op + '(is_used_once)', f'c@{size}')),
+             (op, ('bcsel', a, b, c))))
+
+# Byte k of a 32-bit word w, in each form it takes before the late fusions
+def bytes_of(k, w):
+    forms = [('extract_u8(is_used_once)', w, k),
+             ('ubitfield_extract(is_used_once)', w, 8 * k, 8)]
+    if k == 0:
+        forms.append(('iand(is_used_once)', w, 0xff))
+    elif k == 3:
+        forms.append(('ushr(is_used_once)', w, 24))
+    else:
+        forms.append(('iand(is_used_once)', ('ushr', w, 8 * k), 0xff))
+    if k == 2:
+        forms.append(('iand(is_used_once)',
+                      ('u2u32', ('unpack_32_2x16_split_y', w)), 0xff))
+    return forms
+
+for k in range(4):
+    for x in bytes_of(k, 'w@32'):
+        hoist_converts.extend([
+            (('bcsel', a, x, ('ubitfield_extract(is_used_once)', 'w', c, 8)),
+             ('ubitfield_extract', 'w', ('bcsel', a, 8 * k, c), 8)),
+        ])
+    for x in bytes_of(k, 'w'):
+        hoist_converts.extend([
+            (('bcsel', a, ('ubitfield_extract(is_used_once)', 'w@32', b, 8), x),
+             ('ubitfield_extract', 'w', ('bcsel', a, b, 8 * k), 8)),
+        ])
+    for j in range(4):
+        if j == k:
+            continue
+        for x in bytes_of(k, 'w@32'):
+            for y in bytes_of(j, 'w'):
+                hoist_converts.append(
+                    (('bcsel', a, x, y),
+                     ('ubitfield_extract', 'w', ('bcsel', a, 8 * k, 8 * j), 8)))
+
+hoist_converts.append(
+    (('bcsel', a, ('ubitfield_extract(is_used_once)', 'w@32', b, 8),
+      ('ubitfield_extract(is_used_once)', 'w', c, 8)),
+     ('ubitfield_extract', 'w', ('bcsel', a, b, c), 8)))
+
 fuse_extr = []
 for start in range(32):
     fuse_extr.extend([
@@ -414,6 +467,8 @@ def run():
                                       opt_selects).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_hoist_selects",
                                       hoist_selects).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_hoist_converts",
+                                      hoist_converts).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_distribute_fmul",
                                       distribute_fmul).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_algebraic_late",
