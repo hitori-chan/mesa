@@ -156,6 +156,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"otundef", AGX_G15_CF_OTUNDEF, "G15: with otflag, in a loop, the one-trip body's variables are undefined on the side of an if (flag) that a lane which broke takes, so that none is carried round the loop around for that lane (agx_nir_opt_one_trip_loops)"},
    {"arrsel", AGX_G15_CF_ARRSEL, "G15: a load of a local array of 8 elements or fewer at a computed index as a select tree of its elements (one cmpsel a node, as Apple's), not an if-ladder"},
    {"cvthoist", AGX_G15_CF_CVTHOIST, "G15: a select of two conversions to float is the conversion of a select, and a select of two bytes of one word the byte at a selected offset, so an indexed local array of converted bytes converts and extracts once, not once an element (agx_nir_hoist_converts)"},
+   {"selaffine", AGX_G15_CF_SELAFFINE, "G15: a select tree over constants that step evenly over its index's whole range is the index's multiple and sum, {0, 8, 16, 24}[x & 3] the shift (x & 3) << 3, not three cmpsel (agx_nir_affine_selects); and (x & (2^n - 1)) << s one bitfield insert of n bits, not an and and a shift"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -4553,6 +4554,44 @@ agx_fminmax_to(agx_builder *b, agx_index dst, agx_index s0, agx_index s1,
    return agx_fcmpsel_to(b, dst, s0, s1, s0, s1, fcond);
 }
 
+/*
+ * AGX_G15_CF=selaffine: (x & (2^n - 1)) << s, with s constant and s + n at most
+ * 32, is x's n low bits inserted at s: the insert's mask is the and's, one
+ * instruction for two (a byte lookup's offset, (i & 3) << 3, from
+ * agx_nir_affine_selects). The and stays where something else reads it.
+ */
+static bool
+agx_ishl_of_low_bits(agx_builder *b, nir_alu_instr *shl, nir_alu_src **x,
+                     unsigned *n, unsigned *s)
+{
+   if (b->shader->key->dev.gpu_generation < 15 ||
+       !(agx_g15_cf() & AGX_G15_CF_SELAFFINE) || shl->def.bit_size != 32 ||
+       !nir_src_is_const(shl->src[1].src))
+      return false;
+
+   nir_alu_instr *msk = nir_src_as_alu(shl->src[0].src);
+   if (!msk || msk->op != nir_op_iand || msk->def.num_components != 1 ||
+       msk->def.bit_size != 32)
+      return false;
+
+   *s = nir_alu_src_as_uint(shl->src[1]) & 31;
+   for (unsigned i = 0; i < 2; i++) {
+      if (!nir_src_is_const(msk->src[i].src) ||
+          nir_src_is_const(msk->src[1 - i].src))
+         continue;
+
+      uint64_t m = nir_alu_src_as_uint(msk->src[i]) & 0xffffffffull;
+      if (m == 0 || m == 0xffffffffull || (m & (m + 1)))
+         return false;
+
+      *n = util_bitcount64(m);
+      *x = &msk->src[1 - i];
+      return *n + *s <= 32;
+   }
+
+   return false;
+}
+
 static agx_instr *
 agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
 {
@@ -4716,8 +4755,15 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    case nir_op_imul_high:
       return agx_mul_high_to(b, dst, s0, s1, true);
 
-   case nir_op_ishl:
+   case nir_op_ishl: {
+      unsigned n, s;
+      nir_alu_src *x;
+      if (agx_ishl_of_low_bits(b, instr, &x, &n, &s))
+         return agx_bfi_to(b, dst, i0, agx_alu_src_index(b, *x),
+                           agx_immediate(s), n);
+
       return agx_bfi_to(b, dst, i0, s0, s1, 0);
+   }
    case nir_op_ushr:
       return agx_ushr_to(b, dst, s0, s1);
    case nir_op_ishr:
@@ -6097,6 +6143,209 @@ agx_nir_hoist_tile_loads_g15(nir_shader *s)
    return any;
 }
 
+/*
+ * AGX_G15_CF=selaffine: a select tree whose leaves are constants and whose
+ * conditions compare one index with constants gives, over the index's whole
+ * range [0, ub] (range analysis), the values its leaves give. Where those step
+ * evenly, f(i) = f(0) + i (f(1) - f(0)) modulo the bit size, it is that
+ * multiply and add: agx_nir_hoist_converts makes a byte lookup's offset such a
+ * tree, {0, 8, 16, 24}[x & 3] as three cmpsel, which is (x & 3) << 3, one
+ * bitfield insert (Cyberpunk 2077's G-buffer vertex shader 21d3e859 has 8).
+ * The values are checked at every index of the range, so an index the tree
+ * clamps is never extrapolated; replaced only where the arithmetic costs
+ * fewer instructions than the tree's selects.
+ */
+#define AFFINE_MAX_RANGE 64
+#define AFFINE_MAX_NODES 15
+
+struct affine_node {
+   bool leaf;
+   uint64_t value;
+   nir_op op;
+   uint64_t k;
+   bool index_first;
+   uint8_t then_node, else_node;
+};
+
+struct affine_tree {
+   struct affine_node n[AFFINE_MAX_NODES];
+   unsigned count, selects;
+   nir_scalar index;
+   bool has_index;
+};
+
+static int
+affine_build(struct affine_tree *t, nir_scalar s, bool root)
+{
+   if (t->count == AFFINE_MAX_NODES)
+      return -1;
+
+   unsigned me = t->count++;
+   if (nir_scalar_is_const(s)) {
+      t->n[me] = (struct affine_node){.leaf = true,
+                                      .value = nir_scalar_as_uint(s)};
+      return me;
+   }
+
+   /* an inner select read elsewhere stays, and the tree saves nothing */
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_bcsel ||
+       (!root && !list_is_singular(&s.def->uses)))
+      return -1;
+
+   nir_scalar c = nir_scalar_chase_alu_src(s, 0);
+   if (!nir_scalar_is_alu(c))
+      return -1;
+
+   nir_op op = nir_scalar_alu_op(c);
+   if (op != nir_op_ilt && op != nir_op_ige && op != nir_op_ult &&
+       op != nir_op_uge && op != nir_op_ieq && op != nir_op_ine)
+      return -1;
+
+   nir_scalar a = nir_scalar_chase_alu_src(c, 0);
+   nir_scalar b = nir_scalar_chase_alu_src(c, 1);
+   bool index_first = nir_scalar_is_const(b);
+   if (index_first == nir_scalar_is_const(a))
+      return -1;
+
+   nir_scalar index = index_first ? a : b;
+   uint64_t k = nir_scalar_as_uint(index_first ? b : a);
+   if (t->has_index) {
+      if (!nir_scalar_equal(index, t->index))
+         return -1;
+   } else {
+      if (index.def->bit_size < 8 || index.def->bit_size > 32)
+         return -1;
+
+      t->index = index;
+      t->has_index = true;
+   }
+
+   int then_node = affine_build(t, nir_scalar_chase_alu_src(s, 1), false);
+   if (then_node < 0)
+      return -1;
+
+   int else_node = affine_build(t, nir_scalar_chase_alu_src(s, 2), false);
+   if (else_node < 0)
+      return -1;
+
+   t->selects++;
+   t->n[me] = (struct affine_node){
+      .op = op,
+      .k = k,
+      .index_first = index_first,
+      .then_node = then_node,
+      .else_node = else_node,
+   };
+   return me;
+}
+
+/* the tree's value at index v, 0 <= v < 2^(bits - 1) */
+static uint64_t
+affine_eval(const struct affine_tree *t, unsigned node, uint64_t v)
+{
+   const struct affine_node *n = &t->n[node];
+   if (n->leaf)
+      return n->value;
+
+   unsigned bits = t->index.def->bit_size;
+   uint64_t ku = n->k & BITFIELD64_MASK(bits);
+   int64_t ks = util_sign_extend(n->k, bits);
+   int64_t vs = v;
+   bool c;
+
+   switch (n->op) {
+   case nir_op_ilt:
+      c = n->index_first ? vs < ks : ks < vs;
+      break;
+   case nir_op_ige:
+      c = n->index_first ? vs >= ks : ks >= vs;
+      break;
+   case nir_op_ult:
+      c = n->index_first ? v < ku : ku < v;
+      break;
+   case nir_op_uge:
+      c = n->index_first ? v >= ku : ku >= v;
+      break;
+   case nir_op_ieq:
+      c = v == ku;
+      break;
+   case nir_op_ine:
+      c = v != ku;
+      break;
+   default:
+      UNREACHABLE("not a comparison the tree takes");
+   }
+
+   return affine_eval(t, c ? n->then_node : n->else_node, v);
+}
+
+static bool
+affine_select(nir_builder *b, nir_alu_instr *sel, struct hash_table *range_ht)
+{
+   unsigned bits = sel->def.bit_size;
+   if (bits < 8 || bits > 32)
+      return false;
+
+   struct affine_tree t = {0};
+   if (affine_build(&t, nir_get_scalar(&sel->def, 0), true) < 0 ||
+       t.selects < 2)
+      return false;
+
+   uint32_t ub = nir_unsigned_upper_bound(b->shader, range_ht, t.index);
+   if (ub > AFFINE_MAX_RANGE)
+      return false;
+
+   uint64_t mask = BITFIELD64_MASK(bits);
+   uint64_t f0 = affine_eval(&t, 0, 0) & mask;
+   uint64_t d = ub ? (affine_eval(&t, 0, 1) - f0) & mask : 0;
+   for (uint64_t v = 2; v <= ub; v++) {
+      if ((affine_eval(&t, 0, v) & mask) != ((f0 + v * d) & mask))
+         return false;
+   }
+
+   unsigned cost = (d > 1) + (d != 0 && f0 != 0);
+   if (cost >= t.selects)
+      return false;
+
+   b->cursor = nir_before_instr(&sel->instr);
+   nir_def *i = nir_u2uN(b, nir_channel(b, t.index.def, t.index.comp), bits);
+   nir_def_replace(&sel->def, nir_iadd_imm(b, nir_imul_imm(b, i, d), f0));
+   return true;
+}
+
+static bool
+agx_nir_affine_selects(nir_shader *nir)
+{
+   struct hash_table *range_ht = _mesa_pointer_hash_table_create(NULL);
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool p = false;
+
+      /* the range cache's keys are the impl's own SSA indices */
+      _mesa_hash_table_clear(range_ht, NULL);
+
+      /* a tree's root before its nodes */
+      nir_foreach_block_reverse(block, impl) {
+         nir_foreach_instr_reverse_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bcsel && alu->def.num_components == 1 &&
+                !list_is_empty(&alu->def.uses))
+               p |= affine_select(&b, alu, range_ht);
+         }
+      }
+
+      progress |= nir_progress(p, impl, nir_metadata_control_flow);
+   }
+
+   _mesa_hash_table_destroy(range_ht, NULL);
+   return progress;
+}
+
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                  uint8_t *ts_count, uint8_t *ss_count, bool g15)
@@ -6367,6 +6616,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
    }
    if (g15 && (agx_g15_cf() & AGX_G15_CF_SELHOIST))
       NIR_PASS(_, nir, agx_nir_hoist_selects);
+   /* after the hoists, which build the byte offsets' trees */
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_SELAFFINE))
+      NIR_PASS(_, nir, agx_nir_affine_selects);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
    NIR_PASS(_, nir, nir_opt_copy_prop);
