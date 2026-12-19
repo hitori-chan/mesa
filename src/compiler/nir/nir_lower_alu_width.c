@@ -259,6 +259,8 @@ lower_alu_instr_width(nir_builder *b, nir_instr *instr, void *_data)
    case nir_op_mqsad_4x8:
    case nir_op_uadd64_32:
    case nir_op_umad64_32:
+   case nir_op_unpack_unorm_10_10_10_2_agx:
+   case nir_op_unpack_11f11f10f_agx:
       /* There is no scalar version of these ops, unless we were to break it
        * down to bitshifts and math (which is definitely not intended).
        */
