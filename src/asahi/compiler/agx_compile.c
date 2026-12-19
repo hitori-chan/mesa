@@ -267,7 +267,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"split", AGX_G15_SPILL_SPLIT, "G15: a vector whose split gives a join's sources (a texture's result on one side of an if) takes the registers the join's other sources are in, as the scalars would: the side's copies before the join go (pick_regs)"},
    {"war", AGX_G15_SPILL_WAR, "G15: a spill to a stack register waits for the fills of it still in flight, as Apple's (agx3_wait_fills)"},
    {"nearphi", AGX_G15_SPILL_NEARPHI, "G15: a phi used soon after its join stays a register candidate when a predecessor has its source in memory: that edge fills the source (once for every phi it feeds) instead of every predecessor storing its own and the join filling them all (compute_w_entry)"},
-   {"vany", AGX_G15_SPILL_VANY, "G15: a load's or sample's vector of 32-bit words split at the next instruction takes free words at any register where no aligned block is free, as Apple's, instead of moving values out of a block and back (find_regs)"},
+   {"vany", AGX_G15_SPILL_VANY, "G15: a load's or sample's vector of 32-bit words whose one use is a split in its block takes free words at any register where no aligned block is free, the split moved up to the load, as Apple's, instead of moving values out of a block and back (find_regs_any)"},
    {"top", AGX_G15_SPILL_TOP, "G15: where no value is wider than 8 halves, the register file ends at r93 as Apple's, not at r91, the last multiple of 8 halves: r92 and r93 hold values of 4 halves or fewer (agx_g15_file_align), in a program with no value bound below the file (live range splitting's fallback for one can find no region for what it moves: Elden Ring)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -6799,29 +6799,12 @@ agx_should_dump(nir_shader *nir, unsigned agx_dbg_bit)
       agx_validate(ctx, #pass);                                                \
    } while (0)
 
-/* AGX_G15_SPILL=vany, one compile's way (agx_compile_function_nir) */
-struct agx_vany_try {
-   /* In: loads' vectors split at their loads, placed at any word */
-   bool vany;
-
-   /* In: stop after the allocator where vany engaged, or unless the program
-    * gets more threads than emit_above */
-   bool stop_engaged;
-   unsigned emit_above;
-
-   /* Out: the threads at the allocated registers, whether vany engaged, and
-    * whether the compile stopped there, emitting nothing */
-   unsigned threads;
-   bool engaged, stopped;
-};
-
 static unsigned
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
                               struct util_dynarray *binary,
                               struct agx_shader_info *out, bool own_tier,
-                              bool *again, unsigned preamble_halfregs,
-                              struct agx_vany_try *vt)
+                              bool *again, unsigned preamble_halfregs)
 {
    nir_index_blocks(impl);
    nir_index_ssa_defs(impl);
@@ -6829,7 +6812,6 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    agx_context *ctx = rzalloc(NULL, agx_context);
    ctx->early_own_tier = own_tier;
    ctx->preamble_halfregs = preamble_halfregs;
-   ctx->vany = vt && vt->vany;
    ctx->nir = nir;
    ctx->is_preamble = impl->function->is_preamble;
    ctx->out = out;
@@ -6938,34 +6920,11 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
     * takes 159 halves, no spill, 616 instructions (Apple's fc060c36: 156
     * halves, none). Such a program is compiled again within its own tier.
     */
-   if (again && ctx->early_past_own &&
-       (ctx->scratch_size_B > ctx->spill_base_B || ctx->vany_aligned_spill) &&
+   if (again && ctx->early_past_own && ctx->scratch_size_B > ctx->spill_base_B &&
        (agx_g15_latency() & AGX_G15_LAT_FITSPILL)) {
       *again = true;
       ralloc_free(ctx);
       return 0;
-   }
-
-   /* AGX_G15_SPILL=vany: stop where agx_compile_function_nir compiles the
-    * other way too */
-   if (vt) {
-      vt->threads = agx_occupancy_for_register_count(ctx->max_reg).max_threads;
-      vt->engaged = ctx->vany_engaged;
-
-      /* Without vany it takes at least its aligned demand's registers: where
-       * vany's threads reach that demand's, it can get no more */
-      bool settled =
-         ctx->vany_aligned_floor &&
-         vt->threads >=
-            agx_occupancy_for_register_count(ctx->vany_aligned_floor - 1)
-               .max_threads;
-
-      if ((vt->stop_engaged && ctx->vany_engaged && !settled) ||
-          vt->threads <= vt->emit_above) {
-         vt->stopped = true;
-         ralloc_free(ctx);
-         return 0;
-      }
    }
 
    agx_validate(ctx, "agx_ra");
@@ -7321,24 +7280,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    bool g15 = key->dev.gpu_generation >= 15 && !impl->function->is_preamble;
    struct agx_shader_info before = *out;
 
-   /* AGX_G15_SPILL=vany: a load's split moved up to it frees the vector's
-    * unread words at once, and scalars that take them can leave the aligned
-    * vectors after it (interpolations, collects, samples) no block within
-    * the thread tier: 78 fragment programs of Cyberpunk 2077's RT corpus went
-    * to 576 threads. Where vany engages, the program is compiled without it
-    * too, and vany kept unless that gets more threads; not where vany's
-    * threads reach those of the demand with aligned vectors, which a compile
-    * without it cannot pass (vany_aligned_floor): 600 of the corpus's
-    * pipelines took 1.7 times the CPU time compiled both ways.
-    */
-   struct agx_vany_try vt = {
-      .vany = g15 && (agx_g15_spill() & AGX_G15_SPILL_VANY),
-      .stop_engaged = true,
-   };
-
-   unsigned offset =
-      agx_compile_function_nir_impl(nir, impl, key, binary, out, false,
-                                    g15 ? &again : NULL, 0, vt.vany ? &vt : NULL);
+   unsigned offset = agx_compile_function_nir_impl(
+      nir, impl, key, binary, out, false, g15 ? &again : NULL, 0);
 
    /* AGX_G15_LAT=pretry: a preamble cannot spill, and one the allocator
     * cannot fit was dropped whole, its work moved into the main program. The
@@ -7358,33 +7301,16 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
            ++i) {
          *out = before;
          offset = agx_compile_function_nir_impl(nir, impl, key, binary, out,
-                                                false, NULL, halfregs[i], NULL);
+                                                false, NULL, halfregs[i]);
       }
    }
 
-   /* fitspill: within the program's own tier, vany decided again there */
-   if (again) {
-      *out = before;
-      vt.stopped = false;
-      offset = agx_compile_function_nir_impl(nir, impl, key, binary, out, true,
-                                             NULL, 0, vt.vany ? &vt : NULL);
-   }
-
-   if (!vt.stopped)
+   if (!again)
       return offset;
 
-   /* Without vany, emitted if it gets more threads */
-   struct agx_vany_try aligned = {.emit_above = vt.threads};
    *out = before;
-   offset = agx_compile_function_nir_impl(nir, impl, key, binary, out, again,
-                                          NULL, 0, &aligned);
-   if (!aligned.stopped)
-      return offset;
-
-   vt.stop_engaged = false;
-   *out = before;
-   return agx_compile_function_nir_impl(nir, impl, key, binary, out, again,
-                                        NULL, 0, &vt);
+   return agx_compile_function_nir_impl(nir, impl, key, binary, out, true,
+                                        NULL, 0);
 }
 
 static void

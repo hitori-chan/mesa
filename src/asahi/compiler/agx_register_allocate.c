@@ -116,8 +116,10 @@ struct ra_ctx {
    bool pack;
 
    /* AGX_G15_SPILL=vany, or NULL: the vectors placed at any word, which hold
-    * their own size, not the power of two */
+    * their own size, not the power of two, and by vector the split
+    * find_regs_any may move up to its load (agx_vany_splits) */
    BITSET_WORD *vany;
+   agx_instr **vany_split;
 
    /* AGX_G15_LAT=fillearly, or NULL: the last instruction of the block, by its
     * index plus one, that read or wrote each register */
@@ -888,12 +890,17 @@ agx_emit_move_before_phi(agx_context *ctx, agx_block *block,
    }
 }
 
-/* AGX_G15_SPILL=vany: a load's or sample's vector of 32-bit words whose last
- * use is a split at the next instruction takes free words at any register, as
+/* AGX_G15_SPILL=vany: a load's or sample's vector of 32-bit words whose one
+ * use is a split later in its block takes free words at any register, as
  * Apple's do (their 3- and 4-word loads start at every register mod 4), where
- * no aligned block is free. The split takes them in place, so no value off its
- * natural alignment outlives this instruction for a live range split to meet,
- * and nothing moves out of a block and back for it */
+ * no aligned block is free, and the split moves up to the load. It takes the
+ * words in place, so no value off its natural alignment outlives the load for
+ * a live range split to meet, nothing moves out of a block and back for it,
+ * and the words nothing reads are free at once. The move raises no pressure:
+ * nothing between reads the split's words, and the vector held as much.
+ * Only such a vector's split moves: moving every split up let scalars take
+ * the freed words, so that aligned vectors after them found no block within
+ * the thread tier (78 of Cyberpunk 2077's fragment programs lost a tier). */
 static bool
 find_regs_any(struct ra_ctx *rctx, agx_instr *I, unsigned d, bool tier_only,
               unsigned *out)
@@ -909,14 +916,8 @@ find_regs_any(struct ra_ctx *rctx, agx_instr *I, unsigned d, bool tier_only,
        I->op != AGX_OPCODE_TEXTURE_LOAD && I->op != AGX_OPCODE_LOCAL_LOAD)
       return false;
 
-   if (I->link.next == &rctx->block->instructions)
-      return false;
-
-   agx_instr *split = agx_next_op(I);
-   if (split->op != AGX_OPCODE_SPLIT ||
-       split->src[0].type != AGX_INDEX_NORMAL ||
-       split->src[0].value != dest.value || !split->src[0].kill ||
-       agx_split_width(split) != AGX_SIZE_32)
+   agx_instr *split = rctx->vany_split[dest.value];
+   if (!split || !split->src[0].kill)
       return false;
 
    unsigned n = rctx->ncomps_unrounded[dest.value];
@@ -941,6 +942,11 @@ find_regs_any(struct ra_ctx *rctx, agx_instr *I, unsigned d, bool tier_only,
          }
 
          if (fits) {
+            if (agx_next_op(I) != split) {
+               list_del(&split->link);
+               list_add(&split->link, &I->link);
+            }
+
             BITSET_SET(rctx->vany, dest.value);
             *out = reg;
             return true;
@@ -2385,7 +2391,7 @@ agx_max_operand_demand(agx_context *ctx)
 }
 
 static bool
-agx_split_early_def(const agx_instr *I)
+agx_vany_load(const agx_instr *I)
 {
    return (I->op == AGX_OPCODE_DEVICE_LOAD ||
            I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
@@ -2394,18 +2400,17 @@ agx_split_early_def(const agx_instr *I)
           I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL;
 }
 
-/* AGX_G15_SPILL=vany: the split of a load's or sample's vector, its one use,
- * moves to just after it in its block. The vector then lives for one
- * instruction (find_regs_any may place it at any word) and its words are
- * values of their own from the start: the ones nothing reads are free at
- * once, and no block of 4 is held for the rest. Not where a word goes to a
- * source bound below the register file, whose split may need moves, which
- * would wait for the load at once. */
-static void
-agx_split_early(agx_context *ctx)
+/* AGX_G15_SPILL=vany: for each load's or sample's vector whose one use is a
+ * split of 32-bit words later in its block, that split, which find_regs_any
+ * may move up to the load. Not where a word goes to a source bound below the
+ * register file, whose split may need moves, which would wait for the load at
+ * once. */
+static agx_instr **
+agx_vany_splits(agx_context *ctx)
 {
    unsigned *uses = calloc(ctx->alloc, sizeof(*uses));
    agx_instr **def = calloc(ctx->alloc, sizeof(*def));
+   agx_instr **split = calloc(ctx->alloc, sizeof(*split));
    BITSET_WORD *low = agx_low_only_srcs(ctx);
 
    agx_foreach_instr_global(ctx, I) {
@@ -2414,36 +2419,28 @@ agx_split_early(agx_context *ctx)
    }
 
    agx_foreach_block(ctx, block) {
-      agx_foreach_instr_in_block_safe(block, I) {
-         if (agx_split_early_def(I)) {
+      agx_foreach_instr_in_block(block, I) {
+         if (agx_vany_load(I)) {
             def[I->dest[0].value] = I;
             continue;
          }
 
          if (I->op != AGX_OPCODE_SPLIT || I->src[0].type != AGX_INDEX_NORMAL ||
-             uses[I->src[0].value] != 1 || agx_split_width(I) != AGX_SIZE_32)
-            continue;
-
-         /* Defined earlier in this block: def[] is filled block by block */
-         agx_instr *L = def[I->src[0].value];
-         if (!L || agx_next_op(L) == I)
+             uses[I->src[0].value] != 1 || agx_split_width(I) != AGX_SIZE_32 ||
+             !def[I->src[0].value])
             continue;
 
          bool low_dest = false;
          agx_foreach_ssa_dest(I, d)
             low_dest |= BITSET_TEST(low, I->dest[d].value);
 
-         if (low_dest)
-            continue;
-
-         list_del(&I->link);
-         list_add(&I->link, &L->link);
-         ctx->vany_engaged = true;
+         if (!low_dest)
+            split[I->src[0].value] = I;
       }
 
       /* Only this block's loads qualify */
       agx_foreach_instr_in_block(block, I) {
-         if (agx_split_early_def(I))
+         if (agx_vany_load(I))
             def[I->dest[0].value] = NULL;
       }
    }
@@ -2451,30 +2448,7 @@ agx_split_early(agx_context *ctx)
    free(uses);
    free(def);
    free(low);
-}
-
-/* The register file a rematerialization of constants brings a program of
- * DEMAND halves to when that saves a wave, else 0 */
-static unsigned
-ra_remat_file(agx_context *ctx, unsigned demand)
-{
-   if (demand <= agx_round_registers(1))
-      return 0;
-
-   unsigned demand_remat = agx_calc_register_demand(ctx, true);
-
-   /* Worst-case assume we need 6 16-bit registers for constants, for a
-    * four-source cmpsel where 3 sources are 32-bit constants. Rounded to
-    * ensure live-range splitting works.
-    */
-   if ((demand_remat + 6) >= demand)
-      return 0;
-
-   unsigned l =
-      agx_round_registers(align(agx_round_registers(demand_remat + 6), 16));
-
-   /* Only rematerialize if it actually lets us save a wave */
-   return l < agx_round_registers(demand) ? l : 0;
+   return split;
 }
 
 void
@@ -2578,23 +2552,6 @@ agx_ra(agx_context *ctx)
    if (ctx->key->ray_program)
       max_possible_regs = MIN2(max_possible_regs, 128);
 
-   if (ctx->vany) {
-      /* The demand with the vectors in aligned blocks. Where it spills,
-       * fitspill's retry (agx_compile_function_nir) as without vany: a
-       * program whose early issue went past its own tier is scheduled again
-       * within it, not left a tier or two down because the vectors now fit.
-       * Where it neither spills nor rematerializes, the registers an
-       * allocation without vany would take at least (vany_aligned_floor).
-       */
-      agx_compute_liveness(ctx);
-      unsigned aligned = agx_calc_register_demand(ctx, false);
-      ctx->vany_aligned_spill = aligned > max_possible_regs;
-      ctx->vany_aligned_floor =
-         ctx->vany_aligned_spill || ra_remat_file(ctx, aligned) ? 0 : aligned;
-
-      agx_split_early(ctx);
-   }
-
    /* Calculate the demand. We'll use it to determine if we need to spill and to
     * bound register assignment.
     */
@@ -2616,12 +2573,22 @@ agx_ra(agx_context *ctx)
    /* If we need multiple waves, see if we can rematerialize constants to save
     * waves. If we only have a single wave regardless, this is pointless.
     */
-   if (!spilling && !pre_regs) {
-      unsigned l = ra_remat_file(ctx, effective_demand);
+   if (effective_demand > agx_round_registers(1) && !spilling && !pre_regs) {
+      unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
 
-      if (l) {
-         remat = true;
-         max_possible_regs = l;
+      /* Worst-case assume we need 6 16-bit registers for constants, for a
+       * four-source cmpsel where 3 sources are 32-bit constants. Rounded to
+       * ensure live-range splitting works.
+       */
+      if ((effective_demand_remat + 6) < effective_demand) {
+         unsigned l = agx_round_registers(
+            align(agx_round_registers(effective_demand_remat + 6), 16));
+
+         /* Only rematerialize if it actually lets us save a wave */
+         if (l < agx_round_registers(effective_demand)) {
+            remat = true;
+            max_possible_regs = l;
+         }
       }
    }
 
@@ -2824,7 +2791,11 @@ agx_ra(agx_context *ctx)
 
    unsigned reg_count = 0, mem_slot_count = 0;
    unsigned reserved_temp = pcopy_reserved_temp(ctx);
-   BITSET_WORD *vany = ctx->vany ? BITSET_CALLOC(ctx->alloc) : NULL;
+   BITSET_WORD *vany = g15 && !ctx->is_preamble &&
+                             (agx_g15_spill() & AGX_G15_SPILL_VANY)
+                          ? BITSET_CALLOC(ctx->alloc)
+                          : NULL;
+   agx_instr **vany_split = vany ? agx_vany_splits(ctx) : NULL;
 
    agx_block **idom = g15 && (agx_g15_spill() & AGX_G15_SPILL_JOIN)
                          ? agx_idoms(ctx)
@@ -2846,6 +2817,7 @@ agx_ra(agx_context *ctx)
          .pack = g15 && !ctx->is_preamble &&
                  (agx_g15_spill() & AGX_G15_SPILL_PACK),
          .vany = vany,
+         .vany_split = vany_split,
          .fillearly = g15 && (agx_g15_latency() & AGX_G15_LAT_FILLEARLY),
          .idom = idom,
          .ncomps = ncomps,
@@ -3018,10 +2990,8 @@ agx_ra(agx_context *ctx)
    free(src_to_collect_phi);
    free(ncomps);
    free(ncomps_unrounded);
-   if (vany && !__bitset_is_empty(vany, BITSET_WORDS(ctx->alloc)))
-      ctx->vany_engaged = true;
-
    free(vany);
+   free(vany_split);
    free(sizes);
    free(classes);
    free(visited);
