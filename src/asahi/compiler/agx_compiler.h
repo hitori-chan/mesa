@@ -399,6 +399,8 @@ typedef struct agx_instr_s {
       enum agx_lod_mode lod_mode;
       enum agx_simd_op simd_op;
       enum agx_pack_mode pack_mode;
+      enum agx_unpack_float_mode unpack_float_mode;
+      enum agx_pack_float_mode pack_float_mode;
       struct agx_block *target;
 
       /* As a special case to workaround ordering issues when translating phis,

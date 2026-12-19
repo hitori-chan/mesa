@@ -1078,6 +1078,11 @@ a3_memshift(const struct a3 *a, unsigned bytes)
 #define T_PACK_16     "97045401020208a845c2"     /* pack rg8unorm, r0h, r1l */
 #define T_PACK_32     "97045400020008d045c2"     /* pack rg8unorm, r0, r1 */
 #define T_UNPACK      "17045400010210ea"         /* unpack rg8unorm, r0, r0h */
+/* Apple's (macOS 27.2.1, D3DMetal's cache): unpack rgb10a2_unorm_to_float,
+ * r12_r13_r14_r15, ^r13 and pack rgb10a2_unorm, r0, ^r4, ^r2, ^r1, ^r0 */
+#define T_UNPACK_FLOAT "2706540c011a5a08"
+#define T_PACK_FLOAT   "a70654000210101000a0ea8b2411"
+#define T_PACK_FLOAT_RG11B10F "a70654000200082010a0ca892408"
 #define T_LD_TILE     "670654000000012e01000000" /* tile_load 2, i32 */
 #define T_WAIT_PIX    "8702540c0800"             /* wait_pix 12, f1 */
 #define T_SIG_PIX     "0702540c0000"             /* signal_pix 12 */
@@ -1819,6 +1824,68 @@ a3_unpack_unorm(struct a3 *a, const agx_instr *I,
       a3_fail(a, "no carry bits select unpack_unorm's destination");
 
    a3_set(a, 1, v);
+   a3_emit(a, emission);
+}
+
+/* unpack_float: the mode (bits 49:50 and 58, which the destination's case
+ * bits 10:12 repeat), the destination, four 32-bit floats for
+ * rgb10a2_unorm_to_float (its second case: size32, count 4) or three for
+ * rg11b10f_to_float (its third: count 3, the mode's bit 0 its carry), at an
+ * even 32-bit register, and a 32-bit source (AGX3.xml's unpack_float) */
+static void
+a3_unpack_float(struct a3 *a, const agx_instr *I,
+                struct util_dynarray *emission)
+{
+   bool rgb10a2 =
+      I->unpack_float_mode == AGX_UNPACK_FLOAT_MODE_RGB10A2_UNORM_TO_FLOAT;
+
+   if (I->dest[0].size != AGX_SIZE_32 ||
+       agx_channels(I->dest[0]) != (rgb10a2 ? 4 : 3) ||
+       I->dest[0].type != AGX_INDEX_REGISTER || (I->dest[0].value & 3) ||
+       I->src[0].size != AGX_SIZE_32)
+      a3_fail(a, "unpack_float's operands are not a 32-bit vector at an even "
+                 "register and a 32-bit source");
+
+   a3_begin(a, I, AGX3_UNPACK_FLOAT, T_UNPACK_FLOAT);
+   a3_set(a, 0, I->unpack_float_mode);
+   a3_set(a, 2, a3_reg(a, 2, I->src[0], 0, 0, 0));
+
+   const struct agx3_case *c =
+      a->spec->cases + a->spec->case_start[1] + (rgb10a2 ? 1 : 2);
+   assert(a->spec->ncases[1] > 2 && c->kind == A3_REG);
+   struct agx3_reg r = {.index = I->dest[0].value >> 1};
+   uint64_t v = a3_fix_carry(a, 1, c, agx3_reg_value(c, &r));
+   if (v == UINT64_MAX)
+      a3_fail(a, "no carry bits select unpack_float's destination");
+
+   a3_set(a, 1, v);
+   a3_emit(a, emission);
+}
+
+/* pack_float: the destination, the three channels and the fourth (alpha, which
+ * rg11b10f ignores), whose operand's bits 17:18 are the mode's 107:108, so the
+ * mode goes in last (AGX3.xml's pack_float) */
+static void
+a3_pack_float(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
+{
+   if (I->dest[0].size != AGX_SIZE_32)
+      a3_fail(a, "pack_float's destination is not 32-bit");
+
+   /* Apple's form of each mode: its bits outside the operands (the fourth
+    * source's carry bits among them) are Apple's */
+   a3_begin(a, I, AGX3_PACK_FLOAT,
+            I->pack_float_mode == AGX_PACK_FLOAT_MODE_RG11B10F
+               ? T_PACK_FLOAT_RG11B10F
+               : T_PACK_FLOAT);
+
+   /* The mode first: the fourth source's bits 17:18 are the mode's, which its
+    * case's carry bits then keep (rg11b10f's mode 1 sets bit 17). */
+   a3_set(a, 0, I->pack_float_mode);
+   a3_set(a, 1, a3_dst(a, 1, I));
+
+   for (unsigned s = 0; s < 4; s++)
+      a3_set(a, 2 + s, a3_src(a, 2 + s, I->src[s], false));
+
    a3_emit(a, emission);
 }
 
@@ -6296,6 +6363,11 @@ a3_hints(const agx_instr *I)
    case AGX_OPCODE_EXP2:
    case AGX_OPCODE_SIN_PT_2:
    case AGX_OPCODE_ITER:
+   /* as Apple's (unpack rgb10a2_unorm_to_float r12_r13_r14_r15, ^r13) */
+   case AGX_OPCODE_PACK_UNORM:
+   case AGX_OPCODE_UNPACK_UNORM:
+   case AGX_OPCODE_PACK_FLOAT:
+   case AGX_OPCODE_UNPACK_FLOAT:
       return BITFIELD_BIT(A3_CACHE) | BITFIELD_BIT(A3_LU);
    /* A branch's compare, the shuffles, the ballots and the reductions */
    case AGX_OPCODE_IF_ICMP:
@@ -7024,6 +7096,14 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
 
    case AGX_OPCODE_UNPACK_UNORM:
       a3_unpack_unorm(&a, I, emission);
+      return;
+
+   case AGX_OPCODE_UNPACK_FLOAT:
+      a3_unpack_float(&a, I, emission);
+      return;
+
+   case AGX_OPCODE_PACK_FLOAT:
+      a3_pack_float(&a, I, emission);
       return;
 
    case AGX_OPCODE_FADD:
