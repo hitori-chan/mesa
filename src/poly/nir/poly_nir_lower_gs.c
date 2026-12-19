@@ -647,6 +647,22 @@ lower_to_gs_rast(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 static bool
+atomic_result_read(const nir_intrinsic_instr *intr, const void *data)
+{
+   return !list_is_empty(&intr->def.uses);
+}
+
+/*
+ * With data set, the shader's own side effects, which the rasterization
+ * variant runs: its stores and atomics go, and an atomic whose result the
+ * shader reads (an image's already at its texel address) becomes a load of
+ * that location. Left in place, the atomic would run once more here without
+ * the side effects it guards, so a guard on it could be taken by a run that
+ * does nothing: an atomicCompSwap(v, 0, 1) claiming the first invocation
+ * leaves the rasterization variant nothing to do. Without data, only the
+ * atomics nothing reads go: the rest are the lowering's own.
+ */
+static bool
 strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
                             void *data)
 {
@@ -659,6 +675,18 @@ strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
    case nir_intrinsic_bindless_image_atomic_swap:
       if (list_is_empty(&intr->def.uses)) {
          nir_instr_remove(&intr->instr);
+         return true;
+      }
+
+      if (data && (intr->intrinsic == nir_intrinsic_global_atomic ||
+                   intr->intrinsic == nir_intrinsic_global_atomic_swap)) {
+         unsigned bit_size = intr->def.bit_size;
+
+         b->cursor = nir_before_instr(&intr->instr);
+         nir_def_replace(&intr->def,
+                         nir_load_global(b, 1, bit_size, intr->src[0].ssa,
+                                         .access = nir_intrinsic_access(intr),
+                                         .align_mul = bit_size / 8));
          return true;
       }
 
@@ -1604,7 +1632,12 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
    else
       *gs_count = NULL;
 
-   /* Strip stores and atomics */
+   /* Strip stores and atomics, an image atomic whose result is read first
+    * at its texel address
+    */
+   NIR_PASS(_, gs, nir_lower_image_atomics_to_global, atomic_result_read,
+            NULL);
+
    do {
       progress = false;
       NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
