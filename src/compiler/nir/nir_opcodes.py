@@ -1716,6 +1716,33 @@ float src1_f = get_float_source(src1_cv, execution_mode, 32);
 dst = (src0_f > src1_f || isnan(src1_f)) ? src0 : src1;
 """, valid_fp_math_ctrl = preserve_inf + preserve_nan)
 
+# AGX G15's unpack and pack of the packed float formats (unpack_float and
+# pack_float): a 10:10:10:2 normalized word to four floats and back, an
+# 11:11:10 float word to three and back, each one instruction
+unop_horiz("unpack_unorm_10_10_10_2_agx", 4, tfloat32, 1, tuint32, """
+dst.x = _mesa_unorm_to_float(src0.x & 0x3ff, 10);
+dst.y = _mesa_unorm_to_float((src0.x >> 10) & 0x3ff, 10);
+dst.z = _mesa_unorm_to_float((src0.x >> 20) & 0x3ff, 10);
+dst.w = _mesa_unorm_to_float(src0.x >> 30, 2);
+""", valid_fp_math_ctrl = preserve_sz + exact)
+unop_horiz("pack_unorm_10_10_10_2_agx", 1, tuint32, 4, tfloat32, """
+dst.x = (uint32_t)_mesa_float_to_unorm(src0.x, 10);
+dst.x |= (uint32_t)_mesa_float_to_unorm(src0.y, 10) << 10;
+dst.x |= (uint32_t)_mesa_float_to_unorm(src0.z, 10) << 20;
+dst.x |= (uint32_t)_mesa_float_to_unorm(src0.w, 2) << 30;
+""", valid_fp_math_ctrl = preserve_inf + preserve_nan + exact)
+unop_horiz("unpack_11f11f10f_agx", 3, tfloat32, 1, tuint32, """
+float rgb[3];
+r11g11b10f_to_float3(src0.x, rgb);
+dst.x = rgb[0];
+dst.y = rgb[1];
+dst.z = rgb[2];
+""", valid_fp_math_ctrl = preserve_inf + preserve_nan + exact)
+unop_horiz("pack_11f11f10f_agx", 1, tuint32, 3, tfloat32, """
+const float rgb[3] = { src0.x, src0.y, src0.z };
+dst.x = float3_to_r11g11b10f(rgb);
+""", valid_fp_math_ctrl = preserve_inf + preserve_nan + exact)
+
 binop("isub_sat_intel", tint, "", """
       util_sub_check_overflow({dest_type}, src0, src1) ?
          (src1 < 0 ? u_intN_max(bit_size) : u_intN_min(bit_size)) : (src0 - src1)
