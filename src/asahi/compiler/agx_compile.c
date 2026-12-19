@@ -11,6 +11,7 @@
 #include "asahi/layout/layout.h"
 #include "asahi/lib/agx_abi.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_deref.h"
 #include "compiler/nir/nir_format_convert.h"
 #include "util/bitset.h"
 #include "util/glheader.h"
@@ -153,6 +154,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"otunroll", AGX_G15_CF_OTUNROLL, "G15: with onetrip, a loop around a one-trip loop may be unrolled once the one-trip loop is gone (nir_opt_loop_unroll's own rule), not kept as it was (dont_unroll)"},
    {"otflag", AGX_G15_CF_OTFLAG, "G15: with onetrip, also the one-trip loops whose breaks need the flag (a break inside an if whose side does not always leave); without it those stay loops"},
    {"otundef", AGX_G15_CF_OTUNDEF, "G15: with otflag, in a loop, the one-trip body's variables are undefined on the side of an if (flag) that a lane which broke takes, so that none is carried round the loop around for that lane (agx_nir_opt_one_trip_loops)"},
+   {"arrsel", AGX_G15_CF_ARRSEL, "G15: a load of a local array of 8 elements or fewer at a computed index as a select tree of its elements (one cmpsel a node, as Apple's), not an if-ladder"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -7074,6 +7076,91 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
 }
 
 /* Preprocess NIR independent of shader state */
+/*
+ * AGX_G15_CF=arrsel: a load of a local array of 8 elements or fewer at a
+ * computed index is a select tree of its elements' direct loads, each node
+ * one cmpsel after agx_nir_fuse_selects, as Apple's code has it (Cyberpunk
+ * 2077's G-buffer vertex code, three a four-entry lookup). An if-ladder
+ * (nir_lower_indirect_derefs_to_if_else_trees, which takes the rest) lets the
+ * elements' computations sink into its sides, which peephole_select then no
+ * longer flattens. Out of bounds, the ladder's choice: the first or last
+ * element.
+ */
+static nir_def *select_tree_load(nir_builder *b, nir_intrinsic_instr *orig,
+                                 nir_deref_instr *parent,
+                                 nir_deref_instr **path);
+
+static nir_def *
+select_tree(nir_builder *b, nir_intrinsic_instr *orig, nir_deref_instr *parent,
+            nir_deref_instr **path, int start, int end)
+{
+   if (start == end - 1) {
+      return select_tree_load(
+         b, orig, nir_build_deref_array_imm(b, parent, start), path + 1);
+   }
+
+   int mid = start + (end - start) / 2;
+   nir_def *lo = select_tree(b, orig, parent, path, start, mid);
+   nir_def *hi = select_tree(b, orig, parent, path, mid, end);
+   return nir_bcsel(b, nir_ilt_imm(b, (*path)->arr.index.ssa, mid), lo, hi);
+}
+
+static nir_def *
+select_tree_load(nir_builder *b, nir_intrinsic_instr *orig,
+                 nir_deref_instr *parent, nir_deref_instr **path)
+{
+   for (; *path; path++) {
+      nir_deref_instr *d = *path;
+      if (d->deref_type == nir_deref_type_array &&
+          !nir_src_is_const(d->arr.index))
+         return select_tree(b, orig, parent, path, 0,
+                            glsl_get_length(parent->type));
+
+      parent = nir_build_deref_follower(b, parent, d);
+   }
+
+   return nir_load_deref_with_access(b, parent, nir_intrinsic_access(orig));
+}
+
+static bool
+lower_short_array_loads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!nir_deref_mode_is_one_of(deref,
+                                 nir_var_function_temp | nir_var_shader_temp))
+      return false;
+
+   unsigned len = 1;
+   bool indirect = false;
+   for (nir_deref_instr *d = deref; d->deref_type != nir_deref_type_var;) {
+      nir_deref_instr *p = nir_deref_instr_parent(d);
+      if (!p)
+         return false;
+
+      if (d->deref_type == nir_deref_type_array &&
+          !nir_src_is_const(d->arr.index)) {
+         len *= glsl_get_length(p->type);
+         indirect = true;
+      }
+
+      d = p;
+   }
+
+   if (!indirect || len > 8)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_deref_path path;
+   nir_deref_path_init(&path, deref, NULL);
+   nir_def *v = select_tree_load(b, intr, path.path[0], &path.path[1]);
+   nir_deref_path_finish(&path);
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
 void
 agx_preprocess_nir(nir_shader *nir)
 {
@@ -7085,6 +7172,9 @@ agx_preprocess_nir(nir_shader *nir)
    /* Lower large arrays to scratch and small arrays to csel */
    NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
             glsl_get_natural_size_align_bytes, glsl_get_word_size_align_bytes);
+   if (agx_g15_cf() & AGX_G15_CF_ARRSEL)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_short_array_loads,
+               nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_function_temp, ~0);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);

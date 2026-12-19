@@ -249,7 +249,10 @@ uint32_t agx_g15_pre(void);
  * otflag in a loop, the body's variables undefined where the flag says a
  * break was taken, not carried round the loop around; selhoist (on), a min,
  * max, and or or of two selects on one condition that pick one value on the
- * same side is one select of the op (agx_nir_hoist_selects) */
+ * same side is one select of the op (agx_nir_hoist_selects); arrsel, a load
+ * of a local array of 8 elements or fewer at a computed index a select tree
+ * of its elements, one cmpsel a node as Apple's, not an if-ladder whose sides
+ * the elements' computations sink into (lower_short_array_loads) */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
@@ -259,12 +262,13 @@ enum agx_g15_cf {
    AGX_G15_CF_OTFLAG = BITFIELD_BIT(5),
    AGX_G15_CF_OTUNDEF = BITFIELD_BIT(6),
    AGX_G15_CF_SELHOIST = BITFIELD_BIT(7),
+   AGX_G15_CF_ARRSEL = BITFIELD_BIT(8),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
    (AGX_G15_CF_JMP | AGX_G15_CF_TGBAR | AGX_G15_CF_ELSEC |                    \
     AGX_G15_CF_ONETRIP | AGX_G15_CF_OTFLAG | AGX_G15_CF_OTUNDEF |             \
-    AGX_G15_CF_SELHOIST)
+    AGX_G15_CF_SELHOIST | AGX_G15_CF_ARRSEL)
 
 uint32_t agx_g15_cf(void);
 
