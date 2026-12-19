@@ -301,8 +301,9 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
        * target of that format without the unordered-access flag (D3DMetal
        * 4.0b3's CreateTextureDescriptorFromResourceDesc; Elden Ring's light
        * targets: 43.07 to 50.63 fps). Its copies go through its own format:
-       * the texture unit's decode, the tile store's pack
-       * (nir_format_pack_11f11f10f, a NaN kept a NaN), a buffer's side
+       * the texture unit's decode, the tile store's pack (the hardware's
+       * pack rg11b10f with AGX_G15_UNPACK=pkf, else
+       * nir_format_pack_11f11f10f; a NaN kept a NaN), a buffer's side
        * converted exactly (hk_meta_pack_11f11f10f, vk_meta's unpack through
        * nir_format_unpack_rgba). Every value comes back exact but a NaN's
        * payload: G15's texture unit decodes every B10G11R11 NaN to
