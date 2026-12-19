@@ -588,10 +588,12 @@ typedef struct {
     * and places them at any word (agx_compile_function_nir decides); whether
     * it moved a split or placed a vector so (agx_ra); and whether the program
     * would have spilled with its vectors in aligned power-of-two blocks, for
-    * fitspill's retry */
+    * fitspill's retry; else the halves it takes at least so, where it would
+    * not rematerialize either (0 where not known) */
    bool vany;
    bool vany_engaged;
    bool vany_aligned_spill;
+   unsigned vany_aligned_floor;
 
    /* G15, AGX_G15_LAT=pretry: the halves a preamble's level schedule may
     * take, 0 for the default (agx_pressure_schedule)

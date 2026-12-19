@@ -2453,6 +2453,30 @@ agx_split_early(agx_context *ctx)
    free(low);
 }
 
+/* The register file a rematerialization of constants brings a program of
+ * DEMAND halves to when that saves a wave, else 0 */
+static unsigned
+ra_remat_file(agx_context *ctx, unsigned demand)
+{
+   if (demand <= agx_round_registers(1))
+      return 0;
+
+   unsigned demand_remat = agx_calc_register_demand(ctx, true);
+
+   /* Worst-case assume we need 6 16-bit registers for constants, for a
+    * four-source cmpsel where 3 sources are 32-bit constants. Rounded to
+    * ensure live-range splitting works.
+    */
+   if ((demand_remat + 6) >= demand)
+      return 0;
+
+   unsigned l =
+      agx_round_registers(align(agx_round_registers(demand_remat + 6), 16));
+
+   /* Only rematerialize if it actually lets us save a wave */
+   return l < agx_round_registers(demand) ? l : 0;
+}
+
 void
 agx_ra(agx_context *ctx)
 {
@@ -2555,15 +2579,18 @@ agx_ra(agx_context *ctx)
       max_possible_regs = MIN2(max_possible_regs, 128);
 
    if (ctx->vany) {
-      /* fitspill's retry (agx_compile_function_nir) as without vany: a
+      /* The demand with the vectors in aligned blocks. Where it spills,
+       * fitspill's retry (agx_compile_function_nir) as without vany: a
        * program whose early issue went past its own tier is scheduled again
-       * within it where its aligned vectors would have spilled, not left a
-       * tier or two down because they now fit */
-      if (ctx->early_past_own) {
-         agx_compute_liveness(ctx);
-         ctx->vany_aligned_spill =
-            agx_calc_register_demand(ctx, false) > max_possible_regs;
-      }
+       * within it, not left a tier or two down because the vectors now fit.
+       * Where it neither spills nor rematerializes, the registers an
+       * allocation without vany would take at least (vany_aligned_floor).
+       */
+      agx_compute_liveness(ctx);
+      unsigned aligned = agx_calc_register_demand(ctx, false);
+      ctx->vany_aligned_spill = aligned > max_possible_regs;
+      ctx->vany_aligned_floor =
+         ctx->vany_aligned_spill || ra_remat_file(ctx, aligned) ? 0 : aligned;
 
       agx_split_early(ctx);
    }
@@ -2589,22 +2616,12 @@ agx_ra(agx_context *ctx)
    /* If we need multiple waves, see if we can rematerialize constants to save
     * waves. If we only have a single wave regardless, this is pointless.
     */
-   if (effective_demand > agx_round_registers(1) && !spilling && !pre_regs) {
-      unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
+   if (!spilling && !pre_regs) {
+      unsigned l = ra_remat_file(ctx, effective_demand);
 
-      /* Worst-case assume we need 6 16-bit registers for constants, for a
-       * four-source cmpsel where 3 sources are 32-bit constants. Rounded to
-       * ensure live-range splitting works.
-       */
-      if ((effective_demand_remat + 6) < effective_demand) {
-         unsigned l = agx_round_registers(
-            align(agx_round_registers(effective_demand_remat + 6), 16));
-
-         /* Only rematerialize if it actually lets us save a wave */
-         if (l < agx_round_registers(effective_demand)) {
-            remat = true;
-            max_possible_regs = l;
-         }
+      if (l) {
+         remat = true;
+         max_possible_regs = l;
       }
    }
 

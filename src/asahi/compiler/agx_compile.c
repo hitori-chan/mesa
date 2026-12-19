@@ -6952,7 +6952,15 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       vt->threads = agx_occupancy_for_register_count(ctx->max_reg).max_threads;
       vt->engaged = ctx->vany_engaged;
 
-      if ((vt->stop_engaged && ctx->vany_engaged) ||
+      /* Without vany it takes at least its aligned demand's registers: where
+       * vany's threads reach that demand's, it can get no more */
+      bool settled =
+         ctx->vany_aligned_floor &&
+         vt->threads >=
+            agx_occupancy_for_register_count(ctx->vany_aligned_floor - 1)
+               .max_threads;
+
+      if ((vt->stop_engaged && ctx->vany_engaged && !settled) ||
           vt->threads <= vt->emit_above) {
          vt->stopped = true;
          ralloc_free(ctx);
@@ -7318,7 +7326,10 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
     * vectors after it (interpolations, collects, samples) no block within
     * the thread tier: 78 fragment programs of Cyberpunk 2077's RT corpus went
     * to 576 threads. Where vany engages, the program is compiled without it
-    * too, and vany kept unless that gets more threads.
+    * too, and vany kept unless that gets more threads; not where vany's
+    * threads reach those of the demand with aligned vectors, which a compile
+    * without it cannot pass (vany_aligned_floor): 600 of the corpus's
+    * pipelines took 1.7 times the CPU time compiled both ways.
     */
    struct agx_vany_try vt = {
       .vany = g15 && (agx_g15_spill() & AGX_G15_SPILL_VANY),
