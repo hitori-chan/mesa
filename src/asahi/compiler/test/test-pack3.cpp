@@ -162,3 +162,42 @@ TEST_F(Pack3, ContinueRay)
                                       "5f1154040000"
                                       "0680");
 }
+
+static agx_index
+lu(agx_index x)
+{
+   x.discard = true;
+   return x;
+}
+
+TEST_F(Pack3, PackFloat)
+{
+   /* Apple's pack rgb10a2_unorm, r0, ^r4, ^r2, ^r1, ^r0 */
+   EXPECT_EQ(pack(agx_pack_float_to(b, r32(0), lu(r32(4)), lu(r32(2)),
+                                    lu(r32(1)), lu(r32(0)),
+                                    AGX_PACK_FLOAT_MODE_RGB10A2_UNORM)),
+             "a70654000210101000a0ea8b2411");
+
+   /* Apple's pack rg11b10f, r0, ^r0, ^r1, ^r2, 0.015625 */
+   EXPECT_EQ(pack(agx_pack_float_to(b, r32(0), lu(r32(0)), lu(r32(1)),
+                                    lu(r32(2)), agx_immediate_f(0.015625),
+                                    AGX_PACK_FLOAT_MODE_RG11B10F)),
+             "a70654000200082010a0ca892408");
+
+   /* A register in the fourth source of rg11b10f */
+   EXPECT_NE(pack(agx_pack_float_to(b, r32(0), lu(r32(0)), lu(r32(1)),
+                                    lu(r32(2)), lu(r32(3)),
+                                    AGX_PACK_FLOAT_MODE_RG11B10F)),
+             "");
+}
+
+TEST_F(Pack3, UnpackFloat)
+{
+   /* Apple's unpack rgb10a2_unorm_to_float r12_r13_r14_r15, ^r13 */
+   agx_index d = r32(12);
+   d.channels_m1 = 3;
+   EXPECT_EQ(pack(agx_unpack_float_to(
+                b, d, lu(r32(13)),
+                AGX_UNPACK_FLOAT_MODE_RGB10A2_UNORM_TO_FLOAT)),
+             "2706540c011a5a08");
+}

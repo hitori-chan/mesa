@@ -160,6 +160,7 @@ agx_g15_cf(void)
 /* clang-format off */
 static const struct debug_named_value agx_g15_unpack_options[] = {
    {"f32", AGX_G15_UNPACK_F32, "G15: unpackUnorm4x8 as two hardware unpacks to 32-bit pairs (unpack rg8unorm, Apple's normflt), not four extracts, conversions and multiplies"},
+   {"pkf", AGX_G15_UNPACK_PKF, "G15: a 10:10:10:2 normalized or 11:11:10 float word (a tile's, a vertex attribute's) unpacked and packed by one hardware instruction (unpack rgb10a2_unorm_to_float, rg11b10f_to_float; pack rgb10a2_unorm, rg11b10f), as Apple's, not a field's extract, conversion and scale each"},
    {"vtx", AGX_G15_UNPACK_VTX, "G15: a 16-bit normalized load (a vertex attribute's) as halves and one hardware unpack a pair (unpack rg16snorm, rg16unorm), as Apple's vertex code, not a conversion, multiply and clamp a channel; unpackSnorm2x16 and unpackUnorm2x16 the same"},
    DEBUG_NAMED_VALUE_END
 };
@@ -3991,7 +3992,9 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
    assert(comps == 1 || nir_op_is_vec_or_mov(instr->op) ||
           instr->op == nir_op_unpack_unorm_4x8 ||
           instr->op == nir_op_unpack_snorm_2x16 ||
-          instr->op == nir_op_unpack_unorm_2x16);
+          instr->op == nir_op_unpack_unorm_2x16 ||
+          instr->op == nir_op_unpack_unorm_10_10_10_2_agx ||
+          instr->op == nir_op_unpack_11f11f10f_agx);
    assert(sz == 1 ||
           ((nir_op_is_vec_or_mov(instr->op) ||
             is_conversion_to_8bit(instr->op) || instr->op == nir_op_bcsel) &&
@@ -4320,6 +4323,43 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       }
 
       return agx_emit_collect_to(b, dst, 4, c);
+   }
+
+   case nir_op_unpack_unorm_10_10_10_2_agx:
+   case nir_op_unpack_11f11f10f_agx: {
+      /* G15 (AGX_G15_UNPACK=pkf): one unpack_float to the vector, its
+       * channels split as a load's */
+      assert(b->shader->key->dev.gpu_generation >= 15);
+      agx_unpack_float_to(b, dst, s0,
+                          instr->op == nir_op_unpack_unorm_10_10_10_2_agx
+                             ? AGX_UNPACK_FLOAT_MODE_RGB10A2_UNORM_TO_FLOAT
+                             : AGX_UNPACK_FLOAT_MODE_RG11B10F_TO_FLOAT);
+      agx_emit_cached_split(b, dst, comps);
+      return NULL;
+   }
+
+   case nir_op_pack_unorm_10_10_10_2_agx:
+   case nir_op_pack_11f11f10f_agx: {
+      /* G15 (AGX_G15_UNPACK=pkf): one pack_float of the channels. An 11:11:10
+       * word's fourth source, which the mode ignores, is Apple's immediate 1/64
+       * (fimm 1): a zero there decodes as the operand's first case. */
+      assert(b->shader->key->dev.gpu_generation >= 15);
+      bool rgb10a2 = instr->op == nir_op_pack_unorm_10_10_10_2_agx;
+      agx_index c[4];
+
+      /* (the op reads four or three channels through the swizzle, from a
+       * source that may have fewer: vec2(0, b).xxy) */
+      assert(nir_ssa_alu_instr_src_components(instr, 0) == (rgb10a2 ? 4 : 3));
+      for (unsigned i = 0; i < 4; i++) {
+         c[i] = (i == 3 && !rgb10a2)
+                   ? agx_immediate_f(0.015625)
+                   : agx_extract_nir_src(b, instr->src[0].src,
+                                         instr->src[0].swizzle[i]);
+      }
+
+      return agx_pack_float_to(b, dst, c[0], c[1], c[2], c[3],
+                               rgb10a2 ? AGX_PACK_FLOAT_MODE_RGB10A2_UNORM
+                                       : AGX_PACK_FLOAT_MODE_RG11B10F);
    }
 
    case nir_op_unpack_snorm_2x16:
