@@ -6,6 +6,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_format_convert.h"
+#include "agx_debug.h"
 #include "agx_nir.h"
 
 /*
@@ -244,17 +245,30 @@ lower_store(nir_builder *b, nir_intrinsic_instr *intr)
    }
 
    case AIL_ISA_FORMAT_RGB10A2: {
+      /* AGX_G15_UNPACK=pkf: the hardware's pack_float, as Apple's */
+      if (agx_g15_unpack() & AGX_G15_UNPACK_PKF) {
+         store_bytes(
+            b, intr,
+            nir_pack_unorm_10_10_10_2_agx(b, resize_f32(b, value, 4)), 4,
+            base);
+         return true;
+      }
+
       nir_def *u =
          nir_format_float_to_unorm(b, resize_f32(b, value, 4), bits1010102);
       store_bytes(b, intr, nir_format_pack_uint(b, u, bits1010102, 4), 4, base);
       return true;
    }
 
-   case AIL_ISA_FORMAT_RG11B10F:
+   case AIL_ISA_FORMAT_RG11B10F: {
+      nir_def *rgb = resize_f32(b, value, 3);
       store_bytes(b, intr,
-                  nir_format_pack_11f11f10f(b, resize_f32(b, value, 3)), 4,
-                  base);
+                  (agx_g15_unpack() & AGX_G15_UNPACK_PKF)
+                     ? nir_pack_11f11f10f_agx(b, rgb)
+                     : nir_format_pack_11f11f10f(b, rgb),
+                  4, base);
       return true;
+   }
 
    case AIL_ISA_FORMAT_RGB9E5:
       store_bytes(b, intr, nir_format_pack_r9g9b9e5(b, resize_f32(b, value, 3)),
@@ -310,13 +324,21 @@ agx_nir_unpack_isa_format(nir_builder *b, nir_def *raw,
    }
 
    case AIL_ISA_FORMAT_RGB10A2: {
+      /* AGX_G15_UNPACK=pkf: the hardware's unpack_float, as Apple's */
+      if (agx_g15_unpack() & AGX_G15_UNPACK_PKF)
+         return nir_trim_vector(b, nir_unpack_unorm_10_10_10_2_agx(b, raw), n);
+
       nir_def *u = nir_format_unpack_uint(b, raw, bits1010102, 4);
       return nir_trim_vector(b, nir_format_unorm_to_float(b, u, bits1010102),
                              n);
    }
 
    case AIL_ISA_FORMAT_RG11B10F:
-      return resize_f32(b, nir_format_unpack_11f11f10f(b, raw), n);
+      return resize_f32(b,
+                        (agx_g15_unpack() & AGX_G15_UNPACK_PKF)
+                           ? nir_unpack_11f11f10f_agx(b, raw)
+                           : nir_format_unpack_11f11f10f(b, raw),
+                        n);
 
    case AIL_ISA_FORMAT_RGB9E5:
       return resize_f32(b, nir_format_unpack_r9g9b9e5(b, raw), n);

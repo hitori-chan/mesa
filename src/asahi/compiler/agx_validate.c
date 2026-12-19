@@ -205,6 +205,13 @@ agx_write_registers(const agx_instr *I, unsigned d)
 
    case AGX_OPCODE_LDCF:
       return 6;
+   case AGX_OPCODE_UNPACK_FLOAT:
+      /* four 32-bit floats, or three for rg11b10f_to_float */
+      return (I->unpack_float_mode ==
+                    AGX_UNPACK_FLOAT_MODE_RGB10A2_UNORM_TO_FLOAT
+                 ? 4
+                 : 3) *
+             size;
    case AGX_OPCODE_COLLECT:
       return I->nr_srcs * agx_size_align_16(I->src[0].size);
    default:

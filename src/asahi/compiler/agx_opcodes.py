@@ -407,6 +407,26 @@ op("pack_unorm", _, srcs = 2, imms = [PACK_MODE])
 # to a 64-bit pair
 op("unpack_unorm", _, srcs = 1, imms = [PACK_MODE])
 
+# G15: a packed float format's 32-bit word to its channels (unpack_float, the
+# mode the instruction's bits 49:50 and 58, which its destination's case
+# repeats): four 32-bit floats from a 10:10:10:2 normalized word, three from
+# an 11:11:10 float word, as Apple's vertex code (unpack
+# rgb10a2_unorm_to_float, r16_r17_r18_r19, ^r12)
+UNPACK_FLOAT_MODE = enum("unpack_float_mode", {
+   1: 'rgb10a2_unorm_to_float',
+   3: 'rg11b10f_to_float',
+})
+op("unpack_float", _, srcs = 1, imms = [UNPACK_FLOAT_MODE])
+
+# G15: the reverse (pack_float, the mode the instruction's bits 107:108):
+# four float channels to a 10:10:10:2 normalized word, three (and a fourth
+# source the hardware ignores) to an 11:11:10 float word
+PACK_FLOAT_MODE = enum("pack_float_mode", {
+   1: 'rg11b10f',
+   2: 'rgb10a2_unorm',
+})
+op("pack_float", _, srcs = 4, imms = [PACK_FLOAT_MODE])
+
 # Sources are the coeffient register and the sample index (if applicable).
 # perspective is G15's flag on the iteration of W's coefficients, which its
 # compiler follows with a reciprocal (G13 has iterproj instead).

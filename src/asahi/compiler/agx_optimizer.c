@@ -186,7 +186,8 @@ agx_optimizer_inline_imm(agx_instr **defs, agx_instr *I, bool g15)
          continue;
       if (I->op == AGX_OPCODE_ITRCOORDS || I->op == AGX_OPCODE_RCP_CF ||
           I->op == AGX_OPCODE_FMUL_CF || I->op == AGX_OPCODE_PACK_UNORM ||
-          I->op == AGX_OPCODE_UNPACK_UNORM)
+          I->op == AGX_OPCODE_UNPACK_UNORM || I->op == AGX_OPCODE_PACK_FLOAT ||
+          I->op == AGX_OPCODE_UNPACK_FLOAT)
          continue;
       if (I->op == AGX_OPCODE_ZS_EMIT && s != 0)
          continue;
