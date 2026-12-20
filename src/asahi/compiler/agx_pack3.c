@@ -1993,9 +1993,11 @@ a3_tgsrc(struct a3 *a, unsigned op, agx_index idx)
 }
 
 /* local_load/local_store (ldtg/sttg): the IR's base is a byte address in a
- * 16-bit register (or zero) and its index zero; the index is scaled by the
- * format as on device memory. imm is a constant byte offset the instruction
- * adds (AGX_G15_LAT=tg: agx_local_offset), as Apple's
+ * 16-bit register (or zero) and its index zero, scaled by the format as on
+ * device memory; or (AGX_G15_LAT=tgidx) the base zero and the index a 16-bit
+ * register the instruction shifts by the IR's shift, in bytes 1-4. imm is a
+ * constant byte offset the instruction adds (AGX_G15_LAT=tg:
+ * agx_local_offset), as Apple's
  * `threadgroup_load 5, i32, xyzw, r15_r16_r17_r18, 0, 0, 3072`. */
 static void
 a3_local_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
@@ -2014,7 +2016,10 @@ a3_local_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_set(a, r, a3_memreg(a, r, reg, type, a3_mem_mask[I->mask]));
    a3_set(a, r + 1, a3_tgsrc(a, r + 1, base));
    a3_set(a, r + 2, a3_tgsrc(a, r + 2, index));
-   a3_set(a, r + 3, a3_memshift(a, a3_format_shift(I->format)));
+   /* an index of AGX_G15_LAT=tgidx's is shifted by the IR's byte shift
+    * (1-4); the zero one of every other access by the format's, as before */
+   a3_set(a, r + 3,
+          a3_memshift(a, I->shift ? I->shift : a3_format_shift(I->format)));
    if (I->imm > INT16_MAX)
       a3_fail(a, "threadgroup offset out of range");
    a3_set(a, r + 4, I->imm);
