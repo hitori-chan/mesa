@@ -111,8 +111,17 @@ shrink_dest_to_read_mask(nir_def *def, bool shrink_start)
    int last_bit = util_last_bit(mask);
    int first_bit = shrink_start ? (ffs(mask) - 1) : 0;
 
-   const unsigned comps = last_bit - first_bit;
-   const unsigned rounded = round_up_components_no_vec5(comps);
+   unsigned comps = last_bit - first_bit;
+   unsigned rounded = round_up_components_no_vec5(comps);
+
+   /* A start moved up keeps the rounded window inside the vector: a vec8 whose
+    * readers use components 1-7 would otherwise load 1-8, a word past its end.
+    */
+   if (first_bit + rounded > def->num_components) {
+      first_bit = MAX2((int)def->num_components - (int)rounded, 0);
+      comps = last_bit - first_bit;
+      rounded = round_up_components_no_vec5(comps);
+   }
 
    if ((def->num_components > rounded) || first_bit > 0) {
       def->num_components = rounded;
