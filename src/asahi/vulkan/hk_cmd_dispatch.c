@@ -50,10 +50,38 @@ hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
    assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
           "caller must ensure space");
 
-   cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
+   if (dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, CDMWB)) {
+      cs->cdm_last_barrier = cs->current;
+      cs->current = agx_cdm_barrier_in_job(cs->current);
+   } else {
+      cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
+   }
 
    cs->stats.flushes++;
    cs->cdm_unordered = false;
+}
+
+/* G15: a stream's last barrier, as it terminates, writes the caches back for
+ * what reads the job's results outside it (agx_cdm_barrier_in_job). The
+ * stream ends ordered (hk_cmd_buffer_end_compute_internal), so a stream that
+ * launched anything ends in that barrier, which becomes the job's (a merge
+ * carries the later stream's). Were anything after it, one more goes after
+ * that, in the slack every emission leaves (hk_ensure_cs_has_space).
+ */
+void
+hk_cdm_end_job(struct hk_device *dev, struct hk_cs *cs)
+{
+   assert(cs->type == HK_CS_CDM && !cs->cdm_unordered);
+
+   if (!cs->cdm_last_barrier)
+      return;
+
+   if (cs->cdm_last_barrier + 1 == (uint32_t *)cs->current)
+      agx_cdm_barrier(cs->cdm_last_barrier, dev->dev.chip);
+   else
+      cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
+
+   cs->cdm_last_barrier = NULL;
 }
 
 /* The barrier after the unordered launches since the last one, if any */

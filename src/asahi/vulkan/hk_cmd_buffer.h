@@ -771,6 +771,12 @@ struct hk_cs {
     */
    bool cdm_unordered;
 
+   /* G15 CDM: the last barrier emitted, between two launches of the job
+    * (agx_cdm_barrier_in_job) until the stream's end makes it the job's last
+    * (hk_cdm_end_job)
+    */
+   uint32_t *cdm_last_barrier;
+
    /* Statistics */
    struct {
       uint32_t calls, cmds, flushes, merged;
@@ -838,6 +844,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->marker |= b->marker;
    a->movable_cmds += b->movable_cmds;
    a->cdm_unordered = b->cdm_unordered;
+   a->cdm_last_barrier = b->cdm_last_barrier;
 
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;
@@ -1255,6 +1262,7 @@ hk_cs_destroy(struct hk_cs *cs)
 void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_dispatch_timestamp_nop(struct hk_cmd_buffer *cmd);
 void hk_cdm_order(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_cdm_end_job(struct hk_device *dev, struct hk_cs *cs);
 
 static void
 hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,

@@ -443,6 +443,29 @@ agx_vdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
    return out;
 }
 
+/*
+ * G15: the barrier between two launches of one job. Bit 4 writes the GPU's
+ * caches back to memory, about 1.9 us at the top state for each MiB the
+ * launches before it wrote (vkdchain), which a launch of the same job does
+ * not need: the job's last barrier keeps it (agx_cdm_barrier) for what reads
+ * the job's results outside it, the CPU and the next job's texture fetches.
+ * Metal's barrier between two dispatches, 0x60000160, has no bit 4 either.
+ * Bits 0 and 1 stay: they cost nothing measured.
+ */
+static inline GLOBAL uint32_t *
+agx_cdm_barrier_in_job(GLOBAL uint32_t *out)
+{
+   agx_push(out, CDM_BARRIER, cfg) {
+      cfg.unk_0 = true;
+      cfg.unk_1 = true;
+      cfg.unk_5 = true;
+      cfg.unk_6 = true;
+      cfg.unk_8 = true;
+   }
+
+   return out;
+}
+
 static inline GLOBAL uint32_t *
 agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
 {

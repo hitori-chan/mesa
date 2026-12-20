@@ -372,6 +372,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
     */
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
       if (cs->type == HK_CS_CDM) {
+         hk_cdm_end_job(dev, cs);
          cs->current = agx_cdm_terminate(cs->current);
       }
    }
