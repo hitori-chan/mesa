@@ -1044,6 +1044,11 @@ struct hk_cmd_buffer {
    /* Owned large BOs */
    struct util_dynarray large_bos;
 
+   /* G15: the compute barriers without the write-back (uint32_t *), rewritten
+    * with it when a submission finds the device's cdm_writeback set
+    */
+   struct util_dynarray cdm_in_job;
+
    /* Video coding commands for the video queue (hk_video.c), and the
     * session and parameters being recorded with */
    struct {
@@ -1263,6 +1268,7 @@ void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_dispatch_timestamp_nop(struct hk_cmd_buffer *cmd);
 void hk_cdm_order(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_cdm_end_job(struct hk_device *dev, struct hk_cs *cs);
+void hk_cdm_patch(struct hk_device *dev, struct hk_cmd_buffer *cmd);
 
 static void
 hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
