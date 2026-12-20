@@ -233,6 +233,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"vec8",    AGX_G15_LAT_VEC8, "G15: a vector of bytes in one load"},
    {"cr3d",    AGX_G15_LAT_CR3D, "G15: a 3D read takes any free quad of coordinate registers, as Apple's, not cr0 alone"},
    {"crgrad",  AGX_G15_LAT_CRGRAD, "G15: a 1D or 2D read with gradients takes any free eight coordinate registers (cr0, cr8, cr16, cr24), as Apple's, not cr0 alone, so it does not wait for the one before it (agx3_assign_crs)"},
+   {"tgidx",   AGX_G15_LAT_TGIDX, "G15: a threadgroup address c << k (k 1-4) as the instruction's index c and shift k, its base zero, as Apple's index form (agx_nir_shared_index, agx_local_index)"},
    {"tg",      AGX_G15_LAT_TG, "G15: threadgroup memory as Apple's: vector accesses, a constant offset in the instruction, loads issued early and waited for at their first reader"},
    {"loopthru", AGX_G15_LAT_LOOPTHRU, "G15: in a shader over the registers, a loop's blocks issue reads early within the budget without the values the loop carries through unread, which the spiller stores on the way in (agx_pressure_schedule)"},
    {"xthru", AGX_G15_LAT_XTHRU, "G15: in a shader over the registers, a block outside loops whose reads the budget held back is scheduled again without the values live through it unread, which the spiller stores before it (agx_pressure_schedule)"},
@@ -3488,11 +3489,40 @@ agx_local_offset(agx_builder *b, nir_intrinsic_instr *instr)
    return offset;
 }
 
+/* AGX_G15_LAT=tgidx: a threadgroup address x << k in 16 bits (k 1-4, the form
+ * agx_nir_shared_index leaves) as the instruction's index x, which it shifts
+ * by k (a3_local_mem), the base zero: the shift's own instruction goes. */
+static bool
+agx_local_index(agx_builder *b, nir_src src, agx_index *index,
+                unsigned *shift)
+{
+   if (b->shader->key->dev.gpu_generation < 15 ||
+       !(agx_g15_latency() & AGX_G15_LAT_TGIDX))
+      return false;
+
+   nir_alu_instr *shl = nir_src_as_alu(src);
+   if (!shl || shl->op != nir_op_ishl || shl->def.num_components != 1 ||
+       shl->def.bit_size != 16 || !nir_src_is_const(shl->src[1].src))
+      return false;
+
+   unsigned k = nir_alu_src_as_uint(shl->src[1]) & 15;
+   if (k < 1 || k > 4)
+      return false;
+
+   *index = agx_extract_nir_src(b, shl->src[0].src, shl->src[0].swizzle[0]);
+   *shift = k;
+   return true;
+}
+
 static void
 agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
 {
-   agx_index base = agx_local_base(instr->src[0]);
-   agx_index index = agx_zero(); /* TODO: optimize address arithmetic */
+   agx_index base, index = agx_zero();
+   unsigned shift = 0;
+   if (agx_local_index(b, instr->src[0], &index, &shift))
+      base = agx_zero();
+   else
+      base = agx_local_base(instr->src[0]);
    assert(base.size == AGX_SIZE_16);
 
    enum agx_format format = format_for_bitsize(instr->def.bit_size);
@@ -3501,6 +3531,7 @@ agx_emit_local_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *instr)
 
    agx_instr *I = agx_local_load_to(b, dst, base, index, format, mask);
    I->imm = agx_local_offset(b, instr);
+   I->shift = shift;
    agx_emit_cached_split(b, dst, nr);
 }
 
@@ -3508,8 +3539,12 @@ static void
 agx_emit_local_store(agx_builder *b, nir_intrinsic_instr *instr)
 {
    agx_index value = agx_src_index(&instr->src[0]);
-   agx_index base = agx_local_base(instr->src[1]);
-   agx_index index = agx_zero(); /* TODO: optimize address arithmetic */
+   agx_index base, index = agx_zero();
+   unsigned shift = 0;
+   if (agx_local_index(b, instr->src[1], &index, &shift))
+      base = agx_zero();
+   else
+      base = agx_local_base(instr->src[1]);
    assert(base.size == AGX_SIZE_16);
 
    enum agx_format format = format_for_bitsize(nir_src_bit_size(instr->src[0]));
@@ -3518,6 +3553,7 @@ agx_emit_local_store(agx_builder *b, nir_intrinsic_instr *instr)
 
    agx_instr *I = agx_local_store(b, value, base, index, format, mask);
    I->imm = agx_local_offset(b, instr);
+   I->shift = shift;
 }
 
 static void
@@ -7630,6 +7666,72 @@ agx_preprocess_nir(nir_shader *nir)
    NIR_PASS(_, nir, agx_nir_lower_shared_bitsize);
 }
 
+/* AGX_G15_LAT=tgidx: a threadgroup address u2u16(c << k) (k 1-4: an ishl,
+ * or an imadshl_agx whose product is zero) becomes ishl(u2u16(c), k), which
+ * agx_local_index takes as the instruction's index and shift, as Apple's G15
+ * code addresses threadgroup memory (D3DMetal's Cyberpunk 2077 kernels:
+ * `threadgroup_load 5, i32, x, r7, u30l, ^r2h, lsl 2, 0`, the shift 2, 3 or 4
+ * whatever the width; its base a uniform, ours zero). The u2u16 is made
+ * where the 16-bit address was, so it lives as that did: c's own 32 bits held
+ * instead took one of the corpus's kernels from 159 to 183 halves, and one
+ * made right after c lengthened the copies' lives in the spilling kernels.
+ * The 16-bit address wraps where the shifted index may not: the two differ
+ * only past 64 KiB, outside every threadgroup allocation. Last before the
+ * backend, so that no pass folds the shift back. */
+static bool
+agx_nir_shared_index(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_shared &&
+       intr->intrinsic != nir_intrinsic_store_shared)
+      return false;
+
+   nir_src *offset = nir_get_io_offset_src(intr);
+   nir_alu_instr *cvt = nir_src_as_alu(*offset);
+   if (!cvt || cvt->op != nir_op_u2u16 || cvt->def.num_components != 1 ||
+       nir_src_bit_size(cvt->src[0].src) != 32)
+      return false;
+
+   nir_alu_instr *a = nir_src_as_alu(cvt->src[0].src);
+   if (!a || a->def.num_components != 1)
+      return false;
+
+   nir_alu_src *c;
+   unsigned k;
+   if (a->op == nir_op_ishl && nir_src_is_const(a->src[1].src)) {
+      c = &a->src[0];
+      k = nir_alu_src_as_uint(a->src[1]) & 31;
+   } else if (a->op == nir_op_imadshl_agx &&
+              nir_src_is_const(a->src[3].src) &&
+              ((nir_src_is_const(a->src[0].src) &&
+                nir_alu_src_as_uint(a->src[0]) == 0) ||
+               (nir_src_is_const(a->src[1].src) &&
+                nir_alu_src_as_uint(a->src[1]) == 0))) {
+      c = &a->src[2];
+      k = nir_alu_src_as_uint(a->src[3]);
+   } else {
+      return false;
+   }
+
+   if (k < 1 || k > 4 || c->src.ssa->bit_size != 32)
+      return false;
+
+   /* where the 16-bit address was, once for all of its accesses */
+   struct hash_table *made = data;
+   struct hash_entry *he = _mesa_hash_table_search(made, cvt);
+   nir_def *addr;
+   if (he) {
+      addr = he->data;
+   } else {
+      b->cursor = nir_before_instr(&cvt->instr);
+      addr = nir_ishl_imm(
+         b, nir_u2u16(b, nir_channel(b, c->src.ssa, c->swizzle[0])), k);
+      _mesa_hash_table_insert(made, cvt, addr);
+   }
+
+   nir_src_rewrite(offset, addr);
+   return true;
+}
+
 static bool
 lower_printf_buffer(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
 {
@@ -7869,6 +7971,17 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->dev.gpu_generation >= 15)
       NIR_PASS(_, nir, agx_nir_hoist_tile_loads_g15);
+
+   if (key->dev.gpu_generation >= 15 &&
+       (agx_g15_latency() & AGX_G15_LAT_TGIDX)) {
+      struct hash_table *made = _mesa_pointer_hash_table_create(NULL);
+      bool idx = false;
+      NIR_PASS(idx, nir, nir_shader_intrinsics_pass, agx_nir_shared_index,
+               nir_metadata_control_flow, made);
+      _mesa_hash_table_destroy(made, NULL);
+      if (idx)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       nir_print_shader(nir, stdout);
