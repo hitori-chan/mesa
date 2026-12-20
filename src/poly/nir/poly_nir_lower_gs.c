@@ -237,8 +237,12 @@ collect_output_types(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (output->type == nir_type_invalid) {
       output->type = nir_intrinsic_src_type(intr);
    } else {
-      /* Stores to the same varying must always have the same type */
-      assert(output->type == nir_intrinsic_src_type(intr));
+      /* Packed varyings share a slot across base types (a float and a uint
+       * in VAR0) but not across bit sizes: the slot keeps its first type and
+       * moves the bits.
+       */
+      assert(nir_alu_type_get_type_size(output->type) ==
+             nir_alu_type_get_type_size(nir_intrinsic_src_type(intr)));
    }
 
    unsigned component = nir_intrinsic_component(intr);
