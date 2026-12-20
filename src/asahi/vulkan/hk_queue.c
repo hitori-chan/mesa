@@ -40,6 +40,7 @@
 #include "util/list.h"
 #include "util/macros.h"
 #include "util/os_misc.h"
+#include "util/os_time.h"
 #include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
@@ -1644,10 +1645,25 @@ enum { TR_TS_SLOTS = 1 << 16 };
 static struct agx_bo *tr_ts_bo;
 static uint64_t *tr_ts_map;
 static uint32_t tr_ts_handle, tr_ts_w, tr_ts_r;
-/* the slots whose end the application's timestamp takes: finished at their
- * start, their end printed 0
+/* the slots whose end the application's timestamp takes, and where that
+ * timestamp lands. Each submission reads every pending one whose start is
+ * written, in any order: a value at or after the start and within
+ * TR_TS_OPEN_NS of it is the end (the line "a SLOT" says so). None such within
+ * TR_TS_OPEN_WAIT_NS of the start's first sight (the query reset or reused
+ * before a read) leaves the end printed 0, and the line "z SLOT NS" gives the
+ * last value read against the start (0: none). Slots, pending list and these
+ * under tr_mtx.
  */
 static uint8_t tr_ts_open[TR_TS_SLOTS];
+static struct agx_bo *tr_ts_end_bo[TR_TS_SLOTS];
+static uint32_t tr_ts_end_off[TR_TS_SLOTS];
+static uint64_t tr_ts_end_ns[TR_TS_SLOTS];
+static uint64_t tr_ts_seen_ns[TR_TS_SLOTS];
+static int64_t tr_ts_last_ns[TR_TS_SLOTS];
+static uint32_t tr_ts_pend[TR_TS_SLOTS];
+static uint32_t tr_ts_npend;
+#define TR_TS_OPEN_NS      (25ull * 1000 * 1000)
+#define TR_TS_OPEN_WAIT_NS (50ull * 1000 * 1000)
 static FILE *tr_tslog;
 
 /* One submission's: its number and the next command's index */
@@ -1716,30 +1732,78 @@ hk_tr_submit_begin(struct hk_device *dev, struct hk_queue *queue,
       simple_mtx_unlock(&tr_mtx);
    }
 
-   /* The slots finished so far, in order. One that never finishes is passed
-    * over once half the ring is behind it.
+   /* The open slots' ends, in any order; then the slots finished so far, in
+    * order. One that never finishes is passed over once half the ring is
+    * behind it.
     */
    if (unlikely(tr_ts_bo)) {
       simple_mtx_lock(&tr_mtx);
       uint32_t w = p_atomic_read(&tr_ts_w);
+      uint64_t now = os_time_get_nano();
+      for (uint32_t j = 0; j < tr_ts_npend;) {
+         uint32_t p = tr_ts_pend[j], k = p % TR_TS_SLOTS;
+         uint64_t *t = tr_ts_map + k * 4;
+         bool done = (int32_t)(p - tr_ts_r) < 0;
+         if (!done && t[2]) {
+            uint64_t start = agx_gpu_timestamp_to_ns(&dev->dev, t[2]);
+            uint64_t v = *(volatile uint64_t *)((uint8_t *)agx_bo_map(
+                                                   tr_ts_end_bo[k]) +
+                                                tr_ts_end_off[k]);
+            uint64_t e = v ? agx_gpu_timestamp_to_ns(&dev->dev, v) : 0;
+            tr_ts_last_ns[k] = v ? (int64_t)(e - start) : 0;
+            if (e >= start && e - start <= TR_TS_OPEN_NS) {
+               tr_ts_end_ns[k] = e;
+               done = true;
+            } else if (!tr_ts_seen_ns[k]) {
+               tr_ts_seen_ns[k] = now;
+            } else if (now - tr_ts_seen_ns[k] > TR_TS_OPEN_WAIT_NS) {
+               done = true;
+            }
+            if (done) {
+               agx_bo_unreference(&dev->dev, tr_ts_end_bo[k]);
+               tr_ts_end_bo[k] = NULL;
+            }
+         }
+         if (done)
+            tr_ts_pend[j] = tr_ts_pend[--tr_ts_npend];
+         else
+            ++j;
+      }
       while (tr_ts_r != w) {
-         uint64_t *t = tr_ts_map + (tr_ts_r % TR_TS_SLOTS) * 4;
-         bool open = tr_ts_open[tr_ts_r % TR_TS_SLOTS];
+         uint32_t k = tr_ts_r % TR_TS_SLOTS;
+         uint64_t *t = tr_ts_map + k * 4;
+         bool open = tr_ts_open[k];
+         bool behind = w - tr_ts_r >= TR_TS_SLOTS / 2;
+         if (open && tr_ts_end_bo[k] && !behind)
+            break;
+         uint64_t end = t[3] ? agx_gpu_timestamp_to_ns(&dev->dev, t[3])
+                             : tr_ts_end_ns[k];
          if (t[3] || (open && t[2])) {
             fprintf(tr_tslog,
                     "%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
                     tr_ts_r, t[0] ? agx_gpu_timestamp_to_ns(&dev->dev, t[0]) : 0,
                     t[1] ? agx_gpu_timestamp_to_ns(&dev->dev, t[1]) : 0,
-                    agx_gpu_timestamp_to_ns(&dev->dev, t[2]),
-                    t[3] ? agx_gpu_timestamp_to_ns(&dev->dev, t[3]) : 0);
-         } else if (w - tr_ts_r < TR_TS_SLOTS / 2) {
+                    agx_gpu_timestamp_to_ns(&dev->dev, t[2]), end);
+            if (open && !t[3] && tr_ts_end_ns[k])
+               fprintf(tr_tslog, "a %u\n", tr_ts_r);
+            else if (open && !t[3])
+               fprintf(tr_tslog, "z %u %" PRId64 "\n", tr_ts_r,
+                       tr_ts_last_ns[k]);
+         } else if (!behind) {
             break;
+         }
+         if (tr_ts_end_bo[k]) {
+            agx_bo_unreference(&dev->dev, tr_ts_end_bo[k]);
+            tr_ts_end_bo[k] = NULL;
          }
          /* zeroed for its next use: a slot is taken zeroed, unfinished until
           * the firmware writes its last word
           */
          memset(t, 0, 4 * sizeof(uint64_t));
-         tr_ts_open[tr_ts_r % TR_TS_SLOTS] = 0;
+         tr_ts_open[k] = 0;
+         tr_ts_end_ns[k] = 0;
+         tr_ts_seen_ns[k] = 0;
+         tr_ts_last_ns[k] = 0;
          p_atomic_set(&tr_ts_r, tr_ts_r + 1);
       }
       fflush(tr_tslog);
@@ -1769,19 +1833,30 @@ hk_tr_submit_end(void)
 
 /* A command's slot (HK_TR_PASSTS: not one the ring has no free slot for; one
  * the application timestamps itself, its end the application's, is open: its
- * other times only, its end printed 0) and its line
+ * end read back from the application's query, or printed 0) and its line
  */
 static struct hk_tr_slot
 hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
 {
    struct hk_tr_slot r = {0};
 
-   r.ts = unlikely(tr_ts_bo) && (cs->type == HK_CS_VDM || cs->stats.cmds) &&
-          p_atomic_read(&tr_ts_w) - p_atomic_read(&tr_ts_r) < TR_TS_SLOTS;
-   r.open = r.ts && cs->timestamp.end.handle;
-   r.slot = r.ts ? p_atomic_inc_return(&tr_ts_w) - 1 : 0;
-   if (r.open)
-      tr_ts_open[r.slot % TR_TS_SLOTS] = 1;
+   if (unlikely(tr_ts_bo) && (cs->type == HK_CS_VDM || cs->stats.cmds)) {
+      simple_mtx_lock(&tr_mtx);
+      r.ts = p_atomic_read(&tr_ts_w) - tr_ts_r < TR_TS_SLOTS;
+      r.open = r.ts && cs->timestamp.end.handle;
+      r.slot = r.ts ? p_atomic_inc_return(&tr_ts_w) - 1 : 0;
+      uint32_t k = r.slot % TR_TS_SLOTS;
+      if (r.open) {
+         tr_ts_open[k] = 1;
+         if (cs->timestamp.end.tr_bo && tr_ts_npend < TR_TS_SLOTS) {
+            agx_bo_reference(cs->timestamp.end.tr_bo);
+            tr_ts_end_bo[k] = cs->timestamp.end.tr_bo;
+            tr_ts_end_off[k] = cs->timestamp.end.offset_B;
+            tr_ts_pend[tr_ts_npend++] = r.slot;
+         }
+      }
+      simple_mtx_unlock(&tr_mtx);
+   }
 
    if (likely(!tr_passlog))
       return r;

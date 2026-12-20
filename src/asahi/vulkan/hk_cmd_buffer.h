@@ -606,6 +606,8 @@ struct agx_timestamp_req {
    uint64_t addr;
    uint32_t handle;
    uint32_t offset_B;
+   /* [tr] the query pool's buffer, for the pass log's read of the end */
+   struct agx_bo *tr_bo;
 };
 
 /*

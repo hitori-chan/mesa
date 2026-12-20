@@ -562,6 +562,7 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
          .addr = report_addr,
          .handle = pool->handle,
          .offset_B = hk_query_offset(pool, query),
+         .tr_bo = pool->bo,
       };
 
       if (!cs->stats.cmds && !cs->timestamp.start.handle) {
@@ -586,6 +587,7 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
             .addr = report_addr,
             .handle = pool->handle,
             .offset_B = hk_query_offset(pool, query),
+            .tr_bo = pool->bo,
          };
       }
    }
