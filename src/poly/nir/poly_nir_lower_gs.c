@@ -511,6 +511,8 @@ lower_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * summed prior to running the real geometry shader. This is skipped if the
  * counts are statically known.
  */
+static void strip_side_effects(nir_shader *s);
+
 static nir_shader *
 create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state)
 {
@@ -523,6 +525,12 @@ create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state)
    } else {
       shader->info.name = "count";
    }
+
+   /* The shader's stores and atomics, which the rasterization variant runs:
+    * left here they ran twice wherever the counts are dynamic. An atomic
+    * whose result decides a count reads what the main variant reads.
+    */
+   strip_side_effects(shader);
 
    NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_gs_count_instr,
             nir_metadata_control_flow, state);
@@ -653,14 +661,15 @@ atomic_result_read(const nir_intrinsic_instr *intr, const void *data)
 }
 
 /*
- * With data set, the shader's own side effects, which the rasterization
- * variant runs: its stores and atomics go, and an atomic whose result the
- * shader reads (an image's already at its texel address) becomes a load of
- * that location. Left in place, the atomic would run once more here without
- * the side effects it guards, so a guard on it could be taken by a run that
- * does nothing: an atomicCompSwap(v, 0, 1) claiming the first invocation
- * leaves the rasterization variant nothing to do. Without data, only the
- * atomics nothing reads go: the rest are the lowering's own.
+ * With data set, the shader's own side effects, in a variant that does not run
+ * them (gs_effects_in_main says which does): its stores and atomics go, and an
+ * atomic whose result the shader reads (an image's already at its texel
+ * address) becomes a load of that location. Left in place, the atomic would
+ * run once more here without the side effects it guards, so a guard on it
+ * could be taken by a run that does nothing: an atomicCompSwap(v, 0, 1)
+ * claiming the first invocation leaves the variant that runs them nothing to
+ * do. Without data, only the atomics nothing reads go: the rest are the
+ * lowering's own.
  */
 static bool
 strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
@@ -707,6 +716,176 @@ strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
    default:
       return false;
    }
+}
+
+/* The shader's own stores and atomics stripped from a variant that does not
+ * run them: the count variant always, and the main or the rasterization
+ * variants as gs_effects_in_main decides */
+static void
+strip_side_effects(nir_shader *s)
+{
+   /* an image atomic whose result is read first at its texel address */
+   NIR_PASS(_, s, nir_lower_image_atomics_to_global, atomic_result_read,
+            NULL);
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, s, nir_shader_intrinsics_pass,
+               strip_side_effect_from_main, nir_metadata_control_flow,
+               (void *)true);
+
+      NIR_PASS(progress, s, nir_opt_dce);
+      NIR_PASS(progress, s, nir_opt_dead_cf);
+   } while (progress);
+}
+
+/* The shader's stores, and its atomics nothing reads, as rasterization needs
+ * none of them: the kinds the variants' strip removes (strip_side_effect_from_main)
+ */
+static bool
+strip_effect_for_rast(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+      if (!list_is_empty(&intr->def.uses))
+         return false;
+      FALLTHROUGH;
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_fence_pbe_to_tex_agx:
+   case nir_intrinsic_bindless_image_fence_kk:
+      nir_instr_remove(&intr->instr);
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* A load of memory the shader may write: not marked non-writeable or
+ * reorderable */
+static bool
+is_writable_load(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global:
+   case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
+      return !(nir_intrinsic_access(intr) &
+               (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER));
+   default:
+      return false;
+   }
+}
+
+static bool
+writes_memory(const nir_instr *instr)
+{
+   return instr->type == nir_instr_type_call ||
+          (instr->type == nir_instr_type_intrinsic &&
+           nir_intrinsic_writes_external_memory(nir_instr_as_intrinsic(instr)));
+}
+
+/* Whether a loop around the block writes memory, which a load in it may read
+ * on a later trip */
+static bool
+in_writing_loop(nir_block *block)
+{
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type != nir_cf_node_loop)
+         continue;
+
+      nir_foreach_block_in_cf_node(b, n) {
+         nir_foreach_instr(instr, b) {
+            if (writes_memory(instr))
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+/* Marks non-writeable the writable loads that no write of the invocation can
+ * precede, in program order or by a loop around them: they read what every
+ * variant reads (another invocation's writes being a race). Only on the
+ * probe's clone. */
+static void
+mark_loads_before_writes(nir_shader *s)
+{
+   bool written = false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+      bool loop = !written && in_writing_loop(block);
+
+      nir_foreach_instr(instr, block) {
+         if (writes_memory(instr)) {
+            written = true;
+         } else if (!written && !loop &&
+                    instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+            if (is_writable_load(intr)) {
+               nir_intrinsic_set_access(
+                  intr, nir_intrinsic_access(intr) | ACCESS_NON_WRITEABLE);
+            }
+         }
+      }
+   }
+}
+
+/* What keeps the shader's effects out of the main variant, once the stores
+ * and unread atomics are gone: an atomic whose result rasterization needs, an
+ * effect the variants' strip leaves, or a read that may follow the
+ * invocation's own write, which the count and rasterization variants would
+ * make without it */
+static bool
+needs_effects_in_rast(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   return nir_intrinsic_writes_external_memory(intr) || is_writable_load(intr);
+}
+
+/*
+ * Where the shader's own stores and atomics run. The rasterization variant
+ * replays the shader once for each vertex it emits, so effects there run that
+ * many times an invocation; the main variant runs once an invocation. So they
+ * run in the main variant, unless what is rasterized (an emitted count, an
+ * output) depends on an atomic's result or on a read that may follow the
+ * invocation's own write: then all of them stay in the rasterization variant,
+ * whose replays need them, and none run in the main one.
+ */
+static bool
+gs_effects_in_main(const nir_shader *gs)
+{
+   if (!gs->info.writes_memory)
+      return false;
+
+   nir_shader *s = nir_shader_clone(NULL, gs);
+   mark_loads_before_writes(s);
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, s, nir_shader_intrinsics_pass, strip_effect_for_rast,
+               nir_metadata_control_flow, NULL);
+      NIR_PASS(progress, s, nir_opt_dce);
+      NIR_PASS(progress, s, nir_opt_dead_cf);
+   } while (progress);
+
+   bool in_rast = nir_shader_intrinsics_pass(s, needs_effects_in_rast,
+                                             nir_metadata_all, NULL);
+   ralloc_free(s);
+   return !in_rast;
 }
 
 /*
@@ -907,10 +1086,14 @@ forward_conservative_outputs(nir_builder *b, nir_shader *shader,
  */
 static nir_shader *
 create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state,
-                      bool conservative)
+                      bool conservative, bool effects_in_main)
 {
    /* Don't muck up the original shader */
    nir_shader *shader = nir_shader_clone(NULL, gs);
+
+   /* The main variant runs the shader's stores and atomics */
+   if (effects_in_main)
+      strip_side_effects(shader);
 
    /* Turn into a vertex shader run only for rasterization. Transform feedback
     * was handled in the prepass.
@@ -1602,7 +1785,8 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
    /* Ensure that outputs_written is still accurate after DCE. */
    nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
 
-   *gs_copy = create_gs_rast_shader(gs, &gs_state, false);
+   bool effects_in_main = gs_effects_in_main(gs);
+   *gs_copy = create_gs_rast_shader(gs, &gs_state, false, effects_in_main);
 
    /* Conservative rasterization needs all three corners of a triangle in each
     * rasterized vertex: at most one triangle per input primitive, the emitted
@@ -1614,7 +1798,8 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
                           (gs->info.outputs_written & VARYING_BIT_POS);
 
       *gs_copy_conservative =
-         one_triangle ? create_gs_rast_shader(gs, &gs_state, true) : NULL;
+         one_triangle ? create_gs_rast_shader(gs, &gs_state, true, effects_in_main)
+                      : NULL;
    }
 
    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_id,
@@ -1632,21 +1817,8 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
    else
       *gs_count = NULL;
 
-   /* Strip stores and atomics, an image atomic whose result is read first
-    * at its texel address
-    */
-   NIR_PASS(_, gs, nir_lower_image_atomics_to_global, atomic_result_read,
-            NULL);
-
-   do {
-      progress = false;
-      NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
-               strip_side_effect_from_main, nir_metadata_control_flow,
-               (void *)true);
-
-      NIR_PASS(progress, gs, nir_opt_dce);
-      NIR_PASS(progress, gs, nir_opt_dead_cf);
-   } while (progress);
+   if (!effects_in_main)
+      strip_side_effects(gs);
 
    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_instr,
             nir_metadata_none, &gs_state);
@@ -1669,8 +1841,10 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
 
    } while (progress);
 
-   /* Strip remaining atomics, but not stores - since those are from us */
-   do {
+   /* Strip remaining atomics, but not stores - since those are from us; the
+    * shader's own stay where the main variant runs them
+    */
+   while (!effects_in_main) {
       progress = false;
       NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
                strip_side_effect_from_main, nir_metadata_control_flow,
@@ -1678,7 +1852,9 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
 
       NIR_PASS(progress, gs, nir_opt_dce);
       NIR_PASS(progress, gs, nir_opt_dead_cf);
-   } while (progress);
+      if (!progress)
+         break;
+   }
 
    /* All those variables we created should've gone away by now */
    NIR_PASS(_, gs, nir_remove_dead_variables, nir_var_function_temp, NULL);
