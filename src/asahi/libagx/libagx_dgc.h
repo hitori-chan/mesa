@@ -449,8 +449,10 @@ agx_vdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
  * launches before it wrote (vkdchain), which a launch of the same job does
  * not need: the job's last barrier keeps it (agx_cdm_barrier) for what reads
  * the job's results outside it, the CPU and the next job's texture fetches.
- * Metal's barrier between two dispatches, 0x60000160, has no bit 4 either.
- * Bits 0 and 1 stay: they cost nothing measured.
+ * A read through another address of the memory a launch wrote needs it too
+ * (a sparse resource's): hk keeps bit 4 on every barrier once a device has
+ * one (hk_device's cdm_writeback). Metal's barrier between two dispatches,
+ * 0x60000160, has no bit 4. Bits 0 and 1 stay: they cost nothing measured.
  */
 static inline GLOBAL uint32_t *
 agx_cdm_barrier_in_job(GLOBAL uint32_t *out)

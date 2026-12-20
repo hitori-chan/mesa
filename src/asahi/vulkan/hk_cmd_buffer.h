@@ -844,7 +844,10 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->marker |= b->marker;
    a->movable_cmds += b->movable_cmds;
    a->cdm_unordered = b->cdm_unordered;
-   a->cdm_last_barrier = b->cdm_last_barrier;
+
+   /* b's last barrier is the job's, unless b emitted none */
+   if (b->stats.flushes)
+      a->cdm_last_barrier = b->cdm_last_barrier;
 
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;
