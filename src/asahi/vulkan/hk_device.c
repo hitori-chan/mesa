@@ -77,6 +77,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"headwait",  HK_PERF_HEADWAIT, "G15: a command buffer's first render waits for the renders before it, whatever the command buffers before left"},
    {"nomfcomp",  HK_PERF_NOMFCOMP, "G15: leave B10G11R11 images uncompressed (Metal compresses a Direct3D render target of that format)"},
    {"noxrpmerge", HK_PERF_NOXRPMERGE, "G15: rpmerge neither continues a suspended pass that a pass resumed with no draws ended (vkd3d-proton ends each so) nor joins a command buffer's last pass to a later one's first"},
+   {"cdmwb",     HK_PERF_CDMWB,    "G15: every compute barrier writes the GPU's caches back to memory, not a job's last alone"},
+   {"cdmstats",  HK_PERF_CDMSTATS, "G15: when a device's compute barriers start writing the caches back, and its first submission without, on stderr (hk-exp: cdm:)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

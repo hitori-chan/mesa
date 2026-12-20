@@ -21,6 +21,7 @@
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 #include "pool.h"
+#include "util/u_atomic.h"
 
 #include <stdlib.h>
 
@@ -50,10 +51,81 @@ hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
    assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
           "caller must ensure space");
 
-   cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
+   if (dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, CDMWB) &&
+       !p_atomic_read(&dev->cdm_writeback)) {
+      cs->cdm_last_barrier = cs->current;
+      util_dynarray_append_typed(&cs->cmd->cdm_in_job, uint32_t *,
+                                 (uint32_t *)cs->current);
+      cs->current = agx_cdm_barrier_in_job(cs->current);
+   } else {
+      cs->cdm_last_barrier = NULL;
+      cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
+   }
 
    cs->stats.flushes++;
    cs->cdm_unordered = false;
+}
+
+/* G15: a stream's last barrier, as it terminates, writes the caches back for
+ * what reads the job's results outside it (agx_cdm_barrier_in_job). The
+ * stream ends ordered (hk_cmd_buffer_end_compute_internal), so a stream that
+ * launched anything ends in that barrier, which becomes the job's (a merge
+ * carries the later stream's). Were anything after it, one more goes after
+ * that, in the slack every emission leaves (hk_ensure_cs_has_space).
+ */
+void
+hk_cdm_end_job(struct hk_device *dev, struct hk_cs *cs)
+{
+   assert(cs->type == HK_CS_CDM && !cs->cdm_unordered);
+
+   if (!cs->cdm_last_barrier)
+      return;
+
+   if (cs->cdm_last_barrier + 1 == (uint32_t *)cs->current)
+      agx_cdm_barrier(cs->cdm_last_barrier, dev->dev.chip);
+   else
+      cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
+
+   cs->cdm_last_barrier = NULL;
+}
+
+/* A resource with addresses of its own: from now on, every compute barrier
+ * writes the caches back (hk_device's cdm_writeback). Without, 130 of
+ * dEQP-VK.sparse_resources's cases read stale data through another address
+ * of what a launch wrote in the same job.
+ */
+void
+hk_cdm_writeback_on(struct hk_device *dev)
+{
+   if (p_atomic_read(&dev->cdm_writeback))
+      return;
+
+   if (!p_atomic_xchg(&dev->cdm_writeback, 1) && HK_PERF(dev, CDMSTATS))
+      fprintf(stderr, "hk-exp: cdm: writeback on\n");
+}
+
+/* As a submission takes a command buffer: its in-job barriers get the
+ * write-back once the device needs it, also those recorded before
+ */
+void
+hk_cdm_patch(struct hk_device *dev, struct hk_cmd_buffer *cmd)
+{
+   if (!util_dynarray_num_elements(&cmd->cdm_in_job, uint32_t *))
+      return;
+
+   if (!p_atomic_read(&dev->cdm_writeback)) {
+      static bool said;
+      if (HK_PERF(dev, CDMSTATS) && !said) {
+         said = true;
+         fprintf(stderr, "hk-exp: cdm: in-job barriers on\n");
+      }
+      return;
+   }
+
+   util_dynarray_foreach(&cmd->cdm_in_job, uint32_t *, w)
+      agx_cdm_barrier(*w, dev->dev.chip);
+
+   util_dynarray_clear(&cmd->cdm_in_job);
 }
 
 /* The barrier after the unordered launches since the last one, if any */
