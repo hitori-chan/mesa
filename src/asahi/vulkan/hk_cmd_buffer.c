@@ -82,6 +82,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
    }
 
    util_dynarray_clear(&cmd->large_bos);
+   util_dynarray_clear(&cmd->cdm_in_job);
 }
 
 static void
@@ -94,6 +95,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->xrpm.bars);
    hk_free_resettable_cmd_buffer(cmd);
+   util_dynarray_fini(&cmd->cdm_in_job);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&pool->vk.alloc, cmd);
 }
@@ -126,6 +128,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    }
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
+   cmd->cdm_in_job = UTIL_DYNARRAY_INIT;
    cmd->xrpm.bars = UTIL_DYNARRAY_INIT;
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
@@ -372,6 +375,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
     */
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
       if (cs->type == HK_CS_CDM) {
+         hk_cdm_end_job(dev, cs);
          cs->current = agx_cdm_terminate(cs->current);
       }
    }
