@@ -104,6 +104,63 @@ TEST_F(nir_opt_shrink_vectors_test, opt_shrink_vectors_load_const_trailing_compo
    ASSERT_FALSE(nir_opt_shrink_vectors(b->shader, true));
 }
 
+TEST_F(nir_opt_shrink_vectors_test, opt_shrink_vectors_load_start_inside)
+{
+   /* A load's start moves up only as far as keeps its rounded window inside
+    * the vector: a vec8 whose readers use components 1-7 would load 1-8, a
+    * word past its end, so it stays.
+    *
+    * vec8 32 ssa_2 = intrinsic load_ssbo (ssa_0, ssa_1)
+    * vec4 32 ssa_3 = mov ssa_2.bcde
+    * vec3 32 ssa_4 = mov ssa_2.fgh
+    */
+   nir_def *offset = nir_imm_int(b, 0);
+   nir_def *load = nir_load_ssbo(b, 8, 32, nir_imm_int(b, 0), offset);
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic(load);
+
+   nir_def *lo = nir_build_alu1(b, nir_op_mov, load);
+   lo->num_components = 4;
+   set_swizzle(&nir_def_as_alu(lo)->src[0], "bcde");
+   nir_def *hi = nir_build_alu1(b, nir_op_mov, load);
+   hi->num_components = 3;
+   set_swizzle(&nir_def_as_alu(hi)->src[0], "fgh");
+
+   nir_variable *out4 =
+      nir_variable_create(b->shader, nir_var_shader_out, glsl_vec_type(4), "out4");
+   nir_variable *out3 =
+      nir_variable_create(b->shader, nir_var_shader_out, glsl_vec_type(3), "out3");
+   nir_store_var(b, out4, lo, 0xf);
+   nir_store_var(b, out3, hi, 0x7);
+
+   ASSERT_FALSE(nir_opt_shrink_vectors(b->shader, true));
+   nir_validate_shader(b->shader, NULL);
+   ASSERT_EQ(load->num_components, 8);
+   ASSERT_EQ(intr->num_components, 8);
+   ASSERT_EQ(intr->src[1].ssa, offset);
+}
+
+TEST_F(nir_opt_shrink_vectors_test, opt_shrink_vectors_load_start)
+{
+   /* vec8 32 ssa_2 = intrinsic load_ssbo (ssa_0, ssa_1)
+    * vec4 32 ssa_3 = mov ssa_2.bcde
+    *
+    * to a vec4 load at the second word, its reader at .xyzw
+    */
+   nir_def *load = nir_load_ssbo(b, 8, 32, nir_imm_int(b, 0), nir_imm_int(b, 0));
+   nir_def *lo = nir_build_alu1(b, nir_op_mov, load);
+   lo->num_components = 4;
+   set_swizzle(&nir_def_as_alu(lo)->src[0], "bcde");
+
+   nir_variable *out4 =
+      nir_variable_create(b->shader, nir_var_shader_out, glsl_vec_type(4), "out4");
+   nir_store_var(b, out4, lo, 0xf);
+
+   ASSERT_TRUE(nir_opt_shrink_vectors(b->shader, true));
+   nir_validate_shader(b->shader, NULL);
+   ASSERT_EQ(load->num_components, 4);
+   check_swizzle(&nir_def_as_alu(lo)->src[0], "xyzw");
+}
+
 TEST_F(nir_opt_shrink_vectors_test, opt_shrink_vectors_alu_trailing_component_only)
 {
    /* Test that opt_shrink_vectors correctly removes unused trailing channels
