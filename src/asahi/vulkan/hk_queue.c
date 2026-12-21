@@ -1657,15 +1657,36 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
        * attachments are as good as a later pass sees them; its end
        * timestamps and its vertex stage's stores are not there yet.
        */
+      bool g15 = dev->dev.params.gpu_generation >= 15;
+      bool owed_rd =
+         g15 && hk_range_overlaps(cs->cr.ts_reset_lo, cs->cr.ts_reset_hi,
+                                  queue->ts_rd_lo, queue->ts_rd_hi);
+      bool owed_cdm =
+         g15 && hk_range_overlaps(cs->cr.ts_reset_lo, cs->cr.ts_reset_hi,
+                                  queue->ts_cdm_lo, queue->ts_cdm_hi);
+
       if (g15_barrier_retire(dev) && !cs->cr.wait_stores &&
-          !queue->vertex_stores)
+          !queue->vertex_stores && !owed_rd)
          cmd.flags |= DRM_ASAHI_COMPUTE_BARRIER_RETIRE;
 
       /* The queue's next compute command starts at the last one's
        * retire, before the firmware has written its end timestamps.
        */
-      if (cs->cr.wait_cdm_ts && dev->dev.params.gpu_generation >= 15)
+      if ((cs->cr.wait_cdm_ts || owed_cdm) && g15)
          cmd.flags |= DRM_ASAHI_COMPUTE_WAIT_STORES;
+
+      /* Every compute command waits for the renders before it: past their
+       * post-process without the retire flag, and past the compute
+       * commands' with the stores flag. Its own end timestamp comes later.
+       */
+      if (!(cmd.flags & DRM_ASAHI_COMPUTE_BARRIER_RETIRE))
+         queue->ts_rd_lo = queue->ts_rd_hi = 0;
+      if (cmd.flags & DRM_ASAHI_COMPUTE_WAIT_STORES)
+         queue->ts_cdm_lo = queue->ts_cdm_hi = 0;
+      if (g15 && cs->timestamp.end.handle)
+         hk_range_add(&queue->ts_cdm_lo, &queue->ts_cdm_hi,
+                      cs->timestamp.end.addr,
+                      cs->timestamp.end.addr + sizeof(uint64_t));
 
       if (ray_unit)
          cmd.flags |= DRM_ASAHI_COMPUTE_RAY_QUERY;
@@ -1696,6 +1717,10 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
 
       queue->vertex_stores |= cs->cr.vertex_stores;
       queue->compute_pending = false;
+      if (dev->dev.params.gpu_generation >= 15 && cs->timestamp.end.handle)
+         hk_range_add(&queue->ts_rd_lo, &queue->ts_rd_hi,
+                      cs->timestamp.end.addr,
+                      cs->timestamp.end.addr + sizeof(uint64_t));
       util_dynarray_append(payload, cmd);
 
       if (g15_render) {
