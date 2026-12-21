@@ -165,6 +165,7 @@ enum hk_perftest {
    HK_PERF_NOBACKENDCACHE = BITFIELD_BIT(17),
    HK_PERF_NOLOWERCACHE = BITFIELD_BIT(18),
    HK_PERF_SYNCCOMPILE = BITFIELD_BIT(19),
+   HK_PERF_KEEPVARY = BITFIELD64_BIT(42),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

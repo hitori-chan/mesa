@@ -429,6 +429,23 @@ hk_may_rasterize_conservative(const struct hk_device *dev,
               VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT);
 }
 
+/* Whether a pipeline's last vertex stage drops its varyings: the pipeline has
+ * the fragment shader state (the runtime then fills the depth/stencil state,
+ * vk_graphics_state.c) and no fragment shader, so it rasterizes with hk's
+ * empty one and nothing reads them. A pre-rasterization library has no
+ * depth/stencil state and shader objects no state, so they keep them; a
+ * geometry or mesh stage, or transform feedback, keeps them too.
+ */
+static bool
+hk_drops_varyings(uint64_t perftest,
+                  const struct vk_graphics_pipeline_state *state)
+{
+   return !(perftest & HK_PERF_KEEPVARY) && state && state->ds &&
+          !(state->shader_stages &
+            (VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_GEOMETRY_BIT |
+             VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT));
+}
+
 static void
 hk_hash_graphics_state(struct vk_physical_device *device,
                        const struct vk_graphics_pipeline_state *state,
@@ -466,6 +483,15 @@ hk_hash_graphics_state(struct vk_physical_device *device,
                            VK_SHADER_STAGE_MESH_BIT_EXT))) {
       const bool conservative = hk_may_rasterize_conservative(NULL, state);
       _mesa_blake3_update(&blake3_ctx, &conservative, sizeof(conservative));
+   }
+
+   /* A last vertex stage built with or without its varyings */
+   if (stages & (VK_SHADER_STAGE_VERTEX_BIT |
+                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) {
+      const struct hk_physical_device *pdev =
+         container_of(device, struct hk_physical_device, vk);
+      const bool drops = hk_drops_varyings(pdev->perftest, state);
+      _mesa_blake3_update(&blake3_ctx, &drops, sizeof(drops));
    }
 
    enum hk_feature_key feature_key = hk_make_feature_key(features);
@@ -3169,6 +3195,23 @@ hk_compile_job_execute(void *data, UNUSED void *gdata, UNUSED int thread_index)
    p_atomic_dec(&job->dev->compile.busy);
 }
 
+/* A generic varying's store (hk_drops_varyings) */
+static bool
+hk_drop_varying(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output &&
+       intr->intrinsic != nir_intrinsic_store_per_view_output)
+      return false;
+
+   unsigned loc = nir_intrinsic_io_semantics(intr).location;
+   if ((loc < VARYING_SLOT_VAR0 || loc > VARYING_SLOT_VAR31) &&
+       loc < VARYING_SLOT_VAR0_16BIT)
+      return false;
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
 /* SERIAL keeps every stage on the calling thread (a pool job's) */
 static VkResult
 hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
@@ -3233,6 +3276,19 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
       }
 
       shaders[i] = nir;
+   }
+
+   /* With no fragment shader the last vertex stage's varyings have no
+    * reader: their stores go, and what computed them only for those */
+   nir_shader *last = shader_count ? shaders[shader_count - 1] : NULL;
+   if (last &&
+       (last->info.stage == MESA_SHADER_VERTEX ||
+        last->info.stage == MESA_SHADER_TESS_EVAL) &&
+       !last->xfb_info && hk_drops_varyings(dev->perftest, state) &&
+       nir_shader_intrinsics_pass(last, hk_drop_varying,
+                                  nir_metadata_control_flow, NULL)) {
+      nir_opts(last, NULL);
+      nir_shader_gather_info(last, nir_shader_get_entrypoint(last));
    }
 
    nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
