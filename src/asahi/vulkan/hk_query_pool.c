@@ -293,6 +293,18 @@ emit_zero_queries(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
    };
 
    libagx_reset_query_struct(cmd, agx_1d(num_queries), AGX_BARRIER_ALL, info);
+
+   /* The firmware writes an end timestamp after its command retires, when
+    * this stream may already run: the queue holds it back where one is owed
+    */
+   if (pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP && cmd->current_cs.cs) {
+      struct hk_cs *cs = cmd->current_cs.cs;
+      hk_range_add(&cs->cr.ts_reset_lo, &cs->cr.ts_reset_hi,
+                   hk_query_report_addr(dev, pool, first_index),
+                   hk_query_report_addr(dev, pool,
+                                        first_index + num_queries - 1) +
+                      sizeof(uint64_t));
+   }
 }
 
 static void
