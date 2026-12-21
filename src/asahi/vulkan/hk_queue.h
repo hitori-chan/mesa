@@ -59,6 +59,11 @@ struct hk_queue {
     * command has waited for those stores yet */
    bool vertex_stores;
 
+   /* G15: where the end timestamps the firmware may still owe land, a render
+    * pass's and a compute command's, since the last compute command that
+    * waited for them (a reset of those queries waits) */
+   uint64_t ts_rd_lo, ts_rd_hi, ts_cdm_lo, ts_cdm_hi;
+
    /* G15: a dependency through images or of execution only came
     * before a render that ran its vertex stage under the earlier renders'
     * fragment stages, and no render has waited since (asahi_fill_vdm_command)
