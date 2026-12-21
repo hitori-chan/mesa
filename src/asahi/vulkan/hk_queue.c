@@ -1843,7 +1843,7 @@ hk_tr_submit_end(void)
  * end read back from the application's query, or printed 0) and its line
  */
 static struct hk_tr_slot
-hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
+hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs, bool nocw)
 {
    struct hk_tr_slot r = {0};
 
@@ -1962,6 +1962,9 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
     */
    if (cs->type == HK_CS_VDM && cs->stats.merged)
       fprintf(tr_passlog, " chain=%u", cs->stats.merged + 1);
+   /* [tr] a render behind reports alone: it waits on no compute work */
+   if (nocw)
+      fprintf(tr_passlog, " cw=0");
    if (r.ts)
       fprintf(tr_passlog, " ts=%u", r.slot);
    fputc('\n', tr_passlog);
@@ -1975,7 +1978,11 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
              unsigned *nr_cdm, struct hk_tr_sub *tr)
 {
    /* [tr] HK_TR_PASSLOG */
-   struct hk_tr_slot tr_slot = hk_tr_cs(tr, cs);
+   struct hk_tr_slot tr_slot =
+      hk_tr_cs(tr, cs,
+               cs->type == HK_CS_VDM &&
+                  dev->dev.params.gpu_generation >= 15 &&
+                  g15_barrier_retire(dev) && !queue->compute_pending);
 
    /* Each barrier waits on all commands of its kind before it:
     * queue_submit_looped sets its index in its ioctl, unless it is NONE */
