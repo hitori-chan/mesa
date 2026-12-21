@@ -1506,6 +1506,13 @@ hk_tr_merge_render(struct hk_cs *merged, const struct hk_cs *cs)
          merged->stats.tr_fs[k].draws += cs->stats.tr_fs[i].draws;
    }
    merged->stats.tr_fs_other += cs->stats.tr_fs_other;
+   merged->stats.tr_vs_inv += cs->stats.tr_vs_inv;
+   merged->stats.tr_vs_alu += cs->stats.tr_vs_alu;
+   merged->stats.tr_vs_ins += cs->stats.tr_vs_ins;
+   merged->stats.tr_vs_direct += cs->stats.tr_vs_direct;
+   merged->stats.tr_vs_indexed += cs->stats.tr_vs_indexed;
+   merged->stats.tr_vs_indirect += cs->stats.tr_vs_indirect;
+   merged->stats.tr_vs_ind_alu += cs->stats.tr_vs_ind_alu;
 }
 
 /* A chain's render command, as one stream's: the first's, which links to the
@@ -1901,6 +1908,16 @@ hk_tr_cs(struct hk_tr_sub *s, const struct hk_cs *cs)
               cs->stats.tr_fs[k].draws);
    if (cs->stats.tr_fs_other)
       fprintf(tr_passlog, ",other*%u", cs->stats.tr_fs_other);
+   /* [tr] the vertex stage: direct draws (indexed of them), the invocations
+    * they ask for, those times the shader's ALU and instructions; indirect
+    * draws and their ALU sum a draw
+    */
+   if (cs->stats.tr_vs_direct || cs->stats.tr_vs_indirect)
+      fprintf(tr_passlog,
+              " vs=%u/%u/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%u/%u",
+              cs->stats.tr_vs_direct, cs->stats.tr_vs_indexed,
+              cs->stats.tr_vs_inv, cs->stats.tr_vs_alu, cs->stats.tr_vs_ins,
+              cs->stats.tr_vs_indirect, cs->stats.tr_vs_ind_alu);
    /* [tr] the compute shaders: instructions/bytes/threads/registers/ALU
     * cycles/spills and fills/scratch bytes/workgroup threads*
     * dispatches:invocations of the direct ones[:indirect ones]

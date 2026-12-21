@@ -5381,6 +5381,24 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
             cs->stats.tr_fs_other++;
       }
 
+      /* the hardware variant: what runs with no geometry or tessellation */
+      struct hk_api_shader *tr_vso = cmd->state.gfx.shaders[MESA_SHADER_VERTEX];
+      struct hk_shader *tr_vs =
+         tr_vso ? &tr_vso->variants[HK_VS_VARIANT_HW] : NULL;
+      if (tr_vs && !geom && !tess) {
+         if (agx_is_indirect(draw.b)) {
+            cs->stats.tr_vs_indirect++;
+            cs->stats.tr_vs_ind_alu += tr_vs->b.info.stats.alu;
+         } else {
+            uint64_t n = (uint64_t)draw.b.count[0] * draw.b.count[1];
+            cs->stats.tr_vs_direct++;
+            cs->stats.tr_vs_indexed += draw.indexed;
+            cs->stats.tr_vs_inv += n;
+            cs->stats.tr_vs_alu += n * tr_vs->b.info.stats.alu;
+            cs->stats.tr_vs_ins += n * tr_vs->b.info.stats.instrs;
+         }
+      }
+
       if (geom || tess) {
          ccs =
             hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);

@@ -809,6 +809,13 @@ struct hk_cs {
          uint32_t draws, instrs, size, threads, gprs, alu, spills;
       } tr_fs[8];
       uint32_t tr_fs_other;
+      /* [tr] HK_TR_PASSLOG: the vertex stage's work of the direct draws: the
+       * invocations they ask for (indices or vertices, times instances) and
+       * those times the main vertex shader's ALU and all instructions; the
+       * indirect draws counted apart, with their own ALU sum a draw
+       */
+      uint64_t tr_vs_inv, tr_vs_alu, tr_vs_ins;
+      uint32_t tr_vs_direct, tr_vs_indexed, tr_vs_indirect, tr_vs_ind_alu;
       /* [tr] HK_TR_PASSLOG: the compute stream's shaders with their
        * dispatches and the invocations of the direct ones, the first eight
        * met; the dispatches of any other in tr_cs_other
