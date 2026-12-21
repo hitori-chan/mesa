@@ -259,6 +259,11 @@ struct hk_render_registers {
     * before it, which the firmware writes after that stream has retired */
    bool wait_cdm_ts;
 
+   /* G15, compute: the stream resets timestamp queries between these
+    * addresses, where an end timestamp the firmware still owes may land
+    * (hk_queue.c) */
+   uint64_t ts_reset_lo, ts_reset_hi;
+
    /* G15: a barrier from render work to render work came before the pass in
     * its command buffer, so its vertex stage does not run under the previous
     * pass's fragment stage */
@@ -815,6 +820,23 @@ struct hk_cs {
  * Helper to merge two compute control streams, concatenating the second control
  * stream to the first one. Must sync with hk_cs.
  */
+/* An address range [lo, hi), empty when hi is 0; one that grows covers both */
+static inline void
+hk_range_add(uint64_t *lo, uint64_t *hi, uint64_t b_lo, uint64_t b_hi)
+{
+   if (!b_hi)
+      return;
+
+   *lo = *hi ? MIN2(*lo, b_lo) : b_lo;
+   *hi = MAX2(*hi, b_hi);
+}
+
+static inline bool
+hk_range_overlaps(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi)
+{
+   return a_hi && b_hi && a_lo < b_hi && b_lo < a_hi;
+}
+
 static inline void
 hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
 {
@@ -837,6 +859,8 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
 
    a->cr.wait_stores |= b->cr.wait_stores;
    a->cr.wait_cdm_ts |= b->cr.wait_cdm_ts;
+   hk_range_add(&a->cr.ts_reset_lo, &a->cr.ts_reset_hi, b->cr.ts_reset_lo,
+                b->cr.ts_reset_hi);
    a->post_gfx &= b->post_gfx;
    a->marker |= b->marker;
    a->movable_cmds += b->movable_cmds;
