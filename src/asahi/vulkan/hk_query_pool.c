@@ -223,6 +223,9 @@ emit_zero_queries(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
                   bool set_available)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!num_queries)
+      return;
+
    perf_debug(cmd, "Query pool zero");
 
    struct libagx_reset_query_args info = {
