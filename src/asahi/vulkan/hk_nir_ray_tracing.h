@@ -179,7 +179,7 @@ bool hk_hwrt_pipe(bool hwrt);
 
 /* One lane a SIMD group writes the unit's DriverParameters and clique words
  * (hk_nir_lower_ray_queries.c, rq_unit_params); HK_HWRT_ELECT=0, every lane.
- * Not in the shader cache's key: an A/B runs with the cache off.
+ * In the shader cache's key (hk_shader.c).
  */
 bool hk_hwrt_elect(void);
 

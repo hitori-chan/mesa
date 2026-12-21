@@ -459,9 +459,9 @@ hk_bvh_fill_barrier(const struct hk_cmd_buffer *cmd)
  * over a leaf at least (the common builder's inner nodes have two children
  * over its active leaves), the largest over n - 7 at most: 24 from 169
  * leaves. A build past HK_G15_GROUP_BOUND takes a dispatch and a barrier a
- * level, and every barrier starts the next dispatch in a new control stream
- * (64 KiB of the command pool), held until the command buffer is reset; the
- * smaller ones take one workgroup each of one dispatch (hk_encode_g15_group).
+ * level, each barrier kept in the compute stream as a CDM barrier
+ * (hk_bvh_barrier_in_stream); the smaller ones take one workgroup each of one
+ * dispatch (hk_encode_g15_group).
  */
 static uint32_t
 hk_g15_levels(uint32_t leaves)
@@ -1356,7 +1356,8 @@ hk_ray_user_install(struct hk_device *dev, struct hk_ray_user *u)
 }
 
 /* The program freed, its slot back to the driver's quad entry, then free: no
- * command that uses the pipeline runs any more (vkDestroyPipeline's rule)
+ * command that uses the pipeline runs any more, which the application keeps
+ * (VUID-vkDestroyPipeline-pipeline-00765)
  */
 void
 hk_ray_user_release(struct hk_device *dev, struct hk_ray_user *u)
