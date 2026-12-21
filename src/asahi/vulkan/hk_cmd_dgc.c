@@ -191,7 +191,6 @@ hk_dgc_graphics(struct hk_cmd_buffer *cmd,
                 struct hk_indirect_commands_layout *layout,
                 const VkGeneratedCommandsInfoEXT *info)
 {
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    uint32_t dgc = layout->vk.dgc_info;
@@ -276,10 +275,9 @@ hk_dgc_graphics(struct hk_cmd_buffer *cmd,
    if (util_dynarray_num_elements(&vdm, struct libagx_dgc_vdm)) {
       uint64_t table = hk_pool_upload(cmd, vdm.data, vdm.size, 8);
 
-      libagx_dgc_vdm(
-         cmd, agx_1d(util_dynarray_num_elements(&vdm, struct libagx_dgc_vdm)),
-         AGX_BARRIER_ALL | AGX_PREGFX, params, table,
-         dyn->ia.primitive_restart_enable, dev->dev.chip);
+      hk_dgc_vdm(cmd, params, table,
+                 util_dynarray_num_elements(&vdm, struct libagx_dgc_vdm),
+                 dyn->ia.primitive_restart_enable);
    }
 
    util_dynarray_fini(&vdm);

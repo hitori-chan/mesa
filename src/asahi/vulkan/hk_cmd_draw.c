@@ -4375,6 +4375,39 @@ hk_robust_batch_add(struct hk_cmd_buffer *cmd, uint64_t target,
    util_dynarray_append(&b->draws, d);
 }
 
+/* Index fetch is robust on a device with any robustness: the hardware's own
+ * fetch past the buffer is not (hk_needs_index_robustness) */
+static bool
+hk_index_robust(struct hk_device *dev)
+{
+   return dev->vk.enabled_features.robustBufferAccess ||
+          dev->vk.enabled_features.robustBufferAccess2 ||
+          dev->vk.enabled_features.pipelineRobustness;
+}
+
+/*
+ * VK_EXT_device_generated_commands: the sequences' VDM words for an index
+ * token (hk_cmd_dgc.c), each draw through the robust index draw against its
+ * token's buffer where the device is robust, as hk_needs_index_robustness
+ * takes a bound index buffer's.
+ */
+void
+hk_dgc_vdm(struct hk_cmd_buffer *cmd, uint64_t params, uint64_t table,
+           unsigned n, bool restart)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (hk_index_robust(dev)) {
+      perf_debug(cmd, "lowering %u device-generated robust index draws", n);
+      libagx_dgc_vdm_robust(cmd, agx_1d(32 * n), AGX_BARRIER_ALL | AGX_PREGFX,
+                            params, table, hk_heap(cmd), restart,
+                            dev->dev.chip);
+   } else {
+      libagx_dgc_vdm(cmd, agx_1d(n), AGX_BARRIER_ALL | AGX_PREGFX, params,
+                     table, restart, dev->dev.chip);
+   }
+}
+
 static bool
 hk_needs_index_robustness(struct hk_cmd_buffer *cmd, struct agx_draw *draw)
 {
@@ -4399,9 +4432,7 @@ hk_needs_index_robustness(struct hk_cmd_buffer *cmd, struct agx_draw *draw)
       return false;
    }
 
-   if (!(dev->vk.enabled_features.robustBufferAccess ||
-         dev->vk.enabled_features.robustBufferAccess2 ||
-         dev->vk.enabled_features.pipelineRobustness))
+   if (!hk_index_robust(dev))
       return false;
 
    if (agx_is_indirect(draw->b))
@@ -5360,7 +5391,11 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
                topology, dev->dev.chip, draw.index_size);
          }
       } else if (dgc_index && !adj) {
-         size_t size_B = libagx_dgc_vdm_size(dev->dev.chip, draw.restart);
+         /* hk_dgc_vdm's words */
+         size_t size_B =
+            hk_index_robust(dev)
+               ? libagx_dgc_vdm_robust_size(dev->dev.chip, draw.restart)
+               : libagx_dgc_vdm_size(dev->dev.chip, draw.restart);
          struct libagx_dgc_vdm vdm = {
             .target = hk_cs_alloc_for_indirect(cs, size_B),
             .args = draw.b.ptr,
