@@ -494,8 +494,13 @@ queue_submit_looped(struct hk_device *dev, struct drm_asahi_submit *submit,
              cmd->cmd_type != DRM_ASAHI_CMD_COMPUTE)
             continue;
 
-         cmd->vdm_barrier = vdm_count;
-         cmd->cdm_barrier = cdm_count;
+         /* One that waits on no work of a kind keeps it: a render behind
+          * reports alone (hk_submit_cs)
+          */
+         if (cmd->vdm_barrier != DRM_ASAHI_BARRIER_NONE)
+            cmd->vdm_barrier = vdm_count;
+         if (cmd->cdm_barrier != DRM_ASAHI_BARRIER_NONE)
+            cmd->cdm_barrier = cdm_count;
 
          if (cmd->cmd_type == DRM_ASAHI_CMD_RENDER)
             vdm_count++;
@@ -1574,9 +1579,10 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
              struct util_dynarray *payload, struct hk_cs *cs, unsigned *nr_vdm,
              unsigned *nr_cdm)
 {
-   /* Barrier on previous command */
+   /* Each barrier waits on all commands of its kind before it:
+    * queue_submit_looped sets its index in its ioctl, unless it is NONE */
    struct drm_asahi_cmd_header header =
-      agx_cmd_header(cs->type == HK_CS_CDM, *nr_vdm, *nr_cdm);
+      agx_cmd_header(cs->type == HK_CS_CDM, 0, 0);
 
    bool g15_render =
       dev->dev.params.gpu_generation >= 15 && cs->type == HK_CS_VDM;
