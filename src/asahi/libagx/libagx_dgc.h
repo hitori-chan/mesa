@@ -774,16 +774,16 @@ struct libagx_dgc_vdm {
 };
 static_assert(sizeof(struct libagx_dgc_vdm) == 24);
 
+/* The restart index a sequence's draw sets first (libagx_dgc_restart) */
+#define LIBAGX_DGC_RESTART_B                                                   \
+   (AGX_VDM_STATE_LENGTH + AGX_VDM_STATE_RESTART_INDEX_LENGTH)
+static_assert(LIBAGX_DGC_RESTART_B % 4 == 0, "whole words ahead of the draw");
+
 static inline unsigned
 libagx_dgc_vdm_size(enum agx_chip chip, bool restart)
 {
    struct agx_draw draw = agx_draw_indexed_indirect(0, 0, 0, 0, 0);
-   unsigned size_B = agx_vdm_draw_size(chip, draw);
-
-   if (restart)
-      size_B += AGX_VDM_STATE_LENGTH + AGX_VDM_STATE_RESTART_INDEX_LENGTH;
-
-   return size_B;
+   return agx_vdm_draw_size(chip, draw) + (restart ? LIBAGX_DGC_RESTART_B : 0);
 }
 
 /* This prototype is sufficient for sizing the output */
@@ -792,6 +792,14 @@ libagx_draw_robust_index_vdm_size(enum agx_chip chip)
 {
    struct agx_draw draw = agx_draw_indexed(0, 0, 0, 0, 0, 0, 0, 0, 0);
    return agx_vdm_draw_size(chip, draw);
+}
+
+/* libagx_dgc_vdm_robust's words: the restart index, then a direct draw */
+static inline unsigned
+libagx_dgc_vdm_robust_size(enum agx_chip chip, bool restart)
+{
+   return libagx_draw_robust_index_vdm_size(chip) +
+          (restart ? LIBAGX_DGC_RESTART_B : 0);
 }
 
 /* A robust indexed indirect draw of a multi-draw: where its VDM words go and
