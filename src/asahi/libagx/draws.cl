@@ -133,6 +133,53 @@ libagx_dgc_roots(constant struct libagx_dgc_params *p)
    }
 }
 
+/* A sequence's index buffer from its token: the zero page for an empty one or
+ * a sequence past the count */
+static void
+libagx_dgc_index(constant struct libagx_dgc_params *p,
+                 constant struct libagx_dgc_vdm *e, uint64_t *addr,
+                 uint32_t *size_B, enum agx_index_size *index_size)
+{
+   constant uint8_t *in = (constant uint8_t *)p->stream;
+   constant uint32_t *ib =
+      (constant uint32_t *)(in + (e->sequence * p->stride_B) + p->index_src_B);
+
+   *addr = AGX_ZERO_PAGE_ADDRESS;
+   *size_B = 4;
+   *index_size = AGX_INDEX_SIZE_U32;
+
+   if (e->sequence < libagx_dgc_sequences(p)) {
+      uint32_t el_B = libagx_dgc_index_size_B(ib[3], p->index_dx);
+
+      if (ib[2]) {
+         *addr = libagx_dgc_read64(ib);
+         *size_B = ib[2];
+      }
+
+      *index_size = el_B == 2   ? AGX_INDEX_SIZE_U16
+                    : el_B == 4 ? AGX_INDEX_SIZE_U32
+                                : AGX_INDEX_SIZE_U8;
+   }
+}
+
+/* The restart index of the token's index size, ahead of the draw: the
+ * LIBAGX_DGC_RESTART_B bytes libagx_dgc_vdm_size counts */
+static global uint32_t *
+libagx_dgc_restart(global uint32_t *out, enum agx_index_size index_size)
+{
+   agx_push(out, VDM_STATE, cfg) {
+      cfg.restart_index_present = true;
+   }
+
+   agx_push(out, VDM_STATE_RESTART_INDEX, cfg) {
+      cfg.value = index_size == AGX_INDEX_SIZE_U16   ? 0xffff
+                  : index_size == AGX_INDEX_SIZE_U32 ? 0xffffffff
+                                                     : 0xff;
+   }
+
+   return out;
+}
+
 KERNEL(32)
 libagx_dgc_vdm(constant struct libagx_dgc_params *p,
                constant struct libagx_dgc_vdm *vdm, uint32_t restart,
@@ -140,40 +187,15 @@ libagx_dgc_vdm(constant struct libagx_dgc_params *p,
 {
    constant struct libagx_dgc_vdm *e = &vdm[cl_global_id.x];
 
-   constant uint8_t *in = (constant uint8_t *)p->stream;
-   constant uint32_t *ib =
-      (constant uint32_t *)(in + (e->sequence * p->stride_B) + p->index_src_B);
-
-   uint64_t addr = AGX_ZERO_PAGE_ADDRESS;
-   uint32_t size_B = 4;
-   enum agx_index_size index_size = AGX_INDEX_SIZE_U32;
-
-   if (e->sequence < libagx_dgc_sequences(p)) {
-      uint32_t el_B = libagx_dgc_index_size_B(ib[3], p->index_dx);
-
-      if (ib[2]) {
-         addr = libagx_dgc_read64(ib);
-         size_B = ib[2];
-      }
-
-      index_size = el_B == 2   ? AGX_INDEX_SIZE_U16
-                   : el_B == 4 ? AGX_INDEX_SIZE_U32
-                               : AGX_INDEX_SIZE_U8;
-   }
+   uint64_t addr;
+   uint32_t size_B;
+   enum agx_index_size index_size;
+   libagx_dgc_index(p, e, &addr, &size_B, &index_size);
 
    global uint32_t *out = (global uint32_t *)e->target;
 
-   if (restart) {
-      agx_push(out, VDM_STATE, cfg) {
-         cfg.restart_index_present = true;
-      }
-
-      agx_push(out, VDM_STATE_RESTART_INDEX, cfg) {
-         cfg.value = index_size == AGX_INDEX_SIZE_U16   ? 0xffff
-                     : index_size == AGX_INDEX_SIZE_U32 ? 0xffffffff
-                                                        : 0xff;
-      }
-   }
+   if (restart)
+      out = libagx_dgc_restart(out, index_size);
 
    struct agx_draw draw =
       agx_draw_indexed_indirect(e->args, addr, size_B, index_size, restart);
@@ -380,6 +402,40 @@ libagx_draw_robust_index_multi(constant struct libagx_robust_index *draws,
       (global uint32_t *)d->target, heap,
       (constant VkDrawIndexedIndirectCommand *)d->args, in_buf_ptr,
       in_buf_range_B, restart, topology, chip, index_size__3);
+}
+
+/*
+ * libagx_dgc_vdm under robustness (hk_needs_index_robustness): each sequence's
+ * draw through the robust index draw against its token's buffer, so an index
+ * past it reads as 0, not past the buffer. One workgroup (a subgroup) a
+ * sequence; its words fill libagx_dgc_vdm_robust_size.
+ */
+KERNEL(32)
+libagx_dgc_vdm_robust(constant struct libagx_dgc_params *p,
+                      constant struct libagx_dgc_vdm *vdm,
+                      global struct poly_heap *heap, uint32_t restart,
+                      enum agx_chip chip)
+{
+   constant struct libagx_dgc_vdm *e = &vdm[cl_group_id.x];
+
+   uint64_t addr;
+   uint32_t size_B;
+   enum agx_index_size index_size;
+   libagx_dgc_index(p, e, &addr, &size_B, &index_size);
+
+   global uint32_t *out = (global uint32_t *)e->target;
+
+   if (restart) {
+      if (get_sub_group_local_id() == 0)
+         libagx_dgc_restart(out, index_size);
+
+      out += LIBAGX_DGC_RESTART_B / 4;
+   }
+
+   libagx_robust_index_draw(out, heap,
+                            (constant VkDrawIndexedIndirectCommand *)e->args,
+                            addr, size_B, restart, e->topology, chip,
+                            index_size);
 }
 
 /*
