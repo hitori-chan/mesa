@@ -2583,15 +2583,15 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    unsigned maxx[HK_MAX_VIEWPORTS] = {0}, maxy[HK_MAX_VIEWPORTS] = {0};
 
    /* We implicitly scissor to the viewport. We need to do a min/max dance to
-    * handle inverted viewports.
+    * handle inverted viewports. A pixel the viewport covers in part is in.
     */
    for (uint32_t i = 0; i < dyn->vp.viewport_count; i++) {
       const VkViewport *vp = &dyn->vp.viewports[i];
 
-      minx[i] = MIN2(vp->x, vp->x + vp->width);
-      miny[i] = MIN2(vp->y, vp->y + vp->height);
-      maxx[i] = MAX2(vp->x, vp->x + vp->width);
-      maxy[i] = MAX2(vp->y, vp->y + vp->height);
+      minx[i] = MAX2(MIN2(vp->x, vp->x + vp->width), 0.0f);
+      miny[i] = MAX2(MIN2(vp->y, vp->y + vp->height), 0.0f);
+      maxx[i] = MAX2(ceilf(MAX2(vp->x, vp->x + vp->width)), 0.0f);
+      maxy[i] = MAX2(ceilf(MAX2(vp->y, vp->y + vp->height)), 0.0f);
    }
 
    /* Additionally clamp to the framebuffer so we don't rasterize
