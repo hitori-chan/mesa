@@ -451,7 +451,7 @@ agx_vdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
  * the job's results outside it, the CPU and the next job's texture fetches.
  * A read through another address of the memory a launch wrote needs it too
  * (a sparse resource's): hk keeps bit 4 on every barrier once a device has
- * one (hk_device's cdm_writeback). Metal's barrier between two dispatches,
+ * one (hk_device's va_alias). Metal's barrier between two dispatches,
  * 0x60000160, has no bit 4. Bits 0 and 1 stay: they cost nothing measured.
  */
 static inline GLOBAL uint32_t *

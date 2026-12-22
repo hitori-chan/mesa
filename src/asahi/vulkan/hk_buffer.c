@@ -156,7 +156,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
                           "Sparse VMA allocation failed");
       }
       buffer->vk.device_address = buffer->va->addr;
-      hk_cdm_writeback_on(dev);
+      hk_va_alias_on(dev);
 
       buffer->unbound_unmapped =
          dev->dev.params.gpu_generation >= 15 &&

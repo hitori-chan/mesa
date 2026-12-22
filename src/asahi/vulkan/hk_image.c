@@ -1215,7 +1215,7 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
       }
 
       plane->addr = plane->va->addr;
-      hk_cdm_writeback_on(dev);
+      hk_va_alias_on(dev);
 
       /* Bind scratch pages to discard writes, including from lowered software
        * texture atomics. Reads will use the hardware texture unit sparse

@@ -223,10 +223,10 @@ struct hk_device {
    /* G15: a resource with GPU addresses of its own exists (a sparse one, a
     * capture-replay buffer). The GPU's caches miss a write made through
     * another address of the same memory, so from then on every compute
-    * barrier writes them back (hk_cdm_writeback_on, hk_cdm_patch). Set once,
-    * never cleared.
+    * barrier writes them back and every render invalidates the USC cache as
+    * it starts (hk_va_alias_on, hk_va_alias_patch). Set once, never cleared.
     */
-   uint32_t cdm_writeback;
+   uint32_t va_alias;
 
    /* HK_PERFTEST=rpmstats: the render passes joined and refused, by
     * enum hk_rpm (hk_cmd_buffer.h), and when they were last printed */
@@ -332,7 +332,7 @@ enum hk_perftest {
 /* HK_PERFTEST, with the driconf options and the defaults that set its bits */
 uint64_t hk_parse_perftest(const struct hk_physical_device *pdev);
 
-void hk_cdm_writeback_on(struct hk_device *dev);
+void hk_va_alias_on(struct hk_device *dev);
 
 /* HK_PERFTEST as the process's environment gives it, for code that has only
  * an agx_device at hand (hk_can_compress) */

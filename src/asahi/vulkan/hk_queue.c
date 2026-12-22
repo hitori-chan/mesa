@@ -1866,7 +1866,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          (struct hk_cmd_buffer *)submit->command_buffers[i];
       uint8_t head = hk_queue_head(queue, cmdbuf);
 
-      hk_cdm_patch(dev, cmdbuf);
+      hk_va_alias_patch(dev, cmdbuf);
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
          if (cs->type == HK_CS_VDM && cs->cr.vertex_dep_head)

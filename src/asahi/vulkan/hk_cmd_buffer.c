@@ -2638,6 +2638,26 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                prog->b.workgroup, barrier & AGX_BARRIER_ALL);
 }
 
+/*
+ * A graphics stream's first word, a barrier that invalidates the USC cache or
+ * does nothing. G13 and G14 invalidate: a batch back to back with this one may
+ * have cached what the CPU wrote since. On G15 every job drops those lines,
+ * and invalidating again takes the code and constants of the renders still
+ * running (0.5 % of a Cyberpunk 2077 frame at 2560x1600), so only a device
+ * with memory at two addresses does (hk_va_alias_patch), as Metal for its
+ * resource aliases alone. Without a bit the word is what Metal fills an
+ * indirect command buffer's unused slots with (isa/draws.md).
+ */
+void
+hk_vdm_start(struct hk_cs *cs, bool usc_inval)
+{
+   assert(cs->type == HK_CS_VDM);
+
+   agx_pack((struct agx_vdm_barrier_packed *)cs->start, VDM_BARRIER, cfg) {
+      cfg.usc_cache_inval = usc_inval;
+   }
+}
+
 void
 hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
@@ -2682,13 +2702,9 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->zls_full = render->cr.zls_control_partial;
    cs->zs_use = HK_ZS_ALL;
 
-   /* Barrier to enforce GPU-CPU coherency, in case this batch is back to back
-    * with another that caused stale data to be cached and the CPU wrote to it
-    * in the meantime.
-    */
-   agx_push(map, VDM_BARRIER, cfg) {
-      cfg.usc_cache_inval = true;
-   }
+   assert(map == cs->start);
+   hk_vdm_start(cs, hk_cmd_buffer_device(cmd)->dev.params.gpu_generation < 15);
+   map += AGX_VDM_BARRIER_LENGTH;
 
    struct AGX_PPP_HEADER present = {
       .w_clamp = true,
