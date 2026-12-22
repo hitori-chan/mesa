@@ -116,6 +116,7 @@ if with_tests
          'test/test-lower-pseudo.cpp',
          'test/test-lower-parallel-copy.cpp',
          'test/test-lower-spill.cpp',
+         'test/test-register-cache.cpp',
          'test/test-repair-ssa.cpp',
          'test/test-register-allocate.cpp',
          'test/test-pack3.cpp',
