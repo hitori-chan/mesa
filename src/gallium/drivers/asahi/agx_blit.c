@@ -557,6 +557,13 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       ASAHI_BLIT |
          (info->render_condition_enable ? 0 : ASAHI_DISABLE_RENDER_COND));
    util_blitter_blit(ctx->blitter, info, NULL);
+
+   /* A self-blit's render reads the memory it renders to: work that joined it
+    * would be stored a tile at a time under the blit's later tiles
+    */
+   if (agx_resource(info->src.resource)->bo ==
+       agx_resource(info->dst.resource)->bo)
+      agx_flush_writer(ctx, agx_resource(info->dst.resource), "Self-blit");
 }
 
 /* The format a copy blits in. snorm formats don't round trip. Neither do the
