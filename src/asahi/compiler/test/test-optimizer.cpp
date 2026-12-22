@@ -488,3 +488,83 @@ TEST_F(Optimizer, IfInvertedCondition)
          agx_zero(), 1, AGX_ICOND_UEQ, true, NULL),
       agx_if_fcmp(b, hx, hy, 1, AGX_FCOND_LT, true, NULL));
 }
+
+/* A G15 select's own source modifier (AGX_G15_CF=selneg) */
+TEST_F(Optimizer, SelectNegate)
+{
+   struct agx_shader_key key = {};
+   key.dev.gpu_generation = 15;
+
+   /* Beside zero */
+   CASE32(
+      {
+         b->shader->key = &key;
+         agx_index x = agx_fadd(b, wx, wy);
+         agx_fcmpsel_to(b, out, wx, wy, agx_fmov(b, agx_neg(x)), agx_zero(),
+                        AGX_FCOND_LT);
+      },
+      {
+         b->shader->key = &key;
+         agx_index x = agx_fadd(b, wx, wy);
+         agx_fcmpsel_to(b, out, wx, wy, agx_neg(x), agx_zero(), AGX_FCOND_LT);
+      });
+
+   /* Beside a float result, on either side */
+   CASE32(
+      {
+         b->shader->key = &key;
+         agx_index x = agx_fadd(b, wx, wy);
+         agx_index y = agx_fmul(b, wx, wy);
+         agx_icmpsel_to(b, out, wx, wy, y, agx_fmov(b, agx_abs(x)),
+                        AGX_ICOND_ULT);
+      },
+      {
+         b->shader->key = &key;
+         agx_index x = agx_fadd(b, wx, wy);
+         agx_index y = agx_fmul(b, wx, wy);
+         agx_icmpsel_to(b, out, wx, wy, y, agx_abs(x), AGX_ICOND_ULT);
+      });
+
+   /* Not beside bits, which a move as floats may change */
+   NEGCASE32({
+      b->shader->key = &key;
+      agx_index x = agx_fadd(b, wx, wy);
+      agx_index y = agx_iadd(b, wx, wy, 0);
+      agx_icmpsel_to(b, out, wx, wy, y, agx_fmov(b, agx_neg(x)),
+                     AGX_ICOND_ULT);
+   });
+
+   /* Where the shader flushes 32-bit subnormals, not a value that may be one */
+   nir_shader nir = {};
+   nir.info.float_controls_execution_mode =
+      FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+
+   NEGCASE32({
+      b->shader->key = &key;
+      b->shader->nir = &nir;
+      agx_fcmpsel_to(b, out, wx, wy, agx_fmov(b, agx_neg(wx)), agx_zero(),
+                     AGX_FCOND_LT);
+   });
+
+   CASE32(
+      {
+         b->shader->key = &key;
+         b->shader->nir = &nir;
+         agx_index x = agx_fadd(b, wx, wy);
+         agx_fcmpsel_to(b, out, wx, wy, agx_fmov(b, agx_neg(x)), agx_zero(),
+                        AGX_FCOND_LT);
+      },
+      {
+         b->shader->key = &key;
+         b->shader->nir = &nir;
+         agx_index x = agx_fadd(b, wx, wy);
+         agx_fcmpsel_to(b, out, wx, wy, agx_neg(x), agx_zero(), AGX_FCOND_LT);
+      });
+
+   /* Not on the chips before */
+   NEGCASE32({
+      agx_index x = agx_fadd(b, wx, wy);
+      agx_fcmpsel_to(b, out, wx, wy, agx_fmov(b, agx_neg(x)), agx_zero(),
+                     AGX_FCOND_LT);
+   });
+}
