@@ -1855,6 +1855,10 @@ hk_bind_descriptor_sets(UNUSED struct hk_cmd_buffer *cmd,
    uint8_t dyn_buffer_start =
       pipeline_layout->dynamic_descriptor_offset[info->firstSet];
 
+   /* A bind that changes nothing leaves the root clean: a dirty root is
+    * uploaded again and has every graphics stage's words packed again.
+    */
+   bool changed = false;
    uint32_t next_dyn_offset = 0;
    for (uint32_t i = 0; i < info->descriptorSetCount; ++i) {
       unsigned s = i + info->firstSet;
@@ -1873,9 +1877,13 @@ hk_bind_descriptor_sets(UNUSED struct hk_cmd_buffer *cmd,
 
          /* Binding descriptors invalidates push descriptors */
          desc->push_dirty &= ~BITFIELD_BIT(s);
+         changed = true;
       }
 
-      desc->root.set_dynamic_buffer_start[s] = dyn_buffer_start;
+      if (desc->root.set_dynamic_buffer_start[s] != dyn_buffer_start) {
+         desc->root.set_dynamic_buffer_start[s] = dyn_buffer_start;
+         changed = true;
+      }
 
       if (pipeline_layout->set_layouts[s] != NULL) {
          const struct hk_descriptor_set_layout *set_layout =
@@ -1885,7 +1893,13 @@ hk_bind_descriptor_sets(UNUSED struct hk_cmd_buffer *cmd,
             for (uint32_t j = 0; j < set_layout->vk.dynamic_descriptor_count; j++) {
                struct hk_buffer_address addr = set->dynamic_buffers[j];
                addr.base_addr += info->pDynamicOffsets[next_dyn_offset + j];
-               desc->root.dynamic_buffers[dyn_buffer_start + j] = addr;
+
+               struct hk_buffer_address *dst =
+                  &desc->root.dynamic_buffers[dyn_buffer_start + j];
+               if (memcmp(dst, &addr, sizeof(addr))) {
+                  *dst = addr;
+                  changed = true;
+               }
             }
             next_dyn_offset += set->layout->vk.dynamic_descriptor_count;
          }
@@ -1898,7 +1912,7 @@ hk_bind_descriptor_sets(UNUSED struct hk_cmd_buffer *cmd,
    assert(dyn_buffer_start <= HK_MAX_DYNAMIC_BUFFERS);
    assert(next_dyn_offset <= info->dynamicOffsetCount);
 
-   desc->root_dirty = true;
+   desc->root_dirty |= changed;
 }
 
 /* Task and mesh shaders use the graphics descriptors */
@@ -1934,8 +1948,10 @@ hk_push_constants(UNUSED struct hk_cmd_buffer *cmd,
                   struct hk_descriptor_state *desc,
                   const VkPushConstantsInfoKHR *info)
 {
-   memcpy(desc->root.push + info->offset, info->pValues, info->size);
-   desc->root_dirty = true;
+   if (memcmp(desc->root.push + info->offset, info->pValues, info->size)) {
+      memcpy(desc->root.push + info->offset, info->pValues, info->size);
+      desc->root_dirty = true;
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2026,10 +2042,10 @@ hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,
    u_foreach_bit(set_idx, desc->push_dirty) {
       struct hk_push_descriptor_set *push_set = desc->push[set_idx];
       uint64_t push_set_addr = hk_pool_upload(
-         cmd, push_set->data, sizeof(push_set->data), HK_MIN_UBO_ALIGNMENT);
+         cmd, push_set->data, push_set->size, HK_MIN_UBO_ALIGNMENT);
 
       desc->root.sets[set_idx] = push_set_addr;
-      desc->set_sizes[set_idx] = sizeof(push_set->data);
+      desc->set_sizes[set_idx] = push_set->size;
    }
 
    desc->root_dirty = true;
