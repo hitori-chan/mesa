@@ -944,18 +944,33 @@ hk_rob_offset(nir_builder *b, nir_def *offset)
    return (struct hk_rob_offset){.offset = offset, .x = offset};
 }
 
+/* The elements of stride bytes whose first end bytes lie below the bound: an
+ * index is in bounds while below this, none where the bound is under end.
+ * Where end is the stride this is bound / stride, a shift for the usual power
+ * of two, for every bound.
+ */
+static nir_def *
+hk_rob_elements(nir_builder *b, nir_def *bound, uint32_t stride, unsigned end)
+{
+   assert(end > 0 && stride > 0);
+
+   if (end == stride)
+      return nir_udiv_imm(b, bound, stride);
+
+   nir_def *lim = nir_iadd_imm(
+      b, nir_udiv_imm(b, nir_iadd_imm(b, bound, -(int64_t)end), stride), 1);
+   return nir_bcsel(b, nir_uge_imm(b, bound, end), lim, nir_imm_int(b, 0));
+}
+
 /* In bounds while x is below this, for the bytes up to end past the offset */
 static nir_def *
 hk_rob_limit(nir_builder *b, nir_def *bound, uint32_t stride, unsigned end)
 {
    assert(end > 0);
 
-   if (stride) {
-      /* x * S + end <= B  <=>  x < (B - end) / S + 1; none where B < end */
-      nir_def *lim = nir_iadd_imm(
-         b, nir_udiv_imm(b, nir_iadd_imm(b, bound, -(int64_t)end), stride), 1);
-      return nir_bcsel(b, nir_uge_imm(b, bound, end), lim, nir_imm_int(b, 0));
-   }
+   /* x * S + end <= B  <=>  x < (B - end) / S + 1; none where B < end */
+   if (stride)
+      return hk_rob_elements(b, bound, stride, end);
 
    /* o + end - 1 < B  <=>  o < B - (end - 1); none where B < end - 1 */
    unsigned k = end - 1;
@@ -1569,11 +1584,8 @@ hk_ubo_dyn_check(nir_builder *b, nir_def *offset, nir_def *bound,
    if (stride != 0) {
       unsigned end = c + load_size;
       nir_def *x = nir_mov_scalar(b, mx);
-      nir_def *lim = nir_iadd_imm(
-         b, nir_udiv_imm(b, nir_iadd_imm(b, rounded, -(int64_t)end), stride),
-         1);
-      lim = nir_bcsel(b, nir_uge_imm(b, rounded, end), lim, nir_imm_int(b, 0));
-      return (struct hk_ubo_check){.x = x, .lim = lim};
+      return (struct hk_ubo_check){
+         .x = x, .lim = hk_rob_elements(b, rounded, stride, end)};
    }
 
    /* Bounds checks are `offset > bound ? 0 : val`: offset + load_size <= R */
