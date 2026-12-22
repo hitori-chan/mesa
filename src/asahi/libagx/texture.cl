@@ -395,22 +395,42 @@ libagx_buffer_image_offset(constant struct agx_pbe_packed *ptr, uint x)
  * a view of a buffer without a bitmap (address 0) read as resident, as the
  * texture unit's fetch of such a linear texture does.
  */
+static uint
+texel_buffer_unbound(constant struct agx_texture_packed *ptr, uint64_t bitmap,
+                     uint64_t head_B, uint texel_B, uint x)
+{
+   agx_unpack(NULL, ptr, TEXTURE, sw);
+
+   if (bitmap == 0 || x >= sw.buffer_size_sw)
+      return 0;
+
+   uint64_t x_B = head_B + (uint64_t)(x + sw.buffer_offset_sw) * texel_B;
+   uint page = x_B / 16384;
+
+   return (((constant uint *)bitmap)[page / 32] >> (page % 32)) & 1;
+}
+
 uint
 libagx_texel_buffer_unbound(constant struct agx_texture_packed *ptr,
                             constant uint64_t *bitmap_ptr,
                             constant uint64_t *view_ptr, uint x)
 {
-   agx_unpack(NULL, ptr, TEXTURE, sw);
-   uint64_t bitmap = *bitmap_ptr;
-
-   if (bitmap == 0 || x >= sw.buffer_size_sw)
-      return 0;
-
    /* The view's 16 B aligned start in bytes, and its texel size at bit 48 */
    uint64_t view = *view_ptr;
-   uint64_t x_B = (view & BITFIELD64_MASK(48)) +
-                  (uint64_t)(x + sw.buffer_offset_sw) * (uint)(view >> 48);
-   uint page = x_B / 16384;
 
-   return (((constant uint *)bitmap)[page / 32] >> (page % 32)) & 1;
+   return texel_buffer_unbound(ptr, *bitmap_ptr, view & BITFIELD64_MASK(48),
+                               view >> 48, x);
+}
+
+/* The same for a descriptor heap's, in one word (hk_heap_pack_residency) */
+uint
+libagx_heap_texel_buffer_unbound(constant struct agx_texture_packed *ptr,
+                                 constant uint64_t *word_ptr, uint x)
+{
+   uint64_t word = *word_ptr;
+   uint size = word >> 61;
+
+   return texel_buffer_unbound(ptr, (word & BITFIELD64_MASK(28)) << 14,
+                               ((word >> 28) & BITFIELD64_MASK(33)) << 4,
+                               size == 5 ? 12 : (1u << size), x);
 }

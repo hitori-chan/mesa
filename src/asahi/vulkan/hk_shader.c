@@ -27,6 +27,7 @@
 
 #include "agx_bo.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_heap.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_physical_device.h"
@@ -1722,16 +1723,22 @@ lower_load_global_constant_offset_instr(nir_builder *b,
    return true;
 }
 
-struct lower_ycbcr_state {
-   uint32_t set_layout_count;
-   struct vk_descriptor_set_layout *const *set_layouts;
-};
 
 static const struct vk_ycbcr_conversion_state *
 lookup_ycbcr_conversion(const void *_state, uint32_t set, uint32_t binding,
                         uint32_t array_index)
 {
-   const struct lower_ycbcr_state *state = _state;
+   const struct vk_shader_compile_info *state = _state;
+
+   /* A descriptor heap's embedded sampler, by its number */
+   if (set == VK_NIR_YCBCR_SET_IMMUTABLE_SAMPLERS) {
+      assert(binding < state->embedded_sampler_count);
+      const struct vk_sampler_state *sampler =
+         &state->embedded_samplers[binding];
+
+      return sampler->has_ycbcr_conversion ? &sampler->ycbcr_conversion : NULL;
+   }
+
    assert(set < state->set_layout_count);
    assert(state->set_layouts[set] != NULL);
    const struct hk_descriptor_set_layout *set_layout =
@@ -2033,7 +2040,9 @@ should_lower_robust(const nir_intrinsic_instr *intr, const void *_)
     * agx_nir_lower_texture lowering for robustImageAccess2 semantics.
     */
    return intr->intrinsic == nir_intrinsic_image_deref_atomic ||
-          intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+          intr->intrinsic == nir_intrinsic_image_deref_atomic_swap ||
+          intr->intrinsic == nir_intrinsic_image_heap_atomic ||
+          intr->intrinsic == nir_intrinsic_image_heap_atomic_swap;
 }
 
 /*
@@ -2091,13 +2100,16 @@ lower_2d_as_array(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/* info: what binds the shader's resources (sets or descriptor heaps) and its
+ * robustness */
 static void
 hk_lower_nir(struct hk_device *dev, nir_shader *nir,
-             const struct vk_pipeline_robustness_state *rs, bool is_multiview,
-             uint32_t set_layout_count,
-             struct vk_descriptor_set_layout *const *set_layouts,
+             const struct vk_shader_compile_info *info, bool is_multiview,
              enum hk_feature_key features)
 {
+   const struct vk_pipeline_robustness_state *rs = info->robustness;
+   const bool heap = hk_uses_heaps(info);
+
    if (HK_PERF(dev, NOROBUST)) {
       rs = &vk_robustness_disabled;
    }
@@ -2129,12 +2141,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                nir->info.tess.tcs_vertices_out, NULL);
    }
 
-   const struct lower_ycbcr_state ycbcr_state = {
-      .set_layout_count = set_layout_count,
-      .set_layouts = set_layouts,
-   };
-   NIR_PASS(_, nir, nir_vk_lower_ycbcr_tex, lookup_ycbcr_conversion,
-            &ycbcr_state);
+   NIR_PASS(_, nir, nir_vk_lower_ycbcr_tex, lookup_ycbcr_conversion, info);
 
    /* Lower push constants before lower_descriptors */
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
@@ -2186,7 +2193,14 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
    bool g15 = dev->dev.params.gpu_generation >= 15;
 
-   NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count, set_layouts,
+   /* Then no set is left, but the system values and the push data are */
+   if (heap) {
+      NIR_PASS(_, nir, hk_nir_lower_descriptor_heap, info,
+               instance->drirc.misc.d3d_nearest_mip);
+   }
+
+   NIR_PASS(_, nir, hk_nir_lower_descriptors, rs,
+            heap ? 0 : info->set_layout_count, info->set_layouts,
             dev->dev.params.gpu_generation >= 15,
             instance->drirc.misc.d3d_nearest_mip,
             features & HK_FEAT_BORDER_WITHOUT_FORMAT, rob & HK_G15_ROB_VEC,
@@ -2394,12 +2408,12 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
 
    if (dev->dev.params.gpu_generation >= 15) {
       NIR_PASS(_, nir, hk_nir_lower_image_r64);
-      NIR_PASS(_, nir, hk_nir_lower_sparse_texel_buffers_g15);
+      NIR_PASS(_, nir, hk_nir_lower_sparse_texel_buffers_g15, heap);
    }
    NIR_PASS(_, nir, agx_nir_lower_texture_gen,
             dev->dev.params.gpu_generation >= 15);
    if (dev->dev.params.gpu_generation >= 15)
-      NIR_PASS(_, nir, hk_nir_lower_image_loads_g15);
+      NIR_PASS(_, nir, hk_nir_lower_image_loads_g15, heap);
    /* A geometry shader's atomics are lowered after poly_nir_lower_gs splits
     * it: that strips every atomic whose result is unused from the main
     * variant, and a lock's release is one (the lock stayed held, and the
@@ -2422,17 +2436,55 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
             nir_opt_if_optimize_phi_true_false | nir_opt_if_avoid_64bit_phis);
 }
 
+/* The table a heap shader's embedded samplers are in, kept with the binary */
+static bool
+hk_pack_embedded_samplers(struct hk_device *dev,
+                          const struct vk_shader_compile_info *info,
+                          struct hk_shader *shader)
+{
+   const uint32_t count = info->embedded_sampler_count;
+   struct hk_heap_sampler_descriptor *table =
+      malloc(2 * count * sizeof(*table));
+   if (table == NULL)
+      return false;
+
+   for (uint32_t i = 0; i < count; ++i) {
+      hk_pack_embedded_sampler(hk_device_physical(dev),
+                               &info->embedded_samplers[i], &table[2 * i]);
+   }
+
+   shader->embedded = table;
+   shader->embedded_size = 2 * count * sizeof(*table);
+   return true;
+}
+
 static void
 hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
 {
-   if (shader->b.info.has_preamble || shader->b.info.rodata.size_16) {
+   if (shader->b.info.has_preamble || shader->b.info.rodata.size_16 ||
+       shader->embedded_size) {
       /* TODO: Do we wnat to compact? Revisit when we rework prolog/epilogs. */
       size_t size = shader->b.info.binary_size;
-      assert(size > 0);
+      assert(size > 0 || shader->embedded_size);
 
-      shader->bo = agx_bo_create(&dev->dev, size, 0,
+      /* The embedded samplers, then the table's address for the uniform */
+      size_t embedded_offs = align(size, HK_HEAP_ALIGNMENT);
+      size_t bo_size = shader->embedded_size
+                          ? embedded_offs + shader->embedded_size + 8
+                          : size;
+
+      shader->bo = agx_bo_create(&dev->dev, bo_size, 0,
                                  AGX_BO_EXEC | AGX_BO_LOW_VA, "Preamble");
       memcpy(agx_bo_map(shader->bo), shader->b.binary, size);
+
+      if (shader->embedded_size) {
+         uint8_t *map = (uint8_t *)agx_bo_map(shader->bo) + embedded_offs;
+
+         shader->embedded_addr = shader->bo->va->addr + embedded_offs;
+         memcpy(map, shader->embedded, shader->embedded_size);
+         memcpy(map + shader->embedded_size, &shader->embedded_addr, 8);
+      }
+
       shader->preamble_addr =
          shader->bo->va->addr + shader->b.info.preamble_offset;
    }
@@ -2490,8 +2542,9 @@ lower_uniforms(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
        intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
       /* Change of units from sets to uniforms */
+      unsigned set = nir_intrinsic_desc_set(intr);
       nir_intrinsic_set_desc_set(intr,
-                                 sets + (nir_intrinsic_desc_set(intr) * 4));
+                                 set == HK_HEAP_ROOT ? root : sets + (set * 4));
       return true;
    }
 
@@ -2868,11 +2921,10 @@ hk_backend_cache_put(struct hk_device *dev, const blake3_hash hash,
 
 /* hk_lower_nir's input: the stage's NIR and the rest the lowering reads */
 static void
-hk_lower_hash(nir_shader *nir, const struct vk_pipeline_robustness_state *rs,
-              bool is_multiview, uint32_t set_layout_count,
-              struct vk_descriptor_set_layout *const *set_layouts,
-              enum hk_feature_key features, blake3_hash out)
+hk_lower_hash(nir_shader *nir, const struct vk_shader_compile_info *info,
+              bool is_multiview, enum hk_feature_key features, blake3_hash out)
 {
+   const struct vk_pipeline_robustness_state *rs = info->robustness;
    struct mesa_blake3 ctx;
    _mesa_blake3_init(&ctx);
    hk_hash_nir(&ctx, nir);
@@ -2886,14 +2938,23 @@ hk_lower_hash(nir_shader *nir, const struct vk_pipeline_robustness_state *rs,
       rs->null_storage_buffer_descriptor,
       is_multiview,
       features,
-      set_layout_count,
+      info->set_layout_count,
+      hk_uses_heaps(info),
+      info->embedded_sampler_count,
    };
    _mesa_blake3_update(&ctx, k, sizeof(k));
 
-   for (uint32_t i = 0; i < set_layout_count; i++) {
+   for (uint32_t i = 0; i < info->set_layout_count; i++) {
       static const blake3_hash none = {0};
-      _mesa_blake3_update(&ctx, set_layouts[i] ? set_layouts[i]->blake3 : none,
-                          sizeof(blake3_hash));
+      _mesa_blake3_update(
+         &ctx, info->set_layouts[i] ? info->set_layouts[i]->blake3 : none,
+         sizeof(blake3_hash));
+   }
+
+   if (info->embedded_sampler_count) {
+      _mesa_blake3_update(
+         &ctx, info->embedded_samplers,
+         info->embedded_sampler_count * sizeof(*info->embedded_samplers));
    }
 
    _mesa_blake3_final(&ctx, out);
@@ -2904,20 +2965,16 @@ hk_lower_hash(nir_shader *nir, const struct vk_pipeline_robustness_state *rs,
  * does. Returns the lowered NIR, which replaces (and frees) the input. */
 static nir_shader *
 hk_lower_nir_cached(struct hk_device *dev, nir_shader *nir,
-                    const struct vk_pipeline_robustness_state *rs,
-                    bool is_multiview, uint32_t set_layout_count,
-                    struct vk_descriptor_set_layout *const *set_layouts,
-                    enum hk_feature_key features)
+                    const struct vk_shader_compile_info *info,
+                    bool is_multiview, enum hk_feature_key features)
 {
    if (HK_PERF(dev, NOLOWERCACHE) || !dev->lower_cache.ht) {
-      hk_lower_nir(dev, nir, rs, is_multiview, set_layout_count, set_layouts,
-                   features);
+      hk_lower_nir(dev, nir, info, is_multiview, features);
       return nir;
    }
 
    blake3_hash hash;
-   hk_lower_hash(nir, rs, is_multiview, set_layout_count, set_layouts,
-                 features, hash);
+   hk_lower_hash(nir, info, is_multiview, features, hash);
 
    struct blob blob;
    blob_init(&blob);
@@ -2927,8 +2984,7 @@ hk_lower_nir_cached(struct hk_device *dev, nir_shader *nir,
    bool hit = data != NULL;
 
    if (!hit) {
-      hk_lower_nir(dev, nir, rs, is_multiview, set_layout_count, set_layouts,
-                   features);
+      hk_lower_nir(dev, nir, info, is_multiview, features);
       nir_serialize(&blob, nir, false);
       if (blob.out_of_memory) {
          blob_finish(&blob);
@@ -2949,8 +3005,7 @@ hk_lower_nir_cached(struct hk_device *dev, nir_shader *nir,
 
 #ifndef NDEBUG
    if (hit) {
-      hk_lower_nir(dev, nir, rs, is_multiview, set_layout_count, set_layouts,
-                   features);
+      hk_lower_nir(dev, nir, info, is_multiview, features);
       blake3_hash a, b;
       struct mesa_blake3 ctx;
       _mesa_blake3_init(&ctx);
@@ -3242,12 +3297,14 @@ hk_lower_alpha_to_coverage_main(nir_shader *nir)
 
 static VkResult
 hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
-               nir_shader *nir, VkShaderCreateFlagsMESA internal_flags,
-               const struct vk_pipeline_robustness_state *rs,
+               nir_shader *nir, const struct vk_shader_compile_info *info,
                const union hk_key *key, enum hk_feature_key features,
                struct hk_shader *shader, mesa_shader_stage sw_stage, bool hw,
-               bool hw_tess, nir_xfb_info *xfb_info, unsigned set_count)
+               bool hw_tess, nir_xfb_info *xfb_info)
 {
+   const VkShaderCreateFlagsMESA internal_flags = info->internal_flags;
+   const unsigned set_count =
+      hk_uses_heaps(info) ? HK_HEAP_SETS : info->set_layout_count;
    unsigned nr_vbos = 0;
    bool kill_psiz = false;
 
@@ -3369,6 +3426,18 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
 
    shader->info.set_count = set_count;
 
+   /* The embedded samplers' table takes the pair after the sets'
+    * (HK_HEAP_EMBEDDED), which the shader's own words push */
+   unsigned pushed = 1 + set_count;
+   if (hk_uses_heaps(info) && info->embedded_sampler_count) {
+      static_assert(HK_HEAP_EMBEDDED == HK_HEAP_SETS, "the next pair");
+      shader->info.embedded_uniform = root + (4 * pushed);
+      pushed++;
+
+      if (!hk_pack_embedded_samplers(dev, info, shader))
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
+
    /* XXX: rename */
    NIR_PASS(_, nir, hk_lower_uvs_index, sw_stage, nr_vbos,
             dev->dev.params.gpu_generation >= 15);
@@ -3385,7 +3454,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
 #endif
 
    struct agx_shader_key backend_key = {
-      .reserved_preamble = root + (4 * (1 + set_count)),
+      .reserved_preamble = root + (4 * pushed),
       .dev = agx_gather_device_key(&dev->dev),
       .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT,
       .vs_prolog = sw_stage == MESA_SHADER_VERTEX && hw,
@@ -3518,6 +3587,7 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s)
 {
    free((void *)s->code_ptr);
    free((void *)s->data_ptr);
+   free(s->embedded);
    agx_bo_unreference(&dev->dev, s->bo);
 
    simple_mtx_destroy(&s->linked.lock);
@@ -3585,9 +3655,8 @@ hk_compile_mesh_hw_variant(struct hk_device *dev,
 {
    agx_preprocess_nir(nir);
 
-   VkResult result = hk_compile_nir(
-      dev, pAllocator, nir, info->internal_flags, info->robustness, NULL,
-      features, shader, sw_stage, true, false, NULL, info->set_layout_count);
+   VkResult result = hk_compile_nir(dev, pAllocator, nir, info, NULL, features,
+                                    shader, sw_stage, true, false, NULL);
 
    ralloc_free(nir);
    return result;
@@ -3622,8 +3691,7 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
    }
 
    if (!nir->info.io_lowered) {
-      hk_lower_nir(dev, nir, info->robustness, false, info->set_layout_count,
-                   info->set_layouts, features);
+      hk_lower_nir(dev, nir, info, false, features);
    }
 
    mesa_shader_stage sw_stage = nir->info.stage;
@@ -3757,11 +3825,9 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
 
       for (unsigned v = 0; v < ARRAY_SIZE(variants); ++v) {
          if (variants[v].in) {
-            result =
-               hk_compile_nir(dev, pAllocator, variants[v].in,
-                              info->internal_flags, info->robustness, NULL,
-                              features, variants[v].out, sw_stage, true, false,
-                              NULL, info->set_layout_count);
+            result = hk_compile_nir(dev, pAllocator, variants[v].in, info, NULL,
+                                    features, variants[v].out, sw_stage, true,
+                                    false, NULL);
 
             if (result != VK_SUCCESS) {
                /* Each variant before v was freed once it compiled */
@@ -3855,11 +3921,9 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
          if (!variants[v].in)
             continue;
 
-         result =
-            hk_compile_nir(dev, pAllocator, variants[v].in,
-                           info->internal_flags, info->robustness, NULL,
-                           features, variants[v].out, sw_stage, true, false,
-                           NULL, info->set_layout_count);
+         result = hk_compile_nir(dev, pAllocator, variants[v].in, info, NULL,
+                                 features, variants[v].out, sw_stage, true,
+                                 false, NULL);
 
          if (result != VK_SUCCESS) {
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -4001,10 +4065,8 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
          }
 
          /* hk_compile_nir does not free the NIR, even on failure */
-         result =
-            hk_compile_nir(dev, pAllocator, clone, info->internal_flags,
-                           info->robustness, key, features, shader, sw_stage,
-                           hw, hw_tess, nir->xfb_info, info->set_layout_count);
+         result = hk_compile_nir(dev, pAllocator, clone, info, key, features,
+                                 shader, sw_stage, hw, hw_tess, nir->xfb_info);
          if (result != VK_SUCCESS) {
             ralloc_free(clone);
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -4027,9 +4089,8 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
       struct hk_shader *shader = hk_only_variant(obj);
 
       /* hk_compile_nir does not free the NIR, even on failure */
-      result = hk_compile_nir(dev, pAllocator, nir, info->internal_flags,
-                              info->robustness, key, features, shader, sw_stage,
-                              true, false, NULL, info->set_layout_count);
+      result = hk_compile_nir(dev, pAllocator, nir, info, key, features, shader,
+                              sw_stage, true, false, NULL);
       if (result != VK_SUCCESS) {
          ralloc_free(nir);
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -4235,12 +4296,9 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
       /* A captured stage prints its own NIR, names included */
       if (info->internal_flags &
           VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA) {
-         hk_lower_nir(dev, nir, info->robustness, is_multiview,
-                      info->set_layout_count, info->set_layouts, hk_features);
+         hk_lower_nir(dev, nir, info, is_multiview, hk_features);
       } else {
-         nir = hk_lower_nir_cached(dev, nir, info->robustness, is_multiview,
-                                   info->set_layout_count, info->set_layouts,
-                                   hk_features);
+         nir = hk_lower_nir_cached(dev, nir, info, is_multiview, hk_features);
          infos[i].nir = nir;
       }
 
@@ -4618,11 +4676,9 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
 void
 hk_lower_rt_user_program(struct hk_device *dev, nir_shader *nir,
-                         const struct vk_pipeline_robustness_state *rs,
-                         uint32_t set_layout_count,
-                         struct vk_descriptor_set_layout *const *set_layouts)
+                         const struct vk_shader_compile_info *info)
 {
-   hk_lower_nir(dev, nir, rs, false, set_layout_count, set_layouts,
+   hk_lower_nir(dev, nir, info, false,
                 hk_make_feature_key(&dev->vk.enabled_features));
 }
 
@@ -4636,8 +4692,7 @@ hk_compile_rt_kernel(struct hk_device *dev, struct vk_shader_compile_info *info,
 {
    const struct vk_features *features = &dev->vk.enabled_features;
 
-   hk_lower_nir(dev, info->nir, info->robustness, false, info->set_layout_count,
-                info->set_layouts, hk_make_feature_key(features));
+   hk_lower_nir(dev, info->nir, info, false, hk_make_feature_key(features));
 
    return hk_compile_shader_any(dev, info, NULL, features, pAllocator, true,
                                 shader_out);
@@ -4680,8 +4735,20 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 
    blob_copy_bytes(blob, (void *)shader->code_ptr, shader->code_size);
    blob_copy_bytes(blob, (void *)shader->data_ptr, shader->data_size);
+
+   const uint32_t embedded_size = blob_read_uint32(blob);
+   const void *embedded = blob_read_bytes(blob, embedded_size);
    if (blob->overrun)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   if (embedded_size) {
+      shader->embedded = malloc(embedded_size);
+      if (shader->embedded == NULL)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      memcpy(shader->embedded, embedded, embedded_size);
+      shader->embedded_size = embedded_size;
+   }
 
    shader->b.binary = (void *)shader->code_ptr;
    hk_upload_shader(dev, shader);
@@ -4764,6 +4831,9 @@ hk_shader_serialize(struct vk_device *vk_dev, const struct hk_shader *shader,
    blob_write_uint32(blob, shader->data_size);
    blob_write_bytes(blob, shader->code_ptr, shader->code_size);
    blob_write_bytes(blob, shader->data_ptr, shader->data_size);
+
+   blob_write_uint32(blob, shader->embedded_size);
+   blob_write_bytes(blob, shader->embedded, shader->embedded_size);
 }
 
 static bool
@@ -5100,6 +5170,11 @@ hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
 
    if (main && main->b.info.rodata.size_16) {
       agx_usc_immediates(&b, &main->b.info.rodata, main->bo->va->addr);
+   }
+
+   if (main && main->embedded_size) {
+      agx_usc_uniform(&b, main->info.embedded_uniform, 4,
+                      main->embedded_addr + main->embedded_size);
    }
 
    /* G15 has no sampler state registers: a fetch's sampler is a descriptor

@@ -21,6 +21,7 @@
 #include "asahi/compiler/agx_debug.h"
 #include "bvh/hk_bvh_g15.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_heap.h"
 #include "hk_device.h"
 #include "hk_nir_ray_tracing.h"
 #include "hk_physical_device.h"
@@ -2342,7 +2343,9 @@ hk_ray_user_quad(nir_builder *b, hk_ray_user_hit_fn hit_fn, void *data,
  */
 struct rp_user_uniforms {
    struct util_dynarray root_uses, set_uses[HK_MAX_SETS];
-   nir_def *root, *sets[HK_MAX_SETS];
+
+   /* sets[HK_HEAP_ROOT] is the root table itself */
+   nir_def *root, *sets[HK_MAX_SETS + 1];
 };
 
 /* Before the first of the instructions, or at the end of their dominator */
@@ -2370,7 +2373,7 @@ rp_user_uniform_set(nir_intrinsic_instr *intr, unsigned *set)
    case nir_intrinsic_bindless_image_agx:
    case nir_intrinsic_bindless_sampler_agx:
       *set = nir_intrinsic_desc_set(intr);
-      assert(*set < HK_MAX_SETS);
+      assert(*set < HK_MAX_SETS || *set == HK_HEAP_ROOT);
       return true;
    default:
       return false;
@@ -2425,7 +2428,7 @@ hk_ray_user_lower_uniforms(nir_shader *nir)
          unsigned set;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          bool is_set = rp_user_uniform_set(intr, &set);
-         if (is_set)
+         if (is_set && set != HK_HEAP_ROOT)
             util_dynarray_append(&u.set_uses[set], instr);
          if (is_set || intr->intrinsic == nir_intrinsic_load_root_agx)
             util_dynarray_append(&u.root_uses, instr);
@@ -2450,6 +2453,7 @@ hk_ray_user_lower_uniforms(nir_shader *nir)
       u.root = nir_pack_64_2x32_split(
          &b, nir_channel(&b, ud, 0),
          nir_iand_imm(&b, nir_channel(&b, ud, 1), 0xffff));
+      u.sets[HK_HEAP_ROOT] = u.root;
 
       for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
          if (!util_dynarray_num_elements(&u.set_uses[s], nir_instr *))
