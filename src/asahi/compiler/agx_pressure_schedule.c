@@ -65,6 +65,10 @@ struct sched_ctx {
     * carries through unread (loop_through), left out of its pressure, or
     * NULL */
    const BITSET_WORD *thru;
+
+   /* AGX_G15_LAT=chains: of the reads that may issue early, the one behind the
+    * most others in turn is chosen first (bottom-up: it issues last) */
+   bool chains;
 };
 
 struct sched_node {
@@ -79,6 +83,9 @@ struct sched_node {
    int32_t delta;
    bool dirty;
 
+   /* The longest chain of reads (is_texture) it waits for in the block */
+   unsigned above;
+
    /* schedule_preamble_block: the node's place in the block, the nodes it
     * waits for and the longest path of reads from it to the block's end */
    unsigned index, deps, path, loads;
@@ -90,6 +97,8 @@ struct sched_reader {
    struct sched_node *node;
    int32_t next;
 };
+
+static bool is_texture(const struct sched_ctx *s, const agx_instr *I);
 
 static void
 add_dep(struct sched_node *a, struct sched_node *b)
@@ -258,6 +267,11 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
          serialize(node, &preload);
       else
          add_dep(node, preload);
+
+      util_dynarray_foreach(&node->dag.edges, struct dag_edge, e) {
+         struct sched_node *c = container_of(e->child, struct sched_node, dag);
+         node->above = MAX2(node->above, c->above + is_texture(s, c->instr));
+      }
    }
 
    agx_foreach_instr_in_block(block, I) {
@@ -337,6 +351,7 @@ choose_instr(struct sched_ctx *s)
 {
    int32_t min_delta = INT32_MAX, tex_delta = INT32_MAX;
    struct sched_node *best = NULL, *tex = NULL, *last = NULL;
+   unsigned tex_above = 0;
 
    list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
       /* Heuristic: hoist sample_mask/zs_emit. This allows depth/stencil tests
@@ -386,9 +401,13 @@ choose_instr(struct sched_ctx *s)
          early = s->pressure <= MIN2(s->target, s->tg_budget);
 
       if (early) {
-         if (delta < tex_delta) {
+         unsigned above = s->chains ? n->above : 0;
+
+         if (!tex || above > tex_above ||
+             (above == tex_above && delta < tex_delta)) {
             tex = n;
             tex_delta = delta;
+            tex_above = above;
          }
 
          continue;
@@ -1136,10 +1155,10 @@ agx_pressure_schedule(agx_context *ctx)
        * spill (agx_compile_function_nir), so it is scheduled within that tier
        */
       if (early_tex && !over && budget > own) {
-         if (ctx->early_own_tier)
+         if (ctx->early_off & AGX_EARLY_PAST_OWN)
             budget = own;
          else
-            ctx->early_past_own = true;
+            ctx->early_used |= AGX_EARLY_PAST_OWN;
       }
    }
 
@@ -1210,6 +1229,9 @@ agx_pressure_schedule(agx_context *ctx)
                         : NULL;
 
    bool ldfree = early_tex && (agx_g15_latency() & AGX_G15_LAT_LDFREE);
+   bool chains = early_tex && !ctx->is_preamble &&
+                 !(ctx->early_off & AGX_EARLY_CHAINS) &&
+                 (agx_g15_latency() & AGX_G15_LAT_CHAINS);
 
    /* With AGX_G15_LAT=loopthru, a second pass over the loops still over the
     * registers with what they carry, without it (loop_through_over) */
@@ -1307,6 +1329,58 @@ agx_pressure_schedule(agx_context *ctx)
                util_dynarray_foreach(&first, agx_instr *, I)
                   list_addtail(&(*I)->link, &block->instructions);
             }
+         }
+
+         /* The reads by how many others each waits for in turn, within the same
+          * pressure: the choice by the registers alone puts a load that finds a
+          * texture's descriptor just above that texture, and each pair then waits
+          * for the one before it. The target only steers the choice, so a few are
+          * tried: kept is the one that waits least of those that fit, or one as
+          * fast to a sixteenth that holds fewer registers. */
+         if (chains) {
+            signed lim = budget > own ? budget - budget / 8 : budget;
+            struct util_dynarray keep;
+            util_dynarray_init(&keep, memctx);
+            agx_foreach_instr_in_block(block, I)
+               util_dynarray_append(&keep, I);
+
+            signed peak;
+            uint32_t time = block_time(block, &sctx, size, ready, &peak);
+            uint32_t best = time - time / 16;
+            signed best_peak = 0;
+
+            sctx.ldfree = true;
+            sctx.chains = true;
+            for (unsigned k = 0; k < 6 && time > 2 * PREAMBLE_LATENCY; ++k) {
+               signed chain_peak;
+               sctx.target = lim - 8 * k;
+               schedule_by_pressure(ctx, block, &sctx, size, memctx, last_write,
+                                    false);
+               uint32_t chain_time =
+                  block_time(block, &sctx, size, ready, &chain_peak);
+
+               if (chain_peak <= MAX2(lim, peak) &&
+                   (chain_time < best - best / 16 ||
+                    (best_peak ? chain_time <= best + best / 16 &&
+                                    chain_peak < best_peak
+                               : chain_time < best))) {
+                  best = chain_time;
+                  best_peak = chain_peak;
+                  util_dynarray_clear(&keep);
+                  agx_foreach_instr_in_block(block, I)
+                     util_dynarray_append(&keep, I);
+               }
+            }
+            sctx.chains = false;
+
+            /* A program over the registers spills either way */
+            if (best_peak && !over)
+               ctx->early_used |= AGX_EARLY_CHAINS;
+
+            agx_foreach_instr_in_block_safe(block, I)
+               list_del(&I->link);
+            util_dynarray_foreach(&keep, agx_instr *, I)
+               list_addtail(&(*I)->link, &block->instructions);
          }
 
          if (mlevel) {

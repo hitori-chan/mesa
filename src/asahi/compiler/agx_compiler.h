@@ -565,6 +565,16 @@ typedef struct agx_block {
    uint8_t pass_flags;
 } agx_block;
 
+/* G15: what issues reads early at the cost of registers (agx_pressure_schedule),
+ * in the order that a program which spills for it goes without */
+enum agx_early {
+   /* A budget past the program's own occupancy tier */
+   AGX_EARLY_PAST_OWN = BITFIELD_BIT(0),
+
+   /* AGX_G15_LAT=chains */
+   AGX_EARLY_CHAINS = BITFIELD_BIT(1),
+};
+
 typedef struct {
    nir_shader *nir;
    mesa_shader_stage stage;
@@ -576,13 +586,12 @@ typedef struct {
     */
    bool ra_failed;
 
-   /* G15, AGX_G15_LAT=fitspill: early_own_tier keeps the early issue within
-    * the program's own occupancy tier (agx_pressure_schedule), which sets
-    * early_past_own when its budget went past that tier in a program whose
-    * pressure fits the registers.
+   /* G15, AGX_G15_LAT=fitspill: what the early issue may not do
+    * (agx_pressure_schedule), and what it did in a program whose pressure fits
+    * the registers, so that one that spills for it is compiled again without.
     */
-   bool early_own_tier;
-   bool early_past_own;
+   unsigned early_off;
+   unsigned early_used;
 
    /* G15, AGX_G15_LAT=pretry: the halves a preamble's level schedule may
     * take, 0 for the default (agx_pressure_schedule)

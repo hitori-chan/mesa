@@ -248,6 +248,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"onegroup", AGX_G15_LAT_ONEGROUP, "G15: with xblock, a read whose first reader is that of a group's reads in flight joins that group, as Apple's, so the reader waits for one group in its own field, not for two in a wait instruction (agx_insert_waits)"},
    {"cr64", AGX_G15_LAT_CR64, "G15: a texture read (not a gather) whose coordinates find cr0-cr31 held by reads in flight takes crs up to cr63, as Apple's, not a wait (agx3_assign_crs)"},
    {"fillearly", AGX_G15_LAT_FILLEARLY, "G15: a fill (a stack load after RA) takes the free register its block left untouched longest and issues as early in its block as that register allows, as Apple's are, not just before its reader (agx_opt_hoist_fills)"},
+   {"chains", AGX_G15_LAT_CHAINS, "G15: a main block's early reads ordered by how many others each waits for in turn, then by the registers, where the block waits less for it"},
    {"pretry", AGX_G15_LAT_PRETRY, "G15: a preamble the allocator cannot fit is scheduled again with less of the file (120, then 88 halves) before it is dropped"},
    {"shrink", AGX_G15_LAT_SHRINK, "a vector load reads only the words its readers use, from the first of them, as Apple's (nir_opt_shrink_vectors in agx_optimize_loop_nir)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
@@ -7238,14 +7239,14 @@ static unsigned
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
                               struct util_dynarray *binary,
-                              struct agx_shader_info *out, bool own_tier,
-                              bool *again, unsigned preamble_halfregs)
+                              struct agx_shader_info *out, unsigned early_off,
+                              unsigned *again, unsigned preamble_halfregs)
 {
    nir_index_blocks(impl);
    nir_index_ssa_defs(impl);
 
    agx_context *ctx = rzalloc(NULL, agx_context);
-   ctx->early_own_tier = own_tier;
+   ctx->early_off = early_off;
    ctx->preamble_halfregs = preamble_halfregs;
    ctx->nir = nir;
    ctx->is_preamble = impl->function->is_preamble;
@@ -7354,12 +7355,13 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
     * with 11 spills and 11 fills, 692 instructions, where within its tier it
     * takes 159 halves, no spill, 616 instructions (Apple's fc060c36: 156
     * halves, none). Such a program is compiled again within its own tier, as is
-    * one that fits only without the spiller's registers (edge_temps).
+    * one that fits only without the spiller's registers (edge_temps), and if
+    * it still spills, without the reads ordered by their chains.
     */
-   if (again && ctx->early_past_own &&
+   if (again && ctx->early_used &&
        (ctx->scratch_size_B > ctx->spill_base_B || ctx->edge_temps) &&
        (agx_g15_latency() & AGX_G15_LAT_FITSPILL)) {
-      *again = true;
+      *again = ctx->early_used;
       ralloc_free(ctx);
       return 0;
    }
@@ -7783,12 +7785,12 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out)
 {
-   bool again = false;
+   unsigned early_off = 0, again = 0;
    bool g15 = key->dev.gpu_generation >= 15 && !impl->function->is_preamble;
    struct agx_shader_info before = *out;
 
    unsigned offset = agx_compile_function_nir_impl(
-      nir, impl, key, binary, out, false, g15 ? &again : NULL, 0);
+      nir, impl, key, binary, out, early_off, g15 ? &again : NULL, 0);
 
    /* AGX_G15_LAT=pretry: a preamble cannot spill, and one the allocator
     * cannot fit was dropped whole, its work moved into the main program. The
@@ -7808,16 +7810,20 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
            ++i) {
          *out = before;
          offset = agx_compile_function_nir_impl(nir, impl, key, binary, out,
-                                                false, NULL, halfregs[i]);
+                                                early_off, NULL, halfregs[i]);
       }
    }
 
-   if (!again)
-      return offset;
+   /* Without the first of what the attempt used, until none is left */
+   while (again) {
+      early_off |= again & -again;
+      again = 0;
+      *out = before;
+      offset = agx_compile_function_nir_impl(nir, impl, key, binary, out,
+                                             early_off, &again, 0);
+   }
 
-   *out = before;
-   return agx_compile_function_nir_impl(nir, impl, key, binary, out, true,
-                                        NULL, 0);
+   return offset;
 }
 
 static void
