@@ -18,9 +18,11 @@
 #include "util/u_debug.h"
 #include "git_sha1.h"
 #include "hk_buffer.h"
+#include "hk_descriptor_heap.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_instance.h"
 #include "hk_private.h"
 #include "hk_shader.h"
@@ -192,6 +194,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_depth_bias_control = true,
       .EXT_depth_clip_control = false,
       .EXT_depth_clip_enable = true,
+      .EXT_descriptor_heap = dev->params.gpu_generation >= 15 &&
+                             (hk_perftest_env() & HK_PERF_DESCHEAP),
       .EXT_descriptor_indexing = true,
       .EXT_device_generated_commands = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
@@ -754,6 +758,10 @@ hk_get_device_features(
       .shaderImageFloat32Atomics = dev->params.gpu_generation >= 15,
       .shaderImageFloat32AtomicAdd = dev->params.gpu_generation >= 15,
 
+      /* VK_EXT_descriptor_heap */
+      .descriptorHeap = supported_extensions->EXT_descriptor_heap,
+      .descriptorHeapCaptureReplay = false,
+
       /* VK_EXT_device_generated_commands */
       .deviceGeneratedCommands = true,
       .dynamicGeneratedPipelineLayout = true,
@@ -1176,6 +1184,31 @@ hk_get_device_properties(const struct agx_device *dev,
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers =
          dev->params.gpu_generation >= 15 ? (1 << 20) : 4000,
+
+      /* VK_EXT_descriptor_heap, G15's (hk_descriptor_heap.h). A heap is a
+       * table of 32 B entries at any 64 B aligned address, indexed with 32
+       * bits. Nothing of a heap is the driver's: the embedded samplers are in
+       * their shader's memory.
+       */
+      .samplerHeapAlignment = HK_HEAP_ALIGNMENT,
+      .resourceHeapAlignment = HK_HEAP_ALIGNMENT,
+      .maxSamplerHeapSize = HK_MAX_SAMPLER_HEAP_SIZE,
+      .maxResourceHeapSize = HK_MAX_RESOURCE_HEAP_SIZE,
+      .minSamplerHeapReservedRange = 0,
+      .minSamplerHeapReservedRangeWithEmbedded = 0,
+      .minResourceHeapReservedRange = 0,
+      .samplerDescriptorSize = sizeof(struct hk_heap_sampler_descriptor),
+      .imageDescriptorSize = sizeof(struct hk_heap_image_descriptor),
+      .bufferDescriptorSize = sizeof(struct hk_buffer_address),
+      .samplerDescriptorAlignment = HK_HEAP_ENTRY_B,
+      .imageDescriptorAlignment = HK_HEAP_ENTRY_B,
+      .bufferDescriptorAlignment = sizeof(struct hk_buffer_address),
+      .maxPushDataSize = HK_MAX_PUSH_SIZE,
+      .imageCaptureReplayOpaqueDataSize = 0,
+      .maxDescriptorHeapEmbeddedSamplers = HK_MAX_EMBEDDED_SAMPLERS,
+      .samplerYcbcrConversionCount = HK_MAX_PLANES,
+      .sparseDescriptorHeaps = false,
+      .protectedDescriptorHeaps = false,
 
       /* VK_EXT_extended_dynamic_state3 */
       /* A pipeline's topology class fixed (hk_populate_vs_key) */
