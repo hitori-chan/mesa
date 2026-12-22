@@ -498,6 +498,10 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
        * the program, where pressure is zero and hence the copy is legal.
        */
       if (I->src[s].type != AGX_INDEX_NORMAL) {
+         /* Not read past this edge: no copy */
+         if (I->src[s].type == AGX_INDEX_UNDEF)
+            continue;
+
          assert(I->src[s].type == AGX_INDEX_IMMEDIATE ||
                 I->src[s].type == AGX_INDEX_UNIFORM);
 
@@ -642,7 +646,8 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
        */
       if (I->src[s].type != AGX_INDEX_NORMAL) {
          assert(I->src[s].type == AGX_INDEX_IMMEDIATE ||
-                I->src[s].type == AGX_INDEX_UNIFORM);
+                I->src[s].type == AGX_INDEX_UNIFORM ||
+                I->src[s].type == AGX_INDEX_UNDEF);
 
          continue;
       }
