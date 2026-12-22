@@ -10,6 +10,7 @@
 #include "asahi/lib/agx_device.h"
 #include "util/rwlock.h"
 #include "util/simple_mtx.h"
+#include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 #include "agx_bg_eot.h"
 #include "agx_pack.h"
@@ -137,10 +138,8 @@ VkResult hk_sampler_heap_add(struct hk_device *dev,
 void hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc);
 
 static inline struct agx_scratch *
-hk_device_scratch_locked(struct hk_device *dev, mesa_shader_stage stage)
+hk_device_scratch(struct hk_device *dev, mesa_shader_stage stage)
 {
-   simple_mtx_assert_locked(&dev->scratch.lock);
-
    switch (stage) {
    case MESA_SHADER_FRAGMENT:
       return &dev->scratch.fs;
@@ -155,7 +154,15 @@ static inline void
 hk_device_alloc_scratch(struct hk_device *dev, mesa_shader_stage stage,
                         unsigned size)
 {
+   struct agx_scratch *scratch = hk_device_scratch(dev, stage);
+
+   /* It only grows, and a submission takes its buffer under the lock, so after
+    * the growth of whoever wrote this size.
+    */
+   if (size <= p_atomic_read_relaxed(&scratch->size_dwords))
+      return;
+
    simple_mtx_lock(&dev->scratch.lock);
-   agx_scratch_alloc(hk_device_scratch_locked(dev, stage), size, 0);
+   agx_scratch_alloc(scratch, size, 0);
    simple_mtx_unlock(&dev->scratch.lock);
 }
