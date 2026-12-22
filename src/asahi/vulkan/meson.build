@@ -40,6 +40,7 @@ hk_files = files(
   'hk_instance.c',
   'hk_instance.h',
   'hk_nir_lower_atomic64.c',
+  'hk_nir_lower_descriptor_heap.c',
   'hk_nir_lower_descriptors.c',
   'hk_nir_lower_hit_objects.c',
   'hk_nir_lower_mesh_hw.c',
