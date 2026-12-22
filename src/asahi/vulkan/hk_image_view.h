@@ -37,6 +37,12 @@ struct hk_image_view {
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image_view, vk.base, VkImageView,
                                VK_OBJECT_TYPE_IMAGE_VIEW)
 
+/* A view for one heap descriptor, on the caller's stack: only what a
+ * descriptor of that type holds is packed. vk_image_view_finish ends it. */
+void hk_image_view_init_heap(struct hk_device *dev, struct hk_image_view *view,
+                             const VkImageViewCreateInfo *pCreateInfo,
+                             VkDescriptorType type);
+
 /* The format the hardware descriptors of a view plane name */
 enum pipe_format hk_image_view_plane_format(struct hk_image_view *view,
                                             unsigned view_plane);

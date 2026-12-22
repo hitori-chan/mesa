@@ -72,7 +72,7 @@ write_desc(struct hk_descriptor_set *set, uint32_t binding, uint32_t elem,
 /* The format a G15 custom border is packed for: the view's (a combined
  * descriptor), else the sampler's. A stencil view reads its S8 plane, also the
  * stencil of a combined format. NONE: a sampler made without one, written
- * alone, as Direct3D's always are (g15_pack_border_no_format).
+ * alone, as Direct3D's always are (hk_g15_pack_border_no_format).
  */
 static enum pipe_format
 g15_border_format(const struct hk_sampler *sampler, struct hk_image_view *view,
@@ -99,8 +99,9 @@ g15_border_format(const struct hk_sampler *sampler, struct hk_image_view *view,
  * the float32 (a 32-bit float view's, within 2^-11). Wrong: 16-bit channels,
  * and a format with another order (BGRA8 swaps red and blue).
  */
-static void
-g15_pack_border_no_format(struct agx_border_packed *out, const uint32_t in[4])
+void
+hk_g15_pack_border_no_format(struct agx_border_packed *out,
+                             const uint32_t in[4])
 {
    uint32_t word[4];
 
@@ -153,7 +154,7 @@ g15_opaque_black_as_custom(struct hk_sampled_image_descriptor_g15 *desc,
  * which a sample of one takes (hk_nir_lower_descriptors.c). An sRGB view reads
  * the colour channels of the border word as 12-bit linear, a unorm8 view its
  * low 8 bits, so one word without a format holds only one of them exactly
- * (g15_pack_border_no_format; vkd3d-proton's test_custom_border_color_srgb).
+ * (hk_g15_pack_border_no_format; vkd3d-proton's test_custom_border_color_srgb).
  * A border with a format is the same in both entries.
  */
 static void
@@ -227,12 +228,12 @@ set_reads_min_lod(const struct hk_descriptor_set *set)
  * swizzle AGX_CHANNEL_0 (the swizzle is bits 16-27 of the first word, three
  * bits a channel). The minimum is the descriptor's own min_lod_uint16, so a
  * copy remakes the entry from the descriptor alone. */
-static void
-g15_fetch_entry(struct agx_texture_packed *fetch,
-                const struct hk_sampled_image_descriptor_g15 *desc)
+void
+hk_g15_fetch_entry(struct agx_texture_packed *fetch,
+                   const struct agx_texture_packed *tex, uint16_t min_lod)
 {
-   *fetch = desc->tex;
-   if (desc->min_lod_uint16 == 0)
+   *fetch = *tex;
+   if (min_lod == 0)
       return;
 
    uint32_t w = fetch->opaque[0];
@@ -301,8 +302,8 @@ write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
                agx_pack_border(&desc[plane].border,
                                sampler->custom_border.uint32, format);
             } else {
-               g15_pack_border_no_format(&desc[plane].border,
-                                         sampler->custom_border.uint32);
+               hk_g15_pack_border_no_format(&desc[plane].border,
+                                            sampler->custom_border.uint32);
             }
          } else if (view) {
             g15_opaque_black_as_custom(&desc[plane], view, plane);
@@ -325,7 +326,7 @@ write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
        hk_binding_has_fetch_entry_g15(&set->layout->binding[binding]) &&
        set_reads_min_lod(set)) {
       struct hk_sampled_image_descriptor_g15_fetch f = {.sampled = desc[0]};
-      g15_fetch_entry(&f.fetch, &desc[0]);
+      hk_g15_fetch_entry(&f.fetch, &desc[0].tex, desc[0].min_lod_uint16);
       write_desc(set, binding, elem, &f, sizeof(f));
       return;
    }
@@ -737,7 +738,8 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
             if (fetch_entries &&
                 copy_size >= sizeof(struct hk_sampled_image_descriptor_g15)) {
                struct hk_sampled_image_descriptor_g15_fetch *f = dst_map;
-               g15_fetch_entry(&f->fetch, &f->sampled);
+               hk_g15_fetch_entry(&f->fetch, &f->sampled.tex,
+                                  f->sampled.min_lod_uint16);
             }
          }
       }
