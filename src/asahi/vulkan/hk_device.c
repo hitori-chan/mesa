@@ -81,6 +81,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"cdmstats",  HK_PERF_CDMSTATS, "G15: when a device's compute barriers start writing the caches back, and its first submission without, on stderr (hk-exp: cdm:)"},
    {"keepvary",  HK_PERF_KEEPVARY, "A pipeline with no fragment shader keeps its last vertex stage's varyings, which nothing reads"},
    {"trisub",    HK_PERF_TRISUB,   "G15: triangle merging, as Metal's, for fragment shaders with subgroup operations (reductions, scans, ballots, votes, broadcasts, shuffles; not quad operations)"},
+   {"descheap",  HK_PERF_DESCHEAP, "G15: expose VK_EXT_descriptor_heap"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -541,6 +542,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    agx_scratch_init(&dev->dev, &dev->scratch.fs);
    agx_scratch_init(&dev->dev, &dev->scratch.cs);
 
+   u_rwlock_init(&dev->sparse_buffers.lock);
+   rb_tree_init(&dev->sparse_buffers.tree);
+
    u_rwlock_init(&dev->external_bos.lock);
    dev->external_bos.counts = UTIL_DYNARRAY_INIT;
    dev->external_bos.list = UTIL_DYNARRAY_INIT;
@@ -596,6 +600,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    util_dynarray_fini(&dev->external_bos.counts);
    util_dynarray_fini(&dev->external_bos.list);
    u_rwlock_destroy(&dev->external_bos.lock);
+   u_rwlock_destroy(&dev->sparse_buffers.lock);
 
    /* Each pipeline was destroyed, so each of its stages compiled */
    if (dev->later.ok) {
