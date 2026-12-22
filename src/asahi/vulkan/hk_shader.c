@@ -234,6 +234,11 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_copy_prop);
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_dce);
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_constant_folding);
+
+      /* Else nir_opt_loop peels a loop it left behind a constant condition
+       * again each round, without end
+       */
+      NIR_LOOP_PASS(progress, skip, nir, nir_opt_dead_cf);
       NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_loop);
       NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_loop_unroll);
    } while (progress);
