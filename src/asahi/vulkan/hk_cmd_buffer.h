@@ -454,7 +454,7 @@ struct hk_graphics_state {
        * of the draw, unrolled over its instances
        */
       uint64_t hw_factors;
-      uint32_t hw_factors_size_B;
+      uint64_t hw_factors_size_B;
       uint32_t hw_patches;
    } tess;
 
@@ -821,20 +821,24 @@ hk_bound_sw_vs_before_gs(struct hk_graphics_state *gfx)
    return &api->variants[HK_VS_VARIANT_SW];
 }
 
-struct agx_ptr hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
+/* Sizes are 64-bit: a draw's counts size some of these, and a size that wrapped
+ * would give the GPU a small buffer to write past. One too large to allocate
+ * sets the command buffer's error.
+ */
+struct agx_ptr hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint64_t size,
                                       uint32_t alignment, bool usc);
 
 uint64_t hk_pool_upload(struct hk_cmd_buffer *cmd, const void *data,
-                        uint32_t size, uint32_t alignment);
+                        uint64_t size, uint32_t alignment);
 
 static inline struct agx_ptr
-hk_pool_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
+hk_pool_alloc(struct hk_cmd_buffer *cmd, uint64_t size, uint32_t alignment)
 {
    return hk_pool_alloc_internal(cmd, size, alignment, false);
 }
 
 static inline struct agx_ptr
-hk_pool_usc_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment)
+hk_pool_usc_alloc(struct hk_cmd_buffer *cmd, uint64_t size, uint32_t alignment)
 {
    return hk_pool_alloc_internal(cmd, size, alignment, true);
 }

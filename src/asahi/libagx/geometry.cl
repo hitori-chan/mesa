@@ -11,6 +11,7 @@
 #include "poly/tessellator.h"
 #include "util/macros.h"
 #include "util/u_math.h"
+#include "heap.h"
 #include "libagx_dgc.h"
 
 KERNEL(1)
@@ -273,9 +274,32 @@ libagx_gs_setup_indirect(
       vp->index_size_B = el_B;
    }
 
-   poly_gs_setup_indirect(index_buffer, draw, vp, p, heap,
-                          vs_outputs, index_size_B, index_buffer_range_el, prim,
-                          is_prefix_summing, max_indices, shape);
+   uint count = draw[0], instance_count = draw[1];
+
+   /* What poly_gs_setup_indirect_inner allocates. A draw the heap cannot hold
+    * is dropped.
+    */
+   uint64_t verts = (uint64_t)count * instance_count;
+   uint64_t prims =
+      (uint64_t)u_decomposed_prims_for_vertices(prim, count) * instance_count;
+   bool fits = verts <= LIBAGX_MAX_UNROLLED;
+
+   if (fits) {
+      uint64_t size_B = (verts * poly_tcs_in_size(1, vs_outputs)) + (3 * 16);
+
+      if (is_prefix_summing)
+         size_B += prims * p->count_buffer_stride;
+
+      if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED)
+         size_B += prims * max_indices * 4;
+
+      fits = libagx_heap_fits(heap, size_B);
+   }
+
+   poly_gs_setup_indirect_inner(
+      index_buffer, fits ? count : 0, fits ? instance_count : 0, draw[2], vp, p,
+      heap, vs_outputs, index_size_B, index_buffer_range_el, prim,
+      is_prefix_summing, max_indices, shape);
 }
 
 KERNEL(1024)
@@ -304,11 +328,14 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
    /* The last element of an inclusive prefix sum is the total sum */
    uint total = p->nr_patches > 0 ? p->counts[p->nr_patches - 1] : 0;
 
-   /* Allocate 4-byte indices */
+   /* Allocate 4-byte indices. The tessellator's second pass writes them
+    * whatever the draw below says, so a heap with no room for them aborts,
+    * as any size from the heap's own on does.
+    */
    uint32_t elsize_B = sizeof(uint32_t);
-   uint32_t size_B = total * elsize_B;
-   uint alloc_B = poly_heap_alloc_offs(p->heap, size_B, 16);
-   p->index_buffer = (global uint32_t *)(((uintptr_t)p->heap->base) + alloc_B);
+   uint size_B = min((uint64_t)total * elsize_B, (uint64_t)p->heap->size);
+   uint alloc_B = total ? poly_heap_alloc_offs(p->heap, size_B, 16) : 0;
+   p->index_buffer = (global uint32_t *)(p->heap->base + alloc_B);
 
    /* ...and now we can generate the API indexed draw */
    global uint32_t *desc = p->out_draws;
@@ -333,19 +360,6 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
    }
 }
 
-/* Allocate from the heap, or return 0 if it would overflow: the draw is then
- * dropped instead of faulting.
- */
-static uint64_t
-mesh_heap_alloc(global struct poly_heap *heap, uint64_t size_B)
-{
-   if (size_B == 0 || heap->bottom >= heap->size ||
-       size_B + 16 > heap->size - heap->bottom)
-      return 0;
-
-   return (uintptr_t)poly_heap_alloc(heap, size_B, 16);
-}
-
 /*
  * An indirect mesh draw: the first stage's grid and allocation. Without a task
  * shader, also the rasterization draw.
@@ -367,7 +381,7 @@ libagx_mesh_setup_indirect(global struct poly_mesh_params *p,
    uint64_t alloc = 0;
 
    if (total <= POLY_MAX_MESH_WORKGROUPS)
-      alloc = mesh_heap_alloc(heap, total * stride);
+      alloc = libagx_heap_alloc(heap, total * stride);
 
    if (!alloc)
       count[0] = count[1] = count[2] = 0;
@@ -399,7 +413,7 @@ libagx_mesh_setup_from_task(global struct poly_mesh_params *p,
    /* A direct draw whose launches are bounded has its records allocated */
    if (total <= POLY_MAX_MESH_WORKGROUPS)
       alloc = p->outputs ? (uintptr_t)p->outputs
-                         : mesh_heap_alloc(heap, (uint64_t)total * stride_B);
+                         : libagx_heap_alloc(heap, (uint64_t)total * stride_B);
 
    if (!alloc)
       total = 0;

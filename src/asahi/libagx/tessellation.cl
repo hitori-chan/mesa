@@ -5,6 +5,7 @@
 
 #include "poly/geometry.h"
 #include "poly/tessellator.h"
+#include "heap.h"
 #include "libagx_dgc.h"
 
 KERNEL(1)
@@ -32,37 +33,40 @@ libagx_tess_setup_indirect(
    uint count = indirect[0], instance_count = indirect[1];
    unsigned in_patches = count / p->input_patch_size;
 
+   uint64_t verts = (uint64_t)count * instance_count;
+   uint64_t patches = (uint64_t)in_patches * instance_count;
+   uint64_t vb_size = verts * poly_tcs_in_size(1, vertex_outputs);
+   uint64_t alloc =
+      (patches * (p->tcs_stride_el * 4 + 2 * sizeof(uint32_t))) + vb_size;
+
+   /* Allocate all patch calculations in one go. A draw the heap or a grid
+    * cannot hold is dropped. The bound keeps the sizes above in 64 bits.
+    */
+   bool fits = verts <= LIBAGX_MAX_UNROLLED &&
+               patches * p->output_patch_size <= LIBAGX_MAX_UNROLLED;
+   uint64_t blob = fits ? libagx_heap_alloc(p->heap, alloc) : 0;
+
+   if (!fits || (alloc && !blob))
+      count = instance_count = in_patches = patches = 0;
+
    /* TCS invocation counter increments once per-patch */
    if (tcs_statistic) {
       *tcs_statistic += in_patches;
    }
 
    size_t draw_stride = 5 * sizeof(uint32_t);
-   unsigned unrolled_patches = in_patches * instance_count;
+   unsigned unrolled_patches = patches;
 
-   uint32_t alloc = 0;
-   uint32_t tcs_out_offs = alloc;
-   alloc += unrolled_patches * p->tcs_stride_el * 4;
+   uint64_t patch_coord_offs = patches * p->tcs_stride_el * 4;
+   uint64_t count_offs = patch_coord_offs + patches * sizeof(uint32_t);
+   uint64_t vb_offs = count_offs + patches * sizeof(uint32_t);
 
-   uint32_t patch_coord_offs = alloc;
-   alloc += unrolled_patches * 4;
-
-   uint32_t count_offs = alloc;
-   alloc += unrolled_patches * sizeof(uint32_t);
-
-   uint vb_offs = alloc;
-   uint vb_size = poly_tcs_in_size(count * instance_count, vertex_outputs);
-   alloc += vb_size;
-
-   /* Allocate all patch calculations in one go */
-   global uchar *blob = poly_heap_alloc(p->heap, alloc, 16);
-
-   p->tcs_buffer = (global float *)(blob + tcs_out_offs);
+   p->tcs_buffer = (global float *)blob;
    p->patches_per_instance = in_patches;
    p->coord_allocs = (global uint *)(blob + patch_coord_offs);
    p->nr_patches = unrolled_patches;
 
-   vp->output_buffer = (uintptr_t)(blob + vb_offs);
+   vp->output_buffer = blob + vb_offs;
    vp->outputs = vertex_outputs;
    p->counts = (global uint32_t *)(blob + count_offs);
 
