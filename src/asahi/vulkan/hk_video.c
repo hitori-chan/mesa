@@ -334,22 +334,17 @@ hk_video_capture_fourcc(VkFormat format)
    }
 }
 
-/* The codecs that decode to the format. H.264 on the AVD does 10 bits too, but
- * Vulkan has no such profile. */
+/* The codecs that decode to the format */
 static uint32_t
 hk_video_format_codecs(const struct hk_video_node *v, VkFormat format)
 {
    uint32_t codecs = 0;
 
-   if (!v->present)
+   if (!v->present || !hk_video_capture_fourcc(format))
       return 0;
 
-   if (format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
-       v->codecs[HK_VIDEO_CODEC_H264].present)
-      codecs |= BITFIELD_BIT(HK_VIDEO_CODEC_H264);
-
-   for (unsigned c = HK_VIDEO_CODEC_HEVC; c < HK_VIDEO_CODEC_COUNT; c++) {
-      if (hk_video_capture_fourcc(format) && v->codecs[c].present)
+   for (unsigned c = 0; c < HK_VIDEO_CODEC_COUNT; c++) {
+      if (v->codecs[c].present)
          codecs |= BITFIELD_BIT(c);
    }
 
@@ -398,6 +393,19 @@ hk_video_node_layout(const struct hk_video_node *v, enum hk_video_codec codec,
          };
 
          ok = hk_video_set_hevc_sps(ops, fd, &sps) == 0;
+      } else if (codec == HK_VIDEO_CODEC_H264) {
+         struct v4l2_ctrl_h264_sps sps = {
+            .profile_idc = STD_VIDEO_H264_PROFILE_IDC_HIGH_10,
+            .chroma_format_idc = 1,
+            .bit_depth_luma_minus8 = 2,
+            .bit_depth_chroma_minus8 = 2,
+            .max_num_ref_frames = 1,
+            .pic_width_in_mbs_minus1 = DIV_ROUND_UP(width, 16) - 1,
+            .pic_height_in_map_units_minus1 = DIV_ROUND_UP(height, 16) - 1,
+            .flags = V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY,
+         };
+
+         ok = hk_video_set_h264_sps(ops, fd, &sps) == 0;
       } else if (codec == HK_VIDEO_CODEC_VP9) {
          struct v4l2_ctrl_vp9_frame frame = {
             .flags = V4L2_VP9_FRAME_FLAG_KEY_FRAME |
@@ -570,6 +578,7 @@ hk_video_check_h264_profile(const VkVideoProfileInfoKHR *profile)
    case STD_VIDEO_H264_PROFILE_IDC_BASELINE:
    case STD_VIDEO_H264_PROFILE_IDC_MAIN:
    case STD_VIDEO_H264_PROFILE_IDC_HIGH:
+   case STD_VIDEO_H264_PROFILE_IDC_HIGH_10:
       break;
    default:
       return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
@@ -584,7 +593,10 @@ hk_video_check_h264_profile(const VkVideoProfileInfoKHR *profile)
        VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_INTERLACED_SEPARATE_PLANES_BIT_KHR)
       return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
 
-   if (profile->lumaBitDepth != VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR)
+   /* High 10 takes 8-bit streams too */
+   if (profile->lumaBitDepth != VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR &&
+       (h264->stdProfileIdc != STD_VIDEO_H264_PROFILE_IDC_HIGH_10 ||
+        profile->lumaBitDepth != VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR))
       return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
 
    return VK_SUCCESS;
@@ -1292,7 +1304,7 @@ hk_video_record_h264(struct hk_cmd_buffer *cmd,
    h->pps.pScalingLists = NULL;
 
    hk_h264_fill_sps(sps, &h->v4l2_sps);
-   hk_h264_fill_pps(pps, scaling, &h->v4l2_pps);
+   hk_h264_fill_pps(sps, pps, scaling, &h->v4l2_pps);
    if (scaling) {
       vk_video_derive_h264_scaling_list(sps, pps, &lists);
       hk_h264_fill_scaling(&lists, &h->scaling);
