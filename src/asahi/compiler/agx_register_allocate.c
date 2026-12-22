@@ -180,7 +180,9 @@ ra_bound(struct ra_ctx *rctx, enum ra_class cls, unsigned ssa)
 static unsigned
 reserved_size(agx_context *ctx)
 {
-   if (ctx->g15_tex_base)
+   if (ctx->edge_temps)
+      return agx_spill_reserved(ctx, false);
+   else if (ctx->g15_tex_base)
       return AGX_G15_TEX_BASE_REG + 8;
    else if (ctx->has_spill_pcopy_reserved)
       return 8;
@@ -190,6 +192,29 @@ reserved_size(agx_context *ctx)
       return 1;
    else
       return 0;
+}
+
+/* The halves of r0 held throughout: the nesting counter's, and the zero of
+ * divergent shuffles */
+static unsigned
+low_held(agx_context *ctx)
+{
+   return ctx->any_quad_divergent_shuffle ? 2 : ctx->any_cf ? 1 : 0;
+}
+
+/* Whether a region of the file holds a register no value may take, so that it
+ * is never evicted. Those of AGX_G15_SPILL=edge are r0's halves and the table
+ * base pairs (a region of 8), with registers between that values take; else
+ * they are one region at the start. */
+static bool
+region_held(agx_context *ctx, unsigned base, unsigned size)
+{
+   if (!ctx->edge_temps)
+      return base < reserved_size(ctx);
+
+   return base < low_held(ctx) ||
+          (ctx->g15_tex_base && base < AGX_G15_TEX_BASE_REG + 8 &&
+           base + size > AGX_G15_TEX_BASE_REG);
 }
 
 /* AGX_G15_SPILL=swap: a parallel copy breaks a cycle of three or more through
@@ -210,7 +235,8 @@ pcopy_temp_arm(agx_context *ctx)
 static unsigned
 pcopy_reserved_temp(agx_context *ctx)
 {
-   if (!pcopy_temp_arm(ctx) || !ctx->has_spill_pcopy_reserved)
+   if (!pcopy_temp_arm(ctx) || !ctx->has_spill_pcopy_reserved ||
+       ctx->edge_temps)
       return ~0;
 
    agx_foreach_instr_global(ctx, I) {
@@ -310,10 +336,11 @@ agx_split_width(const agx_instr *I)
 /*
  * Calculate register demand in 16-bit registers, while gathering widths and
  * classes. Becuase we allocate in SSA, this calculation is exact in
- * linear-time. Depends on liveness information.
+ * linear-time. Depends on liveness information. With least, only the demand of
+ * the values at least that wide.
  */
 static unsigned
-agx_calc_register_demand(agx_context *ctx, bool remat)
+agx_calc_register_demand(agx_context *ctx, bool remat, unsigned least)
 {
    /* Print detailed demand calculation, helpful to debug spilling */
    bool debug = false;
@@ -335,6 +362,9 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
          /* Round up vectors for easier live range splitting */
          widths[v] = util_next_power_of_two(agx_index_size_16(I->dest[d]));
          classes[v] = ra_class_for_index(I->dest[d]);
+
+         if (widths[v] < least)
+            widths[v] = 0;
       }
    }
 
@@ -344,7 +374,7 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
    unsigned max_demand = 0;
 
    agx_foreach_block(ctx, block) {
-      unsigned demand = reserved_size(ctx);
+      unsigned demand = least ? 0 : reserved_size(ctx);
 
       /* Everything live-in */
       U_SPARSE_BITSET_FOREACH_SET(&block->live_in, i) {
@@ -378,7 +408,9 @@ agx_calc_register_demand(agx_context *ctx, bool remat)
             agx_print_instr(I, stdout);
          }
 
-         if (I->op == AGX_OPCODE_PRELOAD) {
+         if (least) {
+            /* Not where the fixed registers are */
+         } else if (I->op == AGX_OPCODE_PRELOAD) {
             unsigned size = agx_size_align_16(I->src[0].size);
             max_demand = MAX2(max_demand, I->src[0].value + size);
          } else if (I->op == AGX_OPCODE_EXPORT) {
@@ -566,7 +598,7 @@ find_best_region_to_evict(struct ra_ctx *rctx, unsigned size, unsigned bound,
        * descending. So, we do not need extra registers to handle "single
        * region" unevictability.
        */
-      if (base < reserved_size(rctx->shader))
+      if (region_held(rctx->shader, base, size))
          continue;
 
       /* Do not evict the same register multiple times. It's not necessary since
@@ -604,15 +636,22 @@ find_best_region_to_evict(struct ra_ctx *rctx, unsigned size, unsigned bound,
     * there are enough free registers above for them, as for any region. The
     * values there may be larger than this one: it takes the start of the region
     * and the rest is free for what moves.
+    *
+    * Or a value of 8 halves finds free ones only in r0's region and past the
+    * file's last region of 8 (AGX_G15_SPILL=edge under top): those hold what
+    * moves out of a region of smaller values.
     */
-   if (best_base >= bound && bound < rctx->bound[RA_GPR]) {
-      for (unsigned region = size; region <= 16 && region <= bound;
-           region *= 2) {
+   bool top = (bound % size) != 0;
+
+   if (best_base >= bound && (bound < rctx->bound[RA_GPR] || top)) {
+      for (unsigned region = size;
+           region <= (top ? size : 16) && region <= bound; region *= 2) {
          unsigned base = ~0;
 
-         for (unsigned reg = reserved_size(rctx->shader); reg < bound;) {
+         for (unsigned reg = 0; reg < bound;) {
             /* Free only in a region skipped above */
-            if (!BITSET_TEST(rctx->used_regs[RA_GPR], reg)) {
+            if (region_held(rctx->shader, reg, 1) ||
+                !BITSET_TEST(rctx->used_regs[RA_GPR], reg)) {
                base = ~0;
                reg++;
                continue;
@@ -625,7 +664,8 @@ find_best_region_to_evict(struct ra_ctx *rctx, unsigned size, unsigned bound,
                base = reg;
 
             bool movable = !BITSET_TEST(already_evicted, reg) &&
-                           ra_bound(rctx, RA_GPR, ssa) == rctx->bound[RA_GPR];
+                           ra_bound(rctx, RA_GPR, ssa) == rctx->bound[RA_GPR] &&
+                           !(top && rctx->ncomps[ssa] >= size);
 
             if (base == ~0 || !movable || end > base + region) {
                base = ~0;
@@ -1681,7 +1721,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    }
 
    /* Reserve bottom registers as temporaries for parallel copy lowering */
-   if (rctx->shader->has_spill_pcopy_reserved) {
+   if (rctx->shader->has_spill_pcopy_reserved && !rctx->shader->edge_temps) {
       BITSET_SET_COUNT(used_regs_gpr, 0, 8);
    }
 
@@ -1872,6 +1912,163 @@ agx_ra_assign_local(struct ra_ctx *rctx)
    rctx->touched = NULL;
 }
 
+/* The registers no value may take, in a set */
+static void
+mark_held(agx_context *ctx, BITSET_WORD *busy)
+{
+   unsigned low = ctx->edge_temps ? low_held(ctx) : reserved_size(ctx);
+
+   if (low)
+      BITSET_SET_COUNT(busy, 0, low);
+   if (ctx->g15_tex_base)
+      BITSET_SET_COUNT(busy, AGX_G15_TEX_BASE_REG, 8);
+}
+
+/* The registers the copies between slots go through: none, one for a copy from
+ * a slot or of a constant, two where the slots' copies have a cycle */
+static unsigned
+memory_copy_temps(const struct agx_copy *copies, unsigned nr, unsigned nr_slots)
+{
+   unsigned need = 0;
+   uint32_t *from = malloc(nr_slots * sizeof(*from));
+   uint32_t *seen = calloc(nr_slots, sizeof(*seen));
+   memset(from, 0xff, nr_slots * sizeof(*from));
+
+   for (unsigned i = 0; i < nr; ++i) {
+      agx_index src = copies[i].src;
+
+      if (!src.memory) {
+         if (src.type != AGX_INDEX_REGISTER)
+            need = 1;
+         continue;
+      }
+
+      if (src.value == copies[i].dest)
+         continue;
+
+      need = 1;
+      /* a 16-bit value's copy moves its word (agx_emit_memory_copies) */
+      for (unsigned h = 0; h < MAX2(agx_size_align_16(src.size), 2); ++h)
+         from[copies[i].dest + h] = src.value + h;
+   }
+
+   for (unsigned s = 0; s < nr_slots && need == 1; ++s) {
+      uint32_t at = s;
+
+      while (at != ~0u && from[at] != ~0u && !seen[at]) {
+         seen[at] = s + 1;
+         at = from[at];
+      }
+
+      /* back on this walk's own path */
+      if (at != ~0u && from[at] != ~0u && seen[at] == s + 1)
+         need = 2;
+   }
+
+   free(from);
+   free(seen);
+   return need;
+}
+
+/*
+ * AGX_G15_SPILL=edge: an edge's copies, the registers' then the slots'. A copy
+ * from slot to slot goes through a register, which agx_spill used to hold back
+ * all over the program (r1, and r2 and r3 for a swap), though only the edges
+ * into a join that spilled phis meet at need one. After the registers' copies
+ * what lives is what the join takes: its phis, one for each value live into
+ * it, and values live there that have none. A pair of halves they leave free
+ * serves, first one the program uses anyway. With none, a pair is
+ * saved to a slot of its own around the copies.
+ */
+static void
+emit_edge_copies(agx_context *ctx, agx_builder *b, agx_block *block,
+                 agx_block *succ, struct agx_copy *copies, unsigned nr,
+                 const uint8_t *ncomps, unsigned bound, unsigned cycle_temp)
+{
+   struct agx_copy *mem = calloc(nr, sizeof(*mem));
+   unsigned nr_regs = 0, nr_mem = 0;
+
+   BITSET_DECLARE(busy, AGX_NUM_REGS) = {0};
+   mark_held(ctx, busy);
+
+   for (unsigned i = 0; i < nr; ++i) {
+      if (copies[i].dest_mem) {
+         /* A slot's source is no register, which the first copies may write */
+         assert(copies[i].src.memory ||
+                copies[i].src.type != AGX_INDEX_REGISTER);
+         mem[nr_mem++] = copies[i];
+      } else {
+         BITSET_SET_COUNT(busy, copies[i].dest,
+                          agx_size_align_16(copies[i].src.size));
+         copies[nr_regs++] = copies[i];
+      }
+   }
+
+   agx_emit_parallel_copies_temp(b, copies, nr_regs,
+                                 ctx->max_used_register_slots, cycle_temp);
+
+   for (unsigned r = 0; r < bound; ++r) {
+      uint32_t v = block->reg_to_ssa_out[RA_GPR][r];
+      if (v != ~0u && u_sparse_bitset_test(&succ->live_in, v))
+         BITSET_SET_COUNT(busy, r, MIN2(ncomps[v], AGX_NUM_REGS - r));
+   }
+
+   /* What the block's branch reads after the copies */
+   agx_foreach_instr_in_block_rev(block, I) {
+      if (!instr_after_logical_end(I))
+         break;
+
+      agx_foreach_src(I, s) {
+         if (I->src[s].type == AGX_INDEX_REGISTER && !I->src[s].memory)
+            BITSET_SET_COUNT(busy, I->src[s].value,
+                             agx_index_size_16(I->src[s]));
+      }
+   }
+
+   unsigned need =
+      memory_copy_temps(mem, nr_mem, ctx->max_used_register_slots);
+   unsigned temp[2] = {~0, ~0}, slot[2] = {~0, ~0};
+   unsigned used = MIN2(ctx->max_reg + 1, bound);
+
+   for (unsigned i = 0; i < need; ++i) {
+      temp[i] = pcopy_free_pair(busy, NULL, 0, used);
+      if (temp[i] == ~0)
+         temp[i] = pcopy_free_pair(busy, NULL, 0, bound);
+
+      if (temp[i] == ~0) {
+         /* Any pair but those held and the other one */
+         BITSET_DECLARE(held, AGX_NUM_REGS) = {0};
+         mark_held(ctx, held);
+         if (i)
+            BITSET_SET_COUNT(held, temp[0], 2);
+
+         temp[i] = pcopy_free_pair(held, NULL, 0, bound);
+         assert(temp[i] != ~0 && "the file is wider than what is held");
+
+         slot[i] = ctx->edge_save_slot + 2 * i;
+         ctx->scratch_size_B =
+            MAX2(ctx->scratch_size_B, ctx->spill_base_B + (slot[i] + 2) * 2);
+         agx_mov_to(b, agx_memory_register(slot[i], AGX_SIZE_32),
+                    agx_register(temp[i], AGX_SIZE_32));
+      }
+
+      BITSET_SET_COUNT(busy, temp[i], 2);
+      ctx->max_reg = MAX2(ctx->max_reg, temp[i] + 1);
+   }
+
+   agx_emit_memory_copies(b, mem, nr_mem, ctx->max_used_register_slots,
+                          (unsigned[3]){temp[0], temp[0], temp[1]});
+
+   for (unsigned i = 0; i < need; ++i) {
+      if (slot[i] != ~0) {
+         agx_mov_to(b, agx_register(temp[i], AGX_SIZE_32),
+                    agx_memory_register(slot[i], AGX_SIZE_32));
+      }
+   }
+
+   free(mem);
+}
+
 /*
  * Lower phis to parallel copies at the logical end of a given block. If a block
  * needs parallel copies inserted, a successor of the block has a phi node. To
@@ -1957,9 +2154,7 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
 
       if (pcopy_temp_arm(ctx) && temp == ~0) {
          BITSET_DECLARE(busy, AGX_NUM_REGS) = {0};
-         BITSET_SET_COUNT(busy, 0, reserved_size(ctx));
-         if (ctx->g15_tex_base)
-            BITSET_SET_COUNT(busy, AGX_G15_TEX_BASE_REG, 8);
+         mark_held(ctx, busy);
 
          unsigned end = MIN2(ctx->max_reg + 1, bound);
 
@@ -1969,11 +2164,16 @@ agx_insert_parallel_copies(agx_context *ctx, agx_block *block,
                BITSET_SET_COUNT(busy, r, MIN2(ncomps[v], AGX_NUM_REGS - r));
          }
 
-         temp = pcopy_free_pair(busy, copies, nr_phi, end);
+         temp = pcopy_free_pair(busy, copies, i, end);
       }
 
-      agx_emit_parallel_copies_temp(&b, copies, nr_phi,
-                                    ctx->max_used_register_slots, temp);
+      if (ctx->edge_temps) {
+         emit_edge_copies(ctx, &b, block, succ, copies, i, ncomps, bound,
+                          temp);
+      } else {
+         agx_emit_parallel_copies_temp(&b, copies, i,
+                                       ctx->max_used_register_slots, temp);
+      }
 
       free(copies);
    }
@@ -2300,9 +2500,32 @@ agx_ra(agx_context *ctx)
     * bound register assignment.
     */
    agx_compute_liveness(ctx);
-   unsigned effective_demand = agx_calc_register_demand(ctx, false);
+   unsigned effective_demand = agx_calc_register_demand(ctx, false, 0);
    bool spilling = (effective_demand > max_possible_regs);
    bool remat = false;
+
+   /* AGX_G15_SPILL=edge: no register held back for the spiller. The program may
+    * then fit. */
+   if (g15 && spilling && can_spill &&
+       (agx_g15_spill() & AGX_G15_SPILL_EDGE)) {
+      ctx->edge_temps = true;
+      ctx->low_held = low_held(ctx);
+
+      /* A file that ends at a multiple of 4 halves (AGX_G15_SPILL=top) has 4
+       * at its end no value of 8 takes, and r0's region up to 7 more. A value
+       * of 8 that finds no free half in another region takes one of smaller
+       * values, which those 11 hold (find_best_region_to_evict), unless values
+       * of 8 fill every region: then 5 of r0's count as held, so that a half
+       * is free elsewhere. With none held r0's region is as any. */
+      unsigned regions = max_possible_regs / 8 - 1 - ctx->g15_tex_base;
+
+      if (ctx->low_held && (max_possible_regs % 8) &&
+          agx_calc_register_demand(ctx, false, 8) > regions * 8)
+         ctx->low_held = MAX2(ctx->low_held, 5);
+
+      effective_demand = agx_calc_register_demand(ctx, false, 0);
+      spilling = (effective_demand > max_possible_regs);
+   }
 
    /* AGX_G15_PRE=regs: a G15 preamble takes the whole register file. No
     * launch field declares a G15 program's registers (compute-program.md, The
@@ -2318,7 +2541,7 @@ agx_ra(agx_context *ctx)
     * waves. If we only have a single wave regardless, this is pointless.
     */
    if (effective_demand > agx_round_registers(1) && !spilling && !pre_regs) {
-      unsigned effective_demand_remat = agx_calc_register_demand(ctx, true);
+      unsigned effective_demand_remat = agx_calc_register_demand(ctx, true, 0);
 
       /* Worst-case assume we need 6 16-bit registers for constants, for a
        * four-source cmpsel where 3 sources are 32-bit constants. Rounded to
@@ -2345,7 +2568,7 @@ agx_ra(agx_context *ctx)
        * mov_imms) across hundreds of loads, and lost their preamble, so their
        * main programs spilled, for a few halves over
        */
-      unsigned remat_demand = agx_calc_register_demand(ctx, true);
+      unsigned remat_demand = agx_calc_register_demand(ctx, true, 0);
 
       if (remat_demand + 6 > max_possible_regs) {
          ctx->ra_failed = true;
@@ -2388,7 +2611,7 @@ agx_ra(agx_context *ctx)
 
       /* After spilling, recalculate liveness and demand */
       agx_compute_liveness(ctx);
-      effective_demand = agx_calc_register_demand(ctx, false);
+      effective_demand = agx_calc_register_demand(ctx, false, 0);
 
       /* G15: the estimate above leaves 6 halves for a use's constants, and a
        * 64-bit use's take up to 12 (KHR-GL46.gpu_shader_fp64's preambles
@@ -2581,6 +2804,7 @@ agx_ra(agx_context *ctx)
       ctx->spill_base_B = ALIGN_POT(ctx->spill_base_B, 4);
 
    ctx->scratch_size_B = ctx->spill_base_B + mem_slot_count * 2;
+   ctx->edge_save_slot = ALIGN_POT(mem_slot_count, 2);
 
    /* Vertex shaders preload the vertex/instance IDs (r5, r6) even if the shader
     * don't use them. Account for that so the preload doesn't clobber GPRs.
