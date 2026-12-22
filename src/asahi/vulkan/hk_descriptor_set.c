@@ -911,6 +911,11 @@ hk_CreateDescriptorPool(VkDevice _device,
     */
    bo_size += HK_MIN_UBO_ALIGNMENT * pCreateInfo->maxSets;
 
+   /* And the spare descriptor of each variable-count set
+    * (hk_descriptor_set_create)
+    */
+   bo_size += (uint64_t)HK_MAX_DESCRIPTOR_SIZE * pCreateInfo->maxSets;
+
    if (bo_size) {
       pool->bo = agx_bo_create(&dev->dev, bo_size, 0, 0, "Descriptor pool");
       if (!pool->bo) {
@@ -987,10 +992,13 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
         VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) {
       uint32_t stride = layout->binding[layout->binding_count - 1].stride;
 
+      set->size += stride * variable_count;
+
       /* Off by one so we don't underallocate the end. Otherwise vkd3d-proton
-       * descriptor-performance underallocates.
+       * descriptor-performance underallocates. The pool has room for one
+       * descriptor a set, not for every plane of one.
        */
-      set->size += stride * (variable_count + 1);
+      set->size += MIN2(stride, HK_MAX_DESCRIPTOR_SIZE);
    }
 
    set->size = align64(set->size, HK_MIN_UBO_ALIGNMENT);
