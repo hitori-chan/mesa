@@ -158,6 +158,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"addimm", AGX_G15_CF_ADDIMM, "G15: in a block, x + c for constants c past the ALU's 8-bit immediate and within 255 of the least is the least's sum plus the difference, an immediate, so one mov_imm serves them, not one each (agx_nir_share_add_imms: Cyberpunk 2077's lighting loop, a light's words at x * 6 + 0x103 to 0x106)"},
    {"unread", AGX_G15_CF_UNREAD, "G15: a phi's source on an edge that no read of the phi can follow, by the conditions of the ifs both are in, is undefined: a variable set and read under one condition does not live round the loop (agx_nir_opt_unread_phis)"},
    {"nocopy", AGX_G15_CF_NOCOPY, "G15: no register is written on such an edge (agx_nir_mark_unread_phis)"},
+   {"selneg", AGX_G15_CF_SELNEG, "G15: a float negate or absolute value that a select picks is the select's own source modifier, as Apple's max(-x, 0), where the other value is a float ALU result or zero (agx_optimizer_sel_fmov)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };

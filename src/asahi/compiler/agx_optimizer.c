@@ -538,6 +538,60 @@ agx_optimizer_cmpsel(agx_instr **defs, agx_instr *I)
    }
 }
 
+/* Whether moving a value as a float leaves it as it is: zero, or the result of
+ * float arithmetic, which that has rounded and flushed already. */
+static bool
+is_canonical_float(agx_instr **defs, agx_index v)
+{
+   if (v.type == AGX_INDEX_IMMEDIATE)
+      return v.value == 0;
+
+   agx_instr *def = v.type == AGX_INDEX_NORMAL ? defs[v.value] : NULL;
+   if (!def || def->dest[0].size != v.size)
+      return false;
+
+   return def->op == AGX_OPCODE_FADD || def->op == AGX_OPCODE_HADD ||
+          def->op == AGX_OPCODE_FMUL || def->op == AGX_OPCODE_HMUL ||
+          def->op == AGX_OPCODE_FFMA || def->op == AGX_OPCODE_HFMA;
+}
+
+/*
+ * G15: a float negate or absolute value that a select picks is the select's
+ * own source modifier, as Apple's max(-x, 0) is one instruction. A modifier
+ * makes the select move both its values as floats (a3_cmpsel), so only beside
+ * one that this leaves as it is.
+ *
+ * The select keeps a 32-bit subnormal that the negate would flush: where the
+ * shader asks for the flush, only a value that cannot be one.
+ */
+static void
+agx_optimizer_sel_fmov(agx_context *ctx, agx_instr **defs, agx_instr *I)
+{
+   bool flush = ctx->nir && nir_is_denorm_flush_to_zero(
+                               ctx->nir->info.float_controls_execution_mode, 32);
+
+   for (unsigned s = 2; s < 4; ++s) {
+      agx_index src = I->src[s];
+
+      if (src.type != AGX_INDEX_NORMAL || src.abs || src.neg ||
+          src.size != I->dest[0].size ||
+          !is_canonical_float(defs, I->src[s ^ 1]))
+         continue;
+
+      agx_instr *def = defs[src.value];
+      if (!def || !agx_is_fmov(def) || def->saturate ||
+          def->src[0].type != AGX_INDEX_NORMAL ||
+          def->src[0].size != src.size)
+         continue;
+
+      if (flush && src.size == AGX_SIZE_32 &&
+          !is_canonical_float(defs, def->src[0]))
+         continue;
+
+      I->src[s] = agx_compose_float_src(src, def->src[0]);
+   }
+}
+
 /*
  * Fuse conditions into ballots:
  *
@@ -709,11 +763,17 @@ agx_optimizer_forward(agx_context *ctx)
           I->op != AGX_OPCODE_UNIFORM_STORE && I->op != AGX_OPCODE_EXPORT)
          agx_optimizer_inline_imm(defs, I, g15);
 
+      /* A comparison made the select's own first (agx_optimizer_cmpsel) */
+      if (I->op == AGX_OPCODE_ICMPSEL)
+         agx_optimizer_cmpsel(defs, I);
+
+      if ((I->op == AGX_OPCODE_ICMPSEL || I->op == AGX_OPCODE_FCMPSEL) &&
+          g15 && (agx_g15_cf() & AGX_G15_CF_SELNEG))
+         agx_optimizer_sel_fmov(ctx, defs, I);
+
       if (I->op == AGX_OPCODE_IF_ICMP) {
          agx_optimizer_if_not(defs, I);
          agx_optimizer_if_cmp(defs, I);
-      } else if (I->op == AGX_OPCODE_ICMPSEL) {
-         agx_optimizer_cmpsel(defs, I);
       } else if (I->op == AGX_OPCODE_BALLOT ||
                  I->op == AGX_OPCODE_QUAD_BALLOT) {
          agx_optimizer_ballot(ctx, defs, I);
