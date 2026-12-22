@@ -102,7 +102,8 @@ void hk_h264_ref_lists(const StdVideoH264SequenceParameterSet *sps,
 void hk_h264_fill_sps(const StdVideoH264SequenceParameterSet *sps,
                       struct v4l2_ctrl_h264_sps *out);
 
-void hk_h264_fill_pps(const StdVideoH264PictureParameterSet *pps,
+void hk_h264_fill_pps(const StdVideoH264SequenceParameterSet *sps,
+                      const StdVideoH264PictureParameterSet *pps,
                       bool scaling_matrix_present,
                       struct v4l2_ctrl_h264_pps *out);
 
