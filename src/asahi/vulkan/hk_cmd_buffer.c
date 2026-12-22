@@ -311,6 +311,7 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
    hk_cmd_buffer_begin_compute(cmd, pBeginInfo);
    hk_cmd_buffer_begin_graphics(cmd, pBeginInfo);
+   hk_cmd_buffer_begin_heaps(cmd, pBeginInfo);
 
    return VK_SUCCESS;
 }
@@ -438,7 +439,9 @@ hk_vertex_side(VkPipelineStageFlags2 src)
     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |                            \
     VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_HOST_READ_BIT |                \
     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |        \
-    VK_ACCESS_2_SHADER_STORAGE_READ_BIT)
+    VK_ACCESS_2_SHADER_STORAGE_READ_BIT |                                      \
+    VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT |                                    \
+    VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT)
 
 /*
  * Whether a dependency reaches the next render's vertex stage: one into the
@@ -1838,6 +1841,8 @@ hk_bind_descriptor_sets(UNUSED struct hk_cmd_buffer *cmd,
 {
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, info->layout);
 
+   desc->heap = false;
+
    /* Fro the Vulkan 1.3.275 spec:
     *
     *    "When binding a descriptor set (see Descriptor Set Binding) to
@@ -1986,6 +1991,7 @@ hk_cmd_push_descriptors(struct hk_cmd_buffer *cmd,
    }
 
    /* Pushing descriptors replaces whatever sets are bound */
+   desc->heap = false;
    desc->sets[set] = NULL;
    desc->push_dirty |= BITFIELD_BIT(set);
 
@@ -2099,7 +2105,7 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
       cmd->state.dgc_roots.gpu += sizeof(*root);
       cmd->state.dgc_roots_left--;
    } else {
-      root_ptr = hk_pool_alloc(cmd, size, 8);
+      root_ptr = hk_pool_alloc(cmd, size, HK_ROOT_ALIGNMENT);
    }
 
    if (!root_ptr.gpu)
@@ -2107,6 +2113,7 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
 
    root->root_desc_addr = root_ptr.gpu;
    root->atomic64_locks = hk_cmd_buffer_device(cmd)->atomic64_locks->va->addr;
+   agx_pack_txf_sampler(&root->txf_sampler);
 
    memcpy(root_ptr.cpu, root, size);
    return root_ptr.gpu;

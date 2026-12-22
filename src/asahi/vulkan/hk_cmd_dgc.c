@@ -204,8 +204,9 @@ hk_dgc_graphics(struct hk_cmd_buffer *cmd,
    unsigned views = MAX2(util_bitcount(gfx->render.view_mask), 1);
    unsigned words = indexed ? 5 : mesh ? 3 : 4;
 
-   struct agx_ptr roots = hk_pool_alloc(
-      cmd, sizeof(struct hk_root_descriptor_table) * views * max, 8);
+   struct agx_ptr roots =
+      hk_pool_alloc(cmd, sizeof(struct hk_root_descriptor_table) * views * max,
+                    HK_ROOT_ALIGNMENT);
    struct agx_ptr args = hk_pool_alloc(cmd, (uint64_t)max * words * 4, 4);
    if (!roots.gpu || !args.gpu)
       return;
@@ -304,8 +305,8 @@ hk_dgc_compute(struct hk_cmd_buffer *cmd,
 {
    uint32_t max = info->maxSequenceCount;
 
-   struct agx_ptr roots =
-      hk_pool_alloc(cmd, sizeof(struct hk_root_descriptor_table) * max, 8);
+   struct agx_ptr roots = hk_pool_alloc(
+      cmd, sizeof(struct hk_root_descriptor_table) * max, HK_ROOT_ALIGNMENT);
    struct agx_ptr args =
       hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand) * max, 4);
    if (!roots.gpu || !args.gpu)
