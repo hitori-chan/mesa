@@ -84,6 +84,22 @@ writes_reg(const agx_instr *I, unsigned reg)
    return false;
 }
 
+/* Whether I ends the life of what it reads in the nr halves from reg, given
+ * the registers live after it: each half is dead or I overwrites it. A 32-bit
+ * source whose low half alone I writes keeps its upper half's value.
+ */
+static bool
+ends_life(const agx_instr *I, const BITSET_WORD *live, unsigned reg,
+          unsigned nr)
+{
+   for (unsigned r = reg; r < reg + nr; ++r) {
+      if (BITSET_TEST(live, r) && !writes_reg(I, r))
+         return false;
+   }
+
+   return true;
+}
+
 /*
  * Mark last-use sources to allow the hardware to discard from the register
  * cache. Last use information follows immediately from (post-RA) liveness
@@ -146,7 +162,7 @@ agx_opt_register_cache(agx_context *ctx)
              * That includes if the register is overwritten this cycle, but that
              * won't show up in the liveness analysis.
              */
-            bool lu = !BITSET_TEST_COUNT(live, reg, nr) || writes_reg(I, reg);
+            bool lu = ends_life(I, live, reg, nr);
 
             /* Handling divergent blocks would require physical CFG awareness.
              * Just bail for now, skipping this pass won't affect correctness.
