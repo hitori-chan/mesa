@@ -2500,6 +2500,15 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
     * EACCES otherwise.
     */
    enum drm_asahi_priority drm_priority = translate_priority(priority);
+
+   /* [tr] HK_TR_CQ_LOW=1: a compute queue of default priority gives way to the
+    * graphics queue's jobs */
+   if (debug_get_bool_option("HK_TR_CQ_LOW", false) && drm_priority == DRM_ASAHI_PRIORITY_MEDIUM &&
+       !(pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags &
+         VK_QUEUE_GRAPHICS_BIT)) {
+      drm_priority = DRM_ASAHI_PRIORITY_LOW;
+      fprintf(stderr, "[tr] cqlow: compute queue %u at LOW\n", index_in_family);
+   }
    int ret =
       agx_create_command_queue(&dev->dev, drm_priority, &queue->drm.id);
    if (ret) {
