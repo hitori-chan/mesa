@@ -5,17 +5,18 @@
  * SPDX-License-Identifier: MIT
  */
 #include "pipe/p_defines.h"
+#include "poly/nir/poly_nir.h"
 #include "vulkan/vulkan_core.h"
 #include "agx_abi.h"
 #include "agx_debug.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_heap.h"
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_shader.h"
 #include "libagx.h"
-#include "poly/nir/poly_nir.h"
 
 #include "nir.h"
 #include "nir_builder.h"
@@ -1323,8 +1324,12 @@ hk_nir_lower_descriptors(nir_shader *nir,
  * a sampled image's sampler, or the txf sampler of a storage image or texel
  * buffer) */
 static nir_def *
-sampler_after_texture_g15(nir_builder *b, nir_def *handle)
+sampler_after_texture_g15(nir_builder *b, nir_def *handle, bool heap)
 {
+   /* A descriptor heap's images have no sampler: the root table does */
+   if (heap)
+      return hk_heap_txf_sampler(b);
+
    if (!nir_def_is_intrinsic(handle))
       return NULL;
 
@@ -1353,8 +1358,9 @@ sampler_after_texture_g15(nir_builder *b, nir_def *handle)
  * after the texture again.
  */
 static bool
-lower_image_load_g15(nir_builder *b, nir_instr *instr, UNUSED void *data)
+lower_image_load_g15(nir_builder *b, nir_instr *instr, void *data)
 {
+   const bool heap = *(const bool *)data;
    b->cursor = nir_before_instr(instr);
 
    if (instr->type == nir_instr_type_tex) {
@@ -1365,7 +1371,7 @@ lower_image_load_g15(nir_builder *b, nir_instr *instr, UNUSED void *data)
           nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0)
          return false;
 
-      nir_def *s = sampler_after_texture_g15(b, tex->src[h].src.ssa);
+      nir_def *s = sampler_after_texture_g15(b, tex->src[h].src.ssa, heap);
       if (!s)
          return false;
 
@@ -1381,7 +1387,7 @@ lower_image_load_g15(nir_builder *b, nir_instr *instr, UNUSED void *data)
    if (intr->intrinsic != nir_intrinsic_bindless_image_load && !sparse)
       return false;
 
-   nir_def *sampler = sampler_after_texture_g15(b, intr->src[0].ssa);
+   nir_def *sampler = sampler_after_texture_g15(b, intr->src[0].ssa, heap);
    if (!sampler)
       return false;
 
@@ -1390,10 +1396,10 @@ lower_image_load_g15(nir_builder *b, nir_instr *instr, UNUSED void *data)
 }
 
 bool
-hk_nir_lower_image_loads_g15(nir_shader *nir)
+hk_nir_lower_image_loads_g15(nir_shader *nir, bool heap)
 {
    return nir_shader_instructions_pass(nir, lower_image_load_g15,
-                                       nir_metadata_control_flow, NULL);
+                                       nir_metadata_control_flow, &heap);
 }
 
 /*
@@ -1405,8 +1411,9 @@ hk_nir_lower_image_loads_g15(nir_shader *nir)
  * is the last of its 32-bit components.
  */
 static bool
-lower_sparse_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED void *data)
+lower_sparse_texel_buffer(nir_builder *b, nir_instr *instr, void *data)
 {
+   const bool heap = *(const bool *)data;
    nir_def *def, *handle, *x;
 
    if (instr->type == nir_instr_type_tex) {
@@ -1439,14 +1446,25 @@ lower_sparse_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED void *data)
    b->cursor = nir_before_instr(instr);
 
    nir_def *desc = nir_load_from_texture_handle_agx(b, handle);
-   nir_def *unbound = libagx_texel_buffer_unbound(
-      b, desc,
-      nir_iadd_imm(
+   nir_def *unbound;
+   x = nir_u2u32(b, nir_channel(b, x, 0));
+
+   if (heap) {
+      unbound = libagx_heap_texel_buffer_unbound(
          b, desc,
-         offsetof(struct hk_storage_image_descriptor_g15, residency_bitmap)),
-      nir_iadd_imm(b, desc,
-                   offsetof(struct hk_storage_image_descriptor_g15, pbe_pad)),
-      nir_u2u32(b, nir_channel(b, x, 0)));
+         nir_iadd_imm(b, desc,
+                      offsetof(struct hk_heap_image_descriptor, residency)),
+         x);
+   } else {
+      unbound = libagx_texel_buffer_unbound(
+         b, desc,
+         nir_iadd_imm(
+            b, desc,
+            offsetof(struct hk_storage_image_descriptor_g15, residency_bitmap)),
+         nir_iadd_imm(
+            b, desc, offsetof(struct hk_storage_image_descriptor_g15, pbe_pad)),
+         x);
+   }
 
    /* Residency codes are 0 where resident (agx_nir_lower_texture) */
    b->cursor = nir_after_instr(instr);
@@ -1459,8 +1477,8 @@ lower_sparse_texel_buffer(nir_builder *b, nir_instr *instr, UNUSED void *data)
 }
 
 bool
-hk_nir_lower_sparse_texel_buffers_g15(nir_shader *nir)
+hk_nir_lower_sparse_texel_buffers_g15(nir_shader *nir, bool heap)
 {
    return nir_shader_instructions_pass(nir, lower_sparse_texel_buffer,
-                                       nir_metadata_none, NULL);
+                                       nir_metadata_none, &heap);
 }
