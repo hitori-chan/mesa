@@ -159,6 +159,8 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"cvthoist", AGX_G15_CF_CVTHOIST, "G15: a select of two conversions to float is the conversion of a select, and a select of two bytes of one word the byte at a selected offset, so an indexed local array of converted bytes converts and extracts once, not once an element (agx_nir_hoist_converts)"},
    {"selaffine", AGX_G15_CF_SELAFFINE, "G15: a select tree over constants that step evenly over its index's whole range is the index's multiple and sum, {0, 8, 16, 24}[x & 3] the shift (x & 3) << 3, not three cmpsel (agx_nir_affine_selects); and (x & (2^n - 1)) << s one bitfield insert of n bits, not an and and a shift"},
    {"addimm", AGX_G15_CF_ADDIMM, "G15: in a block, x + c for constants c past the ALU's 8-bit immediate and within 255 of the least is the least's sum plus the difference, an immediate, so one mov_imm serves them, not one each (agx_nir_share_add_imms: Cyberpunk 2077's lighting loop, a light's words at x * 6 + 0x103 to 0x106)"},
+   {"unread", AGX_G15_CF_UNREAD, "G15: a phi's source on an edge that no read of the phi can follow, by the conditions of the ifs both are in, is undefined: a variable set and read under one condition does not live round the loop (agx_nir_opt_unread_phis)"},
+   {"nocopy", AGX_G15_CF_NOCOPY, "G15: no register is written on such an edge (agx_nir_mark_unread_phis)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -5364,6 +5366,12 @@ agx_from_nir_block(agx_context *ctx, nir_block *block)
    return ctx->indexed_nir_blocks[block->index];
 }
 
+static bool
+agx_marks_unread_phis(const struct agx_shader_key *key)
+{
+   return key->dev.gpu_generation >= 15 && (agx_g15_cf() & AGX_G15_CF_NOCOPY);
+}
+
 static void
 agx_emit_phi_deferred(agx_context *ctx, agx_block *block, agx_instr *I)
 {
@@ -5378,7 +5386,13 @@ agx_emit_phi_deferred(agx_context *ctx, agx_block *block, agx_instr *I)
       unsigned i = agx_predecessor_index(block, pred);
       assert(i < I->nr_srcs);
 
-      I->src[i] = agx_src_index(&src->src);
+      /* Nothing reads the phi past this edge (agx_nir_mark_unread_phis; where
+       * that did not run, the flags are another pass's) */
+      if (agx_marks_unread_phis(ctx->key) && nir_src_is_undef(src->src) &&
+          nir_def_instr(src->src.ssa)->pass_flags == AGX_NIR_UNREAD)
+         I->src[i] = agx_undef(I->dest[0].size);
+      else
+         I->src[i] = agx_src_index(&src->src);
    }
 }
 
@@ -5785,6 +5799,9 @@ agx_optimize_loop_nir(nir_shader *nir)
                        agx_g15_cf() & AGX_G15_CF_OTUNROLL,
                        agx_g15_cf() & AGX_G15_CF_OTFLAG,
                        agx_g15_cf() & AGX_G15_CF_OTUNDEF);
+
+      if (agx_g15_cf() & AGX_G15_CF_UNREAD)
+         NIR_LOOP_PASS(progress, skip, nir, agx_nir_opt_unread_phis);
    } while (progress);
 
    _mesa_set_destroy(skip, NULL);
@@ -7143,7 +7160,11 @@ agx_remove_unreachable_block(agx_block *block)
          /* This might cause phis to become trivial. Lower 1-source phis to
           * moves and let copyprop take it from here.
           */
-         if (phi->nr_srcs == 1) {
+         if (phi->nr_srcs == 1 && phi->src[0].type == AGX_INDEX_UNDEF) {
+            phi->op = AGX_OPCODE_MOV_IMM;
+            phi->nr_srcs = 0;
+            phi->imm = 0;
+         } else if (phi->nr_srcs == 1) {
             phi->op = AGX_OPCODE_MOV;
          }
       }
@@ -7985,6 +8006,10 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
       if (idx)
          NIR_PASS(_, nir, nir_opt_dce);
    }
+
+   /* The passes that move reads out of their ifs are done */
+   if (agx_marks_unread_phis(key))
+      agx_nir_mark_unread_phis(nir);
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       nir_print_shader(nir, stdout);
