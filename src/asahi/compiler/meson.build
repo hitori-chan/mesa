@@ -105,9 +105,7 @@ libasahi_compiler = static_library(
 )
 
 if with_tests
-  test(
-    'agx_tests',
-    executable(
+  agx_tests = executable(
       'agx_tests',
       files(
          'test/test-compact-constants.cpp',
@@ -117,6 +115,7 @@ if with_tests
          'test/test-lower-parallel-copy.cpp',
          'test/test-lower-spill.cpp',
          'test/test-register-cache.cpp',
+         'test/test-spill-edge.cpp',
          'test/test-repair-ssa.cpp',
          'test/test-register-allocate.cpp',
          'test/test-pack3.cpp',
@@ -125,7 +124,16 @@ if with_tests
       gnu_symbol_visibility : 'hidden',
       dependencies: [idep_gtest, idep_nir, idep_agx_opcodes_h, idep_agx_builder_h, idep_mesautil],
       link_with : [libasahi_compiler],
-    ),
+  )
+
+  test('agx_tests', agx_tests, suite : ['asahi'], protocol : 'gtest')
+
+  # An arm that is off by default
+  test(
+    'agx_tests_spill_edge',
+    agx_tests,
+    args : ['--gtest_filter=*SpillEdge*'],
+    env : ['AGX_G15_SPILL=st,swap,phi,want,pack,immphi,far,top,join,split,war,nearphi,edge'],
     suite : ['asahi'],
     protocol : 'gtest',
   )

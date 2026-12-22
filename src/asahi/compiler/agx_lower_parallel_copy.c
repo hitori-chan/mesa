@@ -44,8 +44,12 @@ print_copies(const struct agx_copy *copies, unsigned nr)
  * suffices for its internal use for register allocation.
  */
 
+/* The spiller's registers for memory copies, where it holds them back: r1 for
+ * a copy, r2 and r3 for a swap */
+static const unsigned reserved_mem_temps[3] = {2, 4, 6};
+
 static void
-do_copy(agx_builder *b, const struct agx_copy *copy)
+do_copy(agx_builder *b, const struct agx_copy *copy, const unsigned *mem_temp)
 {
    agx_index dst = copy->dest_mem
                       ? agx_memory_register(copy->dest, copy->src.size)
@@ -55,14 +59,14 @@ do_copy(agx_builder *b, const struct agx_copy *copy)
       /* Memory-memory copies need to be lowered to memory-register and
        * register-memory, using a reserved scratch register.
        */
-      agx_index scratch_reg = agx_register(2, copy->src.size);
+      agx_index scratch_reg = agx_register(mem_temp[0], copy->src.size);
       agx_mov_to(b, scratch_reg, copy->src);
       agx_mov_to(b, dst, scratch_reg);
    } else if (copy->dest_mem && copy->src.type != AGX_INDEX_REGISTER) {
       /* A constant or a uniform to memory (AGX_G15_SPILL=immphi) goes through
        * the same register: the memory copies are lowered after the registers'
        */
-      agx_index scratch_reg = agx_register(2, copy->src.size);
+      agx_index scratch_reg = agx_register(mem_temp[0], copy->src.size);
 
       if (copy->src.type == AGX_INDEX_IMMEDIATE)
          agx_mov_imm_to(b, scratch_reg, copy->src.value);
@@ -78,7 +82,7 @@ do_copy(agx_builder *b, const struct agx_copy *copy)
 }
 
 static void
-do_swap(agx_builder *b, const struct agx_copy *copy)
+do_swap(agx_builder *b, const struct agx_copy *copy, const unsigned *mem_temp)
 {
    assert(copy->src.type == AGX_INDEX_REGISTER && "only GPRs are swapped");
 
@@ -93,8 +97,8 @@ do_swap(agx_builder *b, const struct agx_copy *copy)
 
    /* Memory-memory swaps lowered here, GPR swaps lowered later */
    if (x.memory) {
-      agx_index temp1 = agx_register(4, copy->src.size);
-      agx_index temp2 = agx_register(6, copy->src.size);
+      agx_index temp1 = agx_register(mem_temp[1], copy->src.size);
+      agx_index temp2 = agx_register(mem_temp[2], copy->src.size);
 
       agx_mov_to(b, temp1, x);
       agx_mov_to(b, temp2, y);
@@ -249,7 +253,8 @@ break_cycle_with_temp(agx_builder *b, struct copy_ctx *ctx, unsigned temp)
 static void
 agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                                    unsigned num_copies, unsigned num_regs,
-                                   bool cls, unsigned temp)
+                                   bool cls, unsigned temp,
+                                   const unsigned *mem_temp)
 {
    /* First, lower away 64-bit copies to smaller chunks, since we don't have
     * 64-bit ALU so we always want to split.
@@ -375,7 +380,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
          if (!entry->done && !entry_blocked(entry, ctx)) {
             entry->done = true;
             progress = true;
-            do_copy(b, entry);
+            do_copy(b, entry, mem_temp);
             for (unsigned j = 0; j < agx_size_align_16(entry->src.size); j++) {
                if (is_real(entry))
                   ctx->physreg_use_count[entry->src.value + j]--;
@@ -467,7 +472,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
          continue;
       }
 
-      do_swap(b, entry);
+      do_swap(b, entry, mem_temp);
 
       /* Split any blocking copies whose sources are only partially
        * contained within our destination.
@@ -522,9 +527,18 @@ agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
     * spiller's temporaries, after.
     */
    agx_emit_parallel_copies_for_class(b, copies, num_copies, num_regs, false,
-                                      temp);
+                                      temp, reserved_mem_temps);
    agx_emit_parallel_copies_for_class(b, copies, num_copies, num_regs, true,
-                                      ~0);
+                                      ~0, reserved_mem_temps);
+}
+
+void
+agx_emit_memory_copies(agx_builder *b, struct agx_copy *copies,
+                       unsigned num_copies, unsigned num_regs,
+                       const unsigned temp[3])
+{
+   agx_emit_parallel_copies_for_class(b, copies, num_copies, num_regs, true,
+                                      ~0, temp);
 }
 
 void
