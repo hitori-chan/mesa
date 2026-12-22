@@ -6919,8 +6919,17 @@ lower_wide_handle_g15(nir_builder *b, nir_src *src, struct hash_table *range_ht,
        lower_table_handle_g15(b, src, index, nir_intrinsic_desc_set(handle)))
       return true;
 
-   /* a table's offsets fit 32 bits (2^27 entries) */
+   /* a table's offsets fit 32 bits (2^27 entries): a mask of those
+    * (agx_nir_table_entry_g15) goes, as the shift drops what it does */
    nir_def *idx = nir_u2u32(b, handle->src[s].ssa);
+   if (nir_scalar_is_alu(index) && nir_scalar_alu_op(index) == nir_op_iand &&
+       idx->bit_size == index.def->bit_size) {
+      nir_scalar mask = nir_scalar_chase_alu_src(index, 1);
+      if (nir_scalar_is_const(mask) &&
+          nir_scalar_as_uint(mask) == AGX_G15_TABLE_ENTRY_MASK)
+         idx = nir_mov_scalar(b, nir_scalar_chase_alu_src(index, 0));
+   }
+
    nir_def *base = nir_load_preamble(b, 1, 64, nir_intrinsic_desc_set(handle));
    nir_def *high = nir_ishl_imm(b, nir_iand_imm(b, idx, 0xffff0000), 5);
    base = nir_iadd(b, base, nir_u2u64(b, high));

@@ -22,6 +22,11 @@
  * (AGX_G15_TEXOPS=layer0) */
 #define AGX_TEXTURE_FLAG_LAYER_IMM (1 << 4)
 
+/* G15: a texture or sampler table's entry, and the entries its 32-bit byte
+ * offsets reach */
+#define AGX_G15_TABLE_ENTRY_B    32
+#define AGX_G15_TABLE_ENTRY_MASK 0x7ffffff
+
 /* Texel buffers lowered to (at most) 16384x16384 2D textures */
 #define AGX_TEXTURE_BUFFER_WIDTH      16384
 #define AGX_TEXTURE_BUFFER_MAX_HEIGHT 16384
