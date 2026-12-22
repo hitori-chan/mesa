@@ -257,7 +257,9 @@ uint32_t agx_g15_pre(void);
  * the index's multiple and sum (agx_nir_affine_selects), and (x & (2^n - 1))
  * << s one bitfield insert; addimm, in a block, x + c for constants past the
  * ALU's 8-bit immediate within 255 of the least the least's sum plus their
- * difference (agx_nir_share_add_imms) */
+ * difference (agx_nir_share_add_imms); unread, a phi's source
+ * on an edge no read of the phi can follow undefined
+ * (agx_nir_opt_unread_phis); nocopy, with unread, no register written for it */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
@@ -271,13 +273,16 @@ enum agx_g15_cf {
    AGX_G15_CF_CVTHOIST = BITFIELD_BIT(9),
    AGX_G15_CF_SELAFFINE = BITFIELD_BIT(10),
    AGX_G15_CF_ADDIMM = BITFIELD_BIT(11),
+   AGX_G15_CF_UNREAD = BITFIELD_BIT(12),
+   AGX_G15_CF_NOCOPY = BITFIELD_BIT(13),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
    (AGX_G15_CF_JMP | AGX_G15_CF_TGBAR | AGX_G15_CF_ELSEC |                    \
     AGX_G15_CF_ONETRIP | AGX_G15_CF_OTFLAG | AGX_G15_CF_OTUNDEF |             \
     AGX_G15_CF_SELHOIST | AGX_G15_CF_ARRSEL | AGX_G15_CF_CVTHOIST |          \
-    AGX_G15_CF_SELAFFINE | AGX_G15_CF_ADDIMM)
+    AGX_G15_CF_SELAFFINE | AGX_G15_CF_ADDIMM | AGX_G15_CF_UNREAD |            \
+    AGX_G15_CF_NOCOPY)
 
 uint32_t agx_g15_cf(void);
 
