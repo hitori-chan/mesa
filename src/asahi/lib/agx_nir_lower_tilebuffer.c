@@ -107,10 +107,19 @@ load_tilebuffer(nir_builder *b, struct agx_tilebuffer_layout *tib,
    if (f16)
       format = PIPE_FORMAT_R16_UINT;
 
+   /* Nor can the hardware narrow a 32-bit format, as store_tilebuffer extends */
+   bool narrow = format == PIPE_FORMAT_R32_UINT && bit_size == 16;
+
    uint8_t offset_B = agx_tilebuffer_offset_B(tib, rt);
    nir_def *res = nir_load_local_pixel_agx(
-      b, MIN2(load_comps, comps), f16 ? 16 : bit_size,
+      b, MIN2(load_comps, comps), f16 ? 16 : narrow ? 32 : bit_size,
       nir_imm_intN_t(b, ALL_SAMPLES, 16), .base = offset_B, .format = format);
+
+   if (narrow) {
+      res = util_format_is_pure_integer(logical_format) ? nir_u2u16(b, res)
+                                                        : nir_f2f16(b, res);
+      return nir_pad_vector(b, res, load_comps);
+   }
 
    /* Extend floats */
    if (f16 && bit_size != 16) {
