@@ -831,12 +831,20 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 static bool
 lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 {
+   /* An image is a deref, or an offset in a descriptor heap */
+   bool heap;
    b->cursor = nir_before_instr(&intr->instr);
 
    switch (intr->intrinsic) {
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_sparse_load:
    case nir_intrinsic_image_deref_store:
+      heap = false;
+      break;
+   case nir_intrinsic_image_heap_load:
+   case nir_intrinsic_image_heap_sparse_load:
+   case nir_intrinsic_image_heap_store:
+      heap = true;
       break;
    default:
       return false;
@@ -851,19 +859,27 @@ lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
 
    if (dim != GLSL_SAMPLER_DIM_BUF &&
        !(dim == GLSL_SAMPLER_DIM_MS &&
-         intr->intrinsic == nir_intrinsic_image_deref_store))
+         (intr->intrinsic == nir_intrinsic_image_deref_store ||
+          intr->intrinsic == nir_intrinsic_image_heap_store)))
       return false;
 
    /* Bounds check the coordinate */
    nir_def *size =
       nir_image_deref_size(b, size_components, 32, deref, nir_imm_int(b, 0),
                            .image_dim = dim, .image_array = array);
+   if (heap)
+      nir_def_as_intrinsic(size)->intrinsic = nir_intrinsic_image_heap_size;
+
    nir_def *oob = nir_bany(b, nir_uge(b, coord, size));
 
    /* Bounds check the sample */
    if (dim == GLSL_SAMPLER_DIM_MS) {
       nir_def *samples = nir_image_deref_samples(b, 32, deref, .image_dim = dim,
                                                  .image_array = array);
+      if (heap) {
+         nir_def_as_intrinsic(samples)->intrinsic =
+            nir_intrinsic_image_heap_samples;
+      }
 
       oob = nir_ior(b, oob, nir_uge(b, intr->src[2].ssa, samples));
    }
