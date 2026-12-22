@@ -193,6 +193,9 @@ hk_descriptor_set_addr(const struct hk_descriptor_set *set)
 
 struct hk_push_descriptor_set {
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
+
+   /* What a flush uploads: the largest layout pushed through so far */
+   uint32_t size;
 };
 
 void hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
