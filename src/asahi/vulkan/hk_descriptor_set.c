@@ -848,7 +848,11 @@ hk_destroy_descriptor_pool(struct hk_device *dev,
       hk_descriptor_set_destroy(dev, pool, set);
 
    util_vma_heap_finish(&pool->heap);
-   agx_bo_unreference(&dev->dev, pool->bo);
+
+   if (pool->bo)
+      agx_bo_unreference(&dev->dev, pool->bo);
+   else
+      vk_free2(&dev->vk.alloc, pAllocator, pool->mapped_ptr);
 
    vk_object_free(&dev->vk, pAllocator, pool);
 }
@@ -869,6 +873,9 @@ hk_CreateDescriptorPool(VkDevice _device,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    list_inithead(&pool->sets);
+
+   /* Empty until the memory is there, for a failure's destroy */
+   util_vma_heap_init(&pool->heap, 0, 0);
 
    const VkMutableDescriptorTypeCreateInfoEXT *mutable_info =
       vk_find_struct_const(pCreateInfo->pNext,
@@ -916,7 +923,25 @@ hk_CreateDescriptorPool(VkDevice _device,
     */
    bo_size += (uint64_t)HK_MAX_DESCRIPTOR_SIZE * pCreateInfo->maxSets;
 
-   if (bo_size) {
+   if (bo_size &&
+       (pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT)) {
+      /* The GPU never reads a host-only pool's sets. The application copies
+       * out of them (vkd3d-proton's heaps that no shader sees, a descriptor a
+       * call), which from a write-combined BO is an uncached read each.
+       */
+      pool->mapped_ptr = vk_zalloc2(&dev->vk.alloc, pAllocator, bo_size, 8,
+                                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!pool->mapped_ptr) {
+         hk_destroy_descriptor_pool(dev, pAllocator, pool);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+
+      /* Offsets, aligned as a BO's addresses are and never 0, the heap's
+       * failure
+       */
+      pool->base_addr = HK_MIN_UBO_ALIGNMENT;
+      pool->size = bo_size;
+   } else if (bo_size) {
       pool->bo = agx_bo_create(&dev->dev, bo_size, 0, 0, "Descriptor pool");
       if (!pool->bo) {
          hk_destroy_descriptor_pool(dev, pAllocator, pool);
@@ -929,10 +954,11 @@ hk_CreateDescriptorPool(VkDevice _device,
        * make that extra space available to the client.
        */
       assert(pool->bo->size >= bo_size);
-      util_vma_heap_init(&pool->heap, pool->bo->va->addr, pool->bo->size);
-   } else {
-      util_vma_heap_init(&pool->heap, 0, 0);
+      pool->base_addr = pool->bo->va->addr;
+      pool->size = pool->bo->size;
    }
+
+   util_vma_heap_init(&pool->heap, pool->base_addr, pool->size);
 
    *pDescriptorPool = hk_descriptor_pool_to_handle(pool);
    return VK_SUCCESS;
@@ -947,9 +973,9 @@ hk_descriptor_pool_alloc(struct hk_descriptor_pool *pool, uint64_t size,
    if (addr == 0)
       return VK_ERROR_OUT_OF_POOL_MEMORY;
 
-   assert(addr >= pool->bo->va->addr);
-   assert(addr + size <= pool->bo->va->addr + pool->bo->size);
-   uint64_t offset = addr - pool->bo->va->addr;
+   assert(addr >= pool->base_addr);
+   assert(addr + size <= pool->base_addr + pool->size);
+   uint64_t offset = addr - pool->base_addr;
 
    *addr_out = addr;
    *map_out = pool->mapped_ptr + offset;
@@ -962,8 +988,8 @@ hk_descriptor_pool_free(struct hk_descriptor_pool *pool, uint64_t addr,
                         uint64_t size)
 {
    assert(size > 0);
-   assert(addr >= pool->bo->va->addr);
-   assert(addr + size <= pool->bo->va->addr + pool->bo->size);
+   assert(addr >= pool->base_addr);
+   assert(addr + size <= pool->base_addr + pool->size);
    util_vma_heap_free(&pool->heap, addr, size);
 }
 
