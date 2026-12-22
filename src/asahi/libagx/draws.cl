@@ -24,8 +24,8 @@ libagx_predicate_indirect(global uint32_t *out, constant uint32_t *in,
    uint draw = cl_global_id.x;
    bool enabled = (!draw_count || draw < *draw_count) &&
                   (!cond || (*cond != 0) != (cond_inv != 0));
-   out += draw * words;
-   in += draw * stride_el;
+   out += (uint64_t)draw * words;
+   in += (uint64_t)draw * stride_el;
 
    /* Copy enabled draws, zero predicated draws. */
    for (uint i = 0; i < words; ++i) {
@@ -61,11 +61,11 @@ libagx_dgc_args(constant struct libagx_dgc_params *p)
 {
    uint seq = cl_global_id.x;
    global uint32_t *out = (global uint32_t *)p->args;
-   out += seq * p->draw_words;
+   out += (uint64_t)seq * p->draw_words;
 
    if (seq < libagx_dgc_sequences(p)) {
       constant uint8_t *in = (constant uint8_t *)p->stream;
-      in += (seq * p->stride_B) + p->draw_src_B;
+      in += ((uint64_t)seq * p->stride_B) + p->draw_src_B;
 
       for (uint i = 0; i < p->draw_words; ++i) {
          out[i] = ((constant uint32_t *)in)[i];
@@ -88,10 +88,10 @@ libagx_dgc_roots(constant struct libagx_dgc_params *p)
       return;
 
    global uint8_t *root = (global uint8_t *)p->roots;
-   root += id * p->root_size_B;
+   root += (uint64_t)id * p->root_size_B;
 
    constant uint8_t *in = (constant uint8_t *)p->stream;
-   in += seq * p->stride_B;
+   in += (uint64_t)seq * p->stride_B;
 
    global uint8_t *push = root + p->push_B;
 
@@ -142,7 +142,8 @@ libagx_dgc_index(constant struct libagx_dgc_params *p,
 {
    constant uint8_t *in = (constant uint8_t *)p->stream;
    constant uint32_t *ib =
-      (constant uint32_t *)(in + (e->sequence * p->stride_B) + p->index_src_B);
+      (constant uint32_t *)(in + ((uint64_t)e->sequence * p->stride_B) +
+                            p->index_src_B);
 
    *addr = AGX_ZERO_PAGE_ADDRESS;
    *size_B = 4;

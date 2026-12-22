@@ -206,7 +206,7 @@ hk_dgc_graphics(struct hk_cmd_buffer *cmd,
 
    struct agx_ptr roots = hk_pool_alloc(
       cmd, sizeof(struct hk_root_descriptor_table) * views * max, 8);
-   struct agx_ptr args = hk_pool_alloc(cmd, words * 4 * max, 4);
+   struct agx_ptr args = hk_pool_alloc(cmd, (uint64_t)max * words * 4, 4);
    if (!roots.gpu || !args.gpu)
       return;
 
@@ -251,7 +251,7 @@ hk_dgc_graphics(struct hk_cmd_buffer *cmd,
    struct hk_robust_batch *robust = hk_robust_batch_begin(cmd);
 
    for (uint32_t seq = 0; seq < max; ++seq) {
-      uint64_t addr = args.gpu + (seq * words * 4);
+      uint64_t addr = args.gpu + (uint64_t)seq * words * 4;
 
       gfx->dgc.sequence = seq;
       gfx->dgc.index_addr = info->indirectAddress + (seq * layout->vk.stride) +
