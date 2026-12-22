@@ -59,6 +59,10 @@ struct hk_queue {
     * command has waited for those stores yet */
    bool vertex_stores;
 
+   /* G15: a shader of the queue's renders stored, and no command has waited for
+    * the stores to reach memory yet (hk_owes_alias_stores) */
+   bool shader_stores;
+
    /* G15: where the end timestamps the firmware may still owe land, a render
     * pass's and a compute command's, since the last compute command that
     * waited for them (a reset of those queries waits) */
