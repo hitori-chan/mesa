@@ -267,6 +267,14 @@ struct hk_device {
       struct util_dynarray counts;
    } external_bos;
 
+   /* The live sparse buffers by address (hk_find_sparse_range), kept for
+    * VK_EXT_descriptor_heap alone */
+   struct {
+      struct u_rwlock lock;
+      struct rb_tree tree;
+      uint32_t count;
+   } sparse_buffers;
+
    /* Results by the hash of their input (hk_shader.c): the backend's
     * (hk_compile_nir) and the stages lowered (hk_compile_shaders) */
    struct hk_result_cache backend_cache, lower_cache;
@@ -321,6 +329,7 @@ enum hk_perftest {
    HK_PERF_CDMSTATS = BITFIELD64_BIT(41),
    HK_PERF_KEEPVARY = BITFIELD64_BIT(42),
    HK_PERF_TRISUB = BITFIELD64_BIT(43),
+   HK_PERF_DESCHEAP = BITFIELD64_BIT(45),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

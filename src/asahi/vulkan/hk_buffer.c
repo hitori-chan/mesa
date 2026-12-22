@@ -103,6 +103,67 @@ hk_bind_scratch(struct hk_device *dev, struct agx_va *va, unsigned offset_B,
    return VK_SUCCESS;
 }
 
+static int
+hk_sparse_buffer_cmp(const struct rb_node *a, const struct rb_node *b)
+{
+   uint64_t a_addr =
+      rb_node_data(struct hk_buffer, a, sparse_node)->vk.device_address;
+   uint64_t b_addr =
+      rb_node_data(struct hk_buffer, b, sparse_node)->vk.device_address;
+
+   return (a_addr > b_addr) - (a_addr < b_addr);
+}
+
+static int
+hk_sparse_buffer_search(const struct rb_node *node, const void *key)
+{
+   const struct hk_buffer *buffer =
+      rb_node_data(struct hk_buffer, node, sparse_node);
+   uint64_t addr = *(const uint64_t *)key;
+
+   if (addr < buffer->vk.device_address)
+      return 1;
+
+   return addr - buffer->vk.device_address < buffer->vk.size ? 0 : -1;
+}
+
+/* Sparse buffers alone, which few applications have: without one no lock is
+ * taken. The application synchronizes a buffer's creation and destruction with
+ * the descriptors it writes from its address.
+ */
+struct hk_sparse_range
+hk_find_sparse_range(struct hk_device *dev, uint64_t addr)
+{
+   struct hk_sparse_range range = {.ro_addr = addr};
+
+   if (likely(!p_atomic_read_relaxed(&dev->sparse_buffers.count)))
+      return range;
+
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
+
+   struct rb_node *node =
+      rb_tree_search(&dev->sparse_buffers.tree, &addr, hk_sparse_buffer_search);
+   if (node) {
+      const struct hk_buffer *buffer =
+         rb_node_data(struct hk_buffer, node, sparse_node);
+
+      range.ro_addr = agx_rw_addr_to_ro(&dev->dev, addr);
+      range.residency = buffer->residency ? buffer->residency->va->addr : 0;
+      range.offset_B = addr - buffer->vk.device_address;
+   }
+
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
+   return range;
+}
+
+static bool
+hk_tracks_sparse_buffer(const struct hk_device *dev,
+                        const struct hk_buffer *buffer)
+{
+   return buffer->va && dev->vk.enabled_features.descriptorHeap &&
+          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
                 const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer)
@@ -212,6 +273,14 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       }
    }
 
+   if (hk_tracks_sparse_buffer(dev, buffer)) {
+      u_rwlock_wrlock(&dev->sparse_buffers.lock);
+      rb_tree_insert(&dev->sparse_buffers.tree, &buffer->sparse_node,
+                     hk_sparse_buffer_cmp);
+      p_atomic_inc(&dev->sparse_buffers.count);
+      u_rwlock_wrunlock(&dev->sparse_buffers.lock);
+   }
+
    *pBuffer = hk_buffer_to_handle(buffer);
 
    return VK_SUCCESS;
@@ -226,6 +295,13 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    if (!buffer)
       return;
+
+   if (hk_tracks_sparse_buffer(dev, buffer)) {
+      u_rwlock_wrlock(&dev->sparse_buffers.lock);
+      rb_tree_remove(&dev->sparse_buffers.tree, &buffer->sparse_node);
+      p_atomic_dec(&dev->sparse_buffers.count);
+      u_rwlock_wrunlock(&dev->sparse_buffers.lock);
+   }
 
    if (buffer->va) {
       agx_va_free(&dev->dev, buffer->va, true);
