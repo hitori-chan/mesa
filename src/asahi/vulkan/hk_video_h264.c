@@ -685,7 +685,8 @@ hk_h264_fill_sps(const StdVideoH264SequenceParameterSet *sps,
 }
 
 void
-hk_h264_fill_pps(const StdVideoH264PictureParameterSet *pps,
+hk_h264_fill_pps(const StdVideoH264SequenceParameterSet *sps,
+                 const StdVideoH264PictureParameterSet *pps,
                  bool scaling_matrix_present, struct v4l2_ctrl_h264_pps *out)
 {
    memset(out, 0, sizeof(*out));
@@ -698,8 +699,17 @@ hk_h264_fill_pps(const StdVideoH264PictureParameterSet *pps,
    out->num_ref_idx_l1_default_active_minus1 =
       pps->num_ref_idx_l1_default_active_minus1;
    out->weighted_bipred_idc = pps->weighted_bipred_idc;
-   out->pic_init_qp_minus26 = pps->pic_init_qp_minus26;
-   out->pic_init_qs_minus26 = pps->pic_init_qs_minus26;
+
+   /* Both are the PPS's syntax elements, as V4L2 takes them, but FFmpeg adds
+    * QpBdOffset, 6 a bit past 8, to both. pic_init_qs_minus26 tells: it serves
+    * SP and SI slices, which no High profile has, so encoders leave it at 0.
+    */
+   int qp_bias = 6 * sps->bit_depth_luma_minus8;
+   if (pps->pic_init_qs_minus26 <= qp_bias / 2)
+      qp_bias = 0;
+
+   out->pic_init_qp_minus26 = pps->pic_init_qp_minus26 - qp_bias;
+   out->pic_init_qs_minus26 = pps->pic_init_qs_minus26 - qp_bias;
    out->chroma_qp_index_offset = pps->chroma_qp_index_offset;
    out->second_chroma_qp_index_offset = pps->second_chroma_qp_index_offset;
 
