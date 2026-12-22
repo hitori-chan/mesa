@@ -116,6 +116,109 @@ fence_image(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
+/* Whether a scalar is by its form a multiple of a table entry's bytes */
+static bool
+is_entry_multiple(nir_scalar s)
+{
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s) % AGX_G15_TABLE_ENTRY_B == 0;
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(s);
+   if (op != nir_op_iadd && op != nir_op_imul && op != nir_op_amul &&
+       op != nir_op_ishl)
+      return false;
+
+   nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+
+   if (op == nir_op_iadd)
+      return is_entry_multiple(x) && is_entry_multiple(y);
+
+   if (op == nir_op_ishl)
+      return nir_scalar_is_const(y) && nir_scalar_as_uint(y) >= 5 &&
+             nir_scalar_as_uint(y) < 32;
+
+   return (nir_scalar_is_const(x) && is_entry_multiple(x)) ||
+          (nir_scalar_is_const(y) && is_entry_multiple(y));
+}
+
+/* A 32-bit multiple of an entry's bytes by an entry's bytes, right in its low
+ * 27 bits, and in all where no term wraps (*wraps left alone). A constant's
+ * division is signed: -128 becomes -4, an immediate. */
+static nir_def *
+divide_by_entry(nir_builder *b, nir_scalar s, bool *wraps)
+{
+   if (nir_scalar_is_const(s))
+      return nir_imm_int(b, nir_scalar_as_int(s) / AGX_G15_TABLE_ENTRY_B);
+
+   if (nir_scalar_is_alu(s)) {
+      nir_op op = nir_scalar_alu_op(s);
+      bool nuw = nir_def_as_alu(s.def)->no_unsigned_wrap;
+
+      if (op == nir_op_iadd) {
+         nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+
+         if (is_entry_multiple(x) || is_entry_multiple(y)) {
+            *wraps |= !nuw;
+            return nir_iadd(b, divide_by_entry(b, x, wraps),
+                            divide_by_entry(b, y, wraps));
+         }
+      } else if (is_entry_multiple(s)) {
+         nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+         *wraps |= !nuw;
+
+         if (op == nir_op_ishl) {
+            return nir_ishl_imm(b, nir_mov_scalar(b, x),
+                                nir_scalar_as_uint(y) - 5);
+         }
+
+         /* Both may be constants yet, one a multiple */
+         if (!nir_scalar_is_const(y) || !is_entry_multiple(y))
+            SWAP(x, y);
+
+         return nir_imul_imm(b, nir_mov_scalar(b, x),
+                             nir_scalar_as_int(y) / AGX_G15_TABLE_ENTRY_B);
+      }
+   }
+
+   return nir_ushr_imm(b, nir_mov_scalar(b, s), 5);
+}
+
+/*
+ * The entry of a texture or sampler table at a 32-bit byte offset (a multiple
+ * of an entry's bytes), plus add entries. The offsets are sums of indices times
+ * strides, so the division goes into the terms whose form shows them multiples
+ * of an entry: a stride of 128 becomes a factor of 4, not a shift up and one
+ * down.
+ *
+ * The offset itself is in the table, but its terms may wrap 32 bits:
+ * textures[i - 1] comes as i * 128 + 0xffffff80, and textures[i & 0xfffffff] as
+ * i * 128, the mask gone in the product's wrap (nir_opt_algebraic). A term's
+ * division is then right modulo 2^27 only, and so is the sum: the mask makes it
+ * the entry. The texture instructions' widening takes the mask off again
+ * (lower_wide_handle_g15); image writes and descriptor loads need it.
+ */
+nir_def *
+agx_nir_table_entry_g15(nir_builder *b, nir_def *offset_B, unsigned add)
+{
+   nir_scalar s = nir_get_scalar(offset_B, 0);
+
+   /* The passes to come look for a constant entry */
+   if (nir_scalar_is_const(s))
+      return nir_imm_int(b,
+                         nir_scalar_as_uint(s) / AGX_G15_TABLE_ENTRY_B + add);
+
+   bool wraps = false;
+   nir_def *entry = nir_iadd_imm(b, divide_by_entry(b, s, &wraps), add);
+
+   return wraps ? nir_iand_imm(b, entry, AGX_G15_TABLE_ENTRY_MASK) : entry;
+}
+
 static nir_def *
 texture_descriptor_ptr(nir_builder *b, nir_tex_instr *tex)
 {
