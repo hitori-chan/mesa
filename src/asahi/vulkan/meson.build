@@ -18,6 +18,8 @@ hk_files = files(
   'hk_cmd_meta.c',
   'hk_cmd_pool.c',
   'hk_cmd_pool.h',
+  'hk_descriptor_heap.c',
+  'hk_descriptor_heap.h',
   'hk_descriptor_set.h',
   'hk_descriptor_set.c',
   'hk_descriptor_set_layout.c',

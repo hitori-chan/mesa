@@ -158,6 +158,14 @@ hk_binding_has_fetch_entry_g15(const struct hk_descriptor_set_binding_layout *b)
           b->stride >= sizeof(struct hk_sampled_image_descriptor_g15_fetch);
 }
 
+/* The fetch entry of a texture whose integer minimum LOD is min_lod */
+void hk_g15_fetch_entry(struct agx_texture_packed *fetch,
+                        const struct agx_texture_packed *tex, uint16_t min_lod);
+
+/* A custom border whose view's format is not known */
+void hk_g15_pack_border_no_format(struct agx_border_packed *out,
+                                  const uint32_t in[4]);
+
 /* This has to match nir_address_format_64bit_bounded_global */
 struct hk_buffer_address {
    uint64_t base_addr;

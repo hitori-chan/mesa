@@ -799,9 +799,9 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
    };
 }
 
-static VkResult
-hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
-                   const VkImageViewCreateInfo *pCreateInfo)
+static void
+hk_image_view_init_planes(struct hk_device *dev, struct hk_image_view *view,
+                          const VkImageViewCreateInfo *pCreateInfo)
 {
    VK_FROM_HANDLE(hk_image, image, pCreateInfo->image);
    memset(view, 0, sizeof(*view));
@@ -838,6 +838,40 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
             hk_image_aspects_to_plane(image, 1u << aspect_bit);
       }
    }
+}
+
+void
+hk_image_view_init_heap(struct hk_device *dev, struct hk_image_view *view,
+                        const VkImageViewCreateInfo *pCreateInfo,
+                        VkDescriptorType type)
+{
+   hk_image_view_init_planes(dev, view, pCreateInfo);
+
+   for (unsigned p = 0; p < view->plane_count; p++) {
+      switch (type) {
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         pack_texture(view, p, HK_DESC_USAGE_STORAGE,
+                      &view->planes[p].ro_storage);
+         pack_pbe(dev, view, p, HK_DESC_USAGE_STORAGE, &view->planes[p].storage,
+                  &view->planes[p].storage_g15_sw);
+         break;
+
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         pack_texture(view, p, HK_DESC_USAGE_INPUT, &view->planes[p].ia);
+         break;
+
+      default:
+         pack_texture(view, p, HK_DESC_USAGE_SAMPLED, &view->planes[p].sampled);
+         break;
+      }
+   }
+}
+
+static VkResult
+hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
+                   const VkImageViewCreateInfo *pCreateInfo)
+{
+   hk_image_view_init_planes(dev, view, pCreateInfo);
 
    /* Fill in each view plane separately */
    for (unsigned p = 0; p < view->plane_count; p++) {

@@ -60,6 +60,39 @@ hk_get_buffer_format_features(struct hk_physical_device *pdev,
    return features;
 }
 
+static void
+buffer_view_swizzle(enum pipe_format format, uint8_t swizzle[4])
+{
+   /* Broadcast depth and stencil */
+   bool zs = util_format_is_depth_or_stencil(format);
+   assert(!util_format_is_depth_and_stencil(format) &&
+          "separate stencil always used");
+
+   for (unsigned c = 0; c < 4; ++c)
+      swizzle[c] = zs ? 0 : util_format_description(format)->swizzle[c];
+}
+
+void
+hk_pack_texel_buffer_g15(enum pipe_format format, uint64_t ro_addr,
+                         uint64_t rw_addr, uint32_t elements,
+                         struct agx_texture_packed *tex,
+                         struct agx_pbe_packed *pbe)
+{
+   uint8_t swizzle[4];
+   buffer_view_swizzle(format, swizzle);
+
+   /* As hk_CreateBufferView: a 16 B aligned base and a tail in texels */
+   assert((ro_addr & 0xf) == (rw_addr & 0xf));
+   uint32_t tail_B = ro_addr & 0xf;
+   uint32_t tail_el = tail_B / util_format_get_blocksize(format);
+   assert(tail_el * util_format_get_blocksize(format) == tail_B &&
+          "must be texel aligned");
+
+   agx_pack_buffer_texture_g15(tex, format, swizzle, ro_addr - tail_B, elements,
+                               tail_el);
+   agx_pack_buffer_pbe_g15(pbe, format, rw_addr - tail_B, elements, tail_el);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
                     const VkAllocationCallbacks *pAllocator,
@@ -77,23 +110,8 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
    enum pipe_format format = hk_format_to_pipe_format(view->vk.format);
    const struct util_format_description *desc = util_format_description(format);
 
-   uint8_t format_swizzle[4] = {
-      desc->swizzle[0],
-      desc->swizzle[1],
-      desc->swizzle[2],
-      desc->swizzle[3],
-   };
-
-   if (util_format_is_depth_or_stencil(format)) {
-      assert(!util_format_is_depth_and_stencil(format) &&
-             "separate stencil always used");
-
-      /* Broadcast depth and stencil */
-      format_swizzle[0] = 0;
-      format_swizzle[1] = 0;
-      format_swizzle[2] = 0;
-      format_swizzle[3] = 0;
-   }
+   uint8_t format_swizzle[4];
+   buffer_view_swizzle(format, format_swizzle);
 
    /* Decompose the offset into a multiple of 16-bytes (which we can include in
     * the address) and an extra texel-aligned tail offset of up to 15 bytes.
@@ -110,10 +128,9 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
           "must be texel aligned");
 
    if (device->dev.params.gpu_generation >= 15) {
-      agx_pack_buffer_texture_g15(&view->tex, format, format_swizzle, ro_base,
-                                  view->vk.elements, tail_offset_el);
-      agx_pack_buffer_pbe_g15(&view->pbe, format, rw_base, view->vk.elements,
-                              tail_offset_el);
+      hk_pack_texel_buffer_g15(format, ro_base + tail_offset_B,
+                               rw_base + tail_offset_B, view->vk.elements,
+                               &view->tex, &view->pbe);
 
       /* A sparse residency buffer's fetch reads its page's bit: the view's
        * texel x is at head_offset_B + (tail_offset_el + x) * blocksize

@@ -113,8 +113,10 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
 
    save->vb0 = cmd->state.gfx.vb[0];
 
+   save->heap = desc->heap;
+   save->set0_addr = desc->root.sets[0];
    save->desc0 = desc->sets[0];
-   save->has_push_desc0 = desc->push[0];
+   save->has_push_desc0 = desc->push[0] && !desc->heap;
    if (save->has_push_desc0)
       save->push_desc0 = *desc->push[0];
 
@@ -158,7 +160,13 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
    desc->root_dirty = true;
 
-   if (save->desc0) {
+   if (save->heap) {
+      /* Meta binds set 0 alone, which is the resource heap's place */
+      desc->heap = true;
+      desc->sets[0] = NULL;
+      desc->root.sets[0] = save->set0_addr;
+      desc->push_dirty &= ~BITFIELD_BIT(0);
+   } else if (save->desc0) {
       desc->sets[0] = save->desc0;
       desc->root.sets[0] = hk_descriptor_set_addr(save->desc0);
       desc->sets_dirty |= BITFIELD_BIT(0);
