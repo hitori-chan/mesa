@@ -187,7 +187,7 @@ hk_cmd_buffer_alloc_bo(struct hk_cmd_buffer *cmd, bool usc,
 }
 
 struct agx_ptr
-hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
+hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint64_t size,
                        uint32_t alignment, bool usc)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -254,7 +254,7 @@ hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
 }
 
 uint64_t
-hk_pool_upload(struct hk_cmd_buffer *cmd, const void *data, uint32_t size,
+hk_pool_upload(struct hk_cmd_buffer *cmd, const void *data, uint64_t size,
                uint32_t alignment)
 {
    struct agx_ptr T = hk_pool_alloc(cmd, size, alignment);

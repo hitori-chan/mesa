@@ -32,6 +32,7 @@
 
 #include "asahi/genxml/agx_pack.h"
 #include "asahi/libagx/compression.h"
+#include "asahi/libagx/heap.h"
 #include "asahi/libagx/libagx.h"
 #include "asahi/libagx/query.h"
 #include "asahi/libagx/tessellator.h"
@@ -1402,9 +1403,9 @@ hk_upload_vertex_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       params.outputs = vs->b.info.outputs;
 
       if (!indirect) {
-         uint32_t verts = draw.b.count[0], instances = draw.b.count[1];
-         unsigned vb_size =
-            poly_tcs_in_size(verts * instances, vs->b.info.outputs);
+         /* poly_tcs_in_size, in 64 bits */
+         uint64_t verts = (uint64_t)draw.b.count[0] * draw.b.count[1];
+         uint64_t vb_size = verts * poly_tcs_in_size(1, vs->b.info.outputs);
 
          /* Allocate if there are any outputs, or use the null sink to trap
           * reads if there aren't. Those reads are undefined but should not
@@ -1586,9 +1587,8 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    params.count_buffer_stride = count->info.gs.count_words * 4;
 
    if (!count->info.gs.prefix_sum && params.count_buffer_stride) {
-      struct agx_ptr T = hk_pool_alloc(cmd, 16, 4);
-      memset(T.cpu, 0, 16);
-      params.count_buffer = T.gpu;
+      static const uint32_t zero[4] = {0};
+      params.count_buffer = hk_pool_upload(cmd, zero, sizeof(zero), 4);
    }
 
    struct poly_gs_info *gsi = &count->info.gs;
@@ -1608,7 +1608,8 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       poly_geometry_params_set_draw(&params, mode, gsi->shape, gsi->max_indices,
                                     draw.b.count[0], draw.b.count[1]);
 
-      unsigned size = params.input_primitives * params.count_buffer_stride;
+      uint64_t size =
+         (uint64_t)params.input_primitives * params.count_buffer_stride;
       if (count->info.gs.prefix_sum && size) {
          params.count_buffer = hk_pool_alloc(cmd, size, 4).gpu;
       }
@@ -1618,7 +1619,7 @@ hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 
       if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
          params.output_index_buffer =
-            hk_pool_alloc(cmd, cmd->geom_index_count * 4, 4).gpu;
+            hk_pool_alloc(cmd, (uint64_t)cmd->geom_index_count * 4, 4).gpu;
 
          cmd->geom_index_buffer = params.output_index_buffer;
       }
@@ -1683,9 +1684,9 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
       unsigned in_patches = draw.b.count[0] / args.input_patch_size;
       unsigned unrolled_patches = in_patches * draw.b.count[1];
 
-      uint32_t tcs_B = unrolled_patches * args.tcs_stride_el * 4;
-      uint32_t factors_B =
-         unrolled_patches * poly_tess_hw_factor_size(quad, fp32);
+      uint64_t tcs_B = (uint64_t)unrolled_patches * args.tcs_stride_el * 4;
+      uint64_t factors_B =
+         (uint64_t)unrolled_patches * poly_tess_hw_factor_size(quad, fp32);
 
       args.tcs_buffer = hk_pool_alloc(cmd, tcs_B, 4).gpu;
       args.patches_per_instance = in_patches;
@@ -1712,18 +1713,18 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
       unsigned in_patches = draw.b.count[0] / args.input_patch_size;
       unsigned unrolled_patches = in_patches * draw.b.count[1];
 
-      uint32_t alloc = 0;
-      uint32_t tcs_out_offs = alloc;
-      alloc += unrolled_patches * args.tcs_stride_el * sizeof(uint32_t);
+      uint64_t alloc = 0;
+      uint64_t tcs_out_offs = alloc;
+      alloc += (uint64_t)unrolled_patches * args.tcs_stride_el * 4;
 
-      uint32_t patch_coord_offs = alloc;
+      uint64_t patch_coord_offs = alloc;
       alloc += unrolled_patches * sizeof(uint32_t);
 
-      uint32_t count_offs = alloc;
+      uint64_t count_offs = alloc;
       alloc += unrolled_patches * sizeof(uint32_t);
 
       /* Single API draw */
-      uint32_t draw_offs = alloc;
+      uint64_t draw_offs = alloc;
       alloc += draw_stride_B;
 
       struct agx_ptr blob = hk_pool_alloc(cmd, alloc, 4);
@@ -4939,6 +4940,43 @@ hk_g15_vdm_call(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cmd->state.gfx.dirty |= HK_DIRTY_VARYINGS;
 }
 
+/* Whether every count of a direct draw whose vertex stages run as compute fits
+ * (LIBAGX_MAX_UNROLLED). A hardware vertex stage takes any draw.
+ */
+static bool
+hk_unrolled_draw_fits(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
+   bool tess = gfx->shaders[MESA_SHADER_TESS_EVAL];
+
+   if (!tess && !gs)
+      return true;
+
+   uint64_t verts = (uint64_t)draw->b.count[0] * draw->b.count[1];
+   if (verts > LIBAGX_MAX_UNROLLED)
+      return false;
+
+   if (tess) {
+      struct hk_shader *tcs =
+         hk_only_variant(gfx->shaders[MESA_SHADER_TESS_CTRL]);
+      uint32_t in = cmd->vk.dynamic_graphics_state.ts.patch_control_points;
+
+      return verts / MAX2(in, 1) * tcs->info.tess.tcs_output_patch_size <=
+             LIBAGX_MAX_UNROLLED;
+   }
+
+   const struct poly_gs_info *gsi = &hk_count_gs_variant(gs)->info.gs;
+   if (gsi->shape != POLY_GS_SHAPE_DYNAMIC_INDEXED)
+      return true;
+
+   /* The index buffer the shader writes, 4 bytes an index */
+   uint64_t prims = (uint64_t)u_decomposed_prims_for_vertices(
+                       hk_gs_in_prim(cmd), draw->b.count[0]) *
+                    draw->b.count[1];
+   return prims * gsi->max_indices <= UINT32_MAX / 4;
+}
+
 void
 hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
 {
@@ -4949,6 +4987,12 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
    if (!agx_is_indirect(draw_.b) &&
        (draw_.b.count[0] == 0 || draw_.b.count[1] == 0))
       return;
+
+   /* Too large a draw for its vertex stages' buffers is out of memory */
+   if (!agx_is_indirect(draw_.b) && !hk_unrolled_draw_fits(cmd, &draw_)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
 
    draw_.restart = dyn->ia.primitive_restart_enable && draw_.indexed;
    draw_.index_size = cmd->state.gfx.index.size;
@@ -5124,7 +5168,7 @@ uint64_t
 hk_predicate_args(struct hk_cmd_buffer *cmd, uint64_t in, uint64_t count,
                   uint32_t n, uint32_t stride_B, uint32_t words, bool gfx)
 {
-   uint64_t out = hk_pool_alloc(cmd, words * 4 * n, 4).gpu;
+   uint64_t out = hk_pool_alloc(cmd, (uint64_t)n * words * 4, 4).gpu;
 
    libagx_predicate_indirect(
       cmd, agx_1d(n), gfx ? AGX_BARRIER_ALL | AGX_PREGFX : AGX_BARRIER_ALL, out,
