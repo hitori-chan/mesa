@@ -127,6 +127,14 @@ g15_barrier_retire(struct hk_device *dev)
    return dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, HOSTBARRIER);
 }
 
+/* Whether a read through another address may miss what the queue's renders
+ * stored */
+static bool
+hk_owes_alias_stores(struct hk_device *dev, const struct hk_queue *queue)
+{
+   return queue->shader_stores && p_atomic_read(&dev->va_alias);
+}
+
 /* A BO a submission holds: a render chain's arrays, or a scratch buffer
  * (hk_queue_hold_scratch) */
 struct hk_held_bo {
@@ -328,10 +336,6 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    if (cs->cr.process_empty_tiles)
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
-   /* Only G15's kernel knows the flags; G13's rejects them */
-   if (cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15)
-      c->flags |= DRM_ASAHI_RENDER_WAIT_STORES;
-
    /* A render with no dependency on render work before it may run its vertex
     * stage under the earlier renders' fragment stages: one through images or
     * of execution only counts only if its vertex side accesses images or
@@ -343,11 +347,24 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    bool pending = cs->cr.vertex_dep_image || cs->cr.vertex_dep_exec ||
                   queue->vertex_dep_pending ||
                   (queue->head_carry & HK_HEAD_SOFT);
+
+   /* A render's shaders' stores reach memory after its retire. Until then only
+    * the address they were made at finds them, in the GPU's caches: with
+    * aliases (hk_va_alias_on), the next command waits for them, whatever the
+    * barriers, which keep no count of a dependency on the fragment stage alone.
+    */
+   bool wait_stores = cs->cr.wait_stores || hk_owes_alias_stores(dev, queue);
    bool overlap =
       !cs->cr.vertex_dep && !(queue->head_carry & HK_HEAD_DEP) &&
       !(pending && (cs->cr.vertex_images || cs->cr.vertex_stores)) &&
-      !cs->cr.wait_stores && dev->dev.params.gpu_generation >= 15 &&
+      !wait_stores && dev->dev.params.gpu_generation >= 15 &&
       !HK_PERF(dev, NOOVERLAP);
+
+   /* Only G15's kernel knows the flags; G13's rejects them */
+   if (wait_stores && dev->dev.params.gpu_generation >= 15) {
+      c->flags |= DRM_ASAHI_RENDER_WAIT_STORES;
+      queue->shader_stores = false;
+   }
 
    if (overlap)
       c->flags |= DRM_ASAHI_RENDER_OVERLAP_VERTEX;
@@ -1540,6 +1557,7 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
 
       merged->writes_layer |= cs->writes_layer;
       merged->mesh_hw_barrier |= cs->mesh_hw_barrier;
+      merged->fs_stores |= cs->fs_stores;
       merged->uses_sampler_heap |= cs->uses_sampler_heap;
       merged->ray_unit_vs |= cs->ray_unit_vs;
       merged->ray_unit_fs |= cs->ray_unit_fs;
@@ -1657,7 +1675,8 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
        * firmware's post-process, which the frames of a game with dozens
        * of switches spend most of their time in. A retired render's
        * attachments are as good as a later pass sees them; its end
-       * timestamps and its vertex stage's stores are not there yet.
+       * timestamps and its vertex stage's stores are not there yet, nor its
+       * fragment stage's at another address.
        */
       bool g15 = dev->dev.params.gpu_generation >= 15;
       bool owed_rd =
@@ -1668,7 +1687,8 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
                                   queue->ts_cdm_lo, queue->ts_cdm_hi);
 
       if (g15_barrier_retire(dev) && !cs->cr.wait_stores &&
-          !queue->vertex_stores && !owed_rd)
+          !queue->vertex_stores && !hk_owes_alias_stores(dev, queue) &&
+          !owed_rd)
          cmd.flags |= DRM_ASAHI_COMPUTE_BARRIER_RETIRE;
 
       /* The queue's next compute command starts at the last one's
@@ -1681,8 +1701,10 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
        * post-process without the retire flag, and past the compute
        * commands' with the stores flag. Its own end timestamp comes later.
        */
-      if (!(cmd.flags & DRM_ASAHI_COMPUTE_BARRIER_RETIRE))
+      if (!(cmd.flags & DRM_ASAHI_COMPUTE_BARRIER_RETIRE)) {
          queue->ts_rd_lo = queue->ts_rd_hi = 0;
+         queue->shader_stores = false;
+      }
       if (cmd.flags & DRM_ASAHI_COMPUTE_WAIT_STORES)
          queue->ts_cdm_lo = queue->ts_cdm_hi = 0;
       if (g15 && cs->timestamp.end.handle)
@@ -1718,6 +1740,7 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
       cmd.flags |= ray_stages;
 
       queue->vertex_stores |= cs->cr.vertex_stores;
+      queue->shader_stores |= cs->fs_stores || cs->cr.vertex_stores;
       queue->compute_pending = false;
       if (dev->dev.params.gpu_generation >= 15 && cs->timestamp.end.handle)
          hk_range_add(&queue->ts_rd_lo, &queue->ts_rd_hi,
