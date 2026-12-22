@@ -1722,11 +1722,11 @@ hk_video_configure(struct hk_device *dev, struct hk_video_session *s,
    int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
    if (hk_video_ioctl(dev, s->fd, VIDIOC_STREAMON, &type, "STREAMON OUTPUT"))
       return false;
+   s->streaming = true; /* hk_video_unconfigure stops both, or the one on */
    type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
    if (hk_video_ioctl(dev, s->fd, VIDIOC_STREAMON, &type, "STREAMON CAPTURE"))
       return false;
 
-   s->streaming = true;
    s->layout = *layout;
    return true;
 }
