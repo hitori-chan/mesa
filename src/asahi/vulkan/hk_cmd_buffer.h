@@ -156,6 +156,11 @@ struct hk_root_descriptor_table {
    /* Start index in dynamic_buffers where each set starts */
    uint8_t set_dynamic_buffer_start[HK_MAX_SETS];
 
+   /* G15: the sampler a heap shader's fetches name (HK_HEAP_ROOT), a 32 B
+    * table entry, so the table is 32 B aligned (HK_ROOT_ALIGNMENT) */
+   struct agx_sampler_packed txf_sampler;
+   uint32_t _pad_txf_sampler[6];
+
    /* The vertex input of a vertex shader reading more than HK_ROOT_ATTRIBS
     * slots, last */
    struct {
@@ -164,6 +169,14 @@ struct hk_root_descriptor_table {
       uint32_t strides[AGX_MAX_ATTRIBS];
    } vi32;
 };
+
+#define HK_ROOT_ALIGNMENT 32
+static_assert(offsetof(struct hk_root_descriptor_table, txf_sampler) %
+                    HK_ROOT_ALIGNMENT ==
+                 0,
+              "a table entry");
+static_assert(sizeof(struct hk_root_descriptor_table) % HK_ROOT_ALIGNMENT == 0,
+              "device-generated commands lay the tables out back to back");
 
 /* helper macro for computing root descriptor byte offsets */
 #define hk_root_descriptor_offset(member)                                      \
@@ -204,6 +217,10 @@ struct hk_descriptor_state {
    uint32_t set_sizes[HK_MAX_SETS];
    struct hk_descriptor_set *sets[HK_MAX_SETS];
    uint32_t sets_dirty;
+
+   /* The root's first HK_HEAP_SETS sets are the descriptor heaps' addresses
+    * (hk_descriptor_heap.h): no set is bound */
+   bool heap;
 
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    uint32_t push_dirty;
@@ -1519,6 +1536,8 @@ struct hk_meta_save {
    struct hk_addr_range vb0;
    struct hk_descriptor_set *desc0;
    bool has_push_desc0;
+   bool heap;
+   uint64_t set0_addr;
    enum agx_visibility_mode occlusion;
    uint64_t cond_addr;
    struct hk_push_descriptor_set push_desc0;
@@ -1554,6 +1573,10 @@ void hk_cmd_dispatch_indirect_addr(VkCommandBuffer commandBuffer,
 
 void hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *pRenderingInfo);
+
+/* The heaps a secondary command buffer inherits (hk_descriptor_heap.c) */
+void hk_cmd_buffer_begin_heaps(struct hk_cmd_buffer *cmd,
+                               const VkCommandBufferBeginInfo *pBeginInfo);
 
 uint64_t hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
                                    VkPipelineBindPoint bind_point);
