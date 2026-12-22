@@ -1919,7 +1919,7 @@ wsi_wl_surface_get_support(VkIcdSurfaceBase *surface,
  */
 #define WSI_WL_BUMPED_NUM_IMAGES 4
 
-/* Catch-all. 3 images is a sound default for everything except MAILBOX. */
+/* Catch-all. 3 images is a sound default for everything except MAILBOX and IMMEDIATE. */
 #define WSI_WL_DEFAULT_NUM_IMAGES 3
 
 static uint32_t
@@ -1927,7 +1927,13 @@ wsi_wl_surface_get_min_image_count(struct wsi_wl_display *display,
                                    const VkSurfacePresentModeKHR *present_mode)
 {
    if (present_mode) {
-      return present_mode->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ?
+      /* A compositor that scans the client's buffers out holds one on the
+       * screen, one in the flip under way and the last one committed. A mode
+       * that does not wait for the refresh needs a fourth to draw into, and
+       * IMMEDIATE is that wherever the flip does not tear.
+       */
+      return present_mode->presentMode == VK_PRESENT_MODE_MAILBOX_KHR ||
+             present_mode->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ?
              WSI_WL_BUMPED_NUM_IMAGES : WSI_WL_DEFAULT_NUM_IMAGES;
    }
 
@@ -3990,10 +3996,11 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
     * wsi_wl_surface_get_min_image_count(), so skip any attempt to bump the counts. */
    if (wsi_wl_surface->display->fifo_manager && !uses_present_mode_group) {
       /* With proper FIFO, we return a lower minImageCount to make FIFO viable without requiring the use of KHR_present_wait.
-       * The image count for MAILBOX should be bumped for performance reasons in this case.
+       * The image count for MAILBOX and IMMEDIATE should be bumped for performance reasons in this case.
        * This matches strategy for X11. */
       const VkSurfacePresentModeKHR mode =
-            { VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR, NULL, pCreateInfo->presentMode };
+            { VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR, NULL,
+              wsi_swapchain_get_present_mode(wsi_device, pCreateInfo) };
 
       uint32_t min_images = wsi_wl_surface_get_min_image_count(wsi_wl_surface->display, &mode);
       bool requires_image_count_bump = min_images == WSI_WL_BUMPED_NUM_IMAGES;
