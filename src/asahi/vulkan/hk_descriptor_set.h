@@ -154,8 +154,14 @@ struct hk_descriptor_pool {
 
    struct list_head sets;
 
+   /* Host-only pools have no BO, only mapped_ptr */
    struct agx_bo *bo;
    uint8_t *mapped_ptr;
+
+   /* The addresses the heap hands out: the BO's, or in a host-only pool, which
+    * has none, offsets
+    */
+   uint64_t base_addr, size;
    struct util_vma_heap heap;
 };
 
