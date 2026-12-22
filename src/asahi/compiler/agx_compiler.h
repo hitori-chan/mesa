@@ -658,6 +658,18 @@ typedef struct {
    bool has_spill_pcopy_reserved;
    unsigned spill_pcopy_base;
 
+   /* AGX_G15_SPILL=edge, in a program over the file with the spiller's
+    * registers held back: the copies between spill slots find theirs on their
+    * edge (emit_edge_copies), so agx_ra holds only what is used throughout,
+    * r0's halves (low_held is what it counts for them) and the table base
+    * pairs */
+   bool edge_temps;
+   unsigned low_held;
+
+   /* ...and the first of the two slots past the allocator's that save a
+    * register around such copies */
+   unsigned edge_save_slot;
+
    /* Stats for shader-db */
    unsigned loop_count;
    unsigned max_reg;
@@ -1160,11 +1172,14 @@ void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 
 /* The registers agx_spill holds back below those it fills, in 16-bit halves:
  * its temporaries for memory-memory swaps, or G15's table base pairs, which RA
- * reserves with everything below their end */
+ * reserves with everything below their end; under AGX_G15_SPILL=edge what
+ * agx_ra holds alone */
 static inline unsigned
 agx_spill_reserved(const agx_context *ctx, bool remat_only)
 {
-   if (ctx->g15_tex_base)
+   if (ctx->edge_temps)
+      return ctx->low_held + (ctx->g15_tex_base ? 8 : 0);
+   else if (ctx->g15_tex_base)
       return AGX_G15_TEX_BASE_REG + 8;
    else
       return remat_only ? 2 : 8;
@@ -1261,6 +1276,13 @@ void agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
 void agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
                                    unsigned n, unsigned num_regs,
                                    unsigned temp);
+
+/* The copies of n whose destinations are memory, through the pairs of halves
+ * temp: a copy through temp[0], a swap through temp[1] and temp[2] (the first
+ * may be one of them) */
+void agx_emit_memory_copies(agx_builder *b, struct agx_copy *copies,
+                            unsigned n, unsigned num_regs,
+                            const unsigned temp[3]);
 
 void agx_compute_liveness(agx_context *ctx);
 void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
