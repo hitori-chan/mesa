@@ -9,6 +9,7 @@
 #include "hk_device_memory.h"
 #include "hk_private.h"
 
+#include "util/rb_tree.h"
 #include "agx_abi.h"
 #include "vk_buffer.h"
 
@@ -45,6 +46,9 @@ struct hk_buffer {
     * scratch page there.
     */
    bool unbound_unmapped;
+
+   /** A sparse buffer's node in hk_device::sparse_buffers, by address */
+   struct rb_node sparse_node;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_buffer, vk.base, VkBuffer,
@@ -81,6 +85,21 @@ hk_buffer_addr_range(const struct hk_buffer *buffer, uint64_t offset,
       .range = vk_buffer_range(&buffer->vk, offset, range),
    };
 }
+
+/* What a descriptor made from a device address alone needs of the buffer
+ * there, if that buffer is sparse */
+struct hk_sparse_range {
+   /* The address the shader reads: the read-only alias of a sparse buffer's,
+    * whose unbound pages read zero (hk_buffer_address), else the address */
+   uint64_t ro_addr;
+
+   /* The residency bitmap (hk_buffer::residency), or 0, and the address's
+    * offset in the buffer */
+   uint64_t residency, offset_B;
+};
+
+struct hk_sparse_range hk_find_sparse_range(struct hk_device *dev,
+                                            uint64_t addr);
 
 VkResult hk_bind_scratch(struct hk_device *dev, struct agx_va *va,
                          unsigned offs_B, size_t size_B, bool is_sparse);
