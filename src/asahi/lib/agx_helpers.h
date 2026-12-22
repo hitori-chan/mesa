@@ -245,6 +245,12 @@ agx_pbe_g15_ms_view(struct AGX_PBE_G15 *cfg, const struct ail_layout *layout,
  * software), in the fourth word of the PBE's 32 B slot. A multisampled image's
  * is its linear view's (agx_pbe_g15_ms_view); level_offset_B is the image
  * level's offset from the PBE's address.
+ *
+ * The hardware reads that word too when the PBE is extended, with several mip
+ * levels: with its bit 7, here one of the level's offset, a store to a
+ * R10G10B10A2_UNORM image writes a value v as v * 8192 mod 1024 (1.0 as 0). So
+ * only the formats of an image atomic get the word, one 32-bit channel or a
+ * 64-bit one (bound as R32G32), whose stores it leaves alone.
  */
 static inline void
 agx_pack_pbe_g15_software(void *out, const struct ail_layout *layout,
@@ -266,6 +272,9 @@ agx_pack_pbe_g15_software(void *out, const struct ail_layout *layout,
          cfg.sample_size_log2 =
             util_logbase2(util_format_get_blocksize(format));
       }
+   } else if (ail_pixel_format[format].channels != AGX_CHANNELS_R32 &&
+              ail_pixel_format[format].channels != AGX_CHANNELS_R32G32) {
+      memset(out, 0, AGX_PBE_G15_SOFTWARE_LENGTH);
    } else {
       agx_pack(out, PBE_G15_SOFTWARE, cfg) {
          cfg.level_offset = level_offset_B;

@@ -512,8 +512,8 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
  * A multisampled image is stored to (an image store, an atomic or a spilled
  * render target) through a linear 2D view of its samples, as on G13: G15 has
  * no multisampled image write. sw gets the software words libagx's texel
- * addressing reads (PBE G15 software); the hardware reads that word of a
- * multisampled or compressed PBE, so the end-of-tile PBEs keep it zero.
+ * addressing reads (PBE G15 software); the hardware reads that word of
+ * an extended PBE, so the end-of-tile PBEs keep it zero.
  */
 static void
 pack_pbe_g15(struct hk_device *dev, struct hk_image_view *view,
