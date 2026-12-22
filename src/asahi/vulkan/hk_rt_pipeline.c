@@ -28,6 +28,7 @@
 #include "vk_log.h"
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
+#include "vk_sampler.h"
 
 struct hk_rt_stage_shader {
    struct vk_shader vk;
@@ -35,6 +36,12 @@ struct hk_rt_stage_shader {
    /* Its NIR's content, never 0: a null group's */
    uint64_t id;
    struct vk_pipeline_robustness_state rs;
+
+   /* What of its flags the kernel needs, and a descriptor heap shader's
+    * embedded samplers, which its NIR numbers */
+   VkShaderCreateFlagsEXT flags;
+   struct vk_sampler_state *samplers;
+   uint32_t sampler_count;
 
    void *nir;
    uint32_t nir_size;
@@ -47,6 +54,7 @@ hk_rt_stage_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
    struct hk_rt_stage_shader *s =
       container_of(vk_shader, struct hk_rt_stage_shader, vk);
 
+   free(s->samplers);
    free(s->nir);
    vk_shader_free(vk_dev, pAllocator, &s->vk);
 }
@@ -63,6 +71,9 @@ hk_rt_stage_serialize(struct vk_device *vk_dev,
    blob_write_uint64(blob, s->id);
    blob_write_uint32(blob, vk_shader->stack_size);
    blob_write_bytes(blob, &s->rs, sizeof(s->rs));
+   blob_write_uint32(blob, s->flags);
+   blob_write_uint32(blob, s->sampler_count);
+   blob_write_bytes(blob, s->samplers, s->sampler_count * sizeof(*s->samplers));
    blob_write_uint32(blob, s->nir_size);
    blob_write_bytes(blob, s->nir, s->nir_size);
 
@@ -123,27 +134,36 @@ static const struct vk_shader_ops hk_rt_stage_ops = {
 };
 
 static VkResult
-hk_rt_stage_init(struct hk_device *dev, mesa_shader_stage stage, uint64_t id,
-                 uint32_t stack_size,
-                 const struct vk_pipeline_robustness_state *rs, const void *nir,
-                 uint32_t nir_size, const VkAllocationCallbacks *pAllocator,
+hk_rt_stage_init(struct hk_device *dev,
+                 const struct vk_shader_compile_info *info, uint64_t id,
+                 uint32_t stack_size, const void *nir, uint32_t nir_size,
+                 const VkAllocationCallbacks *pAllocator,
                  struct vk_shader **shader_out)
 {
    struct hk_rt_stage_shader *s = vk_shader_zalloc(
-      &dev->vk, &hk_rt_stage_ops, stage, pAllocator, sizeof(*s));
+      &dev->vk, &hk_rt_stage_ops, info->stage, pAllocator, sizeof(*s));
    if (s == NULL)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   const size_t samplers_size =
+      info->embedded_sampler_count * sizeof(*s->samplers);
+
    s->nir = malloc(nir_size);
-   if (s->nir == NULL) {
-      vk_shader_free(&dev->vk, pAllocator, &s->vk);
+   s->samplers = samplers_size ? malloc(samplers_size) : NULL;
+   if (s->nir == NULL || (samplers_size && s->samplers == NULL)) {
+      hk_rt_stage_destroy(&dev->vk, &s->vk, pAllocator);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
    memcpy(s->nir, nir, nir_size);
    s->nir_size = nir_size;
    s->id = id;
-   s->rs = *rs;
+   s->rs = *info->robustness;
+
+   s->flags = info->flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
+   s->sampler_count = info->embedded_sampler_count;
+   if (samplers_size)
+      memcpy(s->samplers, info->embedded_samplers, samplers_size);
 
    /* Its frame in a dispatcher kernel (tier 2); an inlining kernel's
     * scratch is sized when it is linked
@@ -175,6 +195,15 @@ hk_rt_stage_create(struct hk_device *dev,
    _mesa_blake3_init(&ctx);
    _mesa_blake3_update(&ctx, &stage, sizeof(stage));
    _mesa_blake3_update(&ctx, blob.data, blob.size);
+
+   if (hk_uses_heaps(info)) {
+      static const char heap[] = "descriptor heap";
+      _mesa_blake3_update(&ctx, heap, sizeof(heap));
+      _mesa_blake3_update(
+         &ctx, info->embedded_samplers,
+         info->embedded_sampler_count * sizeof(*info->embedded_samplers));
+   }
+
    _mesa_blake3_final(&ctx, hash);
 
    uint64_t id;
@@ -182,9 +211,9 @@ hk_rt_stage_create(struct hk_device *dev,
    if (id == 0)
       id = 1;
 
-   VkResult result = hk_rt_stage_init(
-      dev, info->stage, id, hk_nir_rt_stage_stack_size(info->nir),
-      info->robustness, blob.data, blob.size, pAllocator, shader_out);
+   VkResult result =
+      hk_rt_stage_init(dev, info, id, hk_nir_rt_stage_stack_size(info->nir),
+                       blob.data, blob.size, pAllocator, shader_out);
    blob_finish(&blob);
    return result;
 }
@@ -228,13 +257,25 @@ hk_rt_stage_deserialize(struct hk_device *dev, struct blob_reader *blob,
    struct vk_pipeline_robustness_state rs;
    blob_copy_bytes(blob, &rs, sizeof(rs));
 
+   struct vk_shader_compile_info info = {
+      .stage = stage,
+      .robustness = &rs,
+   };
+   info.flags = blob_read_uint32(blob);
+   info.embedded_sampler_count = blob_read_uint32(blob);
+
+   size_t samplers_size =
+      info.embedded_sampler_count * sizeof(struct vk_sampler_state);
+   const void *samplers = blob_read_bytes(blob, samplers_size);
+
    uint32_t nir_size = blob_read_uint32(blob);
    const void *nir = blob_read_bytes(blob, nir_size);
 
    if (blob->overrun || id == 0)
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
 
-   return hk_rt_stage_init(dev, stage, id, stack_size, &rs, nir, nir_size,
+   info.embedded_samplers = samplers;
+   return hk_rt_stage_init(dev, &info, id, stack_size, nir, nir_size,
                            pAllocator, shader_out);
 }
 
@@ -333,6 +374,17 @@ hk_merge_robustness(struct vk_pipeline_robustness_state *rs,
    rs->null_storage_buffer_descriptor |= stage->null_storage_buffer_descriptor;
 }
 
+/* A stage's embedded samplers follow the stages' before it in the kernel's */
+static bool
+shift_embedded_sampler(UNUSED nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (!tex->embedded_sampler)
+      return false;
+
+   tex->sampler_index += *(const uint32_t *)data;
+   return true;
+}
+
 VkResult
 hk_link_rt_pipeline(struct vk_device *vk_dev,
                     const struct vk_rt_link_info *info,
@@ -401,6 +453,29 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       }
    }
 
+   VkShaderCreateFlagsEXT flags = 0;
+   uint32_t sampler_count = 0;
+   for (uint32_t i = 0; i < stage_count; i++) {
+      flags |= holders[i]->flags;
+      sampler_count += holders[i]->sampler_count;
+   }
+
+   struct vk_sampler_state *samplers =
+      ralloc_array(mem_ctx, struct vk_sampler_state, MAX2(sampler_count, 1));
+
+   /* How the user slot's program and the kernel bind and check their
+    * resources */
+   struct vk_shader_compile_info compile_info = {
+      .stage = MESA_SHADER_COMPUTE,
+      .flags = flags,
+      .robustness = &rs,
+      .set_layout_count = info->layout != NULL ? info->layout->set_count : 0,
+      .set_layouts = info->layout != NULL ? info->layout->set_layouts : NULL,
+      .embedded_sampler_count = sampler_count,
+      .embedded_samplers = samplers,
+   };
+
+   uint32_t first_sampler = 0;
    for (uint32_t i = 0; i < stage_count; i++) {
       struct blob_reader blob;
       blob_reader_init(&blob, holders[i]->nir, holders[i]->nir_size);
@@ -409,6 +484,14 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       if (stages[i].nir == NULL) {
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
          goto out;
+      }
+
+      if (holders[i]->sampler_count) {
+         NIR_PASS(_, stages[i].nir, nir_shader_tex_pass, shift_embedded_sampler,
+                  nir_metadata_all, &first_sampler);
+         typed_memcpy(&samplers[first_sampler], holders[i]->samplers,
+                      holders[i]->sampler_count);
+         first_sampler += holders[i]->sampler_count;
       }
    }
 
@@ -450,10 +533,7 @@ hk_link_rt_pipeline(struct vk_device *vk_dev,
       }
       if (p) {
          hk_preprocess_nir_internal(vk_dev->physical, p);
-         struct vk_pipeline_layout *layout = info->layout;
-         hk_lower_rt_user_program(dev, p, &rs,
-                                  layout != NULL ? layout->set_count : 0,
-                                  layout != NULL ? layout->set_layouts : NULL);
+         hk_lower_rt_user_program(dev, p, &compile_info);
          NIR_PASS(_, p, hk_ray_user_lower_uniforms);
 
          struct agx_shader_part bin = {0};
@@ -504,15 +584,7 @@ kernel:
       const nir_lower_compute_system_values_options csv_options = {0};
       NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
 
-      struct vk_pipeline_layout *layout = info->layout;
-      struct vk_shader_compile_info compile_info = {
-         .stage = MESA_SHADER_COMPUTE,
-         .nir = nir,
-         .robustness = &rs,
-         .set_layout_count = layout != NULL ? layout->set_count : 0,
-         .set_layouts = layout != NULL ? layout->set_layouts : NULL,
-      };
-
+      compile_info.nir = nir;
       result = hk_compile_rt_kernel(dev, &compile_info, pAllocator, &obj);
       if (result != VK_SUCCESS) {
          hk_ray_user_release(dev, &user);

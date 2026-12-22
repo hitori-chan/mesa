@@ -189,6 +189,10 @@ struct hk_shader_info {
    uint8_t cull_distance_array_size;
    uint8_t set_count;
 
+   /* The uniform pair with the address of the embedded samplers' table, or 0:
+    * the root's pair is never past it */
+   uint16_t embedded_uniform;
+
    /* Conservative rasterization variant: enum agx_conservative_test */
    uint8_t conservative;
 
@@ -253,6 +257,12 @@ struct hk_shader {
 
    /* Address of the start of the shader data section */
    uint64_t data_addr;
+
+   /* A heap shader's table of embedded samplers, two entries each, and its
+    * address (hk_descriptor_heap.h) */
+   void *embedded;
+   uint32_t embedded_size;
+   uint64_t embedded_addr;
 };
 
 enum hk_vs_variant {
@@ -470,7 +480,7 @@ hk_pre_gs_variant(struct hk_api_shader *obj)
 #define HK_MAX_LINKED_USC_SIZE                                                 \
    (AGX_USC_PRESHADER_LENGTH + AGX_USC_FRAGMENT_PROPERTIES_LENGTH +            \
     AGX_USC_REGISTERS_LENGTH + AGX_USC_SHADER_LENGTH + AGX_USC_SHARED_LENGTH + \
-    AGX_USC_SAMPLER_LENGTH + (AGX_USC_UNIFORM_LENGTH * 9))
+    AGX_USC_SAMPLER_LENGTH + (AGX_USC_UNIFORM_LENGTH * 10))
 
 struct hk_linked_shader {
    struct agx_linked_shader b;
@@ -558,8 +568,20 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          bool border_without_format, bool buffer_w_zero,
                          bool ubo_w_zero, bool no_variable_count_clamp);
 
-bool hk_nir_lower_image_loads_g15(nir_shader *nir);
-bool hk_nir_lower_sparse_texel_buffers_g15(nir_shader *nir);
+/* The same for a shader of descriptor heaps, G15 (hk_descriptor_heap.h) */
+bool hk_nir_lower_descriptor_heap(nir_shader *nir,
+                                  const struct vk_shader_compile_info *info,
+                                  bool d3d_nearest_mip);
+
+static inline bool
+hk_uses_heaps(const struct vk_shader_compile_info *info)
+{
+   return info->flags & VK_SHADER_CREATE_DESCRIPTOR_HEAP_BIT_EXT;
+}
+
+/* heap: a shader of descriptor heaps */
+bool hk_nir_lower_image_loads_g15(nir_shader *nir, bool heap);
+bool hk_nir_lower_sparse_texel_buffers_g15(nir_shader *nir, bool heap);
 
 bool hk_nir_lower_atomic64(nir_shader *nir);
 
@@ -587,9 +609,7 @@ void hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev,
  * its kernel is
  */
 void hk_lower_rt_user_program(struct hk_device *dev, nir_shader *nir,
-                              const struct vk_pipeline_robustness_state *rs,
-                              uint32_t set_layout_count,
-                              struct vk_descriptor_set_layout *const *set_layouts);
+                              const struct vk_shader_compile_info *info);
 
 void hk_api_shader_destroy(struct vk_device *vk_dev,
                            struct vk_shader *vk_shader,

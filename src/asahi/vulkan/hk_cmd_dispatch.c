@@ -13,6 +13,7 @@
 #include "agx_tilebuffer.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_heap.h"
 #include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
@@ -391,6 +392,13 @@ trace_rays(struct hk_cmd_buffer *cmd, uint64_t params, struct agx_grid grid)
 
    desc->root.cs.rt_params = params;
    desc->root.cs.rt_user = cmd->state.rt.shader->ray_user.slot;
+
+   /* The user slot's program has no uniforms: it finds the kernel's embedded
+    * samplers through the root (hk_ray_user_lower_uniforms) */
+   if (s->embedded_addr) {
+      desc->sets[HK_HEAP_EMBEDDED] = NULL;
+      desc->root.sets[HK_HEAP_EMBEDDED] = s->embedded_addr;
+   }
 
    if (s->info.cs.rt_stack) {
       desc->root.cs.rt_stack[0] = s->info.cs.rt_stack_base;

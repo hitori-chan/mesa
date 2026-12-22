@@ -2446,8 +2446,11 @@ hk_usc_words(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    unsigned stage_ranges =
       sw_stage == MESA_SHADER_VERTEX && hk_vi32(hk_vs_attrib_slots(s)) ? 4 : 3;
 
-   size_t usc_size =
-      agx_usc_size(constant_push_ranges + push_ranges + stage_ranges + 4);
+   /* A heap shader's embedded samplers (hk_descriptor_heap.h) */
+   unsigned embedded_ranges = s->embedded_size ? 1 : 0;
+
+   size_t usc_size = agx_usc_size(constant_push_ranges + push_ranges +
+                                  stage_ranges + embedded_ranges + 4);
 
    /* G15 reads the words back to build the entry program and the GPU never
     * sees them. The pool's mapping is write-combined, each read a trip to
