@@ -5054,6 +5054,28 @@ hk_hwrt_shared_pad(const struct agx_shader_info *info, unsigned cap,
    return bytes - info->local_size;
 }
 
+/* [tr] HK_TR_CSCAP=N: a core keeps about N threads of the compute kernels of
+ * HK_TR_CSCAP_INSTRS instructions (0: every one) */
+static unsigned
+hk_tr_cscap_pad(const struct hk_shader *main)
+{
+   unsigned cap = debug_get_num_option("HK_TR_CSCAP", 0);
+   unsigned instrs = debug_get_num_option("HK_TR_CSCAP_INSTRS", 0);
+
+   if (!cap || (instrs && main->b.info.stats.instrs != instrs))
+      return 0;
+
+   unsigned threads = 0;
+   unsigned pad = hk_hwrt_shared_pad(&main->b.info, cap, &threads);
+   if (pad) {
+      fprintf(stderr, "[tr] cscap: %u instrs, workgroup %ux%ux%u, shared %u + %u B, %u threads a core\n",
+              main->b.info.stats.instrs, main->b.info.workgroup_size[0],
+              main->b.info.workgroup_size[1], main->b.info.workgroup_size[2],
+              main->b.info.local_size, pad, threads);
+   }
+   return pad;
+}
+
 struct hk_linked_shader *
 hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
              struct agx_shader_part *prolog, struct agx_shader_part *epilog,
@@ -5094,6 +5116,8 @@ hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
    unsigned pad = 0;
    if (!fragment && main->b.info.uses_ray_unit)
       pad = hk_hwrt_shared_pad(&main->b.info, hk_hwrt_cap(), NULL);
+   else if (!fragment && main->b.info.stage == MESA_SHADER_COMPUTE)
+      pad = hk_tr_cscap_pad(main);
 
    agx_usc_shared_non_fragment(&b, &main->b.info, pad);
    agx_usc_push_packed(&b, SHADER, s->b.shader);
