@@ -1358,6 +1358,8 @@ hk_patch_chains(struct hk_device *dev, struct hk_queue *queue,
       util_dynarray_append(&queue->held_bos, record);
 
       map = agx_bo_map(bo);
+      if (!map)
+         return false;
       va = bo->va->addr;
    }
 
