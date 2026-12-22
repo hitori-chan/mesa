@@ -52,7 +52,7 @@ hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
           "caller must ensure space");
 
    if (dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, CDMWB) &&
-       !p_atomic_read(&dev->cdm_writeback)) {
+       !p_atomic_read(&dev->va_alias)) {
       cs->cdm_last_barrier = cs->current;
       util_dynarray_append_typed(&cs->cmd->cdm_in_job, uint32_t *,
                                  (uint32_t *)cs->current);
@@ -90,36 +90,41 @@ hk_cdm_end_job(struct hk_device *dev, struct hk_cs *cs)
 }
 
 /* A resource with addresses of its own: from now on, every compute barrier
- * writes the caches back (hk_device's cdm_writeback). Without, 130 of
+ * writes the caches back and every render starts with the USC cache
+ * invalidated (hk_device's va_alias). Without the write-back, 130 of
  * dEQP-VK.sparse_resources's cases read stale data through another address
  * of what a launch wrote in the same job.
  */
 void
-hk_cdm_writeback_on(struct hk_device *dev)
+hk_va_alias_on(struct hk_device *dev)
 {
-   if (p_atomic_read(&dev->cdm_writeback))
+   if (p_atomic_read(&dev->va_alias))
       return;
 
-   if (!p_atomic_xchg(&dev->cdm_writeback, 1) && HK_PERF(dev, CDMSTATS))
+   if (!p_atomic_xchg(&dev->va_alias, 1) && HK_PERF(dev, CDMSTATS))
       fprintf(stderr, "hk-exp: cdm: writeback on\n");
 }
 
-/* As a submission takes a command buffer: its in-job barriers get the
- * write-back once the device needs it, also those recorded before
+/* G15: as a submission takes a command buffer, its renders' starts get the
+ * invalidation and its in-job barriers the write-back once the device needs
+ * them, also those recorded before
  */
 void
-hk_cdm_patch(struct hk_device *dev, struct hk_cmd_buffer *cmd)
+hk_va_alias_patch(struct hk_device *dev, struct hk_cmd_buffer *cmd)
 {
-   if (!util_dynarray_num_elements(&cmd->cdm_in_job, uint32_t *))
-      return;
-
-   if (!p_atomic_read(&dev->cdm_writeback)) {
+   if (!p_atomic_read(&dev->va_alias)) {
       static bool said;
-      if (HK_PERF(dev, CDMSTATS) && !said) {
+      if (HK_PERF(dev, CDMSTATS) && !said &&
+          util_dynarray_num_elements(&cmd->cdm_in_job, uint32_t *)) {
          said = true;
          fprintf(stderr, "hk-exp: cdm: in-job barriers on\n");
       }
       return;
+   }
+
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_VDM)
+         hk_vdm_start(cs, true);
    }
 
    util_dynarray_foreach(&cmd->cdm_in_job, uint32_t *, w)
