@@ -123,6 +123,7 @@ if with_tests
          'test/test-repair-ssa.cpp',
          'test/test-register-allocate.cpp',
          'test/test-pack3.cpp',
+         'test/test-table-entry.cpp',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
