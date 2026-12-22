@@ -1069,7 +1069,7 @@ struct hk_cmd_buffer {
    struct util_dynarray large_bos;
 
    /* G15: the compute barriers without the write-back (uint32_t *), rewritten
-    * with it when a submission finds the device's cdm_writeback set
+    * with it when a submission finds the device's va_alias set
     */
    struct util_dynarray cdm_in_job;
 
@@ -1170,6 +1170,7 @@ hk_pool_usc_alloc(struct hk_cmd_buffer *cmd, uint64_t size, uint32_t alignment)
 }
 
 void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+void hk_vdm_start(struct hk_cs *cs, bool usc_inval);
 void hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *info);
 
@@ -1296,7 +1297,7 @@ void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_dispatch_timestamp_nop(struct hk_cmd_buffer *cmd);
 void hk_cdm_order(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_cdm_end_job(struct hk_device *dev, struct hk_cs *cs);
-void hk_cdm_patch(struct hk_device *dev, struct hk_cmd_buffer *cmd);
+void hk_va_alias_patch(struct hk_device *dev, struct hk_cmd_buffer *cmd);
 
 static void
 hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
