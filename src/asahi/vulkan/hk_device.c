@@ -81,7 +81,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"cdmstats",  HK_PERF_CDMSTATS, "G15: when a device's compute barriers start writing the caches back, and its first submission without, on stderr (hk-exp: cdm:)"},
    {"keepvary",  HK_PERF_KEEPVARY, "A pipeline with no fragment shader keeps its last vertex stage's varyings, which nothing reads"},
    {"notrisub",  HK_PERF_NOTRISUB, "G15: no triangle merging, which Metal does, for fragment shaders with subgroup operations (reductions, scans, ballots, votes, broadcasts, shuffles; never for quad operations)"},
-   {"descheap",  HK_PERF_DESCHEAP, "G15: expose VK_EXT_descriptor_heap"},
+   {"nodescheap", HK_PERF_NODESCHEAP, "G15: no VK_EXT_descriptor_heap: vkd3d-proton, which takes it where it is, keeps to descriptor sets"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
