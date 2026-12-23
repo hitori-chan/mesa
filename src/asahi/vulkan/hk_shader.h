@@ -569,7 +569,7 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
                          bool g15, bool d3d_nearest_mip,
-                         bool border_without_format, bool buffer_w_zero,
+                         bool sampler_by_view, bool buffer_w_zero,
                          bool ubo_w_zero, bool no_variable_count_clamp);
 
 /* The same for a shader of descriptor heaps, G15 (hk_descriptor_heap.h) */

@@ -1499,6 +1499,7 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    const uint64_t more[] = {
       agx_get_compiler_debug(),
       instance->drirc.misc.image_view_min_lod,
+      instance->drirc.misc.disable_aniso_single_level,
    };
    _mesa_blake3_update(&blake3_ctx, more, sizeof(more));
 
