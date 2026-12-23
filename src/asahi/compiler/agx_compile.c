@@ -1157,7 +1157,7 @@ agx_g15_projects_off_centre(nir_shader *nir)
    return false;
 }
 
-/* G15: what a fragment shader's quad reads (derivatives, implicit LOD, quad
+/* G15: what a fragment shader's lane reads (derivatives, implicit LOD, quad
  * and subgroup operations) see across a merged quad. Triangle merging puts two
  * triangles' fragments in one quad, each lane iterating its own triangle's
  * coefficients, and dfdx, dfdy and the sampler's LOD are differences between
@@ -1169,16 +1169,27 @@ agx_g15_projects_off_centre(nir_shader *nir)
  * at such addresses is the same function in either triangle; its quad reads
  * are exact where the whole quad reaches them (no loop, every enclosing branch
  * on such a value).
+ *
+ * Vulkan gives a quad one primitive ("each invocation in a quad scope instance
+ * must be in the same primitive scope instance"), and so a derivative group. It
+ * gives a subgroup none (a fragment subgroup need not even be of one command),
+ * and without merging a subgroup already holds several triangles' quads. So a
+ * subgroup operation stays valid in a merged quad whatever it reads: its lanes
+ * are as many invocations as before, each covered by its own triangle, and a
+ * lane the second triangle covers is no longer the first's helper.
  */
 enum agx_quad_reads {
    /* None, or each exact */
-   AGX_QUAD_READS_EXACT,
+   AGX_QUAD_READS_EXACT = 0,
 
-   /* Derivatives or implicit LOD of other data, and no other inexact read */
-   AGX_QUAD_READS_DERIVATIVES,
+   /* Derivatives or implicit LOD of other data */
+   AGX_QUAD_READS_DERIVATIVES = BITFIELD_BIT(0),
 
-   /* A quad or subgroup operation of other data */
-   AGX_QUAD_READS_OTHER,
+   /* A subgroup operation of other data, which does not know the quads */
+   AGX_QUAD_READS_SUBGROUP = BITFIELD_BIT(1),
+
+   /* A quad operation of other data, or a full-quad shader */
+   AGX_QUAD_READS_QUAD = BITFIELD_BIT(2),
 };
 
 /* A value of the pixel's position, uniforms and memory alone, given its
@@ -1247,6 +1258,27 @@ agx_is_derivative(const nir_instr *instr)
    }
 }
 
+/* A lane read of the subgroup, not of the quad: a reduction, scan, ballot, vote,
+ * election, broadcast or shuffle. A cluster of four is taken for a quad (qRed
+ * reads one).
+ */
+static bool
+agx_is_subgroup_read(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_quad_ballot_agx ||
+       nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP))
+      return false;
+
+   unsigned cluster = nir_intrinsic_has_cluster_size(intr)
+                         ? nir_intrinsic_cluster_size(intr)
+                         : 0;
+   return agx_is_lane_read(instr) && (cluster == 0 || cluster > 4);
+}
+
 /* nir_foreach_src goes on while this returns true */
 static bool
 agx_src_exact(nir_src *src, void *data)
@@ -1277,10 +1309,11 @@ agx_quad_reaches(nir_instr *instr, BITSET_WORD *exact)
    return true;
 }
 
-static enum agx_quad_reads
+/* The enum agx_quad_reads of a fragment shader */
+static unsigned
 agx_fs_quad_reads(nir_shader *nir)
 {
-   enum agx_quad_reads reads = AGX_QUAD_READS_EXACT;
+   unsigned reads = AGX_QUAD_READS_EXACT;
 
    nir_foreach_function_impl(impl, nir) {
       BITSET_WORD *exact = BITSET_CALLOC(impl->ssa_alloc);
@@ -1314,10 +1347,12 @@ agx_fs_quad_reads(nir_shader *nir)
             if (agx_is_lane_read(instr)) {
                ok &= agx_quad_reaches(instr, exact);
 
-               if (!ok && agx_is_derivative(instr))
-                  reads = MAX2(reads, AGX_QUAD_READS_DERIVATIVES);
-               else if (!ok)
-                  reads = AGX_QUAD_READS_OTHER;
+               if (!ok) {
+                  reads |= agx_is_derivative(instr) ? AGX_QUAD_READS_DERIVATIVES
+                           : agx_is_subgroup_read(instr)
+                              ? AGX_QUAD_READS_SUBGROUP
+                              : AGX_QUAD_READS_QUAD;
+               }
             }
 
             if (def && ok)
@@ -8217,26 +8252,28 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
 
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       /* G15 merges where the quad reads are exact (agx_fs_quad_reads), and
-       * where they are derivatives at the linker's word (Metal's rule: Apple's
-       * compiler disables merging for none of them)
+       * where they are derivatives or subgroup operations at the linker's word
+       * (Metal's rule: Apple's compiler disables merging for none of them)
        */
-      enum agx_quad_reads quad_reads = AGX_QUAD_READS_EXACT;
+      bool wide = nir->info.uses_wide_subgroup_intrinsics;
+      unsigned quad_reads = AGX_QUAD_READS_EXACT;
       if (nir->info.fs.require_full_quads)
-         quad_reads = AGX_QUAD_READS_OTHER;
+         quad_reads = AGX_QUAD_READS_QUAD;
       else if (key->dev.gpu_generation >= 15)
          /* Asked of every shader: a quad vote is lowered to quad_ballot_agx,
           * which does not set needs_coarse_quad_helper_invocations */
          quad_reads = agx_fs_quad_reads(nir);
-      else if (nir->info.fs.needs_coarse_quad_helper_invocations)
-         quad_reads = AGX_QUAD_READS_OTHER;
+      else if (nir->info.fs.needs_coarse_quad_helper_invocations || wide)
+         quad_reads = AGX_QUAD_READS_QUAD;
 
       info->disable_tri_merging_derivatives =
-         quad_reads == AGX_QUAD_READS_DERIVATIVES;
+         quad_reads & AGX_QUAD_READS_DERIVATIVES;
+      info->disable_tri_merging_subgroups =
+         wide || (quad_reads & AGX_QUAD_READS_SUBGROUP);
 
       /* Apple's compiler disables merging for barycentric coordinates */
       info->disable_tri_merging =
-         nir->info.uses_wide_subgroup_intrinsics ||
-         quad_reads == AGX_QUAD_READS_OTHER || nir->info.writes_memory ||
+         (quad_reads & AGX_QUAD_READS_QUAD) || nir->info.writes_memory ||
          agx_fs_reads_vertices(&info->varyings.fs);
 
       /* G15: a merged pair shades a pixel holding samples of both triangles
