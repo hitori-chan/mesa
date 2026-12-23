@@ -195,7 +195,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_depth_clip_control = false,
       .EXT_depth_clip_enable = true,
       .EXT_descriptor_heap = dev->params.gpu_generation >= 15 &&
-                             (hk_perftest_env() & HK_PERF_DESCHEAP),
+                             !(hk_perftest_env() & HK_PERF_NODESCHEAP),
       .EXT_descriptor_indexing = true,
       .EXT_device_generated_commands = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
