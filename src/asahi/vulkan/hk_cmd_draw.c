@@ -753,6 +753,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render, render->depth_att.iview ?: render->stencil_att.iview, true);
 
    /* Infer for attachmentless. samples is inferred at draw-time. */
+   render->cr.no_attachments = !render->cr.width;
    render->cr.width =
       MAX2(render->cr.width, render->area.offset.x + render->area.extent.width);
 
@@ -2821,6 +2822,9 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 
    for (unsigned i = 0; i < count; ++i) {
       const VkViewport *vp = &dyn->vp.viewports[i];
+
+      cs->clip_width = MAX2(cs->clip_width, maxx[i]);
+      cs->clip_height = MAX2(cs->clip_height, maxy[i]);
 
       agx_pack(scissors + i, SCISSOR, cfg) {
          cfg.min_x = minx[i];
