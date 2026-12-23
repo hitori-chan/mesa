@@ -1058,6 +1058,12 @@ agx_nir_lower_texture_early(nir_shader *s, bool support_lod_bias)
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_robustness,
             nir_metadata_control_flow, NULL);
 
+   /* The gradients are the projected coordinates' */
+   if (mesa_shader_stage_is_compute(s->info.stage) &&
+       s->info.derivative_group != DERIVATIVE_GROUP_NONE)
+      NIR_PASS(progress, s, nir_lower_tex,
+               &(nir_lower_tex_options){.lower_txp = ~0});
+
    NIR_PASS(progress, s, nir_shader_tex_pass, compute_implicit_lod_to_txd,
             nir_metadata_control_flow, NULL);
 
