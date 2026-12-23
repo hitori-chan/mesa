@@ -397,7 +397,7 @@ libagx_buffer_image_offset(constant struct agx_pbe_packed *ptr, uint x)
  */
 static uint
 texel_buffer_unbound(constant struct agx_texture_packed *ptr, uint64_t bitmap,
-                     uint64_t head_B, uint texel_B, uint x)
+                     uint64_t head_B, uint texel_B, uint page_mask, uint x)
 {
    agx_unpack(NULL, ptr, TEXTURE, sw);
 
@@ -405,7 +405,7 @@ texel_buffer_unbound(constant struct agx_texture_packed *ptr, uint64_t bitmap,
       return 0;
 
    uint64_t x_B = head_B + (uint64_t)(x + sw.buffer_offset_sw) * texel_B;
-   uint page = x_B / 16384;
+   uint page = (uint)(x_B / 16384) & page_mask;
 
    return (((constant uint *)bitmap)[page / 32] >> (page % 32)) & 1;
 }
@@ -419,7 +419,7 @@ libagx_texel_buffer_unbound(constant struct agx_texture_packed *ptr,
    uint64_t view = *view_ptr;
 
    return texel_buffer_unbound(ptr, *bitmap_ptr, view & BITFIELD64_MASK(48),
-                               view >> 48, x);
+                               view >> 48, ~0, x);
 }
 
 /* The same for a descriptor heap's, in one word (hk_heap_pack_residency) */
@@ -432,5 +432,6 @@ libagx_heap_texel_buffer_unbound(constant struct agx_texture_packed *ptr,
 
    return texel_buffer_unbound(ptr, (word & BITFIELD64_MASK(28)) << 14,
                                ((word >> 28) & BITFIELD64_MASK(33)) << 4,
-                               size == 5 ? 12 : (1u << size), x);
+                               size == 5 ? 12 : (1u << size),
+                               BITFIELD_MASK(37 - 14), x);
 }
