@@ -111,17 +111,18 @@ static_assert(sizeof(struct hk_heap_sampler_descriptor) == HK_HEAP_ENTRY_B,
 
 /* A sparse texel buffer's residency in one word: its buffer's bitmap (a BO,
  * 16 KiB aligned) at bit 0, the view's 16 B aligned start in the buffer at bit
- * 28, and its texel size's log2 at bit 61, 5 for 12 B
- * (libagx_heap_texel_buffer_unbound) */
+ * 28, modulo 2^37 (hk_texel_buffer_tail_el: it may be before the buffer), and
+ * its texel size's log2 at bit 61, 5 for 12 B (libagx_heap_texel_buffer_unbound)
+ */
 static inline uint64_t
 hk_heap_pack_residency(uint64_t bitmap, uint64_t head_B, unsigned blocksize_B)
 {
    static_assert(HK_MAX_BUFFER_SIZE <= (1ull << 37), "33 bits of 16 B");
    assert(!(bitmap & BITFIELD64_MASK(14)) && (bitmap >> 42) == 0);
-   assert(!(head_B & 0xf) && head_B < HK_MAX_BUFFER_SIZE);
+   assert(!(head_B & 0xf));
 
    uint64_t size = blocksize_B == 12 ? 5 : util_logbase2(blocksize_B);
-   return (bitmap >> 14) | (head_B << (28 - 4)) | (size << 61);
+   return (bitmap >> 14) | ((head_B & BITFIELD64_MASK(37)) << (28 - 4)) | (size << 61);
 }
 
 /* The handle of the root table's txf sampler */
