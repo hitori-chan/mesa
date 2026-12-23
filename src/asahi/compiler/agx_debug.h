@@ -270,7 +270,10 @@ uint32_t agx_g15_pre(void);
  * on an edge no read of the phi can follow undefined
  * (agx_nir_opt_unread_phis); nocopy, with unread, no register written for it;
  * selneg, a negate or absolute value that a select picks as the select's own
- * source modifier (agx_optimizer_sel_fmov) */
+ * source modifier (agx_optimizer_sel_fmov); tgunroll (off), a compute shader's
+ * loop of a constant count that only reads threadgroup memory made to do up to
+ * 16 passes in one, as Apple's, so that its loads are vectors and wait together
+ * (agx_nir_unroll_shared_loops) */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
@@ -287,6 +290,7 @@ enum agx_g15_cf {
    AGX_G15_CF_UNREAD = BITFIELD_BIT(12),
    AGX_G15_CF_NOCOPY = BITFIELD_BIT(13),
    AGX_G15_CF_SELNEG = BITFIELD_BIT(14),
+   AGX_G15_CF_TGUNROLL = BITFIELD_BIT(15),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
