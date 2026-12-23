@@ -83,10 +83,9 @@ hk_pack_texel_buffer_g15(enum pipe_format format, uint64_t ro_addr,
 
    /* As hk_CreateBufferView: a 16 B aligned base and a tail in texels */
    assert((ro_addr & 0xf) == (rw_addr & 0xf));
-   uint32_t tail_B = ro_addr & 0xf;
-   uint32_t tail_el = tail_B / util_format_get_blocksize(format);
-   assert(tail_el * util_format_get_blocksize(format) == tail_B &&
-          "must be texel aligned");
+   uint32_t blocksize_B = util_format_get_blocksize(format);
+   uint32_t tail_el = hk_texel_buffer_tail_el(ro_addr, blocksize_B);
+   uint32_t tail_B = tail_el * blocksize_B;
 
    agx_pack_buffer_texture_g15(tex, format, swizzle, ro_addr - tail_B, elements,
                                tail_el);
@@ -119,13 +118,12 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
     * This lets us offset partially in the shader instead, getting
     * around alignment restrictions on the base address pointer.
     */
-   uint64_t head_offset_B = view->vk.offset & ~0xf;
+   uint32_t blocksize_B = util_format_get_blocksize(format);
+   uint32_t tail_offset_el = hk_texel_buffer_tail_el(view->vk.offset, blocksize_B);
+   uint32_t tail_offset_B = tail_offset_el * blocksize_B;
+   uint64_t head_offset_B = view->vk.offset - tail_offset_B;
    uint64_t rw_base = hk_buffer_address_rw(buffer, 0) + head_offset_B;
    uint64_t ro_base = hk_buffer_address_ro(buffer, 0) + head_offset_B;
-   uint32_t tail_offset_B = view->vk.offset & 0xf;
-   uint32_t tail_offset_el = tail_offset_B / util_format_get_blocksize(format);
-   assert(tail_offset_el * util_format_get_blocksize(format) == tail_offset_B &&
-          "must be texel aligned");
 
    if (device->dev.params.gpu_generation >= 15) {
       hk_pack_texel_buffer_g15(format, ro_base + tail_offset_B,
@@ -133,13 +131,15 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
                                &view->tex, &view->pbe);
 
       /* A sparse residency buffer's fetch reads its page's bit: the view's
-       * texel x is at head_offset_B + (tail_offset_el + x) * blocksize
+       * texel x is at head_offset_B + (tail_offset_el + x) * blocksize. A
+       * start before the buffer's wraps at 48 bits, 2^34 pages: the shader's
+       * 32-bit page number drops the carry.
        */
       if (buffer->residency) {
-         assert(head_offset_B < (1ull << 48));
+         static_assert(HK_MAX_BUFFER_SIZE <= (1ull << 46), "32-bit pages");
          view->residency_bitmap = buffer->residency->va->addr;
-         view->residency_view =
-            head_offset_B | ((uint64_t)util_format_get_blocksize(format) << 48);
+         view->residency_view = (head_offset_B & BITFIELD64_MASK(48)) |
+                                ((uint64_t)blocksize_B << 48);
       }
 
       *pBufferView = hk_buffer_view_to_handle(view);
