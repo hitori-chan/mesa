@@ -3124,7 +3124,14 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
                                                     .access = access,
                                                     .resource_type = resource_type);
 
-      vtn_push_pointer(b, w[2], vtn_pointer_from_ssa(b, ptr, res_type));
+      /* The buffer's address has the API's alignment, as a descriptor set's */
+      struct vtn_pointer *buffer = vtn_pointer_from_ssa(b, ptr, res_type);
+      buffer = vtn_align_pointer(b, buffer,
+                                 resource_type == nir_resource_type_uniform_buffer ?
+                                 b->options->min_ubo_alignment :
+                                 b->options->min_ssbo_alignment);
+
+      vtn_push_pointer(b, w[2], buffer);
       break;
    }
 
