@@ -127,7 +127,7 @@ enum agx_g15_lat {
     AGX_G15_LAT_TGIDX)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
- * agx_nir_opt_preamble.c; default every arm but tabpair) */
+ * agx_nir_opt_preamble.c; default every arm) */
 enum agx_g15_texops {
    AGX_G15_TEXOPS_DIRECT    = BITFIELD_BIT(0),
    AGX_G15_TEXOPS_NOCOLLECT = BITFIELD_BIT(1),
@@ -156,7 +156,7 @@ enum agx_g15_texops {
     AGX_G15_TEXOPS_MASKED | AGX_G15_TEXOPS_GRADS | AGX_G15_TEXOPS_UIDX |       \
     AGX_G15_TEXOPS_F42HI | AGX_G15_TEXOPS_GATHER0 | AGX_G15_TEXOPS_IMGW |      \
     AGX_G15_TEXOPS_HIDX | AGX_G15_TEXOPS_IDIRECT | AGX_G15_TEXOPS_SDIRECT |    \
-    AGX_G15_TEXOPS_VDIRECT)
+    AGX_G15_TEXOPS_VDIRECT | AGX_G15_TEXOPS_TABPAIR)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
  * (lower_tex_min_lod_g15; default word,imm,txf,entry; hw names word,imm):
@@ -272,7 +272,7 @@ uint32_t agx_g15_pre(void);
  * on an edge no read of the phi can follow undefined
  * (agx_nir_opt_unread_phis); nocopy, with unread, no register written for it;
  * selneg, a negate or absolute value that a select picks as the select's own
- * source modifier (agx_optimizer_sel_fmov); tgunroll (off), a compute shader's
+ * source modifier (agx_optimizer_sel_fmov); tgunroll, a compute shader's
  * loop of a constant count that only reads threadgroup memory made to do up to
  * 16 passes in one, as Apple's, so that its loads are vectors and wait together
  * (agx_nir_unroll_shared_loops) */
@@ -300,7 +300,7 @@ enum agx_g15_cf {
     AGX_G15_CF_ONETRIP | AGX_G15_CF_OTFLAG | AGX_G15_CF_OTUNDEF |             \
     AGX_G15_CF_SELHOIST | AGX_G15_CF_ARRSEL | AGX_G15_CF_CVTHOIST |          \
     AGX_G15_CF_SELAFFINE | AGX_G15_CF_ADDIMM | AGX_G15_CF_UNREAD |            \
-    AGX_G15_CF_NOCOPY | AGX_G15_CF_SELNEG)
+    AGX_G15_CF_NOCOPY | AGX_G15_CF_SELNEG | AGX_G15_CF_TGUNROLL)
 
 uint32_t agx_g15_cf(void);
 

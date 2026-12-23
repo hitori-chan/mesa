@@ -80,7 +80,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"cdmwb",     HK_PERF_CDMWB,    "G15: every compute barrier writes the GPU's caches back to memory, not a job's last alone"},
    {"cdmstats",  HK_PERF_CDMSTATS, "G15: when a device's compute barriers start writing the caches back, and its first submission without, on stderr (hk-exp: cdm:)"},
    {"keepvary",  HK_PERF_KEEPVARY, "A pipeline with no fragment shader keeps its last vertex stage's varyings, which nothing reads"},
-   {"trisub",    HK_PERF_TRISUB,   "G15: triangle merging, as Metal's, for fragment shaders with subgroup operations (reductions, scans, ballots, votes, broadcasts, shuffles; not quad operations)"},
+   {"notrisub",  HK_PERF_NOTRISUB, "G15: no triangle merging, which Metal does, for fragment shaders with subgroup operations (reductions, scans, ballots, votes, broadcasts, shuffles; never for quad operations)"},
    {"descheap",  HK_PERF_DESCHEAP, "G15: expose VK_EXT_descriptor_heap"},
    DEBUG_NAMED_VALUE_END
 };
@@ -428,7 +428,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       pdev->dev.params.gpu_generation >= 15 &&
       instance->drirc.misc.tri_merge_derivatives;
    dev->dev.tri_merge_subgroups =
-      pdev->dev.params.gpu_generation >= 15 && HK_PERF(dev, TRISUB);
+      pdev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, NOTRISUB);
 
    if (!hk_g15_robust_bind_sink(&dev->dev, &dev->g15_rob_sink)) {
       result = vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
