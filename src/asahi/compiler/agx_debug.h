@@ -276,7 +276,8 @@ uint32_t agx_g15_pre(void);
  * source modifier (agx_optimizer_sel_fmov); tgunroll, a compute shader's
  * loop of a constant count that only reads threadgroup memory made to do up to
  * 16 passes in one, as Apple's, so that its loads are vectors and wait together
- * (agx_nir_unroll_shared_loops) */
+ * (agx_nir_unroll_shared_loops); mov4 (off), a register's or uniform's copy a
+ * mov, 4 bytes to a register below r64, as Apple's, not a 10-byte bitop */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
@@ -294,6 +295,7 @@ enum agx_g15_cf {
    AGX_G15_CF_NOCOPY = BITFIELD_BIT(13),
    AGX_G15_CF_SELNEG = BITFIELD_BIT(14),
    AGX_G15_CF_TGUNROLL = BITFIELD_BIT(15),
+   AGX_G15_CF_MOV4 = BITFIELD_BIT(16),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
