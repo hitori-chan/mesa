@@ -40,6 +40,7 @@ bool agx_nir_opt_one_trip_loops(struct nir_shader *s, bool unroll_outer,
 #define AGX_NIR_UNREAD (1)
 bool agx_nir_opt_unread_phis(struct nir_shader *s);
 void agx_nir_mark_unread_phis(struct nir_shader *s);
+bool agx_nir_unroll_shared_loops(struct nir_shader *s);
 bool agx_nir_lower_fminmax(struct nir_shader *s);
 bool agx_nir_lower_tile_raw(struct nir_shader *s, unsigned nr_samples);
 struct nir_def *agx_nir_unpack_isa_format(struct nir_builder *b,
