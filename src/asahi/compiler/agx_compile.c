@@ -364,6 +364,21 @@ agx_g15_if_limit(void)
    return debug_get_option_agx_g15_if_limit();
 }
 
+/* A fragment shader's if with more phi components than this stays a branch (0:
+ * no bound): the limit above counts its instructions, not the selects its phis
+ * become, which every pixel runs. Of 1,291 fragment programs Metal's compiler
+ * made of Cyberpunk 2077's, 476 keep ifs of three to eight ALU instructions
+ * (four moves alone too); as LLVM's own rule, three phis at most (inferred). Not
+ * compute's: its programs with every if kept took 0.57 ms a frame more. */
+DEBUG_GET_ONCE_NUM_OPTION(agx_g15_if_phis, "AGX_G15_IF_PHIS", 0)
+
+unsigned
+agx_g15_if_phis(mesa_shader_stage stage)
+{
+   return stage == MESA_SHADER_FRAGMENT ? debug_get_option_agx_g15_if_phis()
+                                        : 0;
+}
+
 uint64_t
 agx_g15_latency_key(void)
 {
@@ -405,6 +420,11 @@ agx_g15_latency_key(void)
 
    if (agx_g15_if_limit() != 8)
       key ^= 0x27d4eb2f165667c5ull * (1 + (uint64_t)agx_g15_if_limit());
+
+   if (agx_g15_if_phis(MESA_SHADER_FRAGMENT)) {
+      key ^= 0x9fb21c651e98df25ull *
+             (1 + (uint64_t)agx_g15_if_phis(MESA_SHADER_FRAGMENT));
+   }
 
    if (!agx_img_fence_tail())
       key ^= 0xbf58476d1ce4e5b9ull;
@@ -5822,6 +5842,7 @@ agx_optimize_loop_nir(nir_shader *nir)
 
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = agx_g15_if_limit(),
+         .max_phi_comps = agx_g15_if_phis(nir->info.stage),
          .expensive_alu_ok = true,
       };
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_peephole_select,
@@ -6590,6 +6611,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     */
    nir_opt_peephole_select_options peephole_select_options = {
       .limit = agx_g15_if_limit(),
+      .max_phi_comps = agx_g15_if_phis(nir->info.stage),
       .expensive_alu_ok = true,
       .tex_ok = g15 && soft_fault &&
                 !(agx_compiler_debug & AGX_DBG_NOSPECTEX),

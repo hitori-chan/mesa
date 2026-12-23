@@ -7385,6 +7385,10 @@ typedef struct nir_opt_peephole_select_options {
     * inside a loop, counted as one instruction against the limit.
     */
    bool tex_ok;
+   /* If nonzero, an if whose phis have more components than this stays: each
+    * is a select that every invocation runs, taken or not.
+    */
+   unsigned max_phi_comps;
 } nir_opt_peephole_select_options;
 
 bool nir_opt_peephole_select(nir_shader *shader,
