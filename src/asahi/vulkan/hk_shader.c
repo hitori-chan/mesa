@@ -4169,7 +4169,8 @@ nir_opts(nir_shader *nir, void *data)
 
       NIR_LOOP_PASS(progress, skip, nir, nir_opt_peephole_select,
                     &(nir_opt_peephole_select_options){
-                       .limit = 8,
+                       .limit = agx_g15_if_limit(),
+                       .max_phi_comps = agx_g15_if_phis(nir->info.stage),
                        .expensive_alu_ok = true,
                        .discard_ok = true,
                     });
