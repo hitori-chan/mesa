@@ -103,8 +103,9 @@ write_texel_buffer(struct hk_device *dev,
                             &desc.pbe);
 
    if (range.residency) {
+      uint32_t tail_el = hk_texel_buffer_tail_el(range.offset_B, blocksize_B);
       uint64_t word = hk_heap_pack_residency(
-         range.residency, range.offset_B & ~0xfull, blocksize_B);
+         range.residency, range.offset_B - tail_el * blocksize_B, blocksize_B);
       memcpy(desc.residency, &word, sizeof(word));
    }
 
