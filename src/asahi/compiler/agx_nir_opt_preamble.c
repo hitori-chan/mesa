@@ -784,6 +784,10 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
  * pairs, a key the pairs need (on no pushed table, or a txfss sampler riding
  * it) taking a pair first.
  *
+ * tabpair: a handle on a base the main program shares between a table's
+ * textures, with a constant index (lower_table_handle_g15), has the base alone
+ * for its key: the pair is the base, the index stays the immediate.
+ *
  * The texture unit reads these pairs as the preamble left them, though the
  * memory unit's address read of such a uniform is stale
  * (agx_lower_uniform_sources): Apple's D3DMetal code for this game reads its
@@ -796,6 +800,8 @@ struct g15_pair_key {
    /* the table: a pushed descriptor set's uniform, or the wide base's
     * preamble uniform; the index's preamble uniform */
    unsigned table, index;
+   /* tabpair: the wide base is the pair, its handles' indices immediates */
+   bool tab;
    float weight;
    int slot;
    /* uidx: the pushed table the slot's index reads, or ~0; a txfss sampler
@@ -809,7 +815,8 @@ struct g15_pair_use {
    nir_tex_instr *tex;
    unsigned src;
    int key;
-   /* the index the instruction names: 0, or 1 for a txfss sampler */
+   /* the index the instruction names: 0, or 1 for a txfss sampler, or a tab
+    * key's handle's own */
    unsigned imm;
 };
 
@@ -838,9 +845,11 @@ instr_cost_g15(nir_instr *instr, const void *data)
    return cost;
 }
 
-/* A handle's table and index as preamble uniforms, or false */
+/* A handle's table and index as preamble uniforms, or false; *imm is the index
+ * a tab key's handle names */
 static bool
-g15_pair_handle(nir_def *h, unsigned reserved, struct g15_pair_key *k)
+g15_pair_handle(nir_def *h, unsigned reserved, struct g15_pair_key *k,
+                unsigned *imm)
 {
    nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(h);
    if (!intr)
@@ -865,6 +874,14 @@ g15_pair_handle(nir_def *h, unsigned reserved, struct g15_pair_key *k)
       idx = &intr->src[0];
       k->wide = true;
       k->table = nir_intrinsic_base(base);
+
+      if ((agx_g15_texops() & AGX_G15_TEXOPS_TABPAIR) &&
+          nir_src_is_const(*idx) && nir_src_as_uint(*idx) < 256) {
+         k->tab = true;
+         k->index = ~0;
+         *imm = nir_src_as_uint(*idx);
+         return true;
+      }
    } else {
       return false;
    }
@@ -950,7 +967,7 @@ static bool
 g15_pair_next(nir_function_impl *preamble, const struct g15_pair_key *t,
               const struct g15_pair_key *s)
 {
-   if (t->wide != s->wide)
+   if (t->wide != s->wide || t->tab || s->tab)
       return false;
 
    if (t->wide) {
@@ -1384,13 +1401,14 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
                continue;
 
             struct g15_pair_key k = {.slot = -1};
-            if (!g15_pair_handle(tex->src[i].src.ssa, reserved, &k))
+            unsigned imm = 0;
+            if (!g15_pair_handle(tex->src[i].src.ssa, reserved, &k, &imm))
                continue;
 
             int key = -1;
             util_dynarray_foreach(&keys, struct g15_pair_key, o) {
-               if (o->wide == k.wide && o->table == k.table &&
-                   o->index == k.index)
+               if (o->wide == k.wide && o->tab == k.tab &&
+                   o->table == k.table && o->index == k.index)
                   key = o - (struct g15_pair_key *)keys.data;
             }
 
@@ -1400,7 +1418,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
             }
 
             util_dynarray_element(&keys, struct g15_pair_key, key)->weight += w;
-            struct g15_pair_use u = {tex, i, key, 0};
+            struct g15_pair_use u = {tex, i, key, imm};
             util_dynarray_append(&uses, u);
          }
       }
@@ -1491,7 +1509,8 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
 
    for (unsigned k = 0; k < nkeys; ++k) {
       table[k] = g15_pair_value(preamble, K[k].table, 64, reserved);
-      index[k] = g15_pair_value(preamble, K[k].index, 32, reserved);
+      index[k] = K[k].tab ? table[k]
+                          : g15_pair_value(preamble, K[k].index, 32, reserved);
 
       if (K[k].weight > 0.5f && table[k] && index[k] &&
           table[k]->bit_size == 64 && table[k]->num_components == 1 &&
@@ -1502,7 +1521,7 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
 
       /* uidx: the pushed table below u32 the index reads whole */
       K[k].utable = ~0;
-      if (uidx && !K[k].next) {
+      if (uidx && !K[k].next && !K[k].tab) {
          unsigned t = K[k].table;
          if (K[k].wide) {
             nir_intrinsic_instr *st = find_store_preamble(preamble, t);
@@ -1654,8 +1673,9 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
             continue;
 
          nir_builder b = nir_builder_at(nir_after_impl(preamble));
-         nir_def *a = K[k].uidx ? nir_u2u64(&b, index[k])
-                                : g15_pair_address(&b, table[k], index[k]);
+         nir_def *a = K[k].uidx  ? nir_u2u64(&b, index[k])
+                      : K[k].tab ? table[k]
+                                 : g15_pair_address(&b, table[k], index[k]);
          nir_store_preamble(&b, a, .base = first + 4 * i,
                             .preamble_class = nir_preamble_class_general);
       }
