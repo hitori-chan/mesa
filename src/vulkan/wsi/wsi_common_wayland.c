@@ -3647,14 +3647,20 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    wl_surface_commit(wsi_wl_surface->wayland_surface.wrapper);
    wl_display_flush(wsi_wl_surface->display->wl_display);
 
-   if (!queue_dispatched && wsi_chain->image_info.explicit_sync) {
-      wl_display_dispatch_queue_pending(wsi_wl_surface->display->wl_display,
-                                        wsi_wl_surface->display->queue);
-   }
-
    memset(&chain->timing_request, 0, sizeof(chain->timing_request));
 
-   return VK_SUCCESS;
+   /* With explicit sync an acquire waits on a timeline and reads no event, so
+    * read the socket here, without waiting: a client that never reads it
+    * itself would not see the surface's new dma-buf feedback otherwise.
+    */
+   if (!queue_dispatched && wsi_chain->image_info.explicit_sync) {
+      struct timespec now = {0};
+      if (loader_wayland_dispatch(wsi_wl_surface->display->wl_display,
+                                  wsi_wl_surface->display->queue, &now) < 0)
+         return VK_ERROR_OUT_OF_DATE_KHR;
+   }
+
+   return chain->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 
 static void
