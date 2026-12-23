@@ -92,6 +92,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    bool reads_tib = false, writes_sample_mask = false,
         disable_tri_merging = false, disable_tri_merging_msaa = false,
         disable_tri_merging_derivatives = false,
+        disable_tri_merging_subgroups = false,
         tag_write_disable = true;
    bool g15 = dev->params.gpu_generation >= 15;
 
@@ -134,6 +135,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
       disable_tri_merging_msaa |= part->info.disable_tri_merging_msaa;
       disable_tri_merging_derivatives |=
          part->info.disable_tri_merging_derivatives;
+      disable_tri_merging_subgroups |= part->info.disable_tri_merging_subgroups;
       linked->uses_base_param |= part->info.uses_base_param;
       linked->uses_txf |= part->info.uses_txf;
       tag_write_disable &= part->info.tag_write_disable;
@@ -298,6 +300,12 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
        * where the driver takes Metal's rule (hk_tri_merge_derivatives)
        */
       if (disable_tri_merging_derivatives && !dev->tri_merge_derivatives)
+         disable_tri_merging = true;
+
+      /* G15: subgroup operations are valid in a merged quad
+       * (agx_fs_quad_reads), and Metal merges them
+       */
+      if (disable_tri_merging_subgroups && !dev->tri_merge_subgroups)
          disable_tri_merging = true;
 
       /* G15: Apple's discard and depth output disable triangle merging (their

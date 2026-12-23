@@ -117,6 +117,12 @@ struct agx_device {
     * derivatives then read the other triangle's plane). Set by the driver.
     */
    bool tri_merge_derivatives;
+
+   /* G15: keep triangle merging for fragment shaders with subgroup operations,
+    * as Metal does. Set by the driver.
+    */
+   bool tri_merge_subgroups;
+
    agx_device_ops_t ops;
 
    /* vdrm device */

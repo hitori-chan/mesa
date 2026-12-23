@@ -222,6 +222,12 @@ struct agx_shader_info {
     */
    bool disable_tri_merging_derivatives;
 
+   /* G15: the shader has subgroup operations, whose lanes triangle merging
+    * changes (fewer helpers, two triangles in a quad) and Vulkan leaves to the
+    * implementation: off unless the linker is told
+    */
+   bool disable_tri_merging_subgroups;
+
    /* Reads draw ID system value */
    bool uses_draw_id;
 
