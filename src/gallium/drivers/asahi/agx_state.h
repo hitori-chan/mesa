@@ -281,6 +281,7 @@ struct agx_uncompiled_shader {
    struct {
       uint64_t inputs_flat_shaded;
       uint64_t inputs_linear_shaded;
+      uint64_t inputs_perspective_shaded;
       uint8_t cull_distance_size;
       bool has_edgeflags;
       bool uses_fbfetch;

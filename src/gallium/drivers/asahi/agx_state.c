@@ -2014,6 +2014,7 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       so->info.uses_fbfetch = nir->info.fs.uses_fbfetch_output;
       so->info.inputs_linear_shaded = nir->info.linear_varyings;
+      so->info.inputs_perspective_shaded = nir->info.perspective_varyings;
       so->info.inputs_flat_shaded = nir->info.inputs_read &
                                     ~nir->info.linear_varyings &
                                     ~nir->info.perspective_varyings;
@@ -5568,10 +5569,13 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (ctx->gs)
          vs = ctx->gs->gs_copy;
 
-      agx_assign_uvs(
-         &batch->linked_varyings, &vs->uvs,
-         ctx->stage[MESA_SHADER_FRAGMENT].shader->info.inputs_flat_shaded,
-         ctx->stage[MESA_SHADER_FRAGMENT].shader->info.inputs_linear_shaded);
+      /* An unread varying counts as flat, as in the vertex shaders that know
+       * their qualifiers (agx_nir_lower_uvs): the slots must agree */
+      struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
+      agx_assign_uvs(&batch->linked_varyings, &vs->uvs,
+                     ~(fs->info.inputs_linear_shaded |
+                       fs->info.inputs_perspective_shaded),
+                     fs->info.inputs_linear_shaded);
 
       for (unsigned i = 0; i < VARYING_SLOT_MAX; ++i) {
          batch->uniforms.uvs_index[i] = batch->linked_varyings.slots[i];
