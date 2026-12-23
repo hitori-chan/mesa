@@ -7864,12 +7864,14 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
        * compiler disables merging for none of them)
        */
       enum agx_quad_reads quad_reads = AGX_QUAD_READS_EXACT;
-      if (nir->info.fs.needs_coarse_quad_helper_invocations) {
-         if (key->dev.gpu_generation >= 15 && !nir->info.fs.require_full_quads)
-            quad_reads = agx_fs_quad_reads(nir);
-         else
-            quad_reads = AGX_QUAD_READS_OTHER;
-      }
+      if (nir->info.fs.require_full_quads)
+         quad_reads = AGX_QUAD_READS_OTHER;
+      else if (key->dev.gpu_generation >= 15)
+         /* Asked of every shader: a quad vote is lowered to quad_ballot_agx,
+          * which does not set needs_coarse_quad_helper_invocations */
+         quad_reads = agx_fs_quad_reads(nir);
+      else if (nir->info.fs.needs_coarse_quad_helper_invocations)
+         quad_reads = AGX_QUAD_READS_OTHER;
 
       info->disable_tri_merging_derivatives =
          quad_reads == AGX_QUAD_READS_DERIVATIVES;
