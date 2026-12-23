@@ -26,7 +26,7 @@
  * (hk_shader.c)
  */
 #define HK_GUARD_BAND                    4
-#define HK_MAX_DESCRIPTOR_SIZE           96
+#define HK_MAX_DESCRIPTOR_SIZE           128
 #define HK_MAX_PUSH_DESCRIPTORS          32
 #define HK_MAX_DESCRIPTOR_SET_SIZE       (1u << 30)
 #define HK_MAX_INLINE_UNIFORM_BLOCK_SIZE (1u << 16)
