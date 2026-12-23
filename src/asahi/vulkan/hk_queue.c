@@ -251,6 +251,21 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    c->width_px = cs->cr.width;
    c->height_px = cs->cr.height;
 
+   uint32_t zls_width = cs->cr.zls_width, zls_height = cs->cr.zls_height;
+
+   /* Without attachments a pass is no larger than its draws' scissors.
+    * vkd3d-proton gives such a pass the largest framebuffer there is, whose
+    * tilemaps alone take 2.5 GiB of the kernel's 4 GiB for all clients: the
+    * submission fails when they do not fit. With no scissor known it keeps
+    * the application's size.
+    */
+   if (cs->cr.no_attachments && cs->clip_width && cs->clip_height) {
+      c->width_px = MIN2(c->width_px, cs->clip_width);
+      c->height_px = MIN2(c->height_px, cs->clip_height);
+      zls_width = c->width_px;
+      zls_height = c->height_px;
+   }
+
    c->isp_bgobjdepth = cs->cr.isp_bgobjdepth;
    c->isp_bgobjvals = cs->cr.isp_bgobjvals;
 
@@ -258,8 +273,8 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(cs->cr.zls_control));
 
    agx_pack(&c->isp_zls_pixels, CR_ISP_ZLS_PIXELS, cfg) {
-      cfg.x = cs->cr.zls_width;
-      cfg.y = cs->cr.zls_height;
+      cfg.x = zls_width;
+      cfg.y = zls_height;
    }
 
    c->depth.base = cs->cr.depth.buffer;
@@ -294,7 +309,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
     *
     * XXX: Hack for vkd3d-proton.
     */
-   if (c->layers == 2048 && c->width_px == 16384 && c->height_px == 16384) {
+   if (c->layers == 2048 && cs->cr.width == 16384 && cs->cr.height == 16384) {
       mesa_log(MESA_LOG_WARN, MESA_LOG_TAG, "Clamping massive framebuffer");
       c->layers = cs->writes_layer ? 32 : 1;
    }
@@ -303,8 +318,8 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    c->sample_size_B = cs->tib.sample_size_B;
 
    float tan_60 = 1.732051f;
-   c->isp_merge_upper_x = fui(tan_60 / cs->cr.width);
-   c->isp_merge_upper_y = fui(tan_60 / cs->cr.height);
+   c->isp_merge_upper_x = fui(tan_60 / c->width_px);
+   c->isp_merge_upper_y = fui(tan_60 / c->height_px);
 
    c->bg.usc = cs->cr.bg.main.usc | 4;
    c->eot.usc = cs->cr.eot.main.usc | 4;
@@ -1556,6 +1571,17 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
          continue;
 
       merged->writes_layer |= cs->writes_layer;
+
+      /* One part's unknown is the render's */
+      if (!merged->clip_width || !cs->clip_width || !merged->clip_height ||
+          !cs->clip_height) {
+         merged->clip_width = merged->clip_height = 0;
+      } else {
+         merged->clip_width = MAX2(merged->clip_width, cs->clip_width);
+         merged->clip_height = MAX2(merged->clip_height, cs->clip_height);
+      }
+
+      merged->cr.no_attachments &= cs->cr.no_attachments;
       merged->mesh_hw_barrier |= cs->mesh_hw_barrier;
       merged->fs_stores |= cs->fs_stores;
       merged->uses_sampler_heap |= cs->uses_sampler_heap;
