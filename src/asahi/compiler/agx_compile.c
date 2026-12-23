@@ -159,6 +159,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"unread", AGX_G15_CF_UNREAD, "G15: a phi's source on an edge that no read of the phi can follow, by the conditions of the ifs both are in, is undefined: a variable set and read under one condition does not live round the loop (agx_nir_opt_unread_phis)"},
    {"nocopy", AGX_G15_CF_NOCOPY, "G15: no register is written on such an edge (agx_nir_mark_unread_phis)"},
    {"selneg", AGX_G15_CF_SELNEG, "G15: a float negate or absolute value that a select picks is the select's own source modifier, as Apple's max(-x, 0), where the other value is a float ALU result or zero (agx_optimizer_sel_fmov)"},
+   {"tgunroll", AGX_G15_CF_TGUNROLL, "G15: a compute shader's loop of a constant count that only reads threadgroup memory does up to 16 passes in one, as Apple's, its loads vectors that wait together (agx_nir_unroll_shared_loops)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -6329,6 +6330,15 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
 
    agx_optimize_loop_nir(nir);
+
+   /* Before the vectorizer, which makes one load of the copies' */
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_TGUNROLL)) {
+      bool unrolled = false;
+      NIR_PASS(unrolled, nir, agx_nir_unroll_shared_loops);
+
+      if (unrolled)
+         agx_optimize_loop_nir(nir);
+   }
 
    /* If soft fault is enabled, we can freely speculate everything. That lets us
     * peephole select and form preambles more aggressively.
