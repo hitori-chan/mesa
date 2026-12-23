@@ -163,6 +163,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"nocopy", AGX_G15_CF_NOCOPY, "G15: no register is written on such an edge (agx_nir_mark_unread_phis)"},
    {"selneg", AGX_G15_CF_SELNEG, "G15: a float negate or absolute value that a select picks is the select's own source modifier, as Apple's max(-x, 0), where the other value is a float ALU result or zero (agx_optimizer_sel_fmov)"},
    {"tgunroll", AGX_G15_CF_TGUNROLL, "G15: a compute shader's loop of a constant count that only reads threadgroup memory does up to 16 passes in one, as Apple's, its loads vectors that wait together (agx_nir_unroll_shared_loops)"},
+   {"mov4", AGX_G15_CF_MOV4, "G15: a register's or uniform's copy is a mov (4 bytes to a register below r64), as Apple's code, not a 10-byte bitop"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };

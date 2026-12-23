@@ -1543,6 +1543,44 @@ a3_funop(enum agx_opcode op)
 static void a3_mov_cr(struct a3 *a, const agx_instr *I, unsigned cr,
                       agx_index value, struct util_dynarray *emission);
 
+/* AGX_G15_CF=mov4: a copy of a register or uniform to a register of its size
+ * as Apple's code has it, a mov: 4 bytes to a register below r64, 10 else.
+ * False where neither form holds it (its wait, a modifier). */
+static bool
+a3_mov(struct a3 *a, const agx_instr *I, agx_index src,
+       struct util_dynarray *emission)
+{
+   if (!(agx_g15_cf() & AGX_G15_CF_MOV4) || src.abs || src.neg ||
+       (src.type != AGX_INDEX_REGISTER && src.type != AGX_INDEX_UNIFORM) ||
+       I->dest[0].type != AGX_INDEX_REGISTER || I->g15_cr_dst ||
+       src.size != I->dest[0].size || src.size == AGX_SIZE_64)
+      return false;
+
+   jmp_buf *outer = a->trial, trial;
+   uint8_t out[AGX3_MAX_BYTES];
+   volatile unsigned len = 4;
+   volatile bool fits = false;
+
+   if (setjmp(trial))
+      len = len == 4 ? 10 : 0;
+
+   if (len) {
+      a->trial = &trial;
+      a3_begin(a, I, len == 4 ? AGX3_MOV : AGX3_MOV10,
+               len == 4 ? T_MOV : T_ZERO10);
+      a3_set(a, MOV_DST, a3_reg(a, MOV_DST, I->dest[0], 0, 0, 0));
+      a3_set(a, MOV_SRC, a3_reg(a, MOV_SRC, src, 0, BITFIELD_BIT(A3_SX), 0));
+      fits = a3_check(a, out, false);
+      if (!fits && len == 4)
+         longjmp(trial, 1);
+   }
+
+   a->trial = outer;
+   if (fits)
+      a3_put(a, out, emission);
+   return fits;
+}
+
 /* bitop: the truth table bit (a | b << 1) is the IR's. Tables that read
  * only b misbehave (applegpu: 0011 acts as and, 1100 hangs): those read
  * a with the sources swapped. */
@@ -1559,6 +1597,10 @@ a3_bitop(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       a3_mov_cr(a, I, I->g15_cr_dst - 1, x, emission);
       return;
    }
+
+   if (tt == 0xa && y.type == AGX_INDEX_IMMEDIATE && y.value == 0 &&
+       a3_mov(a, I, x, emission))
+      return;
 
    if (tt == 0xc || tt == 0x3) {
       tt = (tt & 0x9) | ((tt & 2) << 1) | ((tt & 4) >> 1);
