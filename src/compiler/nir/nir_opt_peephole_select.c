@@ -375,6 +375,7 @@ get_options_for_if(nir_if *if_stmt,
    if (if_stmt->control == nir_selection_control_flatten) {
       /* Override driver defaults */
       if_options.limit = UINT_MAX - 1; /* Maximum without unsafe flattening. */
+      if_options.max_phi_comps = 0;
       if_options.indirect_load_ok = true;
       if_options.expensive_alu_ok = true;
    } else if (if_stmt->control == nir_selection_control_dont_flatten) {
@@ -592,6 +593,15 @@ nir_opt_peephole_select_block(nir_block *block, nir_shader *shader,
 
    if (count > if_options.limit)
       return false;
+
+   if (if_options.max_phi_comps) {
+      unsigned comps = 0;
+      nir_foreach_phi(phi, block)
+         comps += phi->def.num_components;
+
+      if (comps > if_options.max_phi_comps)
+         return false;
+   }
 
    /* At this point, we know that the previous CFG node is an if-then
     * statement containing only moves to phi nodes in this block.  We can
