@@ -44,9 +44,10 @@ struct lower_descriptors_ctx {
    /* Direct3D's level for an explicit LOD of x.5 with a point mip filter */
    bool d3d_nearest_mip;
 
-   /* G15: a separate sampler's border for an sRGB view is its first entry
-    * (hk_descriptor_set.c, g15_srgb_sampler_entry) */
-   bool border_without_format;
+   /* G15: a separate sampler has an entry for each kind of view, which the
+    * view's descriptor picks (hk_sampler_descriptor_g15): its border for an
+    * sRGB view, no anisotropy for a view of one mip level */
+   bool sampler_by_view;
 
    /* HK_G15_ROBUST=vec: a buffer address's offset word is zero for any
     * binding (try_lower_load_vulkan_descriptor) */
@@ -370,7 +371,7 @@ load_resource_deref_desc(nir_builder *b, unsigned num_components,
 
 /* G15: the texture handle is an index into the set seen as a table of 32 B
  * entries, and the sampler of a combined descriptor the entry after it. A
- * sampler's entry moves back by back_entries (0 or 1), if given. */
+ * sampler's entry moves back by back_entries (-2 to 1), if given. */
 static nir_def *
 load_image_handle(nir_builder *b, const struct lower_descriptors_ctx *ctx,
                   nir_src src, unsigned offset_B, bool sampler,
@@ -807,10 +808,10 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    }
 }
 
-/* A sampler of a sampler binding: no view comes with it, so G15's border was
- * packed without a format, and its first entry is the sRGB view's
- * (hk_descriptor_set.c). A mutable binding may hold a combined image sampler,
- * whose first entry is its texture, so it keeps the second. */
+/* A sampler of a sampler binding: no view comes with it, so G15's has an entry
+ * for each kind of view (hk_sampler_descriptor_g15). A mutable binding may hold
+ * a combined image sampler, whose first entry is its texture, so it keeps the
+ * second. */
 static bool
 is_separate_sampler(nir_builder *b, const struct lower_descriptors_ctx *ctx,
                     nir_def *sampler)
@@ -824,17 +825,17 @@ is_separate_sampler(nir_builder *b, const struct lower_descriptors_ctx *ctx,
           VK_DESCRIPTOR_TYPE_SAMPLER;
 }
 
-/* G15: a texture's minimum LOD (fp16) and its srgb word, one load: each use
+/* G15: a texture's minimum LOD (fp16) and its sampler_back, one load: each use
  * asks for both and CSE keeps one, as the vectorizer does not see the offsets
  * of a bindless descriptor's fields through their 32-bit address part */
 static nir_def *
-load_min_lod_srgb_g15(nir_builder *b, const struct lower_descriptors_ctx *ctx,
+load_min_lod_back_g15(nir_builder *b, const struct lower_descriptors_ctx *ctx,
                       nir_def *texture, uint64_t plane_offset_B)
 {
-   static_assert(offsetof(struct hk_sampled_image_descriptor_g15, srgb) ==
-                    offsetof(struct hk_sampled_image_descriptor_g15,
-                             min_lod_fp16) + 2,
-                 "neighbours");
+   static_assert(
+      offsetof(struct hk_sampled_image_descriptor_g15, sampler_back) ==
+         offsetof(struct hk_sampled_image_descriptor_g15, min_lod_fp16) + 2,
+      "neighbours");
 
    return load_resource_deref_desc(
       b, 2, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
@@ -844,7 +845,7 @@ load_min_lod_srgb_g15(nir_builder *b, const struct lower_descriptors_ctx *ctx,
 }
 
 /* G15: a separate sampler's LOD bias and its Direct3D level step (fp16), one
- * load as load_min_lod_srgb_g15's: no view comes with the sampler, so the
+ * load as load_min_lod_back_g15's: no view comes with the sampler, so the
  * step takes the integer minimum LOD's place */
 static nir_def *
 load_bias_step_g15(nir_builder *b, const struct lower_descriptors_ctx *ctx,
@@ -923,7 +924,7 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
       nir_def *min;
       if (ctx->g15 && tex->dest_type == nir_type_float16) {
          min = nir_channel(
-            b, load_min_lod_srgb_g15(b, ctx, texture, plane_offset_B), 0);
+            b, load_min_lod_back_g15(b, ctx, texture, plane_offset_B), 0);
       } else {
          min = load_resource_deref_desc(
             b, 1, 16, nir_src_as_deref(nir_src_for_ssa(texture)),
@@ -1043,26 +1044,24 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
 
    /* G15: the sampler (a texture without one, for txf: the entry's zero
     * sampler; the LOD query reads its LOD range and mip filter), a custom
-    * border colour in its entry (hk_descriptor_set.h). A separate sampler
-    * holds its border for sRGB views in its first entry, which a sample of an
-    * sRGB view (its descriptor's srgb) takes. */
+    * border colour in its entry (hk_descriptor_set.h). A separate sampler's
+    * entry is the one its view's descriptor names (sampler_back). */
    if (ctx->g15) {
       if (!nir_tex_instr_is_query(tex) || tex->op == nir_texop_lod) {
          unsigned offset_B = plane_offset_B + SAMPLED_OFFS(ctx, sampler);
-         nir_def *srgb = NULL;
+         nir_def *back = NULL;
 
-         if (ctx->border_without_format && sampler &&
-             tex->op != nir_texop_lod &&
+         if (ctx->sampler_by_view && sampler && tex->op != nir_texop_lod &&
              is_separate_sampler(b, ctx, sampler)) {
-            srgb = nir_u2u32(
+            back = nir_i2i32(
                b, nir_channel(
-                     b, load_min_lod_srgb_g15(b, ctx, texture, plane_offset_B),
+                     b, load_min_lod_back_g15(b, ctx, texture, plane_offset_B),
                      1));
          }
 
          nir_def *s = load_image_handle(
             b, ctx, nir_src_for_ssa(sampler ? sampler : texture), offset_B,
-            true, srgb);
+            true, back);
          nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle, s);
       }
       return true;
@@ -1287,14 +1286,14 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
-                         bool g15, bool d3d_nearest_mip,
-                         bool border_without_format, bool buffer_w_zero,
-                         bool ubo_w_zero, bool no_variable_count_clamp)
+                         bool g15, bool d3d_nearest_mip, bool sampler_by_view,
+                         bool buffer_w_zero, bool ubo_w_zero,
+                         bool no_variable_count_clamp)
 {
    struct lower_descriptors_ctx ctx = {
       .g15 = g15,
       .d3d_nearest_mip = d3d_nearest_mip,
-      .border_without_format = g15 && border_without_format,
+      .sampler_by_view = g15 && sampler_by_view,
       .buffer_w_zero = buffer_w_zero,
       .ubo_w_zero = ubo_w_zero,
       .no_variable_count_clamp = no_variable_count_clamp,

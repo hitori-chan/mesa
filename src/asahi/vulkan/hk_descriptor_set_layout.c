@@ -9,6 +9,7 @@
 #include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
+#include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_sampler.h"
 
@@ -38,6 +39,13 @@ hk_descriptor_stride_align_for_type(
 
    switch (type) {
    case VK_DESCRIPTOR_TYPE_SAMPLER:
+      if (g15 && ((const struct hk_instance *)pdev->vk.instance)
+                    ->drirc.misc.disable_aniso_single_level) {
+         *stride = sizeof(struct hk_sampler_descriptor_g15);
+         *alignment = 32;
+         break;
+      }
+      FALLTHROUGH;
    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
       /* TODO: How do samplers work? */
    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
@@ -84,7 +92,7 @@ hk_descriptor_stride_align_for_type(
       *stride = *alignment = 0;
       if (type_list == NULL) {
          /* The largest descriptor; G15's (96 B) at its entries' alignment */
-         *stride = g15 ? HK_MAX_DESCRIPTOR_SIZE : 64;
+         *stride = g15 ? sizeof(struct hk_storage_image_descriptor_g15) : 64;
          *alignment = g15 ? 32 : 64;
       }
       for (unsigned i = 0; type_list && i < type_list->descriptorTypeCount;
@@ -96,6 +104,12 @@ hk_descriptor_stride_align_for_type(
          hk_descriptor_stride_align_for_type(pdev,
                                              type_list->pDescriptorTypes[i],
                                              NULL, &desc_stride, &desc_align);
+
+         /* A mutable binding's sampler is read as a combined one's, its
+          * second entry alone (is_separate_sampler) */
+         if (g15 &&
+             type_list->pDescriptorTypes[i] == VK_DESCRIPTOR_TYPE_SAMPLER)
+            desc_stride = sizeof(struct hk_sampled_image_descriptor_g15);
          *stride = MAX2(*stride, desc_stride);
          *alignment = MAX2(*alignment, desc_align);
       }
