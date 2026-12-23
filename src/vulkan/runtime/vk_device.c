@@ -688,7 +688,8 @@ vk_common_RegisterCustomBorderColorEXT(VkDevice device,
                                        VkBool32 requestIndex,
                                        uint32_t *pIndex)
 {
-   if (requestIndex)
+   /* A requested index stays as it is */
+   if (!requestIndex)
       *pIndex = 0;
 
    return VK_SUCCESS;
