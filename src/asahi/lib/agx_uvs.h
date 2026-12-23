@@ -65,6 +65,9 @@ static_assert(sizeof(struct agx_unlinked_uvs_layout) == 88, "packed");
 bool agx_nir_lower_uvs(struct nir_shader *s,
                        struct agx_unlinked_uvs_layout *layout);
 
+/* The clip distances, then the cull distances */
+#define AGX_DISTANCE_SLOTS (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1)
+
 /**
  * Represents a linked UVS layout.
  */
