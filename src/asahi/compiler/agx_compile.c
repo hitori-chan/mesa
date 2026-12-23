@@ -285,6 +285,7 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"sdirect",   AGX_G15_TEXOPS_SDIRECT,   "G15, with direct: an integer select or min/max (smin, umin, smax, umax) writes its texture's cr also right before the texture, as Apple's (smin cr3, ^r7, u27 then texture_load), not a register and a mov (agx3_assign_crs)"},
    {"vdirect",   AGX_G15_TEXOPS_VDIRECT,   "G15: an output's last ALU op (fadd, fmul, ffma, a bitop, a select) writes its st_var's cr itself, as Apple's vertex shaders (fadd cr3, ^r0, u27 then st_var ^cr3), not a register and a mov (agx3_assign_crs)"},
    {"uidx",      AGX_G15_TEXOPS_UIDX,      "G15: a uniform texture or sampler index that gets no lowpairs pair in a 64-bit preamble slot below u64 the instruction reads (ts/ss bit 0 with bit 8), on its descriptor set's pushed table; a wide index whole (agx_nir_opt_preamble)"},
+   {"tabpair",   AGX_G15_TEXOPS_TABPAIR,   "G15, with lowpairs: the textures and samplers at constant offsets from one draw-constant index past 16 bits (a descriptor table's) share the address of that index, one pair, and name their offsets as immediates (lower_wide_handle_g15, agx_nir_opt_preamble)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -6758,6 +6759,123 @@ lower_bit_size_callback(const nir_instr *instr, UNUSED void *_)
    return 0;
 }
 
+/* s as z * mul + add modulo 2^32, its constant factors and terms folded */
+static nir_scalar
+g15_split_index(nir_scalar s, uint32_t *mul, uint32_t *add)
+{
+   *mul = 1;
+   *add = 0;
+   s = nir_scalar_chase_movs(s);
+
+   while (nir_scalar_is_alu(s) && s.def->bit_size == 32) {
+      nir_op op = nir_scalar_alu_op(s);
+      if (op != nir_op_iadd && op != nir_op_imul && op != nir_op_amul &&
+          op != nir_op_ishl)
+         break;
+
+      unsigned c = 1;
+      if (op != nir_op_ishl &&
+          nir_scalar_is_const(nir_scalar_chase_alu_src(s, 0)))
+         c = 0;
+
+      nir_scalar k = nir_scalar_chase_alu_src(s, c);
+      if (!nir_scalar_is_const(k))
+         break;
+
+      uint32_t v = nir_scalar_as_uint(k);
+      if (op == nir_op_iadd)
+         *add += v * *mul;
+      else
+         *mul *= op == nir_op_ishl ? 1u << (v & 31) : v;
+
+      s = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - c));
+   }
+
+   return s;
+}
+
+/* Whether def is the same for the whole draw or dispatch, from uniforms and
+ * constant memory alone: what the preamble can compute */
+static bool
+g15_draw_constant(nir_def *def, unsigned depth)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (depth == 0)
+      return false;
+
+   if (instr->type == nir_instr_type_load_const)
+      return true;
+
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (!g15_draw_constant(alu->src[i].src.ssa, depth - 1))
+            return false;
+      }
+
+      return true;
+   }
+
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic == nir_intrinsic_load_preamble)
+      return true;
+
+   return (intr->intrinsic == nir_intrinsic_load_constant_agx ||
+           intr->intrinsic == nir_intrinsic_load_global_constant) &&
+          g15_draw_constant(intr->src[0].ssa, depth - 1) &&
+          (nir_intrinsic_infos[intr->intrinsic].num_srcs < 2 ||
+           g15_draw_constant(intr->src[1].ssa, depth - 1));
+}
+
+/*
+ * AGX_G15_TEXOPS=tabpair: a Direct3D descriptor table's textures are at
+ * constant offsets from one draw-constant index, 3 z + c in 32 B entries.
+ * Lowered one by one each asks the preamble for an index and a base of its
+ * own, and where the uniforms are full none gets them: Cyberpunk 2077's
+ * lighting shader computes 34 such handles from four indices in its main
+ * program. So the base is the address of the entry at the draw-constant part,
+ * the same value for all of them, and c is the index the instruction names
+ * (an 8-bit immediate).
+ *
+ * The entry is the one the lowering below reads, table + ((index << 5) mod
+ * 2^32): z's part may wrap where the sum does not (z = -1, c = 3), so a part
+ * in the last 8 KiB below 2^32, which c <= 255 can carry past it, counts as
+ * negative. That is exact for a table under 2^27 - 256 entries
+ * (HK_MAX_DESCRIPTORS is 2^20).
+ *
+ * z that varies, or that comes from anything but uniforms and constant memory,
+ * and a c past 255 are left to the lowering below.
+ */
+static bool
+lower_table_handle_g15(nir_builder *b, nir_src *src, nir_scalar index,
+                       unsigned table)
+{
+   uint32_t mul, add;
+   nir_scalar z = g15_split_index(index, &mul, &add);
+
+   if (add >= 256 || z.def->bit_size != 32 || nir_scalar_is_const(z) ||
+       !g15_draw_constant(z.def, 8))
+      return false;
+
+   /* where z is, so that every handle of the table reads one definition */
+   nir_cursor cursor = b->cursor;
+   b->cursor = nir_after_def(z.def);
+
+   const uint32_t bias = 256 * 32;
+   nir_def *offset = nir_imul_imm(b, nir_mov_scalar(b, z), mul << 5);
+   offset = nir_u2u64(b, nir_iadd_imm(b, offset, bias));
+   nir_def *base = nir_load_preamble(b, 1, 64, table);
+   base = nir_iadd(b, base, nir_iadd_imm(b, offset, -(int64_t)bias));
+
+   b->cursor = cursor;
+   nir_src_rewrite(src,
+                   nir_bindless_image_base_agx(b, nir_imm_int(b, add), base));
+   return true;
+}
+
 /*
  * G15's texture instructions read a register index into the texture or sampler
  * table as 16 bits (texture.md). An index that may reach 65536 takes the table
@@ -6766,7 +6884,8 @@ lower_bit_size_callback(const nir_instr *instr, UNUSED void *_)
  * pair.
  */
 static bool
-lower_wide_handle_g15(nir_builder *b, nir_src *src, struct hash_table *range_ht)
+lower_wide_handle_g15(nir_builder *b, nir_src *src, struct hash_table *range_ht,
+                      bool tex)
 {
    nir_intrinsic_instr *handle = nir_src_as_intrinsic(*src);
    if (!handle)
@@ -6784,6 +6903,11 @@ lower_wide_handle_g15(nir_builder *b, nir_src *src, struct hash_table *range_ht)
    nir_scalar index = nir_get_scalar(handle->src[s].ssa, 0);
    if (nir_unsigned_upper_bound(b->shader, range_ht, index) < 0x10000)
       return false;
+
+   const uint32_t tab = AGX_G15_TEXOPS_TABPAIR | AGX_G15_TEXOPS_LOWPAIRS;
+   if (tex && (agx_g15_texops() & tab) == tab &&
+       lower_table_handle_g15(b, src, index, nir_intrinsic_desc_set(handle)))
+      return true;
 
    /* a table's offsets fit 32 bits (2^27 entries) */
    nir_def *idx = nir_u2u32(b, handle->src[s].ssa);
@@ -6806,7 +6930,7 @@ lower_wide_texture_index_g15(nir_builder *b, nir_instr *instr, void *data)
       for (unsigned i = 0; i < tex->num_srcs; ++i) {
          if (tex->src[i].src_type == nir_tex_src_texture_handle ||
              tex->src[i].src_type == nir_tex_src_sampler_handle)
-            progress |= lower_wide_handle_g15(b, &tex->src[i].src, data);
+            progress |= lower_wide_handle_g15(b, &tex->src[i].src, data, true);
       }
 
       return progress;
@@ -6821,7 +6945,7 @@ lower_wide_texture_index_g15(nir_builder *b, nir_instr *instr, void *data)
       bool progress = false;
       unsigned nr_srcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
       for (unsigned i = 0; i < nr_srcs; ++i)
-         progress |= lower_wide_handle_g15(b, &intr->src[i], data);
+         progress |= lower_wide_handle_g15(b, &intr->src[i], data, false);
 
       return progress;
    } else {

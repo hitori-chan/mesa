@@ -125,7 +125,7 @@ enum agx_g15_lat {
     AGX_G15_LAT_TGIDX)
 
 /* AGX_G15_TEXOPS, a texture's operands staged as Apple's are (agx_pack3.c,
- * agx_nir_opt_preamble.c; default every arm) */
+ * agx_nir_opt_preamble.c; default every arm but tabpair) */
 enum agx_g15_texops {
    AGX_G15_TEXOPS_DIRECT    = BITFIELD_BIT(0),
    AGX_G15_TEXOPS_NOCOLLECT = BITFIELD_BIT(1),
@@ -144,6 +144,7 @@ enum agx_g15_texops {
    AGX_G15_TEXOPS_IDIRECT   = BITFIELD_BIT(14),
    AGX_G15_TEXOPS_SDIRECT   = BITFIELD_BIT(15),
    AGX_G15_TEXOPS_VDIRECT   = BITFIELD_BIT(16),
+   AGX_G15_TEXOPS_TABPAIR   = BITFIELD_BIT(17),
 };
 
 #define AGX_G15_TEXOPS_DEFAULT                                                 \
