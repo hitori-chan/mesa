@@ -54,8 +54,9 @@ static_assert(sizeof(struct hk_sampled_image_descriptor) == 64,
  * fixed binding. A custom border colour is the hardware's: border class 3 in
  * the state and the border packed for the view's format right after it, at
  * +8 in the sampler's entry, as Gallium places it (dEQP-GLES31's border_clamp
- * and dEQP-VK's custom border cases pass). The shader's words follow; srgb is
- * the texture's bit 108, 0 or 1 (g15_srgb_sampler_entry).
+ * and dEQP-VK's custom border cases pass). The shader's words follow;
+ * sampler_back is how many entries before a separate sampler's second one the
+ * view takes (hk_sampler_descriptor_g15).
  */
 struct hk_sampled_image_descriptor_g15 {
    struct agx_texture_packed tex;
@@ -68,11 +69,11 @@ struct hk_sampled_image_descriptor_g15 {
     * the bias: both are loaded at once */
    uint16_t min_lod_uint16;
 
-   /* Together: a sample through a separate sampler loads both at once. srgb is
-    * last: where a texel buffer's descriptor is sampled as a texture, it is
-    * the top of residency_bitmap, an address, and 0. */
+   /* Together: a sample through a separate sampler loads both at once.
+    * sampler_back is last: where a texel buffer's descriptor is sampled as a
+    * texture, it is the top of residency_bitmap, an address, and 0. */
    uint16_t min_lod_fp16;
-   uint16_t srgb;
+   int16_t sampler_back;
 };
 static_assert(sizeof(struct hk_sampled_image_descriptor_g15) == 64,
               "the G15 layout takes the same space");
@@ -80,6 +81,22 @@ static_assert(offsetof(struct hk_sampled_image_descriptor_g15, sampler) == 32,
               "the sampler is the next 32 B entry");
 static_assert(offsetof(struct hk_sampled_image_descriptor_g15, border) == 40,
               "the custom border follows the sampler state");
+
+/*
+ * A G15 sampler of its own: the sampler by the view it samples, which the
+ * sampler does not know. The view's sampler_back picks the entry: 0 the
+ * second, where a combined descriptor has its sampler; 1 the first, for an sRGB
+ * view (g15_srgb_sampler_entry); -1 the third, for a view of one mip level, and
+ * -2 the last, for an sRGB one. The last two are the ones before without
+ * anisotropy, and only there with the driconf hk_disable_aniso_single_level.
+ */
+struct hk_sampler_descriptor_g15 {
+   struct hk_sampled_image_descriptor_g15 sampler;
+   uint32_t one_level[8];
+   uint32_t one_level_srgb[8];
+};
+static_assert(sizeof(struct hk_sampler_descriptor_g15) == 128,
+              "four 32 B entries");
 
 struct hk_storage_image_descriptor {
    struct agx_texture_packed tex;

@@ -182,6 +182,35 @@ g15_srgb_sampler_entry(struct hk_sampled_image_descriptor_g15 *desc,
    memcpy(desc, &entry, sizeof(entry));
 }
 
+/* The sampler state without anisotropy: its log2, bits 20-22, 0 */
+static inline void
+g15_sampler_no_aniso(void *state)
+{
+   *(uint32_t *)state &= ~(7u << 20);
+}
+
+/* A separate sampler's entries for a view of one mip level, from its first two
+ * (hk_descriptor_set.h), so that a copy can remake them */
+static void
+g15_one_level_entries(struct hk_sampler_descriptor_g15 *desc)
+{
+   static_assert(sizeof(desc->one_level) == 32, "one 32 B entry");
+
+   memcpy(desc->one_level_srgb, &desc->sampler.tex, sizeof(desc->one_level));
+   memcpy(desc->one_level, &desc->sampler.sampler, sizeof(desc->one_level));
+   g15_sampler_no_aniso(desc->one_level_srgb);
+   g15_sampler_no_aniso(desc->one_level);
+}
+
+/* Whether a binding's samplers have those entries (a mutable binding's do
+ * not) */
+static inline bool
+binding_has_one_level_entries(const struct hk_descriptor_set_binding_layout *b)
+{
+   return b->type == VK_DESCRIPTOR_TYPE_SAMPLER &&
+          b->stride == sizeof(struct hk_sampler_descriptor_g15);
+}
+
 /* A view plane's texture and minimum LOD, as both descriptor layouts hold
  * them */
 static void
@@ -222,6 +251,17 @@ set_reads_min_lod(const struct hk_descriptor_set *set)
       ->drirc.misc.image_view_min_lod;
 }
 
+/* Whether a view of one mip level is filtered without anisotropy (the driconf
+ * hk_disable_aniso_single_level) */
+static bool
+view_no_aniso(const struct hk_image_view *view)
+{
+   struct hk_device *dev = (struct hk_device *)view->vk.base.device;
+   return view->vk.level_count == 1 &&
+          hk_physical_device_instance(hk_device_physical(dev))
+             ->drirc.misc.disable_aniso_single_level;
+}
+
 /* G15: a sampled image's fetch entry (hk_descriptor_set.h): its texture, or
  * where the view's integer minimum LOD is not 0, the texture with each channel
  * the constant a fetch past its edge reads: AGX_CHANNEL_1 kept, any other
@@ -253,7 +293,10 @@ desc_view_plane_g15(const struct hk_image_view *view, uint8_t plane, bool ia,
 {
    desc_view_plane(view, plane, ia, &desc->tex, &desc->min_lod_fp16,
                    &desc->min_lod_uint16);
-   desc->srgb = (desc->tex.opaque[3] >> (108 - 96)) & 1;
+
+   /* The texture's bit 108 is an sRGB view's */
+   bool srgb = (desc->tex.opaque[3] >> (108 - 96)) & 1;
+   desc->sampler_back = view_no_aniso(view) ? -1 - srgb : srgb;
 }
 
 void
@@ -325,6 +368,9 @@ write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
          desc[plane].sampler = sampler->planes[sampler_plane].hw->key;
          desc[plane].lod_bias_fp16 = sampler->lod_bias_fp16;
 
+         if (desc[plane].sampler_back < 0)
+            g15_sampler_no_aniso(&desc[plane].sampler);
+
          /* The custom border, read by the hardware after the state */
          if (sampler->has_border) {
             enum pipe_format format = g15_border_format(sampler, view, plane);
@@ -350,6 +396,15 @@ write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
                desc[plane].min_lod_uint16 = _mesa_float_to_half(1.0f / 64.0f);
          }
       }
+   }
+
+   if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER &&
+       binding_has_one_level_entries(&set->layout->binding[binding])) {
+      struct hk_sampler_descriptor_g15 s = {.sampler = desc[0]};
+      assert(plane_count == 1);
+      g15_one_level_entries(&s);
+      write_desc(set, binding, elem, &s, sizeof(s));
+      return;
    }
 
    /* An image in a mutable binding of 96 B, its fetch entry too */
@@ -752,6 +807,11 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
             !hk_binding_has_fetch_entry_g15(src_binding_layout) &&
             set_reads_min_lod(dst);
 
+         /* A mutable binding's sampler into a sampler binding */
+         const bool one_level_entries =
+            set_is_g15(dst) &&
+            binding_has_one_level_entries(dst_binding_layout);
+
          for (uint32_t j = 0; j < copy->descriptorCount; j++) {
             ASSERTED uint32_t dst_max_size, src_max_size;
             void *dst_map = desc_ubo_data(
@@ -772,6 +832,9 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                hk_g15_fetch_entry(&f->fetch, &f->sampled.tex,
                                   f->sampled.min_lod_uint16);
             }
+
+            if (one_level_entries)
+               g15_one_level_entries(dst_map);
          }
       }
 

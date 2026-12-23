@@ -158,7 +158,9 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                                  ? 0x85ebca77c2b2ae63ull : 0) ^
                              (pdev->perftest & HK_PERF_AHULOOP
                                  ? 0x94d049bb133111ebull : 0) ^
-                             (!hk_hwrt_elect() ? 0xbf58476d1ce4e5b9ull : 0);
+                             (!hk_hwrt_elect() ? 0xbf58476d1ce4e5b9ull : 0) ^
+                             (instance->drirc.misc.disable_aniso_single_level
+                                 ? 0xd6e8feb86659fd93ull : 0);
 
    return (pdev->dev.debug | ((cdbg & BITFIELD64_MASK(24)) << 32) |
            (perf_key << 56) | (((cdbg >> 24) & 1) << 60) |
@@ -2216,7 +2218,9 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
             heap ? 0 : info->set_layout_count, info->set_layouts,
             dev->dev.params.gpu_generation >= 15,
             instance->drirc.misc.d3d_nearest_mip,
-            features & HK_FEAT_BORDER_WITHOUT_FORMAT, rob & HK_G15_ROB_VEC,
+            (features & HK_FEAT_BORDER_WITHOUT_FORMAT) ||
+               instance->drirc.misc.disable_aniso_single_level,
+            rob & HK_G15_ROB_VEC,
             rob & HK_G15_ROB_UBOW, !HK_PERF(dev, VARCLAMP));
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
