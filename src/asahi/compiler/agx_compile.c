@@ -249,6 +249,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"cr64", AGX_G15_LAT_CR64, "G15: a texture read (not a gather) whose coordinates find cr0-cr31 held by reads in flight takes crs up to cr63, as Apple's, not a wait (agx3_assign_crs)"},
    {"fillearly", AGX_G15_LAT_FILLEARLY, "G15: a fill (a stack load after RA) takes the free register its block left untouched longest and issues as early in its block as that register allows, as Apple's are, not just before its reader (agx_opt_hoist_fills)"},
    {"chains", AGX_G15_LAT_CHAINS, "G15: a main block's early reads ordered by how many others each waits for in turn, then by the registers, where the block waits less for it"},
+   {"chainloop", AGX_G15_LAT_CHAINLOOP, "G15: with chains, in a loop, up to the registers rather than the budget where the block then waits for half as long"},
    {"pretry", AGX_G15_LAT_PRETRY, "G15: a preamble the allocator cannot fit is scheduled again with less of the file (120, then 88 halves) before it is dropped"},
    {"shrink", AGX_G15_LAT_SHRINK, "a vector load reads only the words its readers use, from the first of them, as Apple's (nir_opt_shrink_vectors in agx_optimize_loop_nir)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},

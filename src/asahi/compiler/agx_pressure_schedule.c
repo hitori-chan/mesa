@@ -989,18 +989,10 @@ loop_through_over(agx_context *ctx, BITSET_WORD **thru, const uint8_t *size,
    return any;
 }
 
-/*
- * AGX_G15_LAT=xthru: loopthru's sets for the blocks outside loops, the values a
- * block has live in and out and reads nowhere in it. The spiller stores those
- * first where the block is over the registers (they are the values used
- * furthest away), so counted in the block's pressure they only kept its reads
- * waited for one at a time: Cyberpunk 2077's denoiser 2094 (its RT Ultra frame,
- * 183 halves) carries 32 to 68 values through its filter blocks, and their
- * samples waited at once, where Apple's program for it (0157ea0e) issues 5 to
- * 12 together and stores the values it carries in stack registers.
- */
-static void
-block_through(agx_context *ctx, void *memctx, BITSET_WORD **thru)
+/* The blocks in a loop, each loop its header up to the last block branching back
+ * to it */
+static BITSET_WORD *
+blocks_in_loops(agx_context *ctx, void *memctx)
 {
    BITSET_WORD *in_loop =
       rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->num_blocks));
@@ -1016,6 +1008,24 @@ block_through(agx_context *ctx, void *memctx, BITSET_WORD **thru)
 
       BITSET_SET_RANGE(in_loop, header->index, latch);
    }
+
+   return in_loop;
+}
+
+/*
+ * AGX_G15_LAT=xthru: loopthru's sets for the blocks outside loops, the values a
+ * block has live in and out and reads nowhere in it. The spiller stores those
+ * first where the block is over the registers (they are the values used
+ * furthest away), so counted in the block's pressure they only kept its reads
+ * waited for one at a time: Cyberpunk 2077's denoiser 2094 (its RT Ultra frame,
+ * 183 halves) carries 32 to 68 values through its filter blocks, and their
+ * samples waited at once, where Apple's program for it (0157ea0e) issues 5 to
+ * 12 together and stores the values it carries in stack registers.
+ */
+static void
+block_through(agx_context *ctx, void *memctx, BITSET_WORD **thru)
+{
+   BITSET_WORD *in_loop = blocks_in_loops(ctx, memctx);
 
    agx_foreach_block(ctx, b) {
       if (BITSET_TEST(in_loop, b->index))
@@ -1233,6 +1243,16 @@ agx_pressure_schedule(agx_context *ctx)
                  !(ctx->early_off & AGX_EARLY_CHAINS) &&
                  (agx_g15_latency() & AGX_G15_LAT_CHAINS);
 
+   /* AGX_G15_LAT=chainloop: what a loop carries through may leave its reads no
+    * room in the program's own tier: Cyberpunk 2077's transparent surfaces hold
+    * 138 halves of 128 in their light loops and waited for each of a light's
+    * loads alone */
+   BITSET_WORD *in_loop = chains && !over &&
+                                !(ctx->early_off & AGX_EARLY_CHAIN_LOOP) &&
+                                (agx_g15_latency() & AGX_G15_LAT_CHAINLOOP)
+                             ? blocks_in_loops(ctx, memctx)
+                             : NULL;
+
    /* With AGX_G15_LAT=loopthru, a second pass over the loops still over the
     * registers with what they carry, without it (loop_through_over) */
    for (unsigned pass = 0; pass < (thru ? 2 : 1); ++pass) {
@@ -1336,9 +1356,16 @@ agx_pressure_schedule(agx_context *ctx)
           * texture's descriptor just above that texture, and each pair then waits
           * for the one before it. The target only steers the choice, so a few are
           * tried: kept is the one that waits least of those that fit, or one as
-          * fast to a sixteenth that holds fewer registers. */
+          * fast to a sixteenth that holds fewer registers. A loop's block that
+          * waits as long after them is tried again up to the registers, and has
+          * to wait for half as long (chainloop). */
          if (chains) {
             signed lim = budget > own ? budget - budget / 8 : budget;
+            signed past = AGX_G15_MAX_HALFREGS - 32;
+            bool loop = in_loop && BITSET_TEST(in_loop, block->index) &&
+                        past > lim;
+            unsigned used = 0;
+
             struct util_dynarray keep;
             util_dynarray_init(&keep, memctx);
             agx_foreach_instr_in_block(block, I)
@@ -1351,9 +1378,21 @@ agx_pressure_schedule(agx_context *ctx)
 
             sctx.ldfree = true;
             sctx.chains = true;
-            for (unsigned k = 0; k < 6 && time > 2 * PREAMBLE_LATENCY; ++k) {
+            for (unsigned k = 0; k < (loop ? 12 : 6) && time > 2 * PREAMBLE_LATENCY;
+                 ++k) {
                signed chain_peak;
-               sctx.target = lim - 8 * k;
+               bool try_loop = k >= 6;
+
+               if (try_loop && best < time - time / 2)
+                  break;
+
+               if (k == 6) {
+                  lim = past;
+                  best = time - time / 2;
+                  best_peak = 0;
+               }
+
+               sctx.target = lim - 8 * (k % 6);
                schedule_by_pressure(ctx, block, &sctx, size, memctx, last_write,
                                     false);
                uint32_t chain_time =
@@ -1366,6 +1405,8 @@ agx_pressure_schedule(agx_context *ctx)
                                : chain_time < best))) {
                   best = chain_time;
                   best_peak = chain_peak;
+                  used = AGX_EARLY_CHAINS |
+                         (try_loop ? AGX_EARLY_CHAIN_LOOP : 0);
                   util_dynarray_clear(&keep);
                   agx_foreach_instr_in_block(block, I)
                      util_dynarray_append(&keep, I);
@@ -1374,8 +1415,8 @@ agx_pressure_schedule(agx_context *ctx)
             sctx.chains = false;
 
             /* A program over the registers spills either way */
-            if (best_peak && !over)
-               ctx->early_used |= AGX_EARLY_CHAINS;
+            if (!over)
+               ctx->early_used |= used;
 
             agx_foreach_instr_in_block_safe(block, I)
                list_del(&I->link);

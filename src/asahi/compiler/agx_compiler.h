@@ -571,8 +571,11 @@ enum agx_early {
    /* A budget past the program's own occupancy tier */
    AGX_EARLY_PAST_OWN = BITFIELD_BIT(0),
 
+   /* AGX_G15_LAT=chainloop: a loop's order past the budget */
+   AGX_EARLY_CHAIN_LOOP = BITFIELD_BIT(1),
+
    /* AGX_G15_LAT=chains */
-   AGX_EARLY_CHAINS = BITFIELD_BIT(1),
+   AGX_EARLY_CHAINS = BITFIELD_BIT(2),
 };
 
 typedef struct {
