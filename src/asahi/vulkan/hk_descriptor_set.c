@@ -892,8 +892,8 @@ hk_CreateDescriptorPool(VkDevice _device,
       uint32_t stride, alignment;
       hk_descriptor_stride_align_for_type(pdev, pCreateInfo->pPoolSizes[i].type,
                                           type_list, &stride, &alignment);
-      bo_size +=
-         MAX2(stride, max_align) * pCreateInfo->pPoolSizes[i].descriptorCount;
+      bo_size += (uint64_t)MAX2(stride, max_align) *
+                 pCreateInfo->pPoolSizes[i].descriptorCount;
    }
 
    /* Individual descriptor sets are aligned to the min UBO alignment to
@@ -904,7 +904,7 @@ hk_CreateDescriptorPool(VkDevice _device,
     * conservative here.)  Allocate enough extra space that we can chop it
     * into maxSets pieces and align each one of them to 32B.
     */
-   bo_size += HK_MIN_UBO_ALIGNMENT * pCreateInfo->maxSets;
+   bo_size += (uint64_t)HK_MIN_UBO_ALIGNMENT * pCreateInfo->maxSets;
 
    /* And the spare descriptor of each variable-count set
     * (hk_descriptor_set_create)
