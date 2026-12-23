@@ -257,6 +257,10 @@ struct hk_slc_range {
 struct hk_render_registers {
    uint32_t width, height, layers;
    uint32_t zls_width, zls_height;
+
+   /* No image bounds the pass: its size is the application's render area */
+   bool no_attachments;
+
    uint32_t isp_bgobjdepth;
    uint32_t isp_bgobjvals;
    struct agx_zls_control_packed zls_control, zls_control_partial;
@@ -665,6 +669,10 @@ struct hk_cs {
 
    /* Whether a draw's vertex stage picks a layer */
    bool writes_layer;
+
+   /* The far corner of the draws' scissors: a pass without attachments does
+    * nothing past it. 0: not known. */
+   uint32_t clip_width, clip_height;
 
    /* Whether a hardware mesh draw went out, after Metal's barrier */
    bool mesh_hw_barrier;
@@ -1426,6 +1434,9 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
    if (cs && cs->stats.cmds == 0 && !g15) {
       hk_optimize_empty_vdm(cmd);
    } else if (cs) {
+      assert((!cs->stats.cmds || cs->scissor.size) &&
+             "each stream's first draw writes its scissor");
+
       /* Scissor and depth bias arrays are staged to dynamic arrays on the
        * CPU. When we end the control stream, they're done growing and are
        * ready for upload.
