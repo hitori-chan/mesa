@@ -810,6 +810,17 @@ get_heap_data_align(nir_deref_instr *deref,
    }
 }
 
+/* Overlapping fragments may write what this one only reads */
+static bool
+uses_interlock(const nir_shader *nir)
+{
+   return nir->info.stage == MESA_SHADER_FRAGMENT &&
+          (nir->info.fs.pixel_interlock_ordered ||
+           nir->info.fs.pixel_interlock_unordered ||
+           nir->info.fs.sample_interlock_ordered ||
+           nir->info.fs.sample_interlock_unordered);
+}
+
 static bool
 try_lower_heaps_deref_access(nir_builder *b, nir_intrinsic_instr *intrin,
                              struct heap_mapping_ctx *ctx)
@@ -956,6 +967,19 @@ try_lower_heaps_deref_access(nir_builder *b, nir_intrinsic_instr *intrin,
       /* This moves the cursor */
       addr = build_buffer_addr_for_deref(b, addr, deref,
                                          nir_address_format_64bit_global);
+
+      /* nir_opt_access reads derefs and runs in the driver, after this pass:
+       * a read-only buffer's load, now of a plain address, says here that it
+       * can be reordered, as the same load through a buffer device address
+       * does.
+       */
+      if (intrin->intrinsic == nir_intrinsic_load_deref &&
+          (nir_intrinsic_access(intrin) & ACCESS_NON_WRITEABLE) &&
+          !(nir_intrinsic_access(intrin) & ACCESS_VOLATILE) &&
+          !uses_interlock(b->shader)) {
+         nir_intrinsic_set_access(intrin, nir_intrinsic_access(intrin) |
+                                          ACCESS_CAN_REORDER);
+      }
 
       b->cursor = nir_before_instr(&intrin->instr);
       nir_lower_explicit_io_instr(b, intrin, addr,
