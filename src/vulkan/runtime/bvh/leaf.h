@@ -129,24 +129,25 @@ build_aabb(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_t ge
    return is_valid;
 }
 
-mat3 mat_abs(mat3 in_mat) {
-    return mat3(abs(in_mat[0]), abs(in_mat[1]), abs(in_mat[2]));
-}
-
+/* Each of the box's three ranges as the transform maps it, summed. The center and the extent of the box would take fewer
+ * instructions, but those of a far box overflow, and infinity less infinity, or times a zero of the transform, is NaN:
+ * an instance that no ray finds.
+ */
 vk_aabb
 calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix)
 {
    vk_aabb aabb;
+   aabb.min = vec3(otw_matrix[0][3], otw_matrix[1][3], otw_matrix[2][3]);
+   aabb.max = aabb.min;
 
-   /* https://zeux.io/2010/10/17/aabb-from-obb-with-component-wise-abs */
-   vec3 blas_aabb_center = (blas_aabb.min + blas_aabb.max) * 0.5;
-   vec3 blas_aabb_extent = (blas_aabb.max - blas_aabb.min) * 0.5;
+   for (uint32_t col = 0; col < 3; ++col) {
+      vec3 axis = vec3(otw_matrix[0][col], otw_matrix[1][col], otw_matrix[2][col]);
+      vec3 from = axis * blas_aabb.min[col];
+      vec3 to = axis * blas_aabb.max[col];
 
-   vec3 new_center = vec4(blas_aabb_center, 1.0) * otw_matrix;
-   vec3 new_extent = blas_aabb_extent * mat_abs(mat3(otw_matrix));
-
-   aabb.min = new_center - new_extent;
-   aabb.max = new_center + new_extent;
+      aabb.min += min(from, to);
+      aabb.max += max(from, to);
+   }
 
    return aabb;
 }
@@ -170,6 +171,12 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
    DEREF(node).otw_matrix = mat3x4(transform);
 
    vk_aabb blas_aabb = DEREF(REF(vk_aabb)(instance.accelerationStructureReference + BVH_BOUNDS_OFFSET));
+
+   /* Nothing in it to hit: its bounds are still the empty box, infinity to minus infinity, which a rotation would turn
+    * into an unbounded one.
+    */
+   if (any(greaterThan(blas_aabb.min, blas_aabb.max)))
+      return false;
 
    bounds = calculate_instance_node_bounds(blas_aabb, mat3x4(transform));
 
