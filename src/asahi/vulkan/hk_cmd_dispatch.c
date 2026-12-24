@@ -201,6 +201,47 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size, ordered);
 }
 
+/*
+ * G15: the workgroup a launch takes, 8x64 where the shader cannot tell it from
+ * its own (any_workgroup_size). The hardware deals a workgroup's invocations to
+ * SIMD groups row by row, so one of 8 columns gets tiles of 8x4 where 16 give
+ * 16x2 and 32 a row, and its 16 SIMD groups are neighbours: what they read
+ * stands closer together. Metal grows a shape too, but only to whole SIMD
+ * groups (AGXMetalG15X_M1_273: directTGSizeOptimization 0x24e14ec0c).
+ *
+ * The application's shape stays for a grid of slices, for one too small to keep
+ * the cores level to its end, for an indirect one, whose counts the hardware
+ * multiplies by the launch's own shape, and for the ray unit's kernels, whose
+ * threads a core are capped by memory a workgroup (hk_hwrt_shared_pad).
+ * HK_PERFTEST=noregroup keeps it always.
+ */
+static struct agx_workgroup
+hk_launch_workgroup(struct hk_device *dev, const struct agx_shader_info *info,
+                    struct agx_grid grid, struct agx_workgroup wg)
+{
+   const struct agx_workgroup tile = agx_workgroup(8, 64, 1);
+   const unsigned threads = agx_workgroup_threads(tile);
+   const unsigned min_groups_per_core = 32;
+
+   if (dev->dev.params.gpu_generation < 15 || HK_PERF(dev, NOREGROUP) ||
+       !info->any_workgroup_size || info->uses_ray_unit ||
+       agx_is_indirect(grid))
+      return wg;
+
+   if (wg.y == 1 || wg.z != 1 || agx_workgroup_threads(wg) >= threads ||
+       grid.count[1] == 1 || grid.count[2] != 1 ||
+       (uint64_t)grid.count[0] * grid.count[1] <
+          (uint64_t)threads * min_groups_per_core *
+             agx_get_num_cores(&dev->dev))
+      return wg;
+
+   /* The compiler bounded the registers by the application's workgroup */
+   if (agx_occupancy_for_register_count(info->nr_gprs).max_threads < threads)
+      return wg;
+
+   return tile;
+}
+
 /* A direct grid counts workgroups, unless in_threads: invocations, the last
  * workgroup of each dimension partial.
  */
@@ -234,6 +275,11 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
       grid.count[0] *= local_size.x;
       grid.count[1] *= local_size.y;
       grid.count[2] *= local_size.z;
+   }
+
+   if (!in_threads && !cmd->in_meta) {
+      local_size = hk_launch_workgroup(hk_cmd_buffer_device(cmd), &s->b.info,
+                                       grid, local_size);
    }
 
    /* vk_meta's dispatches keep their order: its operations are hk's own. A

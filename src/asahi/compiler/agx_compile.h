@@ -260,6 +260,10 @@ struct agx_shader_info {
    /* Workgroup size */
    uint16_t workgroup_size[3];
 
+   /* A compute shader that cannot tell its workgroup's size: a launch of the
+    * same invocations may group them otherwise */
+   bool any_workgroup_size;
+
    /* There may be constants in the binary. The driver must map these to uniform
     * registers as specified hre.
     */
