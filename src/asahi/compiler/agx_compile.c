@@ -8045,6 +8045,69 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                                         NULL, 0);
 }
 
+/* Whether a compute shader reads nothing of how its launch groups its
+ * invocations: no workgroup, local or subgroup position, threadgroup memory,
+ * barrier, subgroup or quad operation. Asked of the final NIR: what the
+ * lowering folded by the application's workgroup size stays right, since the
+ * application still sees that size, and what it added (a lock's index by the
+ * workgroup) is seen. The order of its invocations' writes and atomics is
+ * unspecified with either grouping. */
+static bool
+agx_cs_any_workgroup_size(nir_shader *nir)
+{
+   if (nir->info.shared_size || nir->info.workgroup_size_variable ||
+       nir->info.uses_control_barrier || nir->info.uses_memory_barrier ||
+       nir->info.uses_wide_subgroup_intrinsics ||
+       nir->info.derivative_group != DERIVATIVE_GROUP_NONE ||
+       nir->info.cs.image_block_size_per_thread_agx)
+      return false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr)))
+               return false;
+
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP) ||
+                nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP))
+               return false;
+
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_workgroup_id:
+            case nir_intrinsic_load_workgroup_size:
+            case nir_intrinsic_load_local_invocation_id:
+            case nir_intrinsic_load_local_invocation_index:
+            case nir_intrinsic_load_num_subgroups:
+            case nir_intrinsic_load_subgroup_id:
+            case nir_intrinsic_load_subgroup_invocation:
+            case nir_intrinsic_load_subgroup_eq_mask:
+            case nir_intrinsic_load_subgroup_ge_mask:
+            case nir_intrinsic_load_subgroup_gt_mask:
+            case nir_intrinsic_load_subgroup_le_mask:
+            case nir_intrinsic_load_subgroup_lt_mask:
+            /* What the subgroup operations became, which carry no semantic */
+            case nir_intrinsic_load_active_subgroup_invocation_agx:
+            case nir_intrinsic_load_active_subgroup_count_agx:
+            case nir_intrinsic_quad_ballot_agx:
+            case nir_intrinsic_simd_shuffle_up_agx:
+            case nir_intrinsic_simd_shuffle_down_agx:
+            case nir_intrinsic_barrier:
+               return false;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return true;
+}
+
 static void
 agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
                             struct agx_shader_part *out, bool no_preamble)
@@ -8362,6 +8425,8 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
       for (unsigned i = 0; i < 3; ++i) {
          info->workgroup_size[i] = nir->info.workgroup_size[i];
       }
+
+      info->any_workgroup_size = agx_cs_any_workgroup_size(nir);
    }
 
    /* The dynarray grows geometrically, so the capacity can be nearly twice the
