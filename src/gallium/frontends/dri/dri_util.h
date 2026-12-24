@@ -147,6 +147,9 @@ dri_flush(struct dri_context *cPriv,
 PUBLIC void
 dri_invalidate_drawable(struct dri_drawable *drawable);
 
+PUBLIC bool
+dri_drawable_take_drawn(struct dri_drawable *drawable);
+
 PUBLIC int
 dri2GalliumConfigQueryb(struct dri_screen *sPriv, const char *var,
                         unsigned char *val);

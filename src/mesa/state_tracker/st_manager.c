@@ -1283,8 +1283,10 @@ st_manager_validate_framebuffers(struct st_context *st)
    struct gl_framebuffer *stdraw = st_ws_framebuffer(st->ctx->DrawBuffer);
    struct gl_framebuffer *stread = st_ws_framebuffer(st->ctx->ReadBuffer);
 
-   if (stdraw)
+   if (stdraw) {
       st_framebuffer_validate(stdraw, st);
+      stdraw->drawable->drawn = true;
+   }
    if (stread && stread != stdraw)
       st_framebuffer_validate(stread, st);
 
