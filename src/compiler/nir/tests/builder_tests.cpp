@@ -21,6 +21,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+#include "nir_builtin_builder.h"
 #include "nir_test.h"
 
 namespace {
@@ -70,6 +71,7 @@ protected:
 /* Allow grouping the tests while still sharing the helpers. */
 class nir_extract_bits_test : public nir_builder_test {};
 class nir_constant_folding_test : public nir_builder_test {};
+class nir_texture_query_test : public nir_builder_test {};
 
 } // namespace
 
@@ -145,4 +147,45 @@ TEST_F(nir_constant_folding_test, ffma_fp16_no_double_rounding)
 
    ASSERT_EQ(nir_src_as_uint(val0), 0x3c31u);
    ASSERT_EQ(nir_src_as_uint(val1), 0x5801u);
+}
+
+TEST_F(nir_texture_query_test, keeps_the_resource)
+{
+   static const struct {
+      nir_tex_src_type type;
+      bool kept;
+   } srcs[] = {
+      { nir_tex_src_coord, false },
+      { nir_tex_src_bias, false },
+      { nir_tex_src_texture_heap_offset, true },
+      { nir_tex_src_sampler_heap_offset, true },
+   };
+
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, ARRAY_SIZE(srcs));
+   tex->op = nir_texop_txb;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->sampler_index = 5;
+   tex->embedded_sampler = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(srcs); i++) {
+      nir_def *def = srcs[i].type == nir_tex_src_coord
+                        ? nir_imm_vec2(b, 0.5, 0.5)
+                        : nir_imm_int(b, 100 + i);
+      tex->src[i] = nir_tex_src_for_ssa(srcs[i].type, def);
+   }
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+
+   nir_def *size = nir_build_texture_query(b, tex, nir_texop_txs, 2,
+                                           nir_type_int32, false, true);
+   nir_tex_instr *query = nir_def_as_tex(size);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(srcs); i++) {
+      nir_def *def = nir_get_tex_src(query, srcs[i].type);
+      ASSERT_EQ(def, srcs[i].kept ? tex->src[i].src.ssa : NULL);
+   }
+   ASSERT_EQ(query->num_srcs, 3u); /* those two and the LOD */
+   ASSERT_TRUE(query->embedded_sampler);
+   ASSERT_EQ(query->sampler_index, 5u);
 }

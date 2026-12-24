@@ -392,6 +392,30 @@ nir_atan2(nir_builder *b, nir_def *y, nir_def *x)
    return result;
 }
 
+/* What a query keeps of the instruction it asks about: the sources that say
+ * which texture and sampler are meant, in any of their forms, and none that say
+ * where or how it samples, but for the coordinate where the query wants it.
+ */
+static bool
+texture_query_keeps(nir_tex_src_type type, bool include_coord)
+{
+   switch (type) {
+   case nir_tex_src_coord:
+      return include_coord;
+   case nir_tex_src_texture_deref:
+   case nir_tex_src_texture_offset:
+   case nir_tex_src_texture_handle:
+   case nir_tex_src_texture_heap_offset:
+   case nir_tex_src_sampler_deref:
+   case nir_tex_src_sampler_offset:
+   case nir_tex_src_sampler_handle:
+   case nir_tex_src_sampler_heap_offset:
+      return true;
+   default:
+      return false;
+   }
+}
+
 nir_def *
 nir_build_texture_query(nir_builder *b, nir_tex_instr *tex, nir_texop texop,
                         unsigned components, nir_alu_type dest_type,
@@ -400,16 +424,8 @@ nir_build_texture_query(nir_builder *b, nir_tex_instr *tex, nir_texop texop,
    nir_tex_instr *query;
 
    unsigned num_srcs = include_lod ? 1 : 0;
-   for (unsigned i = 0; i < tex->num_srcs; i++) {
-      if ((tex->src[i].src_type == nir_tex_src_coord && include_coord) ||
-          tex->src[i].src_type == nir_tex_src_texture_deref ||
-          tex->src[i].src_type == nir_tex_src_sampler_deref ||
-          tex->src[i].src_type == nir_tex_src_texture_offset ||
-          tex->src[i].src_type == nir_tex_src_sampler_offset ||
-          tex->src[i].src_type == nir_tex_src_texture_handle ||
-          tex->src[i].src_type == nir_tex_src_sampler_handle)
-         num_srcs++;
-   }
+   for (unsigned i = 0; i < tex->num_srcs; i++)
+      num_srcs += texture_query_keeps(tex->src[i].src_type, include_coord);
 
    query = nir_tex_instr_create(b->shader, num_srcs);
    query->op = texop;
@@ -419,6 +435,8 @@ nir_build_texture_query(nir_builder *b, nir_tex_instr *tex, nir_texop texop,
    query->is_new_style_shadow = tex->is_new_style_shadow;
    query->texture_index = tex->texture_index;
    query->sampler_index = tex->sampler_index;
+   /* sampler_index is an embedded sampler's with this, a binding's without */
+   query->embedded_sampler = tex->embedded_sampler;
    query->can_speculate = tex->can_speculate;
    query->texture_non_uniform = tex->texture_non_uniform;
    query->sampler_non_uniform = tex->sampler_non_uniform;
@@ -430,13 +448,7 @@ nir_build_texture_query(nir_builder *b, nir_tex_instr *tex, nir_texop texop,
 
    unsigned idx = 0;
    for (unsigned i = 0; i < tex->num_srcs; i++) {
-      if ((tex->src[i].src_type == nir_tex_src_coord && include_coord) ||
-          tex->src[i].src_type == nir_tex_src_texture_deref ||
-          tex->src[i].src_type == nir_tex_src_sampler_deref ||
-          tex->src[i].src_type == nir_tex_src_texture_offset ||
-          tex->src[i].src_type == nir_tex_src_sampler_offset ||
-          tex->src[i].src_type == nir_tex_src_texture_handle ||
-          tex->src[i].src_type == nir_tex_src_sampler_handle) {
+      if (texture_query_keeps(tex->src[i].src_type, include_coord)) {
          query->src[idx].src = nir_src_for_ssa(tex->src[i].src.ssa);
          query->src[idx].src_type = tex->src[i].src_type;
          idx++;
