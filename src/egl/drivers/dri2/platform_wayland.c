@@ -871,6 +871,11 @@ dri2_wl_create_window_surface(struct _egl_display *disp, struct _egl_config *con
 
    dri2_surf->base.SwapInterval = dri2_dpy->default_swap_interval;
 
+   unsigned char skip_undrawn = false;
+   dri2GalliumConfigQueryb(dri2_dpy->dri_screen_render_gpu,
+                           "wayland_skip_undrawn_swaps", &skip_undrawn);
+   dri2_surf->skip_undrawn_swaps = skip_undrawn;
+
    return &dri2_surf->base;
 
 cleanup_dmabuf_feedback:
@@ -1852,6 +1857,31 @@ throttle(struct dri2_egl_display *dri2_dpy,
    return 0;
 }
 
+/* Whether this swap can go without a buffer (driconf's
+ * wayland_skip_undrawn_swaps): nothing was rendered to the window since the
+ * last one. Such an application (Firefox, at each refresh while any page it
+ * keeps has an animation) swaps with an unchanged picture, and another buffer
+ * with full damage would keep the panel at its full rate.
+ *
+ * Not once the compositor has let the shown buffer go: the surface may have
+ * been unmapped, and needs one to be mapped again. Nor with a swap interval: a
+ * frame callback is only sure to come for a commit with a buffer.
+ */
+static bool
+can_skip_swap(struct dri2_egl_display *dri2_dpy,
+              struct dri2_egl_surface *dri2_surf)
+{
+   if (dri2_surf->base.SwapInterval > 0 ||
+       wl_display_dispatch_queue_pending(dri2_dpy->wl_dpy,
+                                         dri2_surf->wl_queue) < 0)
+      return false;
+
+   return !dri2_surf->resized && !dri2_surf->received_dmabuf_feedback &&
+          dri2_surf->base.Width == dri2_surf->wl_win->width &&
+          dri2_surf->base.Height == dri2_surf->wl_win->height &&
+          dri2_surf->current && dri2_surf->current->locked;
+}
+
 /**
  * Called via eglSwapBuffers(), drv->SwapBuffers().
  */
@@ -1891,9 +1921,15 @@ dri2_wl_swap_buffers(struct _egl_display *disp, struct _egl_surface *draw,
       if (dri2_surf->color_buffers[i].age > 0)
          dri2_surf->color_buffers[i].age++;
 
+   const bool drawn = dri_drawable_take_drawn(dri2_surf->dri_drawable);
+   const bool age_queried = dri2_surf->age_queried;
+   dri2_surf->age_queried = false;
+   const bool skip = dri2_surf->skip_undrawn_swaps && !drawn && !n_rects &&
+                     can_skip_swap(dri2_dpy, dri2_surf);
+
    /* Make sure we have a back buffer in case we're swapping without ever
     * rendering. */
-   if (update_buffers_if_needed(dri2_surf, &flow) < 0)
+   if (!skip && update_buffers_if_needed(dri2_surf, &flow) < 0)
       return _eglError(EGL_BAD_ALLOC, "dri2_swap_buffers");
 
    if (draw->SwapInterval > 0) {
@@ -1901,6 +1937,26 @@ dri2_wl_swap_buffers(struct _egl_display *disp, struct _egl_surface *draw,
          wl_surface_frame(dri2_surf->wayland_surface.wrapper);
       wl_callback_add_listener(dri2_surf->throttle_callback, &throttle_listener,
                                dri2_surf);
+   }
+
+   /* The rest of the surface's state, the frame callback included, is committed
+    * all the same.
+    *
+    * The application leaves the picture as it was, so the buffer shown holds this
+    * frame's too: age 1. So does a back buffer whose age it asked for and which
+    * it then had nothing to repair in; that one goes back, as the next frame may
+    * want another size. Left to age, they would soon be older than what the
+    * application keeps of its damage, and it would draw them whole.
+    */
+   if (skip) {
+      dri2_surf->current->age = 1;
+      if (dri2_surf->back) {
+         if (age_queried && dri2_surf->back->age > 0)
+            dri2_surf->back->age = 1;
+         dri2_surf->back->locked = false;
+         dri2_surf->back = NULL;
+      }
+      goto commit;
    }
 
    dri2_surf->back->age = 1;
@@ -1964,6 +2020,7 @@ dri2_wl_swap_buffers(struct _egl_display *disp, struct _egl_surface *draw,
                                         &dri2_surf->current->wayland_buffer,
                                         NULL);
 
+commit:
    wl_surface_commit(dri2_surf->wayland_surface.wrapper);
 
    /* If we're not waiting for a frame callback then we'll at least throttle
@@ -1997,6 +2054,7 @@ dri2_wl_query_buffer_age(struct _egl_display *disp, struct _egl_surface *surface
       return -1;
    }
 
+   dri2_surf->age_queried = true;
    return dri2_surf->back->age;
 }
 

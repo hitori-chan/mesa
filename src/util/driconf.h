@@ -287,6 +287,10 @@
    DRI_CONF_OPT_B(allow_invalid_glx_destroy_window, def, \
                   "Allow passing an invalid window into glXDestroyWindow")
 
+#define DRI_CONF_WAYLAND_SKIP_UNDRAWN_SWAPS(def) \
+   DRI_CONF_OPT_B(wayland_skip_undrawn_swaps, def, \
+                  "Attach no buffer for an eglSwapBuffers that nothing was rendered for (the application swaps with an unchanged picture)")
+
 #define DRI_CONF_KEEP_NATIVE_WINDOW_GLX_DRAWABLE(def) \
    DRI_CONF_OPT_B(keep_native_window_glx_drawable, def, \
                   "Keep GLX drawable created from native window when switch context")

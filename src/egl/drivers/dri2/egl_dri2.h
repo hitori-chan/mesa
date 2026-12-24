@@ -328,6 +328,8 @@ struct dri2_egl_surface {
    int format;
    bool resized;
    bool received_dmabuf_feedback;
+   bool skip_undrawn_swaps; /* driconf's wayland_skip_undrawn_swaps */
+   bool age_queried;        /* the back buffer's age, since the last swap */
 #endif
 
 #ifdef HAVE_DRM_PLATFORM
