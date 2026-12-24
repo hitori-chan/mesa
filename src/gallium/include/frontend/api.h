@@ -261,6 +261,12 @@ struct pipe_frontend_drawable
    const struct st_visual *visual;
 
    /**
+    * Set each time the framebuffer is validated as the one drawn to (a draw, a
+    * clear, a blit), not when it is only bound or read. The frontend clears it.
+    */
+   bool drawn;
+
+   /**
     * Flush the front buffer.
     *
     * On some window systems, changes to the front buffers are not immediately
