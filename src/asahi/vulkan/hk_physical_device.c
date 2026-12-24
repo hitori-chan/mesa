@@ -1730,7 +1730,20 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
    };
 
+   /* A type whose flags are a subset of another's comes first, as
+    * VkPhysicalDeviceMemoryProperties wants: an application takes the first
+    * that has what it asks for, so memory it did not ask to be cached is
+    * write-combined.
+    */
    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = sysmem_heap_idx,
+   };
+
+   const unsigned cached = pdev->mem_type_count++;
+   pdev->mem_types[cached] = (VkMemoryType){
       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
@@ -1738,19 +1751,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       .heapIndex = sysmem_heap_idx,
    };
 
-   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-      .heapIndex = sysmem_heap_idx,
-   };
-
-   /* Decode pictures: the first type's, its memory a dma-buf the AVD can
+   /* Decode pictures: the cached type's, its memory a dma-buf the AVD can
     * write (hk_AllocateMemory). An image with a decode usage takes it alone:
     * the image cannot know at creation which memory it will get. */
    if (pdev->video.present) {
       pdev->video.mem_type = pdev->mem_type_count;
-      pdev->mem_types[pdev->mem_type_count++] = pdev->mem_types[0];
+      pdev->mem_types[pdev->mem_type_count++] = pdev->mem_types[cached];
    }
 
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
