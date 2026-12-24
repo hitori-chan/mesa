@@ -90,6 +90,16 @@ dri_invalidate_drawable(struct dri_drawable *drawable)
    p_atomic_inc(&drawable->base.stamp);
 }
 
+/* Whether anything was rendered to the drawable since the last call. */
+bool
+dri_drawable_take_drawn(struct dri_drawable *drawable)
+{
+   bool drawn = drawable->base.drawn;
+
+   drawable->base.drawn = false;
+   return drawn;
+}
+
 bool
 dri_image_drawable_get_buffers(struct dri_drawable *drawable,
                                struct __DRIimageList *images,
