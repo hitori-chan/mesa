@@ -295,7 +295,7 @@ agx_validate_ra(agx_context *ctx)
       block->counts[RA_GPR] = AGX_NUM_REGS;
       block->counts[RA_MEM] = ctx->max_used_register_slots;
       for (enum ra_class cls = 0; cls < RA_CLASSES; ++cls) {
-         block->r[cls] = calloc(block->counts[cls], sizeof(block->r[cls]));
+         block->r[cls] = calloc(block->counts[cls], sizeof(*block->r[cls]));
       }
    }
 
