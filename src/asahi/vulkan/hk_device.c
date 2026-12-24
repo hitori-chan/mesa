@@ -82,6 +82,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"keepvary",  HK_PERF_KEEPVARY, "A pipeline with no fragment shader keeps its last vertex stage's varyings, which nothing reads"},
    {"notrisub",  HK_PERF_NOTRISUB, "G15: no triangle merging, which Metal does, for fragment shaders with subgroup operations (reductions, scans, ballots, votes, broadcasts, shuffles; never for quad operations)"},
    {"nodescheap", HK_PERF_NODESCHEAP, "G15: no VK_EXT_descriptor_heap: vkd3d-proton, which takes it where it is, keeps to descriptor sets"},
+   {"noregroup", HK_PERF_NOREGROUP, "G15: a dispatch keeps the application's workgroup size where its shader cannot tell it"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

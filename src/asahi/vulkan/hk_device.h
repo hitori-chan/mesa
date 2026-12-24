@@ -330,6 +330,7 @@ enum hk_perftest {
    HK_PERF_KEEPVARY = BITFIELD64_BIT(42),
    HK_PERF_NOTRISUB = BITFIELD64_BIT(43),
    HK_PERF_NODESCHEAP = BITFIELD64_BIT(45),
+   HK_PERF_NOREGROUP = BITFIELD64_BIT(46),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
