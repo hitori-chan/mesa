@@ -166,6 +166,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"mov4", AGX_G15_CF_MOV4, "G15: a register's or uniform's copy is a mov (4 bytes to a register below r64), as Apple's code, not a 10-byte bitop"},
    {"unswitch", AGX_G15_CF_UNSWITCH, "G15: a loop that asks in every pass what the whole draw knows, a constant buffer's flag, is two loops behind one test, each without the side it does not take (agx_nir_unswitch_loops)"},
    {"selbranch", AGX_G15_CF_SELBRANCH, "G15: a block's selects on what the whole draw knows, a constant buffer's flag, are one if where one side is 12 instructions or more, a texture counting 8, which the draw then skips (agx_nir_branch_selects)"},
+   {"cmpjoin", AGX_G15_CF_CMPJOIN, "G15: a branch's or select's condition of n compares is n - 1 selects of what the last compare reads and that compare, not n selects of a bool and a compare with zero (agx_nir_join_compares)"},
    {"selchain", AGX_G15_CF_SELCHAIN, "G15: with selneg, the other value may be another select of float ALU results: min(min(|a|, |b|), |c|) as two selects, no third instruction for |c| (agx_optimizer_sel_fmov)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
@@ -6875,6 +6876,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       NIR_PASS(_, nir, agx_nir_affine_selects);
    if (g15 && (agx_g15_cf() & AGX_G15_CF_ADDIMM))
       NIR_PASS(_, nir, agx_nir_share_add_imms);
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_CMPJOIN))
+      NIR_PASS(_, nir, agx_nir_join_compares);
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_opt_combine_barriers, NULL, NULL);
    NIR_PASS(_, nir, nir_opt_copy_prop);
