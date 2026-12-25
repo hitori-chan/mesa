@@ -606,6 +606,21 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    return ret;
 }
 
+/* Whether a colour attachment's memory is laid out as a buffer over it sees it
+ * (depth and stencil always tile) */
+static bool
+hk_linear_attachment(const struct hk_image_view *iview)
+{
+   if (!iview)
+      return false;
+
+   const struct hk_image *image =
+      container_of(iview->vk.image, struct hk_image, vk);
+
+   return image->planes[iview->planes[0].image_plane].layout.tiling ==
+          AIL_TILING_LINEAR;
+}
+
 static void
 hk_merge_render_iview(struct hk_rendering_state *render,
                       struct hk_image_view *iview, bool zls)
@@ -755,6 +770,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       hk_merge_render_iview(render, render->color_att[i].iview, false);
+      render->cr.linear_attachment |=
+         hk_linear_attachment(render->color_att[i].iview) ||
+         hk_linear_attachment(render->color_att[i].resolve_iview);
    }
 
    hk_merge_render_iview(
