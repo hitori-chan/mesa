@@ -282,7 +282,9 @@ uint32_t agx_g15_pre(void);
  * two, one for each answer (agx_nir_unswitch_loops); selbranch, a block's
  * selects on what the whole draw knows, where one side is long, one if
  * (agx_nir_branch_selects); selchain, with selneg, also beside the result
- * of another select of floats (agx_optimizer_sel_fmov) */
+ * of another select of floats (agx_optimizer_sel_fmov); cmpjoin, a
+ * condition of n compares in n instructions, not n + 1 (agx_nir_join_compares)
+ */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
@@ -304,6 +306,7 @@ enum agx_g15_cf {
    AGX_G15_CF_UNSWITCH = BITFIELD_BIT(17),
    AGX_G15_CF_SELBRANCH = BITFIELD_BIT(18),
    AGX_G15_CF_SELCHAIN = BITFIELD_BIT(19),
+   AGX_G15_CF_CMPJOIN = BITFIELD_BIT(20),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
@@ -312,7 +315,8 @@ enum agx_g15_cf {
     AGX_G15_CF_SELHOIST | AGX_G15_CF_ARRSEL | AGX_G15_CF_CVTHOIST |          \
     AGX_G15_CF_SELAFFINE | AGX_G15_CF_ADDIMM | AGX_G15_CF_UNREAD |            \
     AGX_G15_CF_NOCOPY | AGX_G15_CF_SELNEG | AGX_G15_CF_TGUNROLL |              \
-    AGX_G15_CF_UNSWITCH | AGX_G15_CF_SELBRANCH | AGX_G15_CF_SELCHAIN)
+    AGX_G15_CF_UNSWITCH | AGX_G15_CF_SELBRANCH | AGX_G15_CF_SELCHAIN |         \
+    AGX_G15_CF_CMPJOIN)
 
 uint32_t agx_g15_cf(void);
 
