@@ -355,11 +355,19 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
     * stage under the earlier renders' fragment stages: one through images or
     * of execution only counts only if its vertex side accesses images or
     * stores (hk_cmd_buffer_dependency). A command buffer's first render adds
-    * what the command buffers before it left (head_carry, hk_queue_head). One that did not count stays pending
-    * for the renders after it until a render waits, as the kernel may run a
-    * vertex stage several renders ahead.
+    * what the command buffers before it left (head_carry, hk_queue_head).
+    *
+    * One on memory carries what the renders before wrote. A buffer read sees
+    * their shaders' stores and a linear attachment; an attachment of another
+    * layout is seen through an image only. With none of the first two since a
+    * render last waited (dep_stores), it counts as one through images. Compute
+    * work orders the renders around it itself.
+    *
+    * One that did not count stays pending for the renders after it until a
+    * render waits, as the kernel may run a vertex stage several renders ahead.
     */
-   bool pending = cs->cr.vertex_dep_image || cs->cr.vertex_dep_exec ||
+   bool dep = cs->cr.vertex_dep || (queue->head_carry & HK_HEAD_DEP);
+   bool pending = dep || cs->cr.vertex_dep_image || cs->cr.vertex_dep_exec ||
                   queue->vertex_dep_pending ||
                   (queue->head_carry & HK_HEAD_SOFT);
 
@@ -370,7 +378,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
     */
    bool wait_stores = cs->cr.wait_stores || hk_owes_alias_stores(dev, queue);
    bool overlap =
-      !cs->cr.vertex_dep && !(queue->head_carry & HK_HEAD_DEP) &&
+      !(dep && (queue->dep_stores || HK_PERF(dev, DEPWAIT))) &&
       !(pending && (cs->cr.vertex_images || cs->cr.vertex_stores)) &&
       !wait_stores && dev->dev.params.gpu_generation >= 15 &&
       !HK_PERF(dev, NOOVERLAP);
@@ -384,6 +392,8 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
    if (overlap)
       c->flags |= DRM_ASAHI_RENDER_OVERLAP_VERTEX;
    queue->vertex_dep_pending = overlap && pending;
+   queue->dep_stores = (overlap && queue->dep_stores) || cs->fs_stores ||
+                       cs->cr.vertex_stores || cs->cr.linear_attachment;
 
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
@@ -1599,6 +1609,7 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
       merged->cr.process_empty_tiles |= cs->cr.process_empty_tiles;
       merged->cr.wait_stores |= cs->cr.wait_stores;
       merged->cr.vertex_stores |= cs->cr.vertex_stores;
+      merged->cr.linear_attachment |= cs->cr.linear_attachment;
       merged->cr.vertex_images |= cs->cr.vertex_images;
 
       /* A joined pass's vertex stage waited for the renders before it, but
