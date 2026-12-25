@@ -686,9 +686,6 @@ struct hk_cs {
     * sub-stream */
    void *draw_start;
 
-   /* Whether there is more than just the root chunk */
-   bool stream_linked;
-
    /* Whether a draw's vertex stage picks a layer */
    bool writes_layer;
 
@@ -897,7 +894,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
 
    agx_cdm_jump(a->current, b->addr);
    a->current = b->current;
-   a->stream_linked = true;
+   a->chunk = b->chunk;
 
    a->uses_sampler_heap |= b->uses_sampler_heap;
    a->uses_ray_unit |= b->uses_ray_unit;
