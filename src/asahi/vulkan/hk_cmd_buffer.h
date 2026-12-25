@@ -406,7 +406,7 @@ enum hk_dirty {
 };
 
 /* Room for a draw's USC words on the stack: G15 only reads them back */
-#define HK_USC_WORDS_STACK 512
+#define HK_USC_WORDS_STACK AGX_ESL_USC_MAX
 
 /* G15, HK_G15_STUB (experimental, hk_cmd_draw.c): a direct draw's per-draw
  * vertex uniforms (first vertex, base instance, draw ID) are moved into their
@@ -1010,6 +1010,15 @@ struct hk_cmd_buffer {
          bool inverted;
       } cond;
    } state;
+
+   /* The last background and end-of-tile programs by [store][partial]: most
+    * passes take the ones of the pass before, and find them here without the
+    * device's lock. Its release waits for the writes before it to land, the
+    * ones to write-combined memory too, some 450 ns. */
+   struct {
+      struct agx_bg_eot_key key;
+      struct agx_bg_eot_shader *shader;
+   } bg_eot[2][2];
 
    /* Recording a resolve pass (of a render pass or vkCmdResolveImage) */
    bool resolving;

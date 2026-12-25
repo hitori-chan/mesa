@@ -3218,6 +3218,17 @@ agx_upload_esl(struct agx_batch *batch, const uint8_t *usc,
                const struct agx_esl_code *code, enum agx_esl_stage stage)
 {
    struct agx_device *dev = agx_device(batch->ctx->base.screen);
+   const struct agx_esl_tmpl *tmpl =
+      agx_esl_find(usc, dev->shader_base, code, stage);
+
+   if (likely(tmpl)) {
+      struct agx_ptr t = agx_pool_alloc_aligned(&batch->pipeline_pool,
+                                                agx_esl_size(tmpl), 64);
+
+      agx_esl_write(tmpl, usc, t.cpu);
+      return t.gpu;
+   }
+
    uint8_t stack[1024];
    struct util_dynarray esl;
    util_dynarray_init_from_stack(&esl, stack, sizeof(stack));
@@ -3236,7 +3247,7 @@ agx_upload_esl(struct agx_batch *batch, const uint8_t *usc,
 }
 
 /* Room for a draw's USC words on the stack */
-#define AGX_USC_WORDS_STACK 512
+#define AGX_USC_WORDS_STACK AGX_ESL_USC_MAX
 
 /* Where a list of USC words is built: on G15 the stack when it fits, as only
  * the CPU reads them, else the pipeline pool (whose t.gpu G13 points at) */
@@ -3740,6 +3751,7 @@ agx_build_bg_eot(struct agx_batch *batch, bool store, bool partial_render)
       struct agx_esl_code code = agx_esl_code_for_shader(
          shader->ptr, shader->binary, &shader->info, NULL);
       code.tib = &batch->tilebuffer_layout;
+      code.cache = &shader->esl;
 
       ret.usc = agx_upload_esl(
          batch, t.cpu, &code, store ? AGX_ESL_END_OF_TILE : AGX_ESL_BACKGROUND);
