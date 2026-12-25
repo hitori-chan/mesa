@@ -8,6 +8,7 @@
 #pragma once
 
 #include "agx_pack.h"
+#include "hk_descriptor_set.h"
 #include "hk_private.h"
 #include "vk_image.h"
 
@@ -32,6 +33,13 @@ struct hk_image_view {
        * 32 B slots (pack_pbe_g15) */
       struct agx_pbe_g15_software_packed storage_g15_sw, emrt_g15_sw;
    } planes[3];
+
+   /* G15: a view of one plane as a sampled image's descriptor, for a write to
+    * copy as it is, with the fetch entry a device reading the minimum LOD
+    * takes after it. Made with the view: a write through an x86 program's
+    * memory order waits for the words it has just stored one by one before it
+    * loads them for the copy. */
+   struct hk_sampled_image_descriptor_g15_fetch sampled_g15;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image_view, vk.base, VkImageView,

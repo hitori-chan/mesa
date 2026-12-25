@@ -162,6 +162,11 @@ hk_binding_has_fetch_entry_g15(const struct hk_descriptor_set_binding_layout *b)
 void hk_g15_fetch_entry(struct agx_texture_packed *fetch,
                         const struct agx_texture_packed *tex, uint16_t min_lod);
 
+/* A view of one plane as a sampled image's descriptor, its fetch entry too */
+struct hk_image_view;
+void hk_pack_sampled_view_g15(const struct hk_image_view *view,
+                              struct hk_sampled_image_descriptor_g15_fetch *out);
+
 /* A custom border whose view's format is not known */
 void hk_g15_pack_border_no_format(struct agx_border_packed *out,
                                   const uint32_t in[4]);

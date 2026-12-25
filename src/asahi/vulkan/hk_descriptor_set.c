@@ -247,6 +247,26 @@ hk_g15_fetch_entry(struct agx_texture_packed *fetch,
    fetch->opaque[0] = w;
 }
 
+static void
+desc_view_plane_g15(const struct hk_image_view *view, uint8_t plane, bool ia,
+                    struct hk_sampled_image_descriptor_g15 *desc)
+{
+   desc_view_plane(view, plane, ia, &desc->tex, &desc->min_lod_fp16,
+                   &desc->min_lod_uint16);
+   desc->srgb = (desc->tex.opaque[3] >> (108 - 96)) & 1;
+}
+
+void
+hk_pack_sampled_view_g15(const struct hk_image_view *view,
+                         struct hk_sampled_image_descriptor_g15_fetch *out)
+{
+   memset(out, 0, sizeof(*out));
+   desc_view_plane_g15(view, 0, false, &out->sampled);
+   agx_pack_txf_sampler(&out->sampled.sampler);
+   hk_g15_fetch_entry(&out->fetch, &out->sampled.tex,
+                      out->sampled.min_lod_uint16);
+}
+
 /* G15's layout of a sampled image descriptor (hk_descriptor_set.h) */
 static void
 write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
@@ -254,41 +274,52 @@ write_sampled_image_view_desc_g15(struct hk_descriptor_set *set,
                                   uint32_t binding, uint32_t elem,
                                   VkDescriptorType descriptor_type)
 {
-   struct hk_sampled_image_descriptor_g15 desc[3] = {};
-
-   for (unsigned i = 0; i < 3; ++i) {
-      agx_set_null_texture(&desc[i].tex, true);
-   }
-
-   uint8_t plane_count = 1;
-   bool ia = (descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+   const bool ia = descriptor_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
    struct hk_image_view *view = NULL;
-
-   /* An image without a sampler fetches (txf) with the txf sampler */
-   if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || ia) {
-      for (unsigned i = 0; i < 3; ++i)
-         agx_pack_txf_sampler(&desc[i].sampler);
-   }
+   struct hk_sampler *sampler = NULL;
+   uint8_t plane_count = 1;
 
    if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER && info &&
        info->imageView != VK_NULL_HANDLE) {
       view = hk_image_view_from_handle(info->imageView);
-
       plane_count = view->plane_count;
-      for (uint8_t plane = 0; plane < plane_count; plane++) {
-         desc_view_plane(view, plane, ia, &desc[plane].tex,
-                         &desc[plane].min_lod_fp16,
-                         &desc[plane].min_lod_uint16);
-         desc[plane].srgb = (desc[plane].tex.opaque[3] >> (108 - 96)) & 1;
+
+      if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+          plane_count == 1) {
+         bool fetch =
+            hk_binding_has_fetch_entry_g15(&set->layout->binding[binding]) &&
+            set_reads_min_lod(set);
+
+         write_desc(set, binding, elem, &view->sampled_g15,
+                    fetch ? sizeof(view->sampled_g15)
+                          : sizeof(view->sampled_g15.sampled));
+         return;
       }
    }
 
    if (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
        descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
-      struct hk_sampler *sampler = desc_sampler(set, binding, elem, info);
-
+      sampler = desc_sampler(set, binding, elem, info);
       plane_count = MAX2(plane_count, sampler->plane_count);
+   }
 
+   struct hk_sampled_image_descriptor_g15 desc[3];
+   memset(desc, 0, sizeof(desc[0]) * plane_count);
+
+   for (uint8_t plane = 0; plane < plane_count; plane++) {
+      if (view && view->plane_count == 1 && plane == 0 && !ia)
+         desc[0] = view->sampled_g15.sampled;
+      else if (view && plane < view->plane_count)
+         desc_view_plane_g15(view, plane, ia, &desc[plane]);
+      else
+         agx_set_null_texture(&desc[plane].tex, true);
+
+      /* An image without a sampler fetches (txf) with the txf sampler */
+      if (!sampler)
+         agx_pack_txf_sampler(&desc[plane].sampler);
+   }
+
+   if (sampler) {
       for (uint8_t plane = 0; plane < plane_count; plane++) {
          uint8_t sampler_plane = MIN2(plane, sampler->plane_count - 1);
          desc[plane].sampler = sampler->planes[sampler_plane].hw->key;
@@ -944,7 +975,12 @@ hk_CreateDescriptorPool(VkDevice _device,
       pool->base_addr = HK_MIN_UBO_ALIGNMENT;
       pool->size = bo_size;
    } else if (bo_size) {
-      pool->bo = agx_bo_create(&dev->dev, bo_size, 0, 0, "Descriptor pool");
+      /* Descriptor copies read their source here. In x86's memory order
+       * (FEX), each load from a write-combined mapping waits for the last:
+       * 64 to 5,700 ns a copy, against 4 to 19 from a cached one.
+       */
+      pool->bo = agx_bo_create(&dev->dev, bo_size, 0, AGX_BO_WRITEBACK,
+                               "Descriptor pool");
       if (!pool->bo) {
          hk_destroy_descriptor_pool(dev, pAllocator, pool);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
