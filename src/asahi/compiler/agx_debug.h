@@ -277,7 +277,9 @@ uint32_t agx_g15_pre(void);
  * loop of a constant count that only reads threadgroup memory made to do up to
  * 16 passes in one, as Apple's, so that its loads are vectors and wait together
  * (agx_nir_unroll_shared_loops); mov4 (off), a register's or uniform's copy a
- * mov, 4 bytes to a register below r64, as Apple's, not a 10-byte bitop */
+ * mov, 4 bytes to a register below r64, as Apple's, not a 10-byte bitop;
+ * unswitch, a loop that asks in every pass what the whole draw knows made
+ * two, one for each answer (agx_nir_unswitch_loops) */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
    AGX_G15_CF_TGBAR = BITFIELD_BIT(1),
@@ -296,6 +298,7 @@ enum agx_g15_cf {
    AGX_G15_CF_SELNEG = BITFIELD_BIT(14),
    AGX_G15_CF_TGUNROLL = BITFIELD_BIT(15),
    AGX_G15_CF_MOV4 = BITFIELD_BIT(16),
+   AGX_G15_CF_UNSWITCH = BITFIELD_BIT(17),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
@@ -303,7 +306,8 @@ enum agx_g15_cf {
     AGX_G15_CF_ONETRIP | AGX_G15_CF_OTFLAG | AGX_G15_CF_OTUNDEF |             \
     AGX_G15_CF_SELHOIST | AGX_G15_CF_ARRSEL | AGX_G15_CF_CVTHOIST |          \
     AGX_G15_CF_SELAFFINE | AGX_G15_CF_ADDIMM | AGX_G15_CF_UNREAD |            \
-    AGX_G15_CF_NOCOPY | AGX_G15_CF_SELNEG | AGX_G15_CF_TGUNROLL)
+    AGX_G15_CF_NOCOPY | AGX_G15_CF_SELNEG | AGX_G15_CF_TGUNROLL |              \
+    AGX_G15_CF_UNSWITCH)
 
 uint32_t agx_g15_cf(void);
 
