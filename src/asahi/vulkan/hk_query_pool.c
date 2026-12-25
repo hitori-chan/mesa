@@ -198,10 +198,6 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
    if (after_gfx) {
       struct libagx_imm_write imm = {.address = address, .value = value};
 
-      if (!cs->imm_writes.data) {
-         cs->imm_writes = UTIL_DYNARRAY_INIT;
-      }
-
       util_dynarray_append(&cs->imm_writes, imm);
       return;
    }

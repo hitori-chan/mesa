@@ -66,6 +66,7 @@ hk_CreateCommandPool(VkDevice _device,
 
    list_inithead(&pool->free_bos);
    list_inithead(&pool->free_usc_bos);
+   list_inithead(&pool->free_cs);
 
    *pCmdPool = hk_cmd_pool_to_handle(pool);
 
@@ -84,6 +85,7 @@ hk_cmd_pool_destroy_bos(struct hk_cmd_pool *pool)
       hk_cmd_bo_destroy(pool, bo);
 
    list_inithead(&pool->free_usc_bos);
+   pool->num_free_bos = pool->num_free_usc_bos = 0;
 }
 
 VkResult
@@ -151,6 +153,7 @@ hk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
 
    vk_command_pool_finish(&pool->vk);
    hk_cmd_pool_destroy_bos(pool);
+   hk_cmd_pool_destroy_cs(pool);
    vk_free2(&device->vk.alloc, pAllocator, pool);
 }
 
@@ -162,4 +165,5 @@ hk_TrimCommandPool(VkDevice device, VkCommandPool commandPool,
 
    vk_command_pool_trim(&pool->vk, flags);
    hk_cmd_pool_destroy_bos(pool);
+   hk_cmd_pool_destroy_cs(pool);
 }

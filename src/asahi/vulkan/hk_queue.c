@@ -211,11 +211,9 @@ static void
 asahi_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
                        struct hk_cs *cs, struct drm_asahi_cmd_compute *cmd)
 {
-   size_t len = cs->stream_linked ? 65536 /* XXX */ : (cs->current - cs->start);
-
    *cmd = (struct drm_asahi_cmd_compute){
       .cdm_ctrl_stream_base = cs->addr,
-      .cdm_ctrl_stream_end = cs->addr + len,
+      .cdm_ctrl_stream_end = hk_cs_current_addr(cs),
 
       .ts.start.handle = cs->timestamp.start.handle,
       .ts.start.offset = cs->timestamp.start.offset_B,
