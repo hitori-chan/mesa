@@ -30,6 +30,9 @@ struct hk_cmd_pool {
    /** List of hk_cmd_bo */
    struct list_head free_bos;
    struct list_head free_usc_bos;
+
+   /** List of hk_cs (hk_cs_create) */
+   struct list_head free_cs;
    uint32_t num_free_bos;
    uint32_t num_free_usc_bos;
 };
@@ -45,6 +48,9 @@ hk_cmd_pool_device(struct hk_cmd_pool *pool)
 
 VkResult hk_cmd_pool_alloc_bo(struct hk_cmd_pool *pool, bool force_usc,
                               struct hk_cmd_bo **bo_out);
+
+/* Free the pool's unused control streams' records (hk_cmd_buffer.c) */
+void hk_cmd_pool_destroy_cs(struct hk_cmd_pool *pool);
 
 void hk_cmd_pool_free_bo_list(struct hk_cmd_pool *pool, struct list_head *bos);
 void hk_cmd_pool_free_usc_bo_list(struct hk_cmd_pool *pool,
