@@ -8108,6 +8108,30 @@ agx_cs_any_workgroup_size(nir_shader *nir)
    return true;
 }
 
+static unsigned
+agx_loop_gathers(nir_shader *nir)
+{
+   unsigned gathers = 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_cf_node *node = block->cf_node.parent;
+         while (node && node->type != nir_cf_node_loop)
+            node = node->parent;
+
+         if (!node)
+            continue;
+
+         nir_foreach_instr(instr, block) {
+            gathers += instr->type == nir_instr_type_tex &&
+                       nir_instr_as_tex(instr)->op == nir_texop_tg4;
+         }
+      }
+   }
+
+   return gathers;
+}
+
 static void
 agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
                             struct agx_shader_part *out, bool no_preamble)
@@ -8427,6 +8451,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
       }
 
       info->any_workgroup_size = agx_cs_any_workgroup_size(nir);
+      info->loop_gathers = MIN2(agx_loop_gathers(nir), UINT8_MAX);
    }
 
    /* The dynarray grows geometrically, so the capacity can be nearly twice the

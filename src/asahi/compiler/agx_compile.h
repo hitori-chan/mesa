@@ -264,6 +264,10 @@ struct agx_shader_info {
     * same invocations may group them otherwise */
    bool any_workgroup_size;
 
+   /* The texture gathers a compute shader has in its loops, counted in the code
+    * (255 at most) */
+   uint8_t loop_gathers;
+
    /* There may be constants in the binary. The driver must map these to uniform
     * registers as specified hre.
     */

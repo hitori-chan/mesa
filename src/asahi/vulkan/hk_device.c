@@ -84,6 +84,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"nodescheap", HK_PERF_NODESCHEAP, "G15: no VK_EXT_descriptor_heap: vkd3d-proton, which takes it where it is, keeps to descriptor sets"},
    {"noregroup", HK_PERF_NOREGROUP, "G15: a dispatch keeps the application's workgroup size where its shader cannot tell it"},
    {"depwait",   HK_PERF_DEPWAIT,  "G15: a memory barrier between renders holds the next vertex stage whether or not a shader stored before it"},
+   {"nogathercap", HK_PERF_NOGATHERCAP, "G15: no cap on the threads a core keeps of a compute shader that gathers in a loop"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
