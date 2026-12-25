@@ -162,7 +162,7 @@ enum agx_g15_texops {
     AGX_G15_TEXOPS_FILLGAP)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
- * (lower_tex_min_lod_g15; default word,imm,txf,entry; hw names word,imm):
+ * (lower_tex_min_lod_g15; default all; hw names word,imm):
  * word, a bias's and gradients' minimum on 2D, 2D array and 3D textures, but
  * an array's bias; imm, an array's bias and minimum where its layer is 0 by
  * construction (a plain view read as an array of one:
@@ -171,17 +171,20 @@ enum agx_g15_texops {
  * goes past the edge, not to a replaced result (agx_nir_lower_texture).
  * entry: such a fetch through a mutable descriptor reads the descriptor's
  * fetch entry instead, which Honeykrisp writes with the constants past the
- * edge reads where the minimum is not 0 (hk_descriptor_set.h): no select. */
+ * edge reads where the minimum is not 0 (hk_descriptor_set.h): no select.
+ * gather: with entry, a gather through such a descriptor too, which reads
+ * the constants a fetch reads there. */
 enum agx_g15_minlod {
    AGX_G15_MINLOD_WORD    = BITFIELD_BIT(0),
    AGX_G15_MINLOD_ARR_IMM = BITFIELD_BIT(1),
    AGX_G15_MINLOD_TXF     = BITFIELD_BIT(2),
    AGX_G15_MINLOD_ENTRY   = BITFIELD_BIT(3),
+   AGX_G15_MINLOD_GATHER  = BITFIELD_BIT(4),
 };
 
 #define AGX_G15_MINLOD_DEFAULT                                                 \
    (AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM | AGX_G15_MINLOD_TXF |       \
-    AGX_G15_MINLOD_ENTRY)
+    AGX_G15_MINLOD_ENTRY | AGX_G15_MINLOD_GATHER)
 
 uint32_t agx_g15_minlod(void);
 

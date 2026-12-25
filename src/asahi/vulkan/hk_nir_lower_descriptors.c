@@ -996,10 +996,11 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
     * fetch entry, past the edge's constants where the view's integer minimum
     * is not 0 (hk_descriptor_set.h), so no select of its coordinate. Its
     * sampler stays the txf sampler after the texture. A layer's check stays
-    * (agx_nir_lower_texture). */
+    * (agx_nir_lower_texture). A gather, which is of level 0, too. */
    bool fetch_entry = false;
    if (ctx->g15 && (agx_g15_minlod() & AGX_G15_MINLOD_ENTRY) &&
-       tex->op == nir_texop_txf && !tex->is_sparse && plane == 0 &&
+       (tex->op == nir_texop_txf || tex->op == nir_texop_tg4) &&
+       !tex->is_sparse && plane == 0 &&
        nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0) {
       int lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
       uint32_t set, binding;
@@ -1008,12 +1009,22 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
          b, nir_src_as_deref(nir_src_for_ssa(texture)), &set, &binding, &index);
 
       fetch_entry =
-         (lod_idx < 0 || (nir_src_is_const(tex->src[lod_idx].src) &&
-                          nir_src_as_uint(tex->src[lod_idx].src) == 0)) &&
+         (tex->op == nir_texop_tg4 || lod_idx < 0 ||
+          (nir_src_is_const(tex->src[lod_idx].src) &&
+           nir_src_as_uint(tex->src[lod_idx].src) == 0)) &&
          hk_binding_has_fetch_entry_g15(get_binding_layout(set, binding, ctx));
 
       if (fetch_entry)
          nir_steal_tex_src(tex, nir_tex_src_min_lod);
+   }
+
+   if (tex->op == nir_texop_tg4 && !fetch_entry) {
+      nir_def *min_lod = nir_steal_tex_src(tex, nir_tex_src_min_lod);
+
+      if (min_lod) {
+         hk_nir_gather_min_lod(b, tex, min_lod);
+         b->cursor = nir_before_instr(&tex->instr);
+      }
    }
 
    {
