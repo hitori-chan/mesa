@@ -22,6 +22,10 @@
  * (AGX_G15_TEXOPS=layer0) */
 #define AGX_TEXTURE_FLAG_LAYER_IMM (1 << 4)
 
+/* A select puts another value where this texture's coordinates are out of
+ * bounds: its condition is all but always true (agx_nir_branch_selects) */
+#define AGX_TEXTURE_FLAG_CHECKED (1 << 5)
+
 /* G15: a texture or sampler table's entry, and the entries its 32-bit byte
  * offsets reach */
 #define AGX_G15_TABLE_ENTRY_B    32
