@@ -170,6 +170,33 @@ TEST_F(BranchSelects, Together)
    EXPECT_EQ(saved[1], 15u);
 }
 
+/* An export before the if leaves with the others, from the last block, where
+ * alone the register allocator places them */
+TEST_F(BranchSelects, Exports)
+{
+   nir_def *p = nir_bcsel(b, flag, work(own, 12), own);
+   nir_export_agx(b, nir_iadd_imm(b, own, 9), .base = 8);
+   nir_export_agx(b, nir_iadd_imm(b, own, 11), .base = 12);
+   nir_export_agx(b, p, .base = 10);
+
+   ASSERT_TRUE(agx_nir_branch_selects(b->shader));
+   nir_validate_shader(b->shader, "branched");
+   ASSERT_EQ(ifs(), 1u);
+
+   unsigned n = 0;
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_export_agx) {
+            EXPECT_EQ(block, nir_impl_last_block(b->impl));
+            ++n;
+         }
+      }
+   }
+   EXPECT_EQ(n, 3u);
+}
+
 /* What two selects share goes with them, what another reads stays */
 TEST_F(BranchSelects, Shared)
 {

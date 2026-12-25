@@ -597,6 +597,19 @@ branch(nir_function_impl *impl, struct group *g)
          nir_instr_remove(*it);
    }
 
+   /* What the shader hands to its epilog leaves from its last block, which the
+    * if has just cut in two
+    */
+   nir_block *above = nir_cf_node_as_block(nir_cf_node_prev(&nif->cf_node));
+   nir_block *below = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+
+   nir_foreach_instr_reverse_safe(instr, above) {
+      if (instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_export_agx)
+         nir_instr_move(nir_after_phis(below), instr);
+   }
+
    util_dynarray_fini(&order);
    util_dynarray_fini(&values[0]);
    util_dynarray_fini(&values[1]);
