@@ -336,3 +336,27 @@ TEST_F(FillGap, NotAnAluInstruction)
 {
    EXPECT_FALSE(moved([&] { return agx_wait(b, 0); }));
 }
+
+/* agx3_mov_imm_bits, which the entry programs' templates write a draw's
+ * addresses with, against the packer */
+TEST_F(Pack3, MovImmBits)
+{
+   auto word = [&](uint32_t imm) {
+      struct util_dynarray emission, fixups;
+      util_dynarray_init(&emission, mem_ctx);
+      util_dynarray_init(&fixups, mem_ctx);
+      agx3_pack_instr(&emission, &fixups, agx_mov_imm_to(b, r32(9), imm), 0);
+
+      uint64_t w;
+      memcpy(&w, emission.data, sizeof(w));
+      return w;
+   };
+
+   uint64_t zero = word(0);
+
+   for (unsigned i = 0; i < 32; i++) {
+      uint32_t imm = BITFIELD_BIT(i);
+      EXPECT_EQ(word(imm), zero | agx3_mov_imm_bits(imm)) << "bit " << i;
+      EXPECT_EQ(zero & agx3_mov_imm_bits(imm), 0u) << "bit " << i;
+   }
+}
