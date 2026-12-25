@@ -263,10 +263,14 @@ hk_dgc_graphics(struct hk_cmd_buffer *cmd,
          hk_draw_mesh(cmd, 0, agx_grid_indirect(addr));
       } else if (indexed) {
          struct hk_addr_range ib = gfx->index.buffer;
-         hk_draw(cmd, 0,
-                 agx_draw_indexed_indirect(addr, ib.addr, ib.range, 0, 0));
+         struct agx_draw draw =
+            agx_draw_indexed_indirect(addr, ib.addr, ib.range, 0, 0);
+
+         hk_draw(cmd, 0, &draw);
       } else {
-         hk_draw(cmd, 0, agx_draw_indirect(addr));
+         struct agx_draw draw = agx_draw_indirect(addr);
+
+         hk_draw(cmd, 0, &draw);
       }
    }
 

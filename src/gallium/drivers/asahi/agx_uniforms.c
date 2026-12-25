@@ -49,8 +49,9 @@ agx_upload_vbos(struct agx_batch *batch)
       uint64_t addr;
 
       batch->uniforms.attrib_clamp[i] = agx_calculate_vbo_clamp(
-         buffers[buf], attribs->key[i].format, buf_sizes[buf],
-         attribs->key[i].stride, attribs->src_offsets[i], &addr);
+         buffers[buf], util_format_get_blocksize(attribs->key[i].format),
+         buf_sizes[buf], attribs->key[i].stride, attribs->src_offsets[i],
+         &addr);
 
       batch->uniforms.attrib_base[i] = addr;
    }
