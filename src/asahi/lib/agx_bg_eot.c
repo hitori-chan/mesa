@@ -322,6 +322,11 @@ agx_bg_eot_cleanup(struct agx_bg_eot_cache *cache)
          agx_esl_cache_fini(&cache->precomp[i]->esl);
    }
 
+   hash_table_foreach(cache->ht, ent) {
+      struct agx_bg_eot_shader *shader = ent->data;
+      agx_esl_cache_fini(&shader->esl);
+   }
+
    agx_pool_cleanup(&cache->pool);
    _mesa_hash_table_destroy(cache->ht, NULL);
    simple_mtx_destroy(&cache->lock);

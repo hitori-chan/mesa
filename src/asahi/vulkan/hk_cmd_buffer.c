@@ -2244,6 +2244,17 @@ hk_upload_esl_va(struct hk_cmd_buffer *cmd, const struct agx_esl_code *code,
                  enum agx_esl_stage stage, const uint8_t *usc)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct agx_esl_tmpl *tmpl =
+      agx_esl_find(usc, dev->dev.shader_base, code, stage);
+
+   if (likely(tmpl)) {
+      struct agx_ptr t = hk_pool_usc_alloc(cmd, agx_esl_size(tmpl), 64);
+      if (t.cpu)
+         agx_esl_write(tmpl, usc, t.cpu);
+
+      return t.gpu;
+   }
+
    uint8_t stack[1024];
    struct util_dynarray esl;
    util_dynarray_init_from_stack(&esl, stack, sizeof(stack));

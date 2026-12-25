@@ -102,6 +102,9 @@ struct agx_bg_eot_shader {
    /* The CPU's copy of the code at ptr: G15's entry program copies the
     * preamble from it, the BO's mapping being write-combined */
    const void *binary;
+
+   /* G15: the entry programs built for it */
+   struct agx_esl_cache esl;
 };
 
 struct agx_bg_eot_shader *agx_get_bg_eot_shader(struct agx_bg_eot_cache *cache,
