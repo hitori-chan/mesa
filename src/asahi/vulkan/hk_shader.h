@@ -559,6 +559,10 @@ bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
 
 bool hk_nir_lower_fully_covered(nir_shader *s);
 
+/* A gather whose view has the integer minimum LOD min_lod */
+void hk_nir_gather_min_lod(nir_builder *b, nir_tex_instr *tex,
+                           nir_def *min_lod);
+
 bool
 hk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
