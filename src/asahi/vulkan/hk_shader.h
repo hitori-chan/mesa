@@ -682,3 +682,26 @@ uint32_t hk_rt_stack_end(struct hk_cmd_buffer *cmd, const struct hk_shader *s);
 struct hk_api_shader *hk_meta_shader(struct hk_device *dev,
                                      hk_internal_builder_t builder, void *data,
                                      size_t data_size);
+
+/*
+ * G15: the threads a core keeps of a compute shader that searches a texture, 0
+ * for no cap. Each of its SIMD groups holds the texels of its own neighbourhood
+ * in the texture cache, and with all that fit on a core resident they evict one
+ * another's. An ambient occlusion pass of 150 gathers a pixel, its time at 512
+ * threads a core over uncapped by the gathers' distance: 0.64 at 8 texels, 0.88
+ * at 16, 0.95 at 32, 0.97 at 64, 1.10 at 1, where the cache holds them all.
+ * Fewer than 8 gathers in its loops, or a workgroup under a SIMD group: not
+ * measured, left alone. HK_PERFTEST=nogathercap turns it off.
+ */
+static inline unsigned
+hk_gather_cap(struct hk_device *dev, const struct agx_shader_info *info)
+{
+   if (dev->dev.params.gpu_generation < 15 || HK_PERF(dev, NOGATHERCAP) ||
+       info->stage != MESA_SHADER_COMPUTE || info->uses_ray_unit ||
+       info->loop_gathers < 8 ||
+       info->workgroup_size[0] * info->workgroup_size[1] *
+             info->workgroup_size[2] < 32)
+      return 0;
+
+   return 512;
+}

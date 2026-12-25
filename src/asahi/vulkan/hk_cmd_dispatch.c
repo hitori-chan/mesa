@@ -212,15 +212,17 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
  * The application's shape stays for a grid of slices, for one too small to keep
  * the cores level to its end, for an indirect one, whose counts the hardware
  * multiplies by the launch's own shape, and for the ray unit's kernels, whose
- * threads a core are capped by memory a workgroup (hk_hwrt_shared_pad).
+ * threads a core are capped by memory a workgroup (hk_residency_pad). A kernel
+ * capped for its gathers (hk_gather_cap) keeps its workgroup's threads, which
+ * that memory was sized by, and takes the 8 columns.
  * HK_PERFTEST=noregroup keeps it always.
  */
 static struct agx_workgroup
 hk_launch_workgroup(struct hk_device *dev, const struct agx_shader_info *info,
                     struct agx_grid grid, struct agx_workgroup wg)
 {
-   const struct agx_workgroup tile = agx_workgroup(8, 64, 1);
-   const unsigned threads = agx_workgroup_threads(tile);
+   struct agx_workgroup tile = agx_workgroup(8, 64, 1);
+   unsigned threads = agx_workgroup_threads(tile);
    const unsigned min_groups_per_core = 32;
 
    if (dev->dev.params.gpu_generation < 15 || HK_PERF(dev, NOREGROUP) ||
@@ -234,6 +236,13 @@ hk_launch_workgroup(struct hk_device *dev, const struct agx_shader_info *info,
           (uint64_t)threads * min_groups_per_core *
              agx_get_num_cores(&dev->dev))
       return wg;
+
+   if (hk_gather_cap(dev, info)) {
+      threads = agx_workgroup_threads(wg);
+      tile = agx_workgroup(8, threads / 8, 1);
+      if (threads % 32)
+         return wg;
+   }
 
    /* The compiler bounded the registers by the application's workgroup */
    if (agx_occupancy_for_register_count(info->nr_gprs).max_threads < threads)
