@@ -112,6 +112,7 @@ static const struct debug_named_value agx_g15_minlod_options[] = {
    {"hw",   AGX_G15_MINLOD_WORD | AGX_G15_MINLOD_ARR_IMM, "G15: both"},
    {"txf",  AGX_G15_MINLOD_TXF, "G15: a fetch of level 0 under a view's minimum goes past the edge, not to a replaced result"},
    {"entry", AGX_G15_MINLOD_ENTRY, "G15: such a fetch through a mutable descriptor reads its fetch entry (hk_descriptor_set.h), no select"},
+   {"gather", AGX_G15_MINLOD_GATHER, "G15: with entry, a gather through such a descriptor reads its fetch entry, no select of its result"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

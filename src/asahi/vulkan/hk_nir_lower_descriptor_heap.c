@@ -147,19 +147,30 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct heap_ctx *ctx)
                       nir_fadd(b, lod, nir_f2fN(b, step, lod->bit_size)));
    }
 
-   /* A fetch of level 0 under the view's minimum LOD reads the fetch entry
-    * (hk_nir_lower_descriptors) */
+   /* A fetch of level 0 under the view's minimum LOD, or a gather, reads the
+    * fetch entry (hk_nir_lower_descriptors) */
    bool fetch_entry = false;
-   if ((agx_g15_minlod() & AGX_G15_MINLOD_ENTRY) && tex->op == nir_texop_txf &&
+   if ((agx_g15_minlod() & AGX_G15_MINLOD_ENTRY) &&
+       (tex->op == nir_texop_txf || tex->op == nir_texop_tg4) &&
        !tex->is_sparse && plane == 0 &&
        tex->sampler_dim != GLSL_SAMPLER_DIM_BUF &&
        nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0) {
       int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
 
-      fetch_entry = li < 0 || (nir_src_is_const(tex->src[li].src) &&
-                               nir_src_as_uint(tex->src[li].src) == 0);
+      fetch_entry = tex->op == nir_texop_tg4 || li < 0 ||
+                    (nir_src_is_const(tex->src[li].src) &&
+                     nir_src_as_uint(tex->src[li].src) == 0);
       if (fetch_entry)
          nir_steal_tex_src(tex, nir_tex_src_min_lod);
+   }
+
+   if (tex->op == nir_texop_tg4 && !fetch_entry) {
+      nir_def *min_lod = nir_steal_tex_src(tex, nir_tex_src_min_lod);
+
+      if (min_lod) {
+         hk_nir_gather_min_lod(b, tex, min_lod);
+         b->cursor = nir_before_instr(&tex->instr);
+      }
    }
 
    nir_tex_instr_add_src(tex, nir_tex_src_texture_handle,
