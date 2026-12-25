@@ -569,11 +569,10 @@ agx_set_null_pbe(struct agx_pbe_packed *pbe, bool g15)
  *    i <= floor((size - src_offset - elsize_B) / stride)
  */
 static inline uint32_t
-agx_calculate_vbo_clamp(uint64_t vbuf, enum pipe_format format, uint32_t size_B,
+agx_calculate_vbo_clamp(uint64_t vbuf, uint32_t elsize_B, uint32_t size_B,
                         uint32_t stride_B, uint32_t offset_B,
                         uint64_t *vbuf_out)
 {
-   unsigned elsize_B = util_format_get_blocksize(format);
    unsigned subtracted_B = offset_B + elsize_B;
 
    /* If at least one index is valid, determine the max. Otherwise, direct reads

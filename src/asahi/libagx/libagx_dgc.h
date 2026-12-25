@@ -319,7 +319,9 @@ agx_cdm_launch(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_grid grid,
    return out;
 }
 
-static inline GLOBAL uint32_t *
+/* Always inline: a call would copy the draw from the words it was just stored
+ * in, for which an x86 program's memory order waits */
+static inline __attribute__((always_inline)) GLOBAL uint32_t *
 agx_vdm_draw(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_draw draw,
              enum agx_primitive topology)
 {

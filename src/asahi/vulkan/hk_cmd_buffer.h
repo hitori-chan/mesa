@@ -483,6 +483,16 @@ struct hk_graphics_state {
    /* Vertex buffers */
    struct hk_addr_range vb[AGX_MAX_VBUFS];
 
+   /* What a vertex slot the bound shader reads takes of its attribute, for the
+    * draws that change the buffers alone: elsize_B 0 for one not described,
+    * shift the log2 of the size its loads count the stride in
+    * (agx_vbo_internal_format) */
+   struct {
+      uint8_t binding, elsize_B, shift;
+      uint32_t offset_B;
+   } vb_slots[AGX_MAX_ATTRIBS];
+   uint8_t nr_vb_slots;
+
    /* The bound vertex shader reads more than HK_ROOT_ATTRIBS slots: the root
     * holds them in vi32 */
    bool vi32;
@@ -545,6 +555,15 @@ struct hk_graphics_state {
 
    uint32_t linked_dirty;
    struct hk_linked_shader *linked[MESA_SHADER_STAGES];
+
+   /* What the linked programs' keys held that no dirty bit tells of
+    * (hk_vs_key_dirty, hk_fs_key_dirty) */
+   struct {
+      /* The vertex key takes the draw's index size and restart */
+      bool vs_per_draw;
+      bool vs_dynamic_strides;
+      bool fs_statistics, fs_conservative;
+   } key;
    bool generate_primitive_id;
 
    /* Whether blend constants are required by the active blend state */
@@ -1573,7 +1592,9 @@ void hk_cmd_dispatch_dgc(struct hk_cmd_buffer *cmd, uint64_t addr);
 uint64_t hk_predicate_args(struct hk_cmd_buffer *cmd, uint64_t in,
                            uint64_t count, uint32_t n, uint32_t stride_B,
                            uint32_t words, bool gfx);
-void hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw);
+/* The draw is hk_draw's to change */
+void hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id,
+             struct agx_draw *draw);
 void hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                   struct agx_grid grid);
 void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer, uint32_t x,

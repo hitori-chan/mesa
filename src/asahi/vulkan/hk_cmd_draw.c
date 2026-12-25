@@ -3426,6 +3426,40 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
    }
 }
 
+static void
+hk_update_vb_slots(struct hk_graphics_state *gfx,
+                   const struct vk_vertex_input_state *vi, uint32_t attribs_read)
+{
+   const unsigned nr = gfx->vi32 ? AGX_MAX_ATTRIBS : HK_ROOT_ATTRIBS;
+   static_assert(ARRAY_SIZE(gfx->vb_slots) >= AGX_MAX_ATTRIBS, "every slot");
+
+   unsigned slot = 0;
+   u_foreach_bit(a, attribs_read) {
+      /* Past the shader's last read slot */
+      if (slot >= nr)
+         break;
+
+      if (vi->attributes_valid & BITFIELD_BIT(a)) {
+         const struct vk_vertex_attribute_state *attr = &vi->attributes[a];
+         enum pipe_format fmt = hk_format_to_pipe_format(attr->format);
+         unsigned interchange_B =
+            util_format_get_blocksize(agx_vbo_internal_format(fmt));
+
+         assert(util_is_power_of_two_nonzero(interchange_B));
+         gfx->vb_slots[slot].binding = attr->binding;
+         gfx->vb_slots[slot].elsize_B = util_format_get_blocksize(fmt);
+         gfx->vb_slots[slot].shift = util_logbase2(interchange_B);
+         gfx->vb_slots[slot].offset_B = attr->offset;
+      } else {
+         gfx->vb_slots[slot].elsize_B = 0;
+      }
+
+      ++slot;
+   }
+
+   gfx->nr_vb_slots = slot;
+}
+
 /* The vertex state block: the hardware vertex program's words, its entry
  * program at pipeline (a USC address), its outputs and the provoking vertex,
  * padded to 8 bytes. HK_G15_MDI's records take a copy (hk_g15_mdi). */
@@ -3480,7 +3514,7 @@ hk_push_vs_state(struct hk_cmd_buffer *cmd, uint8_t *out,
  * (hk_upload_g15_stub), the draw falling back there. */
 static bool
 hk_g15_stub_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id,
-                 struct agx_draw draw)
+                 const struct agx_draw *draw)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_g15_stub *st = &gfx->g15_stub;
@@ -3499,7 +3533,7 @@ hk_g15_stub_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    bool base_param = linked->b.uses_base_param;
    bool uses_draw_id = hw_vs->b.info.uses_draw_id;
 
-   if (dev->dev.params.gpu_generation < 15 || agx_is_indirect(draw.b) || !vs ||
+   if (dev->dev.params.gpu_generation < 15 || agx_is_indirect(draw->b) || !vs ||
        hw_vs != &vs->variants[HK_VS_VARIANT_HW] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
        gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_MESH] ||
@@ -3511,8 +3545,8 @@ hk_g15_stub_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id,
 
    unsigned n = 0;
    if (base_param) {
-      st->values[n++] = draw.indexed ? draw.index_bias : draw.start;
-      st->values[n++] = draw.start_instance;
+      st->values[n++] = draw->indexed ? draw->index_bias : draw->start;
+      st->values[n++] = draw->start_instance;
    }
 
    if (uses_draw_id)
@@ -3639,9 +3673,48 @@ hk_emit_mesh_hw_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t *out)
    return out + sizeof(w);
 }
 
+/* Whether the keys of the programs a draw links (hk_fast_link_key_vs, _fs) may
+ * differ from the last draw's: most draws change none of what they hold, and
+ * keep the programs linked. With asserts the keys are made for every draw and
+ * must give those programs. */
+#ifdef NDEBUG
+#define HK_CHECK_KEYS false
+#else
+#define HK_CHECK_KEYS true
+#endif
+
+static bool
+hk_vs_key_dirty(const struct hk_graphics_state *gfx,
+                const struct vk_dynamic_graphics_state *dyn, bool vgt_dirty)
+{
+   return vgt_dirty || gfx->key.vs_per_draw ||
+          gfx->key.vs_dynamic_strides != gfx->dgc.dynamic_strides ||
+          IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
+          IS_DIRTY(VI_BINDING_STRIDES) || IS_DIRTY(IA_PRIMITIVE_TOPOLOGY) ||
+          IS_DIRTY(RS_PROVOKING_VERTEX);
+}
+
+static bool
+hk_fs_key_dirty(const struct hk_graphics_state *gfx,
+                const struct vk_dynamic_graphics_state *dyn, bool vgt_dirty,
+                bool fs_dirty, bool statistics)
+{
+   /* The render targets' formats set the bits of the blend state
+    * (hk_cmd_buffer_dirty_render_pass) */
+   return vgt_dirty || fs_dirty || gfx->key.fs_statistics != statistics ||
+          gfx->key.fs_conservative != gfx->conservative ||
+          IS_DIRTY(MS_RASTERIZATION_SAMPLES) || IS_DIRTY(MS_SAMPLE_MASK) ||
+          IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
+          IS_DIRTY(MS_ALPHA_TO_ONE_ENABLE) || IS_DIRTY(CB_LOGIC_OP) ||
+          IS_DIRTY(CB_LOGIC_OP_ENABLE) || IS_DIRTY(CB_WRITE_MASKS) ||
+          IS_DIRTY(CB_COLOR_WRITE_ENABLES) || IS_DIRTY(CB_ATTACHMENT_COUNT) ||
+          IS_DIRTY(CB_BLEND_ENABLES) || IS_DIRTY(CB_BLEND_EQUATIONS) ||
+          IS_DIRTY(CB_BLEND_ADVANCED) || IS_DIRTY(COLOR_ATTACHMENT_MAP);
+}
+
 static void
 hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                       uint32_t draw_id, struct agx_draw draw)
+                       uint32_t draw_id, const struct agx_draw *draw)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_rendering_state *render = &cmd->state.gfx.render;
@@ -3741,9 +3814,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          gfx->linked[MESA_SHADER_VERTEX] = hw_vs->only_linked;
          gfx->linked_dirty |= BITFIELD_BIT(MESA_SHADER_VERTEX);
       }
-   } else if (IS_DIRTY(VI) || IS_DIRTY(VI_BINDINGS_VALID) ||
-              IS_DIRTY(VI_BINDING_STRIDES) || vgt_dirty || true /* TODO */) {
-
+   } else if (hk_vs_key_dirty(gfx, dyn, vgt_dirty) || HK_CHECK_KEYS) {
       struct hk_fast_link_key_vs key = {
          .prolog.hw = (sw_vs == hw_vs),
 
@@ -3768,7 +3839,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
 
       if (mesa_prim_has_adjacency(prim)) {
-         if (draw.restart) {
+         if (draw->restart) {
             prim = u_decomposed_prim(prim);
          }
 
@@ -3780,10 +3851,10 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
 
       if (key.prolog.adjacency || !key.prolog.hw) {
-         key.prolog.sw_index_size_B = !draw.indexed ? 0
+         key.prolog.sw_index_size_B = !draw->indexed ? 0
                                       : gfx->dgc.index_token
                                          ? AGX_SW_INDEX_SIZE_DYNAMIC
-                                         : agx_index_size_to_B(draw.index_size);
+                                         : agx_index_size_to_B(draw->index_size);
       }
 
       static_assert(sizeof(key.prolog.component_mask) ==
@@ -3812,7 +3883,13 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          }
       }
 
+      assert(hk_vs_key_dirty(gfx, dyn, vgt_dirty) ||
+             hk_get_fast_linked(dev, sw_vs, &key) ==
+                gfx->linked[MESA_SHADER_VERTEX]);
+
       hk_update_fast_linked(cmd, sw_vs, &key);
+      gfx->key.vs_per_draw = key.prolog.adjacency || !key.prolog.hw;
+      gfx->key.vs_dynamic_strides = gfx->dgc.dynamic_strides;
    }
 
    gfx->vi32 = !mesh && hk_vi32(hk_vs_attrib_slots(sw_vs));
@@ -3827,50 +3904,37 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          gfx->vi32 ? desc->root.vi32.clamps : desc->root.draw.attrib_clamps;
       uint32_t *strides =
          gfx->vi32 ? desc->root.vi32.strides : desc->root.draw.attrib_strides;
-      unsigned nr_slots = gfx->vi32 ? AGX_MAX_ATTRIBS : HK_ROOT_ATTRIBS;
 
-      unsigned slot = 0;
-      u_foreach_bit(a, sw_vs->info.vs.attribs_read) {
-         /* Past the shader's last read slot */
-         if (slot >= nr_slots)
-            break;
+      if (IS_DIRTY(VI) || vgt_dirty)
+         hk_update_vb_slots(gfx, dyn->vi, sw_vs->info.vs.attribs_read);
 
-         if (dyn->vi->attributes_valid & BITFIELD_BIT(a)) {
-            struct vk_vertex_attribute_state attr = dyn->vi->attributes[a];
-            struct hk_addr_range vb = gfx->vb[attr.binding];
-            enum pipe_format fmt = hk_format_to_pipe_format(attr.format);
-            enum pipe_format interchange_format = agx_vbo_internal_format(fmt);
-            unsigned interchange_align =
-               util_format_get_blocksize(interchange_format);
+      for (unsigned slot = 0; slot < gfx->nr_vb_slots; ++slot) {
+         const unsigned binding = gfx->vb_slots[slot].binding;
+
+         if (gfx->vb_slots[slot].elsize_B) {
+            const struct hk_addr_range *vb = &gfx->vb[binding];
+            const uint32_t stride_B = dyn->vi_binding_strides[binding];
 
             clamps[slot] = agx_calculate_vbo_clamp(
-               vb.addr, fmt, vb.range, dyn->vi_binding_strides[attr.binding],
-               attr.offset, &bases[slot]);
+               vb->addr, gfx->vb_slots[slot].elsize_B, vb->range, stride_B,
+               gfx->vb_slots[slot].offset_B, &bases[slot]);
 
-            strides[slot] =
-               dyn->vi_binding_strides[attr.binding] / interchange_align;
+            strides[slot] = stride_B >> gfx->vb_slots[slot].shift;
          } else {
             bases[slot] = AGX_ZERO_PAGE_ADDRESS;
             clamps[slot] = 0;
             strides[slot] = 0;
          }
-
-         ++slot;
       }
 
       desc->root_dirty = true;
    }
 
-   if (vgt_dirty || IS_SHADER_DIRTY(FRAGMENT) ||
-       IS_DIRTY(MS_RASTERIZATION_SAMPLES) || IS_DIRTY(MS_SAMPLE_MASK) ||
-       IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
-       IS_DIRTY(MS_ALPHA_TO_ONE_ENABLE) || IS_DIRTY(CB_LOGIC_OP) ||
-       IS_DIRTY(CB_LOGIC_OP_ENABLE) || IS_DIRTY(CB_WRITE_MASKS) ||
-       IS_DIRTY(CB_COLOR_WRITE_ENABLES) || IS_DIRTY(CB_ATTACHMENT_COUNT) ||
-       IS_DIRTY(CB_BLEND_ENABLES) || IS_DIRTY(CB_BLEND_EQUATIONS) ||
-       IS_DIRTY(CB_BLEND_CONSTANTS) || IS_DIRTY(CB_BLEND_ADVANCED) ||
-       desc->root_dirty /* for pipeline stats */ || true) {
+   const bool statistics = hk_stat_enabled(hk_pipeline_stat_addr(
+      cmd, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT));
 
+   if (hk_fs_key_dirty(gfx, dyn, vgt_dirty, fs_dirty, statistics) ||
+       HK_CHECK_KEYS) {
       unsigned tib_sample_mask = BITFIELD_MASK(dyn->ms.rasterization_samples);
       unsigned api_sample_mask = dyn->ms.sample_mask & tib_sample_mask;
       bool has_sample_mask = api_sample_mask != tib_sample_mask;
@@ -3894,9 +3958,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          samples_shaded = dyn->ms.rasterization_samples;
 
       struct hk_fast_link_key_fs key = {
-         .prolog.statistics = hk_stat_enabled(hk_pipeline_stat_addr(
-            cmd, VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT)),
-
+         .prolog.statistics = statistics,
          .prolog.cull_distance_size = hw_vs->info.cull_distance_array_size,
          .prolog.conservative = gfx->conservative ? hw_vs->info.conservative
                                                   : AGX_CONSERVATIVE_NONE,
@@ -4011,7 +4073,13 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          }
       }
 
+      assert(hk_fs_key_dirty(gfx, dyn, vgt_dirty, fs_dirty, statistics) ||
+             hk_get_fast_linked(dev, fs, &key) ==
+                gfx->linked[MESA_SHADER_FRAGMENT]);
+
       hk_update_fast_linked(cmd, fs, &key);
+      gfx->key.fs_statistics = statistics;
+      gfx->key.fs_conservative = gfx->conservative;
    }
 
    /* If the vertex shader uses draw parameters, vertex uniforms are dirty every
@@ -4025,10 +4093,10 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       gfx->draw_params = 0;
       gfx->draw_id_ptr = 0;
    } else if (gfx->linked[MESA_SHADER_VERTEX]->b.uses_base_param) {
-      if (agx_is_indirect(draw.b)) {
-         gfx->draw_params = draw.b.ptr;
+      if (agx_is_indirect(draw->b)) {
+         gfx->draw_params = draw->b.ptr;
 
-         if (draw.indexed) {
+         if (draw->indexed) {
             gfx->draw_params +=
                offsetof(VkDrawIndexedIndirectCommand, vertexOffset);
          } else {
@@ -4036,8 +4104,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          }
       } else {
          uint32_t params[] = {
-            draw.indexed ? draw.index_bias : draw.start,
-            draw.start_instance,
+            draw->indexed ? draw->index_bias : draw->start,
+            draw->start_instance,
          };
 
          gfx->draw_params = hk_pool_upload(cmd, params, sizeof(params), 4);
@@ -4160,7 +4228,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (gfx->shaders[MESA_SHADER_TESS_EVAL] ||
        gfx->shaders[MESA_SHADER_GEOMETRY] || linked_vs->sw_indexing) {
-      desc->root.draw.vertex_params = hk_upload_vertex_params(cmd, draw);
+      desc->root.draw.vertex_params = hk_upload_vertex_params(cmd, *draw);
       desc->root_dirty = true;
    }
 
@@ -4173,18 +4241,18 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (gfx->shaders[MESA_SHADER_GEOMETRY]) {
       gfx->descriptors.root.draw.geometry_params =
-         hk_upload_geometry_params(cmd, draw);
+         hk_upload_geometry_params(cmd, *draw);
 
       gfx->descriptors.root_dirty = true;
    }
 
    if (mesh && gfx->mesh_hw) {
       gfx->descriptors.root.draw.mesh_params =
-         hk_upload_mesh_hw_params(cmd, draw_id, draw.b);
+         hk_upload_mesh_hw_params(cmd, draw_id, draw->b);
       gfx->descriptors.root_dirty = true;
    } else if (mesh) {
       gfx->descriptors.root.draw.mesh_params =
-         hk_upload_mesh_params(cmd, draw_id, draw.b);
+         hk_upload_mesh_params(cmd, draw_id, draw->b);
 
       /* The conservative variant reads geometry parameters, only those */
       if (gfx->conservative) {
@@ -4212,7 +4280,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
        * to perfectionism it in the mean time.
        */
       if (tess_args.cpu) {
-         hk_upload_tess_params(cmd, tess_args.cpu, draw);
+         hk_upload_tess_params(cmd, tess_args.cpu, *draw);
       }
    }
 
@@ -4505,7 +4573,7 @@ hk_mesh_hw_usable(struct hk_cmd_buffer *cmd, bool conservative,
 }
 
 static void
-hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -4528,7 +4596,7 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
          conservative = false;
       }
 
-      bool hw = hk_mesh_hw_usable(cmd, conservative, draw.b);
+      bool hw = hk_mesh_hw_usable(cmd, conservative, draw->b);
 
       /* The variant is per draw: relink when it changes */
       if (gfx->conservative != conservative || gfx->mesh_hw != hw) {
@@ -4678,7 +4746,7 @@ hk_fs_reads_primitive_id(struct hk_graphics_state *gfx)
  * counts nor feeds stays in software, as does every indirect draw.
  */
 static bool
-hk_tess_use_hw(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+hk_tess_use_hw(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -4707,12 +4775,12 @@ hk_tess_use_hw(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       return false;
    }
 
-   if (agx_is_indirect(draw.b)) {
+   if (agx_is_indirect(draw->b)) {
       perf_debug(cmd, "Hardware tessellation: indirect draw in software");
       return false;
    }
 
-   if (draw.b.count[0] < dyn->ts.patch_control_points)
+   if (draw->b.count[0] < dyn->ts.patch_control_points)
       return false;
 
    /* The software tessellator counts these */
@@ -4778,7 +4846,7 @@ hk_zls_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
 static struct hk_cs *
 hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
-                   struct agx_draw draw)
+                   const struct agx_draw *draw)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -4875,7 +4943,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
 
-   if (draw.restart || gfx->shaders[MESA_SHADER_GEOMETRY])
+   if (draw->restart || gfx->shaders[MESA_SHADER_GEOMETRY])
       hk_flush_index(cmd, cs);
 
    hk_flush_dynamic_state(cmd, cs, draw_id, draw);
@@ -5290,24 +5358,24 @@ hk_unrolled_draw_fits(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
 }
 
 void
-hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
+hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw *draw_)
 {
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
    /* Filter trivial draws so we don't need to worry about null index buffers */
-   if (!agx_is_indirect(draw_.b) &&
-       (draw_.b.count[0] == 0 || draw_.b.count[1] == 0))
+   if (!agx_is_indirect(draw_->b) &&
+       (draw_->b.count[0] == 0 || draw_->b.count[1] == 0))
       return;
 
    /* Too large a draw for its vertex stages' buffers is out of memory */
-   if (!agx_is_indirect(draw_.b) && !hk_unrolled_draw_fits(cmd, &draw_)) {
+   if (!agx_is_indirect(draw_->b) && !hk_unrolled_draw_fits(cmd, draw_)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
 
-   draw_.restart = dyn->ia.primitive_restart_enable && draw_.indexed;
-   draw_.index_size = cmd->state.gfx.index.size;
+   draw_->restart = dyn->ia.primitive_restart_enable && draw_->indexed;
+   draw_->index_size = cmd->state.gfx.index.size;
 
    uint64_t stat_ia_verts = hk_pipeline_stat_addr(
       cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT);
@@ -5331,7 +5399,13 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    hk_foreach_view(cmd) {
-      struct agx_draw draw = draw_;
+      struct agx_draw view_draw, *draw = draw_;
+
+      if (cmd->state.gfx.render.view_mask) {
+         view_draw = *draw_;
+         draw = &view_draw;
+      }
+
       struct hk_cs *cs = hk_flush_gfx_state(cmd, draw_id, draw);
       /* If we failed to allocate a control stream, we've already lost the
        * device. Just drop the draw so we don't crash.
@@ -5344,7 +5418,7 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
       bool tess = cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL];
       bool dgc_index = cmd->state.gfx.dgc.index_token && !geom && !tess;
       bool needs_idx_robust =
-         !dgc_index && hk_needs_index_robustness(cmd, &draw);
+         !dgc_index && hk_needs_index_robustness(cmd, draw);
       bool adj = mesa_prim_has_adjacency(
          vk_topology_to_mesa(dyn->ia.primitive_topology));
       adj &= !geom;
@@ -5367,31 +5441,31 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
       }
 
       if (ia_stats && !cmd->state.gfx.ia_batched) {
-         hk_ia_update(cmd, draw, stat_ia_verts, stat_ia_prims, stat_vs_inv,
+         hk_ia_update(cmd, *draw, stat_ia_verts, stat_ia_prims, stat_vs_inv,
                       stat_c_prims, stat_c_inv);
       }
 
       if (tess) {
-         draw = hk_launch_tess(cmd, ccs, draw, geom ? 0 : stat_c_prims,
+         *draw = hk_launch_tess(cmd, ccs, *draw, geom ? 0 : stat_c_prims,
                                geom ? 0 : stat_c_inv);
       }
 
       if (geom) {
-         draw = hk_launch_gs_prerast(cmd, ccs, draw);
+         *draw = hk_launch_gs_prerast(cmd, ccs, *draw);
       }
 
       if (adj) {
          assert(!geom && "geometry shaders handle adj directly");
          enum mesa_prim prim = vk_topology_to_mesa(dyn->ia.primitive_topology);
 
-         bool unrolled = draw.restart;
+         bool unrolled = draw->restart;
 
-         if (draw.restart) {
-            draw = hk_draw_without_restart(cmd, draw, 1);
+         if (draw->restart) {
+            *draw = hk_draw_without_restart(cmd, *draw, 1);
             prim = u_decomposed_prim(prim);
          }
 
-         if (agx_is_indirect(draw.b)) {
+         if (agx_is_indirect(draw->b)) {
             const size_t size = sizeof(VkDrawIndexedIndirectCommand);
             static_assert(sizeof(VkDrawIndexedIndirectCommand) >
                              sizeof(VkDrawIndirectCommand),
@@ -5402,18 +5476,18 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
 
             libagx_draw_without_adj(
                cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, out_draw,
-               draw.b.ptr, desc->root.draw.vertex_params, draw.index_buffer,
-               draw.indexed ? agx_draw_index_range_el(draw) : 0,
-               draw.indexed ? agx_index_size_to_B(draw.index_size) : 0, prim,
+               draw->b.ptr, desc->root.draw.vertex_params, draw->index_buffer,
+               draw->indexed ? agx_draw_index_range_el(*draw) : 0,
+               draw->indexed ? agx_index_size_to_B(draw->index_size) : 0, prim,
                dgc_index ? cmd->state.gfx.dgc.index_addr : 0,
                cmd->state.gfx.dgc.index_dx, unrolled);
 
-            draw = agx_draw_indirect(out_draw);
+            *draw = agx_draw_indirect(out_draw);
          } else {
-            unsigned count = libagx_remap_adj_count(draw.b.count[0], prim);
+            unsigned count = libagx_remap_adj_count(draw->b.count[0], prim);
 
-            draw = (struct agx_draw){
-               .b = agx_3d(count, draw.b.count[1], 1),
+            *draw = (struct agx_draw){
+               .b = agx_3d(count, draw->b.count[1], 1),
             };
          }
       }
@@ -5425,28 +5499,28 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
 
          cs->current = out;
 
-         draw = hk_draw_as_indexed_indirect(cmd, draw);
+         *draw = hk_draw_as_indexed_indirect(cmd, *draw);
 
          size_t size_B = libagx_draw_robust_index_vdm_size(dev->dev.chip);
          uint64_t target = hk_cs_alloc_for_indirect(cs, size_B);
 
          if (cmd->state.gfx.robust) {
-            hk_robust_batch_add(cmd, target, draw, topology);
+            hk_robust_batch_add(cmd, target, *draw, topology);
          } else {
             libagx_draw_robust_index(
-               cmd, agx_1d(32), AGX_PREGFX, target, hk_heap(cmd), draw.b.ptr,
-               draw.index_buffer, draw.index_buffer_range_B, draw.restart,
-               topology, dev->dev.chip, draw.index_size);
+               cmd, agx_1d(32), AGX_PREGFX, target, hk_heap(cmd), draw->b.ptr,
+               draw->index_buffer, draw->index_buffer_range_B, draw->restart,
+               topology, dev->dev.chip, draw->index_size);
          }
       } else if (dgc_index && !adj) {
          /* hk_dgc_vdm's words */
          size_t size_B =
             hk_index_robust(dev)
-               ? libagx_dgc_vdm_robust_size(dev->dev.chip, draw.restart)
-               : libagx_dgc_vdm_size(dev->dev.chip, draw.restart);
+               ? libagx_dgc_vdm_robust_size(dev->dev.chip, draw->restart)
+               : libagx_dgc_vdm_size(dev->dev.chip, draw->restart);
          struct libagx_dgc_vdm vdm = {
             .target = hk_cs_alloc_for_indirect(cs, size_B),
-            .args = draw.b.ptr,
+            .args = draw->b.ptr,
             .sequence = cmd->state.gfx.dgc.sequence,
             .topology = topology,
          };
@@ -5456,11 +5530,11 @@ hk_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw_)
          cs->current = (void *)hk_vdm_tessellate(cmd, (uint32_t *)out);
       } else {
          cs->current = (void *)agx_vdm_draw((uint32_t *)out, dev->dev.chip,
-                                            draw, topology);
+                                            *draw, topology);
 
          /* The call is the render's command, counted below */
          if (hk_g15_vdmcall() && dev->dev.params.gpu_generation >= 15 &&
-             !geom && !tess && !agx_is_indirect(draw.b))
+             !geom && !tess && !agx_is_indirect(draw->b))
             hk_g15_vdm_call(cmd, cs);
       }
 
@@ -5528,7 +5602,7 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
       };
    }
 
-   hk_draw(cmd, 0, draw);
+   hk_draw(cmd, 0, &draw);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -5561,8 +5635,11 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
          hk_predicate_direct(cmd, data, sizeof(*data), drawCount, true);
       free(data);
 
-      for (unsigned i = 0; i < drawCount; ++i)
-         hk_draw(cmd, i, agx_draw_indirect(args + sizeof(*data) * i));
+      for (unsigned i = 0; i < drawCount; ++i) {
+         struct agx_draw draw = agx_draw_indirect(args + sizeof(*data) * i);
+
+         hk_draw(cmd, i, &draw);
+      }
 
       return;
    }
@@ -5574,7 +5651,7 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
          .start_instance = firstInstance,
       };
 
-      hk_draw(cmd, i, draw);
+      hk_draw(cmd, i, &draw);
       pVertexInfo = ((void *)pVertexInfo) + stride;
    }
 }
@@ -5612,7 +5689,7 @@ hk_draw_indexed(VkCommandBuffer commandBuffer, uint32_t draw_id,
                           firstInstance, buf.addr, buf.range, 0, 0);
    }
 
-   hk_draw(cmd, draw_id, draw);
+   hk_draw(cmd, draw_id, &draw);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -5658,9 +5735,10 @@ hk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
 
       struct hk_addr_range buf = cmd->state.gfx.index.buffer;
       for (unsigned i = 0; i < drawCount; ++i) {
-         hk_draw(cmd, i,
-                 agx_draw_indexed_indirect(args + sizeof(*data) * i, buf.addr,
-                                           buf.range, 0, 0));
+         struct agx_draw draw = agx_draw_indexed_indirect(
+            args + sizeof(*data) * i, buf.addr, buf.range, 0, 0);
+
+         hk_draw(cmd, i, &draw);
       }
 
       return;
@@ -5748,7 +5826,7 @@ hk_g15_mdi(struct hk_cmd_buffer *cmd, uint64_t args, uint32_t stride_B,
    draw.restart = dyn->ia.primitive_restart_enable && draw.indexed;
    draw.index_size = gfx->index.size;
 
-   struct hk_cs *cs = hk_flush_gfx_state(cmd, 0, draw);
+   struct hk_cs *cs = hk_flush_gfx_state(cmd, 0, &draw);
 
    /* The device is lost: dropped, as hk_draw drops a draw */
    if (!cs)
@@ -5910,8 +5988,9 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
       hk_ia_update_multi(cmd, base, stride, 0, drawCount, false, false);
 
    for (unsigned draw_id = 0; draw_id < drawCount; ++draw_id) {
-      uint64_t addr = base + stride * draw_id;
-      hk_draw(cmd, draw_id, agx_draw_indirect(addr));
+      struct agx_draw draw = agx_draw_indirect(base + stride * draw_id);
+
+      hk_draw(cmd, draw_id, &draw);
    }
 
    cmd->state.gfx.ia_batched = false;
@@ -5972,8 +6051,10 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
       uint64_t addr = buffer + stride * draw_id;
       struct hk_addr_range buf = cmd->state.gfx.index.buffer;
 
-      hk_draw(cmd, draw_id,
-              agx_draw_indexed_indirect(addr, buf.addr, buf.range, 0, 0));
+      struct agx_draw draw =
+         agx_draw_indexed_indirect(addr, buf.addr, buf.range, 0, 0);
+
+      hk_draw(cmd, draw_id, &draw);
    }
 
    cmd->state.gfx.ia_batched = false;
@@ -6152,7 +6233,7 @@ hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_grid grid)
 
    hk_foreach_view(cmd) {
       struct hk_cs *cs =
-         hk_flush_gfx_state(cmd, draw_id, (struct agx_draw){.b = grid});
+         hk_flush_gfx_state(cmd, draw_id, &(struct agx_draw){.b = grid});
       if (!cs)
          return;
 
