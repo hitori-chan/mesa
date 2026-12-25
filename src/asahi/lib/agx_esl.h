@@ -113,12 +113,27 @@ agx_esl_branch_abs_va(const uint8_t *p)
    return va & ~1ull;
 }
 
+/* The buffer a list of USC words is built in has this many bytes at least: a
+ * list is compared with a template's whatever its own size */
+#define AGX_ESL_USC_MAX 512
+
 /* Append the entry program for the USC words at usc (code offsets are
  * relative to shader_base) to out. Returns false for a word G15 does not
  * support yet. */
 bool agx_esl_from_usc(struct util_dynarray *out, const uint8_t *usc,
                       uint64_t shader_base, const struct agx_esl_code *code,
                       enum agx_esl_stage stage);
+
+/* The same in two steps for a program the cache has, to write it where the GPU
+ * reads it (agx_esl_from_usc's callers copy it there): its template, NULL to
+ * take agx_esl_from_usc, its size, and the write, which reads nothing of dst.
+ * The template lives as long as the cache. */
+const struct agx_esl_tmpl *agx_esl_find(const uint8_t *usc,
+                                        uint64_t shader_base,
+                                        const struct agx_esl_code *code,
+                                        enum agx_esl_stage stage);
+unsigned agx_esl_size(const struct agx_esl_tmpl *t);
+void agx_esl_write(const struct agx_esl_tmpl *t, const uint8_t *usc, void *dst);
 
 /*
  * A stub and a shared entry program (Honeykrisp's HK_G15_MDI and

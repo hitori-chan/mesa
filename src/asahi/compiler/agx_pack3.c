@@ -7636,30 +7636,20 @@ agx3_emit_mov_imm(struct util_dynarray *out, unsigned reg, uint32_t imm)
    assert(reg < 128);
    a3_memo_pack(out, a3_memo_key(A3_MEMO_MOV_IMM, reg), &I);
 
-   const struct agx3_pack_spec *spec = agx3_spec(AGX3_MOV_IMM32);
    uint8_t *code = (uint8_t *)out->data + at;
    uint64_t word;
 
-   /* This runs for every buffer of every draw: only the immediate's fields,
-    * all in the first 8 bytes */
+   /* The immediate's fields are all in the first 8 bytes */
    memcpy(&word, code, sizeof(word));
 
-   for (unsigned f = spec->op_start[MOV_IMM_IMM];
-        f < spec->op_start[MOV_IMM_IMM + 1]; f++) {
-      const struct agx3_field *field = &spec->fields[f];
-
-      assert(field->start + field->size <= 64);
-      word |= (uint64_t)((imm >> field->vpos) & BITFIELD_MASK(field->size))
-              << field->start;
-   }
-
+   word |= agx3_mov_imm_bits(imm);
    memcpy(code, &word, sizeof(word));
 
 #ifndef NDEBUG
    uint64_t ops[A3_MAX_OPS];
    unsigned length = out->size - at;
 
-   agx3_unpack(code, spec, length, ops);
+   agx3_unpack(code, agx3_spec(AGX3_MOV_IMM32), length, ops);
    assert(ops[MOV_IMM_IMM] == imm);
 #endif
 }
@@ -7686,44 +7676,6 @@ agx3_mov_imm_fields(uint8_t *start, uint8_t *size, uint8_t *vpos, unsigned max)
    }
 
    return n;
-}
-
-/* Replace the immediate of the mov_imm that agx3_emit_mov_imm packed at code
- * (an entry program template's address: lib/agx_esl.c patches them a draw), as
- * a new agx3_emit_mov_imm would: the fields' bits cleared, then the new ones
- * deposited. The fields are tabulated once. */
-static struct {
-   uint64_t clear;
-   unsigned n;
-   uint8_t start[8], size[8], vpos[8];
-} a3_mi;
-static util_once_flag a3_mi_once = UTIL_ONCE_FLAG_INIT;
-
-static void
-a3_mi_init(void)
-{
-   a3_mi.n = agx3_mov_imm_fields(a3_mi.start, a3_mi.size, a3_mi.vpos,
-                                 ARRAY_SIZE(a3_mi.start));
-
-   for (unsigned f = 0; f < a3_mi.n; f++)
-      a3_mi.clear |= BITFIELD64_RANGE(a3_mi.start[f], a3_mi.size[f]);
-}
-
-void
-agx3_mov_imm_patch(uint8_t *code, uint32_t imm)
-{
-   util_call_once(&a3_mi_once, a3_mi_init);
-
-   uint64_t word;
-   memcpy(&word, code, sizeof(word));
-   word &= ~a3_mi.clear;
-
-   for (unsigned f = 0; f < a3_mi.n; f++) {
-      word |= (uint64_t)((imm >> a3_mi.vpos[f]) & BITFIELD_MASK(a3_mi.size[f]))
-              << a3_mi.start[f];
-   }
-
-   memcpy(code, &word, sizeof(word));
 }
 
 void

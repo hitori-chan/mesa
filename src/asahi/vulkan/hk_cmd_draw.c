@@ -280,6 +280,7 @@ hk_bg_eot_esl(struct hk_cmd_buffer *cmd, const uint8_t *usc,
       agx_esl_code_for_shader(shader->ptr, shader->binary, &shader->info, NULL);
 
    code.tib = tib;
+   code.cache = &shader->esl;
    return hk_upload_esl_va(cmd, &code, stage, usc);
 }
 
@@ -558,7 +559,14 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 
    /* Get the shader */
    key.reserved_preamble = uniforms;
-   struct agx_bg_eot_shader *shader = agx_get_bg_eot_shader(&dev->bg_eot, &key);
+   struct agx_bg_eot_shader *shader = cmd->bg_eot[store][partial_render].shader;
+
+   if (!shader || memcmp(&cmd->bg_eot[store][partial_render].key, &key,
+                         sizeof(key))) {
+      shader = agx_get_bg_eot_shader(&dev->bg_eot, &key);
+      cmd->bg_eot[store][partial_render].key = key;
+      cmd->bg_eot[store][partial_render].shader = shader;
+   }
 
    agx_usc_pack(&b, SHADER, cfg) {
       cfg.code = agx_usc_addr(&dev->dev, shader->ptr);

@@ -358,7 +358,19 @@ struct util_dynarray;
 void agx3_emit_mov_imm(struct util_dynarray *out, unsigned reg, uint32_t imm);
 unsigned agx3_mov_imm_fields(uint8_t *start, uint8_t *size, uint8_t *vpos,
                              unsigned max);
-void agx3_mov_imm_patch(uint8_t *code, uint32_t imm);
+
+/* The same fields as constants, for a CPU writer: mov_imm's immediate as it
+ * sits in the instruction's first 8 bytes (test-pack3.cpp checks them against
+ * the packer) */
+static inline uint64_t
+agx3_mov_imm_bits(uint32_t imm)
+{
+   return ((uint64_t)(imm & 0x7f) << 8) | ((uint64_t)(imm >> 25) << 25) |
+          ((uint64_t)((imm >> 7) & 0xf) << 33) |
+          ((uint64_t)((imm >> 11) & 0x3) << 42) |
+          ((uint64_t)((imm >> 13) & 0xfff) << 48);
+}
+
 void agx3_emit_load(struct util_dynarray *out, unsigned slot, unsigned dst,
                     unsigned base, unsigned index16, unsigned count);
 void agx3_emit_wait(struct util_dynarray *out, unsigned slot);
