@@ -1249,19 +1249,31 @@ bool hk_xrpm_joins(struct hk_device *dev, const struct hk_cs *a,
                    unsigned nr_between, uint8_t *order);
 uint32_t hk_default_sample_positions(unsigned nr_samples);
 
+/* A control stream's record, from the pool's free ones where it can: these come
+ * with their arrays' storage, empty */
+struct hk_cs *hk_cs_create(struct hk_cmd_buffer *cmd);
+void hk_cs_destroy(struct hk_cs *cs);
+
 static inline struct hk_cs *
 hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
                              bool compute)
 {
    if ((*ptr) == NULL) {
-      /* Allocate root control stream */
-      size_t initial_size = 65536;
+      /* Allocate root control stream. Most streams are short: it holds some
+       * fifty draws beside the room hk_ensure_cs_has_space keeps free, and a
+       * longer stream goes on in larger chunks. */
+      size_t initial_size = 16384;
       struct agx_ptr root = hk_pool_alloc(cmd, initial_size, 1024);
       if (!root.cpu)
          return NULL;
 
       /* Allocate hk_cs for the new stream */
-      struct hk_cs *cs = malloc(sizeof(*cs));
+      struct hk_cs *cs = hk_cs_create(cmd);
+      if (!cs) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return NULL;
+      }
+
       *cs = (struct hk_cs){
          .cmd = cmd,
          .type = compute ? HK_CS_CDM : HK_CS_VDM,
@@ -1271,6 +1283,10 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          .current = root.cpu,
          .end = root.cpu + initial_size,
          .post_gfx = ptr == &cmd->current_cs.post_gfx,
+         .imm_writes = cs->imm_writes,
+         .scissor = cs->scissor,
+         .depth_bias = cs->depth_bias,
+         .vp_words = cs->vp_words,
       };
 
       list_inithead(&cs->node);
@@ -1333,20 +1349,6 @@ hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
    gfx->shaders_dirty = ~0;
    gfx->linked_dirty = ~0;
    gfx->descriptors.root_dirty = true;
-}
-
-static inline void
-hk_cs_destroy(struct hk_cs *cs)
-{
-   if (cs->type == HK_CS_VDM) {
-      util_dynarray_fini(&cs->scissor);
-      util_dynarray_fini(&cs->depth_bias);
-      util_dynarray_fini(&cs->vp_words);
-   } else {
-      util_dynarray_fini(&cs->imm_writes);
-   }
-
-   free(cs);
 }
 
 void hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
