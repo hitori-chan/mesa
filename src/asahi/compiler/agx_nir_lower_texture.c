@@ -662,6 +662,7 @@ lower_regular_texture(nir_builder *b, nir_tex_instr *tex, void *data)
    if (txf_valid) {
       nir_def *ptr = texture_descriptor_ptr(b, tex);
       b->cursor = nir_after_instr(&tex->instr);
+      tex->backend_flags |= AGX_TEXTURE_FLAG_CHECKED;
       nir_def_rewrite_uses_after(
          &tex->def,
          nir_bcsel(b, txf_valid, &tex->def,
