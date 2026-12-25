@@ -1896,6 +1896,26 @@ query_min_lod(nir_builder *b, nir_tex_instr *tex, bool int_coords)
                                   false, false);
 }
 
+void
+hk_nir_gather_min_lod(nir_builder *b, nir_tex_instr *tex, nir_def *min_lod)
+{
+   b->cursor = nir_after_instr(&tex->instr);
+
+   /* The Vulkan spec section "Texel Gathering" says:
+    *
+    *    If levelbase < minLodIntegerimageView, then any values fetched are
+    *    zero if the robustImageAccess2 feature is enabled.
+    *
+    * We currently always enable robustImageAccess2, so implement that
+    * semantic here.
+    */
+   nir_def *old = &tex->def;
+   nir_def *oob = nir_ine_imm(b, min_lod, 0);
+   nir_def *zero = nir_imm_zero(b, old->num_components, old->bit_size);
+   nir_def *new_ = nir_bcsel(b, oob, zero, old);
+   nir_def_rewrite_uses_after(old, new_);
+}
+
 static bool
 lower_min_lod(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -1948,24 +1968,17 @@ lower_min_lod(nir_builder *b, nir_tex_instr *tex, void *data)
    }
 
    if (tex->op == nir_texop_tg4) {
-      b->cursor = nir_after_instr(&tex->instr);
+      const uint32_t arms = AGX_G15_MINLOD_ENTRY | AGX_G15_MINLOD_GATHER;
 
-      /* The Vulkan spec section "Texel Gathering" says:
-       *
-       *    If levelbase < minLodIntegerimageView, then any values fetched are
-       *    zero if the robustImageAccess2 feature is enabled.
-       *
-       * We currently always enable robustImageAccess2, so implement that
-       * semantic here.
-       *
-       * We could probably optimize this with a special descriptor for this case
-       * but tg4 is rare enough I'm not bothered.
+      /* G15: the descriptor's fetch entry may hold the zeros, which the
+       * descriptors' lowering knows. Not under a compare (the entry's constants
+       * replace what is compared, inferred) nor with a residency.
        */
-      nir_def *old = &tex->def;
-      nir_def *oob = nir_ine_imm(b, min_lod, 0);
-      nir_def *zero = nir_imm_zero(b, old->num_components, old->bit_size);
-      nir_def *new_ = nir_bcsel(b, oob, zero, old);
-      nir_def_rewrite_uses_after(old, new_);
+      if (g15 && (agx_g15_minlod() & arms) == arms && !tex->is_shadow &&
+          !tex->is_sparse && tex->sampler_dim != GLSL_SAMPLER_DIM_CUBE)
+         nir_tex_instr_add_src(tex, nir_tex_src_min_lod, min_lod);
+      else
+         hk_nir_gather_min_lod(b, tex, min_lod);
    } else if (tex->op == nir_texop_txl) {
       assert(other_min_lod == NULL && "txl doesn't have an API min lod");
 
