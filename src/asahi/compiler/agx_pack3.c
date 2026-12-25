@@ -4022,6 +4022,99 @@ a3_tex_nocollect(agx_block *block, agx_instr *I, unsigned slot, unsigned r)
    return true;
 }
 
+/* Whether K may run before M, which stands before it */
+static bool
+a3_passes(const agx_instr *K, const agx_instr *M)
+{
+   unsigned r = K->dest[0].value, n = agx_index_size_16(K->dest[0]);
+   if (a3_reads_reg(M, r, n) || a3_writes_reg(M, r, n))
+      return false;
+
+   agx_foreach_reg_src(K, s) {
+      n = agx_index_size_16(K->src[s]);
+
+      /* What M gives, or a register whose last read K is */
+      if (a3_writes_reg(M, K->src[s].value, n) ||
+          (K->src[s].discard && a3_reads_reg(M, K->src[s].value, n)))
+         return false;
+   }
+
+   return true;
+}
+
+/* An ALU instruction that runs where it stands: no condition code, no wait */
+static bool
+a3_is_free_alu(const agx_instr *K)
+{
+   switch (K->op) {
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_MOV_IMM:
+      return K->nr_dests == 1 && K->dest[0].type == AGX_INDEX_REGISTER &&
+             !K->g15_cr_dst && !K->g15_wait;
+   default:
+      return false;
+   }
+}
+
+static bool a3_is_tex(const agx_instr *I);
+
+/* Whether the next texture reads K's result, which may write its cr */
+static bool
+a3_feeds_texture(agx_block *block, const agx_instr *K)
+{
+   unsigned r = K->dest[0].value, n = agx_index_size_16(K->dest[0]);
+   agx_instr *M = list_entry(K->link.next, agx_instr, link);
+
+   for (; &M->link != &block->instructions;
+        M = list_entry(M->link.next, agx_instr, link)) {
+      if (a3_is_tex(M))
+         return a3_reads_reg(M, r, n);
+      if (a3_writes_reg(M, r, n))
+         return false;
+   }
+
+   return false;
+}
+
+/* fillgap: a float op's result right before its texture takes a register and a
+ * mov, as Apple's compiler has no fmul, ffma or fadd into a cr there. One of
+ * the instructions after the texture goes between the two, where it neither
+ * gives the texture anything nor waits for it. */
+static bool
+a3_tex_fill_gap(agx_block *block, agx_instr *I)
+{
+   agx_instr *K = list_entry(I->link.next, agx_instr, link);
+
+   for (unsigned ahead = 0; ahead < 8 && &K->link != &block->instructions;
+        ++ahead, K = list_entry(K->link.next, agx_instr, link)) {
+      if (!a3_is_free_alu(K)) {
+         if (a3_is_tex(K) && !K->g15_wait)
+            continue;
+         return false;
+      }
+
+      bool free = !a3_feeds_texture(block, K);
+      for (agx_instr *M = I; free && M != K;
+           M = list_entry(M->link.next, agx_instr, link))
+         free = a3_passes(K, M);
+
+      if (free) {
+         agx_remove_instruction(K);
+         list_addtail(&K->link, &I->link);
+         return true;
+      }
+   }
+
+   return false;
+}
+
 /* direct: the last writer of register R, slot's word, writes the cr. Not
  * across a pixel fence: a fragment's crs are written after its wait for 0x200
  * (agx_emit_tex; before it, neighbouring primitives read each other's
@@ -4043,8 +4136,10 @@ a3_tex_direct(agx_context *ctx, agx_block *block, agx_instr *I, unsigned slot,
          unsigned cr = I->g15_cr + slot;
 
          if (a3_cr_producer(J, direct) && J->dest[0].value == R &&
-             (between > 0 || a3_cr_iproducer(J) || a3_cr_snext(J)) &&
-             a3_takes_cr(J, cr, ctx->scratch_size_B)) {
+             a3_takes_cr(J, cr, ctx->scratch_size_B) &&
+             (between > 0 || a3_cr_iproducer(J) || a3_cr_snext(J) ||
+              ((agx_g15_texops() & AGX_G15_TEXOPS_FILLGAP) &&
+               a3_tex_fill_gap(block, I)))) {
             J->g15_cr_dst = cr + 1;
             I->g15_cr_direct |= BITFIELD_BIT(slot);
             I->g15_cr_src[slot] = agx_null();

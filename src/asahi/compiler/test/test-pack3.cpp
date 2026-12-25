@@ -10,8 +10,10 @@
  * load group, a wait Metal folded in, stscs's last-use flag on its data).
  */
 
+#include "agx_debug.h"
 #include "agx_test.h"
 
+#include <functional>
 #include <gtest/gtest.h>
 
 static std::string
@@ -60,6 +62,13 @@ static agx_index
 r32(unsigned n)
 {
    return agx_register(2 * n, AGX_SIZE_32);
+}
+
+/* A 16-bit half by its number, r7h 15 */
+static agx_index
+r16(unsigned half)
+{
+   return agx_register(half, AGX_SIZE_16);
 }
 
 static agx_index
@@ -200,4 +209,130 @@ TEST_F(Pack3, UnpackFloat)
                 b, d, lu(r32(13)),
                 AGX_UNPACK_FLOAT_MODE_RGB10A2_UNORM_TO_FLOAT)),
              "2706540c011a5a08");
+}
+
+/* AGX_G15_TEXOPS=fillgap: the instruction after a texture goes between it
+ * and the float op that ends its last coordinate, which writes the cr itself */
+class FillGap : public Pack3 {
+ protected:
+   FillGap()
+   {
+      key.dev.gpu_generation = 15;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+   }
+
+   /* A sample at (r10 * r11, r12 * r13), then what follows; whether that is
+    * now before the sample, with both products in crs */
+   bool moved(std::function<agx_instr *()> next)
+   {
+      agx_index xy = agx_register(0, AGX_SIZE_32);
+      agx_index rgba = agx_register(2 * 4, AGX_SIZE_32);
+      xy.channels_m1 = 1;
+      rgba.channels_m1 = 3;
+
+      agx_instr *x = agx_fmul_to(b, r32(0), r32(10), r32(11));
+      agx_instr *y = agx_fmul_to(b, r32(1), r32(12), r32(13));
+      agx_instr *T = agx_texture_sample_to(
+         b, rgba, xy, agx_zero(), agx_zero(), agx_immediate(0),
+         agx_immediate(0), agx_null(), agx_null(), AGX_DIM_2D,
+         AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false, AGX_GATHER_NONE,
+         false);
+      agx_instr *K = next();
+
+      agx_block *block = agx_start_block(b->shader);
+      BITSET_SET_COUNT(block->reg_live_out, 0, 0);
+      agx_foreach_dest(K, d) {
+         if (K->dest[d].type == AGX_INDEX_REGISTER)
+            BITSET_SET_COUNT(block->reg_live_out, K->dest[d].value,
+                             agx_index_size_16(K->dest[d]));
+      }
+
+      agx3_assign_crs(b->shader);
+
+      EXPECT_NE(x->g15_cr_dst, 0);
+      bool before = list_entry(T->link.prev, agx_instr, link) == K;
+      EXPECT_EQ(y->g15_cr_dst != 0, before);
+      return before;
+   }
+
+   struct agx_shader_key key = {};
+};
+
+TEST_F(FillGap, Independent)
+{
+   if (!(agx_g15_texops() & AGX_G15_TEXOPS_FILLGAP))
+      GTEST_SKIP() << "AGX_G15_TEXOPS without fillgap";
+
+   EXPECT_TRUE(moved([&] { return agx_fadd_to(b, r32(20), r32(10), r32(21)); }));
+}
+
+TEST_F(FillGap, IndependentHalf)
+{
+   if (!(agx_g15_texops() & AGX_G15_TEXOPS_FILLGAP))
+      GTEST_SKIP() << "AGX_G15_TEXOPS without fillgap";
+
+   EXPECT_TRUE(moved([&] { return agx_fadd_to(b, r16(41), r16(43), r16(44)); }));
+}
+
+TEST_F(FillGap, ReadsHalfOfTheResult)
+{
+   /* r7h, the sample's last half */
+   EXPECT_FALSE(moved([&] { return agx_fadd_to(b, r16(41), r16(15), r16(44)); }));
+}
+
+TEST_F(FillGap, WritesHalfOfTheResult)
+{
+   EXPECT_FALSE(moved([&] { return agx_fadd_to(b, r16(15), r16(43), r16(44)); }));
+}
+
+TEST_F(FillGap, WritesHalfOfTheCoordinate)
+{
+   /* r1h */
+   EXPECT_FALSE(moved([&] { return agx_fadd_to(b, r16(3), r16(43), r16(44)); }));
+}
+
+TEST_F(FillGap, Waits)
+{
+   EXPECT_FALSE(moved([&] {
+      agx_instr *K = agx_fadd_to(b, r32(20), r32(10), r32(21));
+      K->g15_wait = 1;
+      return K;
+   }));
+}
+
+TEST_F(FillGap, AfterAWait)
+{
+   EXPECT_FALSE(moved([&] {
+      agx_fadd_to(b, r32(22), r32(23), r32(24))->g15_wait = 1;
+      return agx_fadd_to(b, r32(20), r32(10), r32(21));
+   }));
+}
+
+TEST_F(FillGap, PixelFenceBetween)
+{
+   EXPECT_FALSE(moved([&] {
+      agx_wait_pix(b, 8);
+      return agx_fadd_to(b, r32(20), r32(10), r32(21));
+   }));
+}
+
+TEST_F(FillGap, ReadsTheResult)
+{
+   EXPECT_FALSE(moved([&] { return agx_fadd_to(b, r32(20), r32(4), r32(21)); }));
+}
+
+TEST_F(FillGap, WritesTheResult)
+{
+   EXPECT_FALSE(moved([&] { return agx_fadd_to(b, r32(5), r32(20), r32(21)); }));
+}
+
+TEST_F(FillGap, WritesTheCoordinate)
+{
+   EXPECT_FALSE(moved([&] { return agx_fadd_to(b, r32(1), r32(20), r32(21)); }));
+}
+
+TEST_F(FillGap, NotAnAluInstruction)
+{
+   EXPECT_FALSE(moved([&] { return agx_wait(b, 0); }));
 }
