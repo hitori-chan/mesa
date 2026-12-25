@@ -5127,14 +5127,14 @@ hk_hwrt_cap(void)
    return HK_HWRT_CAP;
 }
 
-/* The threadgroup memory added to such a kernel's own so that a core holds
+/* The threadgroup memory added to a kernel's own so that a core holds
  * about cap of its threads (*threads: the workgroups' threads that fit), 0
  * to leave it as compiled: no cap, a workgroup of cap threads or more, or
  * its own already that large. Workgroups under 32 threads are not measured.
  */
 static unsigned
-hk_hwrt_shared_pad(const struct agx_shader_info *info, unsigned cap,
-                   unsigned *threads)
+hk_residency_pad(const struct agx_shader_info *info, unsigned cap,
+                 unsigned *threads)
 {
    unsigned wg = info->workgroup_size[0] * info->workgroup_size[1] *
                  info->workgroup_size[2];
@@ -5200,10 +5200,14 @@ hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
    if (s->b.uses_txf && dev->dev.params.gpu_generation < 15)
       agx_usc_push_packed(&b, SAMPLER, dev->dev.txf_sampler);
 
-   /* A kernel on G15's ray unit: its residency capped (hk_hwrt_shared_pad) */
+   /* A kernel on G15's ray unit, or one that searches a texture: its residency
+    * capped */
    unsigned pad = 0;
    if (!fragment && main->b.info.uses_ray_unit)
-      pad = hk_hwrt_shared_pad(&main->b.info, hk_hwrt_cap(), NULL);
+      pad = hk_residency_pad(&main->b.info, hk_hwrt_cap(), NULL);
+   else if (!fragment && hk_gather_cap(dev, &main->b.info))
+      pad = hk_residency_pad(&main->b.info, hk_gather_cap(dev, &main->b.info),
+                             NULL);
 
    agx_usc_shared_non_fragment(&b, &main->b.info, pad);
    agx_usc_push_packed(&b, SHADER, s->b.shader);
