@@ -276,6 +276,9 @@ struct hk_render_registers {
     * pass has retired */
    bool vertex_stores;
 
+   /* G15: an attachment's memory is laid out as a buffer sees it */
+   bool linear_attachment;
+
    /* G15, compute: the stream reads an end timestamp of the compute stream
     * before it, which the firmware writes after that stream has retired */
    bool wait_cdm_ts;

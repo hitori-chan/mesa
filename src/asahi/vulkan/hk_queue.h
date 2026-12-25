@@ -74,6 +74,12 @@ struct hk_queue {
     */
    bool vertex_dep_pending;
 
+   /* G15: since a render last waited, a shader of the queue's renders stored or
+    * one of their attachments was linear: what a memory dependency on render
+    * work can carry to a vertex stage that accesses no image
+    * (asahi_fill_vdm_command) */
+   bool dep_stores;
+
    /* G15: what the command buffers submitted before leave for the next one's
     * first render: a dependency (tail_dep), one through images or of
     * execution only (tail_soft), and the stages that the writes they made
