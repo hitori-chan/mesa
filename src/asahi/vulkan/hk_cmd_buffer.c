@@ -57,6 +57,44 @@ hk_descriptor_state_fini(struct hk_cmd_buffer *cmd,
    }
 }
 
+struct hk_cs *
+hk_cs_create(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
+
+   if (list_is_empty(&pool->free_cs))
+      return calloc(1, sizeof(struct hk_cs));
+
+   struct hk_cs *cs = list_first_entry(&pool->free_cs, struct hk_cs, node);
+   list_del(&cs->node);
+
+   util_dynarray_clear(&cs->imm_writes);
+   util_dynarray_clear(&cs->scissor);
+   util_dynarray_clear(&cs->depth_bias);
+   util_dynarray_clear(&cs->vp_words);
+   return cs;
+}
+
+void
+hk_cs_destroy(struct hk_cs *cs)
+{
+   list_add(&cs->node, &hk_cmd_buffer_pool(cs->cmd)->free_cs);
+}
+
+void
+hk_cmd_pool_destroy_cs(struct hk_cmd_pool *pool)
+{
+   list_for_each_entry_safe(struct hk_cs, cs, &pool->free_cs, node) {
+      util_dynarray_fini(&cs->imm_writes);
+      util_dynarray_fini(&cs->scissor);
+      util_dynarray_fini(&cs->depth_bias);
+      util_dynarray_fini(&cs->vp_words);
+      free(cs);
+   }
+
+   list_inithead(&pool->free_cs);
+}
+
 static void
 hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
 {
@@ -2755,10 +2793,6 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    agx_ppp_fini(&map, &ppp);
    cs->current = map;
 
-   cs->scissor = UTIL_DYNARRAY_INIT;
-   cs->depth_bias = UTIL_DYNARRAY_INIT;
-   cs->vp_words = UTIL_DYNARRAY_INIT;
-
    /* All graphics state must be reemited in each control stream */
    hk_cmd_buffer_dirty_all(cmd);
 }
@@ -2801,7 +2835,6 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->current = T.cpu;
    cs->end = cs->current + size;
    cs->chunk = T;
-   cs->stream_linked = true;
 }
 
 static void
