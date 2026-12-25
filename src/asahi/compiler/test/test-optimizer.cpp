@@ -5,6 +5,7 @@
 
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 #include "agx_test.h"
 
 #include <gtest/gtest.h>
@@ -565,6 +566,46 @@ TEST_F(Optimizer, SelectNegate)
    NEGCASE32({
       agx_index x = agx_fadd(b, wx, wy);
       agx_fcmpsel_to(b, out, wx, wy, agx_fmov(b, agx_neg(x)), agx_zero(),
+                     AGX_FCOND_LT);
+   });
+}
+
+/* AGX_G15_CF=selchain: the modifier also beside another select's result,
+ * where all that it picks from is float */
+TEST_F(Optimizer, SelectChain)
+{
+   if (!(agx_g15_cf() & AGX_G15_CF_SELCHAIN))
+      GTEST_SKIP() << "AGX_G15_CF without selchain";
+
+   struct agx_shader_key key = {};
+   key.dev.gpu_generation = 15;
+
+   CASE32(
+      {
+         b->shader->key = &key;
+         agx_index x = agx_fadd(b, wx, wy);
+         agx_index y = agx_fmul(b, wx, wy);
+         agx_index z = agx_fcmpsel(b, wx, wy, y, agx_zero(), AGX_FCOND_LT);
+         agx_index w = agx_icmpsel(b, wx, wy, z, y, AGX_ICOND_ULT);
+         agx_fcmpsel_to(b, out, wx, wy, w, agx_fmov(b, agx_neg(x)),
+                        AGX_FCOND_LT);
+      },
+      {
+         b->shader->key = &key;
+         agx_index x = agx_fadd(b, wx, wy);
+         agx_index y = agx_fmul(b, wx, wy);
+         agx_index z = agx_fcmpsel(b, wx, wy, y, agx_zero(), AGX_FCOND_LT);
+         agx_index w = agx_icmpsel(b, wx, wy, z, y, AGX_ICOND_ULT);
+         agx_fcmpsel_to(b, out, wx, wy, w, agx_neg(x), AGX_FCOND_LT);
+      });
+
+   /* One of its two values bits */
+   NEGCASE32({
+      b->shader->key = &key;
+      agx_index x = agx_fadd(b, wx, wy);
+      agx_index y = agx_iadd(b, wx, wy, 0);
+      agx_index z = agx_fcmpsel(b, wx, wy, y, agx_zero(), AGX_FCOND_LT);
+      agx_fcmpsel_to(b, out, wx, wy, z, agx_fmov(b, agx_neg(x)),
                      AGX_FCOND_LT);
    });
 }
