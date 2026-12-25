@@ -260,8 +260,10 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
          size_t size_B =
             DIV_ROUND_UP(vma_size_B / AIL_PAGESIZE, 32) * sizeof(uint32_t);
 
+         /* Cached: a bind sets bits, reading their words */
          buffer->residency =
-            agx_bo_create(&dev->dev, size_B, 0, 0, "Sparse buffer residency");
+            agx_bo_create(&dev->dev, size_B, 0, AGX_BO_WRITEBACK,
+                          "Sparse buffer residency");
          if (!buffer->residency) {
             agx_va_free(&dev->dev, buffer->va, true);
             vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);

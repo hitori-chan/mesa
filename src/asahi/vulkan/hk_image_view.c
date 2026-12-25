@@ -895,6 +895,9 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                &view->planes[p].layered_eot, &eot_sw);
    }
 
+   if (dev->dev.params.gpu_generation >= 15 && view->plane_count == 1)
+      hk_pack_sampled_view_g15(view, &view->sampled_g15);
+
    return VK_SUCCESS;
 }
 
