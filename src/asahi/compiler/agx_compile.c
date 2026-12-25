@@ -308,6 +308,7 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"sdirect",   AGX_G15_TEXOPS_SDIRECT,   "G15, with direct: an integer select or min/max (smin, umin, smax, umax) writes its texture's cr also right before the texture, as Apple's (smin cr3, ^r7, u27 then texture_load), not a register and a mov (agx3_assign_crs)"},
    {"vdirect",   AGX_G15_TEXOPS_VDIRECT,   "G15: an output's last ALU op (fadd, fmul, ffma, a bitop, a select) writes its st_var's cr itself, as Apple's vertex shaders (fadd cr3, ^r0, u27 then st_var ^cr3), not a register and a mov (agx3_assign_crs)"},
    {"uidx",      AGX_G15_TEXOPS_UIDX,      "G15: a uniform texture or sampler index that gets no lowpairs pair in a 64-bit preamble slot below u64 the instruction reads (ts/ss bit 0 with bit 8), on its descriptor set's pushed table; a wide index whole (agx_nir_opt_preamble)"},
+   {"fillgap",   AGX_G15_TEXOPS_FILLGAP,   "G15, with direct: an ALU instruction after a texture moves between the texture and the float ALU op that ends a coordinate right before it, which then writes the cr itself (agx3_assign_crs)"},
    {"tabpair",   AGX_G15_TEXOPS_TABPAIR,   "G15, with lowpairs: the textures and samplers at constant offsets from one draw-constant index past 16 bits (a descriptor table's) share the address of that index, one pair, and name their offsets as immediates (lower_wide_handle_g15, agx_nir_opt_preamble)"},
    DEBUG_NAMED_VALUE_END
 };
