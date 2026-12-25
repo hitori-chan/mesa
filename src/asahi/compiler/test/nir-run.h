@@ -1,0 +1,178 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#pragma once
+
+#include <map>
+#include <vector>
+
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_constant_expressions.h"
+
+#include <gtest/gtest.h>
+
+/* A shader run for one invocation: ALU, ifs, loops and phis, its inputs
+ * unit_test_uniform_input (shared, shifted right by the base) and
+ * unit_test_divergent_input (own), its results unit_test_output. A
+ * load_constant_agx and a txf read, and a store_agx writes, eight words. */
+class NirRun {
+ public:
+   struct result {
+      std::vector<uint32_t> outputs;
+      unsigned passes = 0, alu = 0, reads = 0;
+   };
+
+   static result run(nir_function_impl *impl, uint32_t shared, uint32_t own)
+   {
+      run_state s;
+      s.shared = shared;
+      s.own = own;
+      run_list(&impl->body, s);
+      return s.r;
+   }
+
+ private:
+   typedef std::vector<nir_const_value> value;
+
+   struct run_state {
+      std::map<nir_def *, value> v;
+      nir_block *prev = NULL;
+      uint32_t shared, own;
+      uint32_t memory[8] = {3, 1, 4, 1, 5, 9, 2, 6};
+      result r;
+   };
+
+   static bool run_list(struct exec_list *list, run_state &s)
+   {
+      foreach_list_typed(nir_cf_node, node, node, list) {
+         if (node->type == nir_cf_node_block) {
+            if (!run_block(nir_cf_node_as_block(node), s))
+               return false;
+         } else if (node->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(node);
+            bool c = s.v.at(nif->condition.ssa)[0].b;
+
+            if (!run_list(c ? &nif->then_list : &nif->else_list, s))
+               return false;
+         } else {
+            nir_loop *l = nir_cf_node_as_loop(node);
+
+            do {
+               if (++s.r.passes > 20000) {
+                  ADD_FAILURE() << "the loop does not end";
+                  return true;
+               }
+            } while (run_list(&l->body, s));
+         }
+      }
+
+      return true;
+   }
+
+   static bool run_block(nir_block *block, run_state &s)
+   {
+      std::map<nir_def *, value> phis;
+      nir_foreach_phi(phi, block)
+         phis[&phi->def] =
+            s.v.at(nir_phi_get_src_from_block(phi, s.prev)->src.ssa);
+      for (auto &p : phis)
+         s.v[p.first] = p.second;
+
+      s.prev = block;
+
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_phi:
+            break;
+
+         case nir_instr_type_jump:
+            EXPECT_EQ(nir_instr_as_jump(instr)->type, nir_jump_break);
+            return false;
+
+         case nir_instr_type_load_const: {
+            nir_load_const_instr *c = nir_instr_as_load_const(instr);
+            s.v[&c->def] = value(c->value, c->value + c->def.num_components);
+            break;
+         }
+
+         case nir_instr_type_undef:
+            s.v[nir_instr_def(instr)] = value(NIR_MAX_VEC_COMPONENTS);
+            break;
+
+         case nir_instr_type_alu:
+            ++s.r.alu;
+            run_alu(nir_instr_as_alu(instr), s.v);
+            break;
+
+         case nir_instr_type_tex: {
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            nir_def *at = nir_get_tex_src(tex, nir_tex_src_coord);
+            uint32_t x = s.v.at(at)[0].u32, y = s.v.at(at)[1].u32;
+
+            s.v[&tex->def].clear();
+            for (unsigned c = 0; c < tex->def.num_components; ++c)
+               s.v[&tex->def].push_back(nir_const_value_for_uint(
+                  s.memory[(x + c) % 8] * 31 + y, 32));
+            ++s.r.reads;
+            break;
+         }
+
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+            if (intr->intrinsic == nir_intrinsic_unit_test_output) {
+               s.r.outputs.push_back(s.v.at(intr->src[0].ssa)[0].u32);
+            } else if (intr->intrinsic ==
+                       nir_intrinsic_unit_test_uniform_input) {
+               s.v[&intr->def] =
+                  value(1, nir_const_value_for_uint(
+                              s.shared >> nir_intrinsic_base(intr), 32));
+            } else if (intr->intrinsic ==
+                       nir_intrinsic_unit_test_divergent_input) {
+               s.v[&intr->def] = value(1, nir_const_value_for_uint(s.own, 32));
+            } else if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+               uint32_t x = s.v.at(intr->src[1].ssa)[0].u32;
+               s.v[&intr->def] =
+                  value(1, nir_const_value_for_uint(s.memory[x % 8], 32));
+               ++s.r.reads;
+            } else if (intr->intrinsic == nir_intrinsic_store_agx) {
+               uint32_t x = s.v.at(intr->src[2].ssa)[0].u32;
+               s.memory[x % 8] = s.v.at(intr->src[0].ssa)[0].u32;
+            } else if (intr->intrinsic != nir_intrinsic_barrier) {
+               ADD_FAILURE() << "an intrinsic the test does not run";
+            }
+            break;
+         }
+
+         default:
+            ADD_FAILURE() << "an instruction the test does not run";
+         }
+      }
+
+      return true;
+   }
+
+   static void run_alu(nir_alu_instr *alu, std::map<nir_def *, value> &v)
+   {
+      const nir_op_info *info = &nir_op_infos[alu->op];
+      nir_const_value src[NIR_ALU_MAX_INPUTS][NIR_MAX_VEC_COMPONENTS];
+      nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
+      unsigned bits =
+         nir_alu_type_get_type_size(info->output_type) ? 0 : alu->def.bit_size;
+
+      for (unsigned s = 0; s < info->num_inputs; ++s) {
+         for (unsigned c = 0; c < nir_ssa_alu_instr_src_components(alu, s); ++c)
+            src[s][c] = v.at(alu->src[s].src.ssa)[alu->src[s].swizzle[c]];
+
+         srcs[s] = src[s];
+         if (!nir_alu_type_get_type_size(info->input_types[s]))
+            bits = nir_src_bit_size(alu->src[s].src);
+      }
+
+      value dst(NIR_MAX_VEC_COMPONENTS);
+      nir_eval_const_opcode(alu->op, dst.data(), NULL, alu->def.num_components,
+                            bits, srcs, 0);
+      v[&alu->def] = dst;
+   }
+};
