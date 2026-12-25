@@ -539,9 +539,10 @@ agx_optimizer_cmpsel(agx_instr **defs, agx_instr *I)
 }
 
 /* Whether moving a value as a float leaves it as it is: zero, or the result of
- * float arithmetic, which that has rounded and flushed already. */
+ * float arithmetic, which that has rounded and flushed already, or (depth
+ * selects deep) a select of two such values. */
 static bool
-is_canonical_float(agx_instr **defs, agx_index v)
+is_canonical_float(agx_instr **defs, agx_index v, unsigned depth)
 {
    if (v.type == AGX_INDEX_IMMEDIATE)
       return v.value == 0;
@@ -549,6 +550,12 @@ is_canonical_float(agx_instr **defs, agx_index v)
    agx_instr *def = v.type == AGX_INDEX_NORMAL ? defs[v.value] : NULL;
    if (!def || def->dest[0].size != v.size)
       return false;
+
+   if (depth && (def->op == AGX_OPCODE_FCMPSEL ||
+                 def->op == AGX_OPCODE_ICMPSEL)) {
+      return is_canonical_float(defs, def->src[2], depth - 1) &&
+             is_canonical_float(defs, def->src[3], depth - 1);
+   }
 
    return def->op == AGX_OPCODE_FADD || def->op == AGX_OPCODE_HADD ||
           def->op == AGX_OPCODE_FMUL || def->op == AGX_OPCODE_HMUL ||
@@ -569,13 +576,14 @@ agx_optimizer_sel_fmov(agx_context *ctx, agx_instr **defs, agx_instr *I)
 {
    bool flush = ctx->nir && nir_is_denorm_flush_to_zero(
                                ctx->nir->info.float_controls_execution_mode, 32);
+   const unsigned depth = (agx_g15_cf() & AGX_G15_CF_SELCHAIN) ? 4 : 0;
 
    for (unsigned s = 2; s < 4; ++s) {
       agx_index src = I->src[s];
 
       if (src.type != AGX_INDEX_NORMAL || src.abs || src.neg ||
           src.size != I->dest[0].size ||
-          !is_canonical_float(defs, I->src[s ^ 1]))
+          !is_canonical_float(defs, I->src[s ^ 1], depth))
          continue;
 
       agx_instr *def = defs[src.value];
@@ -585,7 +593,7 @@ agx_optimizer_sel_fmov(agx_context *ctx, agx_instr **defs, agx_instr *I)
          continue;
 
       if (flush && src.size == AGX_SIZE_32 &&
-          !is_canonical_float(defs, def->src[0]))
+          !is_canonical_float(defs, def->src[0], depth))
          continue;
 
       I->src[s] = agx_compose_float_src(src, def->src[0]);
