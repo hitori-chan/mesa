@@ -346,7 +346,8 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
 
    c->isp_oclqry_base = dev->occlusion_queries.bo->va->addr;
 
-   if (cs->cr.process_empty_tiles)
+   /* What a pass that goes on in another render cleared, it loads there */
+   if (cs->cr.process_empty_tiles || (cs->goes_on && cs->clears))
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
    /* A render with no dependency on render work before it may run its vertex
@@ -1666,6 +1667,7 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
    if (!depth_only)
       merged->cr.zls_control.opaque[0] &= ~1;
 
+   merged->goes_on = last->goes_on;
    merged->timestamp = last->timestamp;
    merged->uploaded_scissor = span->scissor;
    merged->uploaded_zbias = span->zbias;
@@ -1702,6 +1704,7 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
       merged->scratch.fs.preamble |= cs->scratch.fs.preamble;
 
       merged->cr.process_empty_tiles |= cs->cr.process_empty_tiles;
+      merged->clears |= cs->clears;
       merged->cr.wait_stores |= cs->cr.wait_stores;
       merged->cr.vertex_stores |= cs->cr.vertex_stores;
       merged->cr.linear_attachment |= cs->cr.linear_attachment;

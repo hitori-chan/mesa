@@ -810,6 +810,14 @@ struct hk_cs {
     */
    bool suspends, resumes;
 
+   /* VDM: the stream's render pass instance goes on in another one: the pass
+    * is split (a barrier, the depth bias' kind), or suspended and resumed. All
+    * its tiles hold is then needed, whatever the store ops: it stores with the
+    * partial words and programs, and if its load ops clear (clears), the tiles
+    * that nothing is drawn in too (hk_queue.c).
+    */
+   bool goes_on, clears;
+
    /* VDM: where the stream's terminate is, which a render chain makes a link
     * to the next stream (term_linked until the next submission)
     */

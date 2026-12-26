@@ -2761,6 +2761,7 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.zls_control = render->cr.zls_control_partial;
    cs->zls_full = render->cr.zls_control_partial;
    cs->zs_use = HK_ZS_ALL;
+   cs->goes_on = true;
 
    assert(map == cs->start);
    hk_vdm_start(cs, hk_cmd_buffer_device(cmd)->dev.params.gpu_generation < 15);
@@ -2919,12 +2920,14 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
  */
 static enum hk_cf
 hk_clear_fast_kind(const struct hk_attachment *att, VkImageAspectFlags aspect,
-                   bool fill)
+                   bool fill, bool goes_on)
 {
    const struct hk_image_view *view = att->iview;
 
-   /* Nothing to clear: not cleared, or not kept */
-   if (!att->clear || !att->store || !view || !(view->vk.aspects & aspect))
+   /* Nothing to clear: not cleared, or not kept, nor needed by the rest of
+    * the pass */
+   if (!att->clear || (!att->store && !goes_on) || !view ||
+       !(view->vk.aspects & aspect))
       return HK_CF_COUNT;
 
    const struct hk_image *image =
@@ -3010,7 +3013,7 @@ hk_clear_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    bool fill = HK_PERF(dev, CLEARFILL);
 
    for (unsigned i = 0; i < n && why == HK_CF_PASSES; ++i) {
-      kind[i] = hk_clear_fast_kind(atts[i], aspects[i], fill);
+      kind[i] = hk_clear_fast_kind(atts[i], aspects[i], fill, cs->goes_on);
 
       if (kind[i] == HK_CF_SHAPE || kind[i] == HK_CF_UNCOMPRESSED)
          why = kind[i];
@@ -3036,9 +3039,16 @@ hk_clear_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* The stream is replaced by the clears'; were it the command buffer's
     * first render, the next one is (hk_queue_head) */
    cmd->head |= cs->cr.vertex_dep_head;
+   bool goes_on = cs->goes_on;
    list_del(&cs->node);
    hk_cs_destroy(cs);
    hk_clear_fast_count(dev, &dev->cf.count[HK_CF_PASSES]);
+
+   /* The rest of the pass follows the clears: what is recorded after it, a
+    * timestamp or a copy of its queries, must not join them */
+   if (goes_on)
+      hk_cmd_buffer_end_compute(cmd);
+
    return true;
 }
 
