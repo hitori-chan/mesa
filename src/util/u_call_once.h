@@ -33,11 +33,14 @@ typedef struct util_once_flag util_once_flag;
  * This is used to optimize the call to call_once out when the func are
  * already called and finished, so when util_call_once are called in
  * hot path it's only incur an extra load instruction cost.
+ *
+ * An acquire: what func wrote is read right after, and on arm64 a branch on the
+ * flag does not keep those loads behind the flag's.
  */
 static ALWAYS_INLINE void
 util_call_once(util_once_flag *flag, void (*func)(void))
 {
-   if (unlikely(!p_atomic_read_relaxed(&flag->called))) {
+   if (unlikely(!p_atomic_read(&flag->called))) {
       call_once(&flag->flag, func);
       p_atomic_set(&flag->called, true);
    }
@@ -58,7 +61,7 @@ util_call_once_data_slow(once_flag *once, util_call_once_data_func func, const v
 static ALWAYS_INLINE void
 util_call_once_data(util_once_flag *flag, util_call_once_data_func func, const void *data)
 {
-   if (unlikely(!p_atomic_read_relaxed(&flag->called))) {
+   if (unlikely(!p_atomic_read(&flag->called))) {
       util_call_once_data_slow(&(flag->flag), func, data);
       p_atomic_set(&flag->called, true);
    }

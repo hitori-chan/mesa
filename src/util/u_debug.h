@@ -407,7 +407,7 @@ debug_get_option_ ## suffix (void) \
 { \
    static bool initialized = false; \
    static const char * value; \
-   if (unlikely(!p_atomic_read_relaxed(&initialized))) { \
+   if (unlikely(!p_atomic_read(&initialized))) { \
       const char *str = debug_get_option_cached(name, dfault); \
       p_atomic_set(&value, str); \
       p_atomic_set(&initialized, true); \
@@ -431,7 +431,7 @@ debug_get_option_ ## sufix (void) \
 { \
    static bool initialized = false; \
    static bool value; \
-   if (unlikely(!p_atomic_read_relaxed(&initialized))) { \
+   if (unlikely(!p_atomic_read(&initialized))) { \
       const char *str = debug_get_option_cached(name, NULL); \
       bool parsed_value = debug_parse_bool_option(str, dfault); \
       p_atomic_set(&value, parsed_value); \
@@ -446,7 +446,7 @@ debug_get_option_ ## sufix (void) \
 { \
    static bool initialized = false; \
    static int64_t value; \
-   if (unlikely(!p_atomic_read_relaxed(&initialized))) { \
+   if (unlikely(!p_atomic_read(&initialized))) { \
       const char *str = debug_get_option_cached(name, NULL); \
       int64_t parsed_value = debug_parse_num_option(str, dfault); \
       p_atomic_set(&value, parsed_value); \
@@ -461,7 +461,7 @@ debug_get_option_ ## sufix (void) \
 { \
    static bool initialized = false; \
    static uint64_t value; \
-   if (unlikely(!p_atomic_read_relaxed(&initialized))) { \
+   if (unlikely(!p_atomic_read(&initialized))) { \
       const char *str = debug_get_option_cached(name, NULL); \
       uint64_t parsed_value = debug_parse_flags_option(name, str, flags, dfault); \
       p_atomic_set(&value, parsed_value); \
