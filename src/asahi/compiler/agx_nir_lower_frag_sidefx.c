@@ -13,6 +13,11 @@
  * the driver inserts a dummy `gl_FragDepth = gl_Position.z` in shaders that
  * don't otherwise write their depth, forcing a late depth test.
  *
+ * That write is the pixel centre's depth where the shader runs once per pixel,
+ * and a multisampled depth buffer holds each sample's own. On G15 the shader
+ * writes none and tests by a sample mask, on the hardware's own depth
+ * (agx_nir_lower_late_tests_g15).
+ *
  * For side effects with force early testing forced, the sample mask is written
  * at the *beginning* of the shader.
  */
@@ -37,6 +42,7 @@ insert_z_write(nir_builder *b)
                     .src_type = nir_type_float32);
 
    b->shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+   b->shader->info.fs.writes_interpolated_depth = true;
 }
 
 static bool
@@ -83,6 +89,46 @@ agx_nir_lower_stencil_only_g15(nir_shader *s)
 
    return nir_shader_intrinsics_pass(s, stencil_with_z,
                                      nir_metadata_control_flow, NULL);
+}
+
+static bool
+remove_z_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_DEPTH)
+      return false;
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* G15: the late tests of a shader with side effects, by a sample mask at its
+ * end that kills nothing. The hardware tests and stores its own depth, each
+ * sample's, as under a shader without side effects: a depth the shader
+ * interpolates is up to 3 ULP away in 0.4 % of the samples (M3 Max), which an
+ * equal test against such a shader's prepass drops. The side effects of the
+ * fragments that fail happen as long as the draw's conservative depth is
+ * "any", as with a depth output (agx_compile_shader_nir_impl): with
+ * "unchanged" the hardware drops 2 to 13 % of overlapping triangles' fragments
+ * before their shading.
+ */
+bool
+agx_nir_lower_late_tests_g15(nir_shader *s)
+{
+   if (!s->info.fs.writes_interpolated_depth ||
+       (s->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL)))
+      return false;
+
+   nir_shader_intrinsics_pass(s, remove_z_write, nir_metadata_control_flow,
+                              NULL);
+   s->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+   s->info.fs.writes_interpolated_depth = false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_demote_samples(&b, nir_imm_intN_t(&b, 0, 16));
+   s->info.fs.uses_discard = true;
+   return nir_progress(true, impl, nir_metadata_control_flow);
 }
 
 bool
