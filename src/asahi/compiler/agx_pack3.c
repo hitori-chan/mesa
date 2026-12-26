@@ -4787,7 +4787,8 @@ a3_block_share_lo(agx_block *block)
 }
 
 /* Whether block ends with an if (and the jump over its then side), which the
- * block after it, its then side, follows for the lanes that take it */
+ * block after it, its then side, follows for the lanes that take it: a while
+ * where the if had no level of its own (agx_opt_tail_ifs) */
 static bool
 a3_block_ends_if(agx_block *block)
 {
@@ -4796,7 +4797,8 @@ a3_block_ends_if(agx_block *block)
           I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER)
          continue;
 
-      return I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP;
+      return I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP ||
+             I->op == AGX_OPCODE_WHILE_ICMP || I->op == AGX_OPCODE_WHILE_FCMP;
    }
 
    return false;
@@ -6510,6 +6512,8 @@ a3_hints(const agx_instr *I)
    /* A branch's compare, the shuffles, the ballots and the reductions */
    case AGX_OPCODE_IF_ICMP:
    case AGX_OPCODE_IF_FCMP:
+   case AGX_OPCODE_WHILE_ICMP:
+   case AGX_OPCODE_WHILE_FCMP:
    case AGX_OPCODE_BREAK_IF_ICMP:
    case AGX_OPCODE_BREAK_IF_FCMP:
    case AGX_OPCODE_SHUFFLE:
@@ -6570,6 +6574,8 @@ a3_pack_hinted(struct util_dynarray *emission, struct util_dynarray *fixups,
     * reads registers) */
    bool once = I->op == AGX_OPCODE_STACK_STORE ||
                I->op == AGX_OPCODE_IF_ICMP || I->op == AGX_OPCODE_IF_FCMP ||
+               I->op == AGX_OPCODE_WHILE_ICMP ||
+               I->op == AGX_OPCODE_WHILE_FCMP ||
                I->op == AGX_OPCODE_BREAK_IF_ICMP ||
                I->op == AGX_OPCODE_BREAK_IF_FCMP;
 
