@@ -468,6 +468,21 @@ live_size(const BITSET_WORD *live, unsigned alloc, const uint8_t *size)
    return n;
 }
 
+/* The halves live at a block's end but for those of thru, if any. By the block's
+ * own set, not by live_size over every value of the program for each block. */
+static signed
+live_out_size(agx_block *block, const BITSET_WORD *thru, const uint8_t *size)
+{
+   signed n = 0;
+
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, v) {
+      if (!thru || !BITSET_TEST(thru, v))
+         n += size[v];
+   }
+
+   return n;
+}
+
 /* AGX_G15_LAT=plevel: the preamble's order, top down, as if each read took
  * PREAMBLE_LATENCY instructions. The main program cannot start before the
  * preamble ends, and whether other programs fill its waits is not known, so its
@@ -677,7 +692,7 @@ block_time(agx_block *block, struct sched_ctx *s, const uint8_t *size,
    }
 
    live_init_block(s, s->live, block);
-   signed pressure = live_size(s->live, s->alloc, size);
+   signed pressure = live_out_size(block, s->thru, size);
    *peak = pressure;
    agx_foreach_instr_in_block_rev(block, I) {
       pressure += calculate_pressure_delta(I, s->live);
@@ -711,7 +726,7 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    }
 
    live_init_block(s, s->live, block);
-   signed base = s->early_tex ? live_size(s->live, s->alloc, size) : 0;
+   signed base = s->early_tex ? live_out_size(block, s->thru, size) : 0;
    s->pressure = base;
 
    /* off by a constant, that's ok */
@@ -801,7 +816,7 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
 
    agx_foreach_block(ctx, block) {
       live_init(live, ctx->alloc, &block->live_out);
-      signed pressure = live_size(live, ctx->alloc, size);
+      signed pressure = live_out_size(block, NULL, size);
       max = MAX2(max, pressure);
 
       agx_foreach_instr_in_block_rev(block, I) {
@@ -957,7 +972,7 @@ loop_through_over(agx_context *ctx, BITSET_WORD **thru, const uint8_t *size,
             break;
 
          live_init(live, ctx->alloc, &b->live_out);
-         signed pressure = live_size(live, ctx->alloc, size);
+         signed pressure = live_out_size(b, NULL, size);
          max = MAX2(max, pressure);
 
          agx_foreach_instr_in_block_rev(b, I) {

@@ -104,10 +104,9 @@ void
 agx_opt_cse(agx_context *ctx)
 {
    struct set *instr_set = _mesa_set_create(NULL, hash_instr, instrs_equal);
-   agx_index *replacement = malloc(sizeof(agx_index) * ctx->alloc);
+   agx_index *replacement = calloc(ctx->alloc, sizeof(agx_index));
 
    agx_foreach_block(ctx, block) {
-      memset(replacement, 0, sizeof(agx_index) * ctx->alloc);
       _mesa_set_clear(instr_set, NULL);
 
       agx_foreach_instr_in_block(block, instr) {
@@ -140,6 +139,13 @@ agx_opt_cse(agx_context *ctx)
                replacement[instr->dest[d].value] = match->dest[d];
             }
          }
+      }
+
+      /* Only the block's own: clearing every value's for every block grows with
+       * the square of the program */
+      agx_foreach_instr_in_block(block, instr) {
+         agx_foreach_ssa_dest(instr, d)
+            replacement[instr->dest[d].value] = agx_null();
       }
    }
 
