@@ -742,14 +742,19 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
    /* Depth/stencil writes must be deferred until after all discards,
     * particularly alpha-to-coverage.
     */
-   if (key->link.write_z || key->link.write_s) {
-      nir_store_zs_agx(
-         b, nir_imm_intN_t(b, 0xFF, 16),
-         nir_load_exported_agx(b, 1, 32, .base = AGX_ABI_FOUT_Z),
-         nir_load_exported_agx(b, 1, 16, .base = AGX_ABI_FOUT_S),
-         .base = (key->link.write_z ? 1 : 0) | (key->link.write_s ? 2 : 0));
+   bool write_z = key->link.write_z || key->depth_never;
 
-      if (key->link.write_z)
+   if (write_z || key->link.write_s) {
+      nir_def *z = key->depth_never
+                      ? nir_imm_float(b, NAN)
+                      : nir_load_exported_agx(b, 1, 32, .base = AGX_ABI_FOUT_Z);
+
+      nir_store_zs_agx(
+         b, nir_imm_intN_t(b, 0xFF, 16), z,
+         nir_load_exported_agx(b, 1, 16, .base = AGX_ABI_FOUT_S),
+         .base = (write_z ? 1 : 0) | (key->link.write_s ? 2 : 0));
+
+      if (write_z)
          b->shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
 
       if (key->link.write_s)

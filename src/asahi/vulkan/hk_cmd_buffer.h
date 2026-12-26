@@ -565,7 +565,7 @@ struct hk_graphics_state {
       /* The vertex key takes the draw's index size and restart */
       bool vs_per_draw;
       bool vs_dynamic_strides;
-      bool fs_statistics, fs_conservative;
+      bool fs_statistics, fs_conservative, fs_depth_never;
    } key;
    bool generate_primitive_id;
 
