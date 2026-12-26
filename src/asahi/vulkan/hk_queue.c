@@ -1069,6 +1069,103 @@ hk_queue_free_held(struct hk_device *dev, struct hk_queue *queue)
       agx_bo_unreference(&dev->dev, it->bo);
 
    util_dynarray_fini(&queue->held_bos);
+   util_dynarray_fini(&queue->ts_owed);
+}
+
+/* An end timestamp (or a compute command's start) of a command submitted */
+struct hk_owed_ts {
+   uint64_t addr;
+
+   /* The timeline point of its submission */
+   uint64_t point;
+   bool render;
+};
+
+static uint32_t
+hk_ts_owed_count(const struct hk_queue *queue)
+{
+   return queue->ts_owed.size / sizeof(struct hk_owed_ts);
+}
+
+/* The owed timestamps of the submissions the GPU has finished: a submission's
+ * fence follows its jobs' post-process, so they are in memory
+ */
+static void
+hk_ts_owed_prune(struct hk_device *dev, struct hk_queue *queue)
+{
+   uint64_t point = 0;
+   if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &point, 1))
+      return;
+
+   struct hk_owed_ts *kept = queue->ts_owed.data;
+   util_dynarray_foreach(&queue->ts_owed, struct hk_owed_ts, it) {
+      if (it->point > point)
+         *(kept++) = *it;
+   }
+
+   queue->ts_owed.size = (uint8_t *)kept - (uint8_t *)queue->ts_owed.data;
+}
+
+static void
+hk_ts_owed_add(struct hk_device *dev, struct hk_queue *queue, uint64_t addr,
+               bool render)
+{
+   if (hk_ts_owed_count(queue) >= MAX2(queue->ts_prune, 64)) {
+      hk_ts_owed_prune(dev, queue);
+      queue->ts_prune = 2 * hk_ts_owed_count(queue);
+   }
+
+   struct hk_owed_ts owed = {
+      .addr = addr,
+      .point = queue->drm.timeline_value,
+      .render = render,
+   };
+   util_dynarray_append(&queue->ts_owed, owed);
+}
+
+/* A command waits for every timestamp of a kind before it */
+static void
+hk_ts_owed_clear(struct hk_queue *queue, bool render)
+{
+   if (!queue->ts_owed.size)
+      return;
+
+   struct hk_owed_ts *kept = queue->ts_owed.data;
+   util_dynarray_foreach(&queue->ts_owed, struct hk_owed_ts, it) {
+      if (it->render != render)
+         *(kept++) = *it;
+   }
+
+   queue->ts_owed.size = (uint8_t *)kept - (uint8_t *)queue->ts_owed.data;
+}
+
+static void
+hk_ts_owed_find(const struct hk_queue *queue, const struct hk_ts_ranges *touch,
+                bool *rd, bool *cdm)
+{
+   *rd = *cdm = false;
+   util_dynarray_foreach(&queue->ts_owed, struct hk_owed_ts, it) {
+      if (hk_ts_ranges_overlap(touch, it->addr, it->addr + sizeof(uint64_t)))
+         *(it->render ? rd : cdm) = true;
+   }
+}
+
+/* Whether a compute stream that resets or copies timestamp queries touches one
+ * that a render, or a compute command, before it may still write
+ */
+static void
+hk_ts_owed(struct hk_device *dev, struct hk_queue *queue,
+           const struct hk_ts_ranges *touch, bool *rd, bool *cdm)
+{
+   *rd = *cdm = false;
+   if (!touch->count)
+      return;
+
+   hk_ts_owed_find(queue, touch, rd, cdm);
+   if (*rd || *cdm) {
+      hk_ts_owed_prune(dev, queue);
+      hk_ts_owed_find(queue, touch, rd, cdm);
+   }
 }
 
 /* A stream that a render chain may continue: one that suspends its pass, or
@@ -1714,12 +1811,9 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
        * fragment stage's at another address.
        */
       bool g15 = dev->dev.params.gpu_generation >= 15;
-      bool owed_rd =
-         g15 && hk_range_overlaps(cs->cr.ts_reset_lo, cs->cr.ts_reset_hi,
-                                  queue->ts_rd_lo, queue->ts_rd_hi);
-      bool owed_cdm =
-         g15 && hk_range_overlaps(cs->cr.ts_reset_lo, cs->cr.ts_reset_hi,
-                                  queue->ts_cdm_lo, queue->ts_cdm_hi);
+      bool owed_rd = false, owed_cdm = false;
+      if (g15)
+         hk_ts_owed(dev, queue, &cs->cr.ts_touch, &owed_rd, &owed_cdm);
 
       if (g15_barrier_retire(dev) && !cs->cr.wait_stores &&
           !queue->vertex_stores && !hk_owes_alias_stores(dev, queue) &&
@@ -1729,7 +1823,7 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
       /* The queue's next compute command starts at the last one's
        * retire, before the firmware has written its end timestamps.
        */
-      if ((cs->cr.wait_cdm_ts || owed_cdm) && g15)
+      if (owed_cdm)
          cmd.flags |= DRM_ASAHI_COMPUTE_WAIT_STORES;
 
       /* Every compute command waits for the renders before it: past their
@@ -1737,15 +1831,17 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
        * commands' with the stores flag. Its own end timestamp comes later.
        */
       if (!(cmd.flags & DRM_ASAHI_COMPUTE_BARRIER_RETIRE)) {
-         queue->ts_rd_lo = queue->ts_rd_hi = 0;
+         hk_ts_owed_clear(queue, true);
          queue->shader_stores = false;
       }
-      if (cmd.flags & DRM_ASAHI_COMPUTE_WAIT_STORES)
-         queue->ts_cdm_lo = queue->ts_cdm_hi = 0;
+      if (owed_cdm)
+         hk_ts_owed_clear(queue, false);
+
+      /* The start a compute command writes counts as its end does */
+      if (g15 && cs->timestamp.start.handle)
+         hk_ts_owed_add(dev, queue, cs->timestamp.start.addr, false);
       if (g15 && cs->timestamp.end.handle)
-         hk_range_add(&queue->ts_cdm_lo, &queue->ts_cdm_hi,
-                      cs->timestamp.end.addr,
-                      cs->timestamp.end.addr + sizeof(uint64_t));
+         hk_ts_owed_add(dev, queue, cs->timestamp.end.addr, false);
 
       if (ray_unit)
          cmd.flags |= DRM_ASAHI_COMPUTE_RAY_QUERY;
@@ -1778,9 +1874,7 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
       queue->shader_stores |= cs->fs_stores || cs->cr.vertex_stores;
       queue->compute_pending = false;
       if (dev->dev.params.gpu_generation >= 15 && cs->timestamp.end.handle)
-         hk_range_add(&queue->ts_rd_lo, &queue->ts_rd_hi,
-                      cs->timestamp.end.addr,
-                      cs->timestamp.end.addr + sizeof(uint64_t));
+         hk_ts_owed_add(dev, queue, cs->timestamp.end.addr, true);
       util_dynarray_append(payload, cmd);
 
       if (g15_render) {

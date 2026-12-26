@@ -242,6 +242,64 @@ struct hk_attachment {
    bool store;
 };
 
+/* An address range [lo, hi), empty when hi is 0; one that grows covers both */
+static inline void
+hk_range_add(uint64_t *lo, uint64_t *hi, uint64_t b_lo, uint64_t b_hi)
+{
+   if (!b_hi)
+      return;
+
+   *lo = *hi ? MIN2(*lo, b_lo) : b_lo;
+   *hi = MAX2(*hi, b_hi);
+}
+
+static inline bool
+hk_range_overlaps(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi)
+{
+   return a_hi && b_hi && a_lo < b_hi && b_lo < a_hi;
+}
+
+/* A few address ranges; past HK_TS_RANGES the last grows to cover the rest */
+#define HK_TS_RANGES 6
+
+struct hk_ts_ranges {
+   uint32_t count;
+   struct {
+      uint64_t lo, hi;
+   } r[HK_TS_RANGES];
+};
+
+static inline void
+hk_ts_ranges_add(struct hk_ts_ranges *s, uint64_t lo, uint64_t hi)
+{
+   /* Neighbours are one range: queries reset one by one, in either order */
+   for (unsigned i = 0; i < s->count; ++i) {
+      if (lo <= s->r[i].hi && s->r[i].lo <= hi) {
+         hk_range_add(&s->r[i].lo, &s->r[i].hi, lo, hi);
+         return;
+      }
+   }
+
+   if (s->count < HK_TS_RANGES) {
+      s->r[s->count].lo = lo;
+      s->r[s->count++].hi = hi;
+   } else {
+      hk_range_add(&s->r[HK_TS_RANGES - 1].lo, &s->r[HK_TS_RANGES - 1].hi, lo,
+                   hi);
+   }
+}
+
+static inline bool
+hk_ts_ranges_overlap(const struct hk_ts_ranges *s, uint64_t lo, uint64_t hi)
+{
+   for (unsigned i = 0; i < s->count; ++i) {
+      if (hk_range_overlaps(s->r[i].lo, s->r[i].hi, lo, hi))
+         return true;
+   }
+
+   return false;
+}
+
 struct hk_bg_eot {
    uint64_t usc;
    struct agx_counts_packed counts;
@@ -279,14 +337,9 @@ struct hk_render_registers {
    /* G15: an attachment's memory is laid out as a buffer sees it */
    bool linear_attachment;
 
-   /* G15, compute: the stream reads an end timestamp of the compute stream
-    * before it, which the firmware writes after that stream has retired */
-   bool wait_cdm_ts;
-
-   /* G15, compute: the stream resets timestamp queries between these
-    * addresses, where an end timestamp the firmware still owes may land
-    * (hk_queue.c) */
-   uint64_t ts_reset_lo, ts_reset_hi;
+   /* G15, compute: the timestamp queries the stream resets or copies, where a
+    * timestamp the firmware still owes may land (hk_ts_owed) */
+   struct hk_ts_ranges ts_touch;
 
    /* G15: a barrier from render work to render work came before the pass in
     * its command buffer, so its vertex stage does not run under the previous
@@ -867,23 +920,6 @@ struct hk_cs {
  * Helper to merge two compute control streams, concatenating the second control
  * stream to the first one. Must sync with hk_cs.
  */
-/* An address range [lo, hi), empty when hi is 0; one that grows covers both */
-static inline void
-hk_range_add(uint64_t *lo, uint64_t *hi, uint64_t b_lo, uint64_t b_hi)
-{
-   if (!b_hi)
-      return;
-
-   *lo = *hi ? MIN2(*lo, b_lo) : b_lo;
-   *hi = MAX2(*hi, b_hi);
-}
-
-static inline bool
-hk_range_overlaps(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi)
-{
-   return a_hi && b_hi && a_lo < b_hi && b_lo < a_hi;
-}
-
 static inline void
 hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
 {
@@ -905,9 +941,10 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->timestamp.end = b->timestamp.end;
 
    a->cr.wait_stores |= b->cr.wait_stores;
-   a->cr.wait_cdm_ts |= b->cr.wait_cdm_ts;
-   hk_range_add(&a->cr.ts_reset_lo, &a->cr.ts_reset_hi, b->cr.ts_reset_lo,
-                b->cr.ts_reset_hi);
+   for (unsigned i = 0; i < b->cr.ts_touch.count; ++i) {
+      hk_ts_ranges_add(&a->cr.ts_touch, b->cr.ts_touch.r[i].lo,
+                       b->cr.ts_touch.r[i].hi);
+   }
    a->post_gfx &= b->post_gfx;
    a->marker |= b->marker;
    a->movable_cmds += b->movable_cmds;

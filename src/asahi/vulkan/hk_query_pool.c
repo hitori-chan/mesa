@@ -269,6 +269,19 @@ hk_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer,
       cs->movable_cmds += cs->stats.cmds - (cs == before ? cmds : 0);
 }
 
+/* The queries of a timestamp pool that a compute stream resets or copies: the
+ * queue holds it back where one is still owed its timestamp (hk_ts_owed)
+ */
+static void
+hk_touch_timestamps(struct hk_device *dev, struct hk_cs *cs,
+                    struct hk_query_pool *pool, uint32_t first, uint32_t count)
+{
+   uint64_t base = hk_query_report_addr(dev, pool, first);
+   hk_ts_ranges_add(&cs->cr.ts_touch, base,
+                    hk_query_report_addr(dev, pool, first + count - 1) +
+                       sizeof(uint64_t));
+}
+
 static void
 emit_zero_queries(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
                   uint32_t first_index, uint32_t num_queries,
@@ -297,12 +310,8 @@ emit_zero_queries(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
     * this stream may already run: the queue holds it back where one is owed
     */
    if (pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP && cmd->current_cs.cs) {
-      struct hk_cs *cs = cmd->current_cs.cs;
-      hk_range_add(&cs->cr.ts_reset_lo, &cs->cr.ts_reset_hi,
-                   hk_query_report_addr(dev, pool, first_index),
-                   hk_query_report_addr(dev, pool,
-                                        first_index + num_queries - 1) +
-                      sizeof(uint64_t));
+      hk_touch_timestamps(dev, cmd->current_cs.cs, pool, first_index,
+                          num_queries);
    }
 }
 
@@ -867,13 +876,16 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
 
    libagx_copy_query_struct(cmd, agx_1d(queryCount), AGX_BARRIER_ALL, info);
 
-   /* It reads what a render reported, which lands after the render retires,
-    * and a timestamp pool's compute end timestamps, which land after the
-    * compute stream retires: hk_flush_if_timestamp ended that stream.
+   /* It reads what a render reported, which lands after the render retires.
+    * Timestamps land after their command retires too, a compute stream's
+    * (hk_flush_if_timestamp ended it) as a render's: the queue knows which are
+    * still owed.
     */
-   if (cmd->current_cs.cs) {
-      cmd->current_cs.cs->cr.wait_stores = true;
-      cmd->current_cs.cs->cr.wait_cdm_ts |=
-         pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
+   if (cmd->current_cs.cs && queryCount) {
+      if (pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP)
+         hk_touch_timestamps(dev, cmd->current_cs.cs, pool, firstQuery,
+                             queryCount);
+      else
+         cmd->current_cs.cs->cr.wait_stores = true;
    }
 }

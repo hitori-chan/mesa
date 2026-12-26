@@ -63,10 +63,13 @@ struct hk_queue {
     * the stores to reach memory yet (hk_owes_alias_stores) */
    bool shader_stores;
 
-   /* G15: where the end timestamps the firmware may still owe land, a render
-    * pass's and a compute command's, since the last compute command that
-    * waited for them (a reset of those queries waits) */
-   uint64_t ts_rd_lo, ts_rd_hi, ts_cdm_lo, ts_cdm_hi;
+   /* G15: the timestamps the firmware may still owe (struct hk_owed_ts,
+    * hk_queue.c), a render pass's end, a compute command's start and end, since
+    * the last compute command that waited for them: a reset or copy of one of
+    * those queries waits. Each has its submission's timeline point: one the
+    * queue has reached owes nothing. Past ts_prune of them the done ones go. */
+   struct util_dynarray ts_owed;
+   uint32_t ts_prune;
 
    /* G15: a dependency through images or of execution only came
     * before a render that ran its vertex stage under the earlier renders'
