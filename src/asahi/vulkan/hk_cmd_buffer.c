@@ -2135,9 +2135,12 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
    struct hk_root_descriptor_table *root = &desc->root;
 
-   /* The vi32 arrays, last, only for a vertex shader that reads them */
+   /* The vi32 arrays and the depth bounds, last, only for a vertex shader that
+    * reads them or a draw that tests */
    size_t size =
-      bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && cmd->state.gfx.vi32
+      bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
+            (cmd->state.gfx.vi32 ||
+             (cmd->state.gfx.depth_bounds & HK_DBT_TEST))
          ? sizeof(*root)
          : offsetof(struct hk_root_descriptor_table, vi32);
 

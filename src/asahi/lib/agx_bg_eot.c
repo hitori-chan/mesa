@@ -125,7 +125,8 @@ agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
 
 static nir_def *
 build_background_op(nir_builder *b, enum agx_bg_eot_op op, unsigned rt,
-                    unsigned nr, bool msaa, bool layered, bool g15, bool f16)
+                    unsigned entry, unsigned nr, bool msaa, bool layered,
+                    bool g15, bool f16)
 {
    if (op == AGX_BG_LOAD) {
       nir_def *coord = nir_load_pixel_coord(b);
@@ -146,7 +147,7 @@ build_background_op(nir_builder *b, enum agx_bg_eot_op op, unsigned rt,
 
       nir_def *tex = nir_txf(
          b, coord, .ms_index = msaa ? nir_load_sample_id(b) : NULL,
-         .texture_index = rt * 2,
+         .texture_index = entry,
          .dim = msaa ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D,
          .is_array = layered,
 
@@ -206,14 +207,30 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
 
       nir_store_output(
          &b,
-         build_background_op(&b, key->op[rt], rt, nr, msaa, layered, g15,
-                             f16),
+         build_background_op(&b, key->op[rt], rt, rt * 2, nr, msaa, layered,
+                             g15, f16),
          nir_imm_int(&b, 0), .write_mask = BITFIELD_MASK(nr),
          .src_type = f16 ? nir_type_float16 : nir_type_uint32,
          .io_semantics.location = FRAG_RESULT_DATA0 + rt,
          .io_semantics.num_slots = 1);
 
       b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
+   }
+
+   if (key->depth_op != AGX_BG_EOT_NONE) {
+      assert(key->tib.depth_slot && key->tib.g15);
+
+      nir_def *z =
+         key->depth_op == AGX_BG_CLEAR
+            ? nir_imm_int(&b, key->depth_clear)
+            : build_background_op(&b, AGX_BG_LOAD, 0, AGX_BG_DEPTH_ENTRY_G15, 1,
+                                  key->tib.nr_samples > 1, key->tib.layered,
+                                  true, false);
+
+      nir_store_local_pixel_agx(
+         &b, z, nir_imm_intN_t(&b, 0xFF, 16), nir_undef(&b, 2, 16),
+         .base = key->tib.depth_offset_B, .write_mask = 1,
+         .format = PIPE_FORMAT_R32_UINT);
    }
 
    return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, &key->tib,

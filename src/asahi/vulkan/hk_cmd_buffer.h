@@ -168,6 +168,15 @@ struct hk_root_descriptor_table {
       uint32_t clamps[AGX_MAX_ATTRIBS];
       uint32_t strides[AGX_MAX_ATTRIBS];
    } vi32;
+
+   /* The least and greatest stored depth that pass the depth bounds test, for
+    * a draw that tests; as vi32, only then uploaded */
+   float depth_bounds[2];
+
+   /* The range the viewports clamp the depth to, for a draw that also writes
+    * it */
+   float depth_clamp[2];
+   uint32_t _pad_depth_bounds[4];
 };
 
 #define HK_ROOT_ALIGNMENT 32
@@ -234,6 +243,9 @@ struct hk_attachment {
 
    VkResolveModeFlagBits resolve_mode;
    struct hk_image_view *resolve_iview;
+
+   VkAttachmentLoadOp load_op;
+   VkAttachmentStoreOp store_op;
 
    bool clear;
    uint32_t clear_colour[4];
@@ -432,6 +444,10 @@ struct hk_rendering_state {
     * barriers between ask of the shaders (HK_RPM_ORDER_*) */
    bool merge;
    uint8_t merge_order;
+
+   /* Depth bounds: a draw since the stream began wrote depth, so the
+    * tilebuffer's copy (agx_tilebuffer_layout::depth_slot) is not it */
+   bool depth_slot_stale;
 };
 
 /* rpmerge: what the barriers between two passes joined in one
@@ -451,6 +467,12 @@ struct hk_rendering_state {
 #define HK_ZS_READ_S  BITFIELD_BIT(2)
 #define HK_ZS_WRITE_S BITFIELD_BIT(3)
 #define HK_ZS_ALL     BITFIELD_MASK(4)
+
+/* Depth bounds test: the draw tests, the draw also keeps the tilebuffer's copy
+ * of the stored depth current, the tilebuffer has that copy */
+#define HK_DBT_TEST  BITFIELD_BIT(0)
+#define HK_DBT_STORE BITFIELD_BIT(1)
+#define HK_DBT_SLOT  BITFIELD_BIT(2)
 
 struct hk_index_buffer_state {
    struct hk_addr_range buffer;
@@ -625,7 +647,11 @@ struct hk_graphics_state {
       bool vs_per_draw;
       bool vs_dynamic_strides;
       bool fs_statistics, fs_conservative, fs_depth_never;
+      uint8_t fs_depth_bounds;
    } key;
+
+   /* The draw's depth bounds test (HK_DBT_*) */
+   uint8_t depth_bounds;
    bool generate_primitive_id;
 
    /* Whether blend constants are required by the active blend state */

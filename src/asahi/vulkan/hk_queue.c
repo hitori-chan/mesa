@@ -1231,7 +1231,7 @@ hk_chain_resumes(const struct hk_cs *first, struct hk_cs *cs,
 
    return cs->type == HK_CS_VDM && cs->resumes && !cs->cmd->simultaneous &&
           !hk_chain_reads_attachments(cs) &&
-          !agx_tilebuffer_spills(&cs->tib) &&
+          !agx_tilebuffer_spills(&cs->tib) && !cs->tib.depth_slot &&
           !memcmp(first->att_views, cs->att_views, sizeof(cs->att_views)) &&
           !memcmp(&first->tib, &cs->tib, sizeof(cs->tib)) &&
           a->width == b->width && a->height == b->height &&
@@ -1252,7 +1252,8 @@ hk_chain_same_render(const struct hk_cs *head, struct hk_cs *cs,
 {
    const struct hk_render_registers *a = &head->cr, *b = &cs->cr;
 
-   return !agx_tilebuffer_spills(&cs->tib) &&
+   /* The stored depth's copy is loaded by a stream's own background program */
+   return !agx_tilebuffer_spills(&cs->tib) && !cs->tib.depth_slot &&
           !memcmp(&head->tib, &cs->tib, sizeof(cs->tib)) &&
           a->width == b->width && a->height == b->height &&
           a->layers == b->layers && a->zls_width == b->zls_width &&
