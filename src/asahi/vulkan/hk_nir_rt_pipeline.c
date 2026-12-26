@@ -1703,6 +1703,31 @@ unrestrict_shared_bindings(nir_shader *s)
    _mesa_set_destroy(shared, NULL);
 }
 
+/*
+ * The stages' float controls (OpExecutionMode DenormFlushToZero and the like),
+ * which NIR keeps for a whole shader: the kernel takes every mode a stage asks
+ * for, as one that asks for none may get either. Where one stage preserves a
+ * width's denormals and another flushes them, 16 and 64 bits are preserved. 32
+ * bits are flushed: the hardware flushes them either way, so preserving them is
+ * a promise nobody keeps (hk_fake_fp32_denorm_preserve).
+ */
+static void
+take_float_controls(nir_shader *s, const struct hk_rt_kernel_info *info)
+{
+   unsigned mode = 0;
+   for (uint32_t i = 0; i < info->stage_count; i++)
+      mode |= info->stages[i].nir->info.float_controls_execution_mode;
+
+   if (mode & FLOAT_CONTROLS_DENORM_PRESERVE_FP16)
+      mode &= ~FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+   if (mode & FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32)
+      mode &= ~FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+   if (mode & FLOAT_CONTROLS_DENORM_PRESERVE_FP64)
+      mode &= ~FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP64;
+
+   s->info.float_controls_execution_mode = mode;
+}
+
 nir_shader *
 hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,
                        const struct hk_rt_kernel_info *info)
@@ -1713,6 +1738,7 @@ hk_nir_build_rt_kernel(const nir_shader_compiler_options *options,
    s->info.workgroup_size[0] = 8;
    s->info.workgroup_size[1] = 4;
    s->info.workgroup_size[2] = 1;
+   take_float_controls(s, info);
 
    struct rt_builder rb = {
       .info = info,
@@ -2121,6 +2147,7 @@ build_user_program(const nir_shader_compiler_options *options,
    s->info.workgroup_size[0] = 32;
    s->info.workgroup_size[1] = 1;
    s->info.workgroup_size[2] = 1;
+   take_float_controls(s, info);
 
    struct rt_builder rb = {
       .info = info,
@@ -2941,6 +2968,7 @@ hk_nir_build_rt_dispatcher(const nir_shader_compiler_options *options,
    s->info.workgroup_size[0] = 8;
    s->info.workgroup_size[1] = 4;
    s->info.workgroup_size[2] = 1;
+   take_float_controls(s, info);
 
    /* The application's code: its scratch stays scratch (an internal shader's
     * goes back to variables in agx_preprocess_nir, which cannot hold the
