@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_shader.h"
+#include "util/detect_arch.h"
 #include "util/disk_cache.h"
 #include "util/u_cpu_detect.h"
 #include "util/u_call_once.h"
@@ -58,6 +59,10 @@
 #include "asahi/lib/agx_tilebuffer.h"
 #include "asahi/lib/agx_uvs.h"
 #include "asahi/isa/disasm.h"
+
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #include "compiler/spirv/nir_spirv.h"
 
 #include "util/blob.h"
@@ -4254,11 +4259,44 @@ hk_compile_queue_init(const void *data)
                       NULL);
 }
 
+/* A game under FEX runs with the CPU's total store order (x86's), and a thread
+ * started from one of its threads takes that over. The compiler is arm64 code
+ * for arm64's own order: its workers go back to it, which costs up to 3 % less.
+ * Only for the two libraries that such games come through: a sandboxed process
+ * (Chromium's GPU process) may be killed for a prctl its filter does not know.
+ */
+static void
+hk_worker_memory_order(struct hk_device *dev)
+{
+#if defined(__linux__) && DETECT_ARCH_AARCH64
+   static thread_local bool done;
+
+   if (done)
+      return;
+   done = true;
+
+   const char *engine = dev->vk.physical->instance->app_info.engine_name;
+   if (engine == NULL || (strcmp(engine, "DXVK") && strcmp(engine, "vkd3d")))
+      return;
+
+   /* A kernel without them answers EINVAL and has no other order to leave */
+   const int get = 0x6d4d444c /* PR_GET_MEM_MODEL */;
+   int before = prctl(get, 0, 0, 0, 0);
+   prctl(0x4d4d444c /* PR_SET_MEM_MODEL */, 0 /* the default */, 0, 0, 0);
+
+   if (unlikely(dev->dev.debug & AGX_DBG_PERF)) {
+      fprintf(stderr, "hk: a compile worker's memory order: %d, was %d\n",
+              prctl(get, 0, 0, 0, 0), before);
+   }
+#endif
+}
+
 static void
 hk_compile_job_execute(void *data, UNUSED void *gdata, UNUSED int thread_index)
 {
    struct hk_compile_job *job = data;
 
+   hk_worker_memory_order(job->dev);
    job->result = hk_compile_shader(job->dev, job->info, job->state,
                                    job->features, job->pAllocator, job->out);
    p_atomic_dec(&job->dev->compile.busy);
@@ -4541,6 +4579,8 @@ hk_later_job_execute(void *data, UNUSED void *gdata, UNUSED int thread_index)
    struct hk_later_job *job = data;
    struct hk_device *dev = job->dev;
    struct vk_shader *built[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
+
+   hk_worker_memory_order(dev);
 
    VkResult result =
       hk_compile_shaders_now(dev, job->count, job->infos, &job->state,
