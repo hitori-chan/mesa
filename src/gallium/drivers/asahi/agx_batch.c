@@ -704,7 +704,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    AGX_BATCH_FOREACH_BO_HANDLE(batch, handle) {
       struct agx_bo *bo = agx_lookup_bo(dev, handle);
 
-      if (bo->flags & AGX_BO_SHARED) {
+      /* An acquire, for the descriptor (agx_bo_make_shared) */
+      if (p_atomic_read(&bo->flags) & AGX_BO_SHARED) {
          batch_debug(batch, "Waits on shared BO @ 0x%" PRIx64, bo->va->addr);
 
          /* Get a sync file fd from the buffer */
