@@ -88,27 +88,89 @@ lower_discard_to_sample_mask_0(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-static nir_intrinsic_instr *
-last_discard_in_block(nir_block *block)
+static bool
+is_discard(const nir_instr *instr)
+{
+   return instr->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(instr)->intrinsic ==
+             nir_intrinsic_demote_samples;
+}
+
+/* Whether an instruction reads lanes of other quads, or which of them run. A
+ * quad's own operations do not count: a quad that ends takes its readers along.
+ */
+static bool
+reads_other_quads(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_active_subgroup_invocation_agx:
+   case nir_intrinsic_load_active_subgroup_count_agx:
+      return true;
+   default:
+      return nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP) &&
+             !nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_QUADGROUP);
+   }
+}
+
+static nir_instr *
+last_in_block(nir_block *block, bool (*is)(const nir_instr *))
 {
    nir_foreach_instr_reverse(instr, block) {
-      if (instr->type != nir_instr_type_intrinsic)
-         continue;
-
-      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      if (intr->intrinsic == nir_intrinsic_demote_samples)
-         return intr;
+      if (is(instr))
+         return instr;
    }
 
    return NULL;
 }
 
 static bool
-cf_node_contains_discard(nir_cf_node *node)
+cf_node_contains(nir_cf_node *node, bool (*is)(const nir_instr *))
 {
    nir_foreach_block_in_cf_node(block, node) {
-      if (last_discard_in_block(block))
+      if (last_in_block(block, is))
          return true;
+   }
+
+   return false;
+}
+
+/*
+ * The quads that fail the tests end there, as those a discard kills do. So a
+ * lane that the shader found before the tests may be gone after them, though
+ * the shader discarded none of its pixels, and a shuffle from it reads 0.
+ *
+ * Whether tests right after the last discard would come between two such reads.
+ * With reads on one side alone they may stay there: those after the tests agree
+ * among themselves on which lanes run. In a branch or a loop that holds the
+ * last discard every read is before the tests, which run after the whole of it.
+ */
+static bool
+tests_part_reads(nir_function_impl *impl)
+{
+   bool read_after = false, past_tests = true;
+
+   foreach_list_typed_reverse(nir_cf_node, node, node, &impl->body) {
+      if (node->type != nir_cf_node_block && cf_node_contains(node, is_discard))
+         past_tests = false;
+
+      nir_foreach_block_in_cf_node(block, node) {
+         nir_foreach_instr_reverse(instr, block) {
+            if (is_discard(instr)) {
+               past_tests = false;
+            } else if (reads_other_quads(instr)) {
+               if (!past_tests)
+                  return read_after;
+
+               read_after = true;
+            }
+         }
+      }
    }
 
    return false;
@@ -123,17 +185,31 @@ cf_node_contains_discard(nir_cf_node *node)
  *
  * To do so, we walk the root control flow list backwards, looking for the
  * earliest unconditionally executed instruction after all discard.
+ *
+ * Where that would part the shader's reads of other lanes (tests_part_reads),
+ * the tests run after the last such read instead, by the same walk.
  */
 static void
 run_tests_after_last_discard(nir_builder *b)
 {
+   bool (*follows)(const nir_instr *) =
+      tests_part_reads(b->impl) ? reads_other_quads : is_discard;
+
    foreach_list_typed_reverse(nir_cf_node, node, node, &b->impl->body) {
       if (node->type == nir_cf_node_block) {
          /* Unconditionally executed block */
          nir_block *block = nir_cf_node_as_block(node);
-         nir_intrinsic_instr *intr = last_discard_in_block(block);
+         nir_instr *last = last_in_block(block, follows);
 
-         if (intr) {
+         if (last && !is_discard(last)) {
+            /* A read, executed unconditionally */
+            b->cursor = nir_after_instr(last);
+            nir_sample_mask_agx(b, nir_load_shader_part_tests_zs_agx(b),
+                                nir_imm_intN_t(b, ALL_SAMPLES, 16));
+            return;
+         } else if (last) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(last);
+
             /* Last discard is executed unconditionally, so fuse tests:
              *
              *    sample_mask (testing | killed), ~killed
@@ -158,12 +234,12 @@ run_tests_after_last_discard(nir_builder *b)
             return;
          } else {
             /* Set cursor for insertion due to a preceding conditionally
-             * executed discard.
+             * executed discard or read.
              */
             b->cursor = nir_before_block_after_phis(block);
          }
-      } else if (cf_node_contains_discard(node)) {
-         /* Conditionally executed block contains the last discard. Test
+      } else if (cf_node_contains(node, follows)) {
+         /* Conditionally executed block contains the last one. Test
           * depth/stencil for remaining samples in unconditional code after.
           *
           * If we're not testing, this turns into sample_mask(0, ~0) which is a
