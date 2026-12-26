@@ -328,26 +328,32 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
             cfg.pass_type = AGX_PASS_TYPE_OPAQUE;
       }
 
-      /* Merge the CF binding lists from the prolog to handle cull distance */
+      /* Merge the CF binding lists from the prolog, to handle cull distance,
+       * and the epilog, to interpolate the depth
+       */
       memcpy(&linked->cf, &main->info.varyings.fs,
              sizeof(struct agx_varyings_fs));
 
-      struct agx_varyings_fs *prolog_vary =
-         prolog ? &prolog->info.varyings.fs : NULL;
+      struct agx_shader_part *others[] = {prolog, epilog};
 
-      if (prolog_vary && prolog_vary->nr_bindings) {
-         assert(!prolog_vary->reads_z);
-         linked->cf.nr_cf = MAX2(linked->cf.nr_cf, prolog_vary->nr_cf);
+      for (unsigned i = 0; i < ARRAY_SIZE(others); ++i) {
+         struct agx_varyings_fs *vary =
+            others[i] ? &others[i]->info.varyings.fs : NULL;
 
-         assert(linked->cf.nr_bindings + prolog_vary->nr_bindings <=
+         if (!vary || !vary->nr_bindings)
+            continue;
+
+         linked->cf.reads_z |= vary->reads_z;
+         linked->cf.nr_cf = MAX2(linked->cf.nr_cf, vary->nr_cf);
+
+         assert(linked->cf.nr_bindings + vary->nr_bindings <=
                    ARRAY_SIZE(linked->cf.bindings) &&
                 "bounded by # of coeff registers");
 
-         memcpy(linked->cf.bindings + linked->cf.nr_bindings,
-                prolog_vary->bindings,
-                sizeof(struct agx_cf_binding) * prolog_vary->nr_bindings);
+         memcpy(linked->cf.bindings + linked->cf.nr_bindings, vary->bindings,
+                sizeof(struct agx_cf_binding) * vary->nr_bindings);
 
-         linked->cf.nr_bindings += prolog_vary->nr_bindings;
+         linked->cf.nr_bindings += vary->nr_bindings;
       }
 
       bool bary_persp = false, bary_linear = false;
