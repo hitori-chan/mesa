@@ -118,6 +118,15 @@ agx_opt_cse(agx_context *ctx)
                agx_replace_src(instr, s, repl);
          }
 
+         /* Lanes may leave here: what was read of them before does not stand for
+          * a read after it */
+         if (agx_may_kill(instr)) {
+            set_foreach(instr_set, entry) {
+               if (agx_reads_other_lanes(entry->key))
+                  _mesa_set_remove(instr_set, entry);
+            }
+         }
+
          if (!instr_can_cse(instr))
             continue;
 

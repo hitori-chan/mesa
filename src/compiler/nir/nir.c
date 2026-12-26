@@ -3046,6 +3046,10 @@ nir_instr_can_change_active_invocations(nir_instr *instr)
    case nir_intrinsic_terminate_if:
    case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
+   /* What agx lowers them to, after which it runs nir_opt_cse again */
+   case nir_intrinsic_demote_samples:
+   case nir_intrinsic_sample_mask_agx:
+   case nir_intrinsic_store_zs_agx:
       /* Disabling invocations is change. */
       return true;
    case nir_intrinsic_trace_ray:

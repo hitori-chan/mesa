@@ -1258,6 +1258,49 @@ agx_is_float_src(const agx_instr *I, unsigned s)
    return info.is_float || (s < 2 && fcmp);
 }
 
+/* Whether an instruction may end pixels: a quad with none left ends with it */
+static inline bool
+agx_may_kill(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_SAMPLE_MASK || I->op == AGX_OPCODE_ZS_EMIT;
+}
+
+/*
+ * Whether an instruction's result depends on which lanes run beside its own,
+ * which a kill changes: right after it, a ballot counts no lane of a quad that
+ * ended and a shuffle from one reads zero. So a read from before a kill does
+ * not stand for one after it, nor may either cross it. The derivatives, which
+ * only a quad's own lanes read, and the special registers of the active lanes
+ * are of the coverage class instead.
+ */
+static inline bool
+agx_reads_other_lanes(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_BALLOT:
+   case AGX_OPCODE_ICMP_BALLOT:
+   case AGX_OPCODE_FCMP_BALLOT:
+   case AGX_OPCODE_QUAD_BALLOT:
+   case AGX_OPCODE_ICMP_QUAD_BALLOT:
+   case AGX_OPCODE_FCMP_QUAD_BALLOT:
+   case AGX_OPCODE_SIMD_REDUCE:
+   case AGX_OPCODE_SIMD_PREFIX:
+   case AGX_OPCODE_QUAD_REDUCE:
+   case AGX_OPCODE_QUAD_PREFIX:
+   case AGX_OPCODE_SHUFFLE:
+   case AGX_OPCODE_SHUFFLE_XOR:
+   case AGX_OPCODE_SHUFFLE_UP:
+   case AGX_OPCODE_SHUFFLE_DOWN:
+   case AGX_OPCODE_QUAD_SHUFFLE:
+   case AGX_OPCODE_QUAD_SHUFFLE_XOR:
+   case AGX_OPCODE_QUAD_SHUFFLE_UP:
+   case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
+      return true;
+   default:
+      return false;
+   }
+}
+
 struct agx_copy {
    /* Base register destination of the copy */
    unsigned dest;
