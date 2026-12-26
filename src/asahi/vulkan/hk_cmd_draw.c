@@ -3822,14 +3822,20 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
              (fs->b.info.writes_sample_mask || fs->info.fs.writes_memory));
 
    /* Alpha to coverage runs in the epilog unless the main runs it */
-   bool epilog_a2c = dyn->ms.alpha_to_coverage_enable &&
-                     !(fs && fs->info.fs.alpha_to_coverage);
+   int location0 = dyn->cal.color_map[0] == MESA_VK_ATTACHMENT_UNUSED
+                      ? -1
+                      : dyn->cal.color_map[0];
+   bool epilog_a2c =
+      dyn->ms.alpha_to_coverage_enable && fs &&
+      !fs->info.fs.alpha_to_coverage &&
+      agx_fs_epilog_covers_alpha(&fs->info.fs.epilog_key, location0);
    bool epilog_discards = epilog_a2c ||
                           (fs && (fs->info.fs.epilog_key.write_z ||
                                   fs->info.fs.epilog_key.write_s));
    epilog_discards &= !nontrivial_force_early;
 
-   if (fs_dirty || IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE)) {
+   if (fs_dirty || IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
+       IS_DIRTY(COLOR_ATTACHMENT_MAP)) {
       desc->root.draw.no_epilog_discard = !epilog_discards ? ~0 : 0;
       desc->root_dirty = true;
    }
@@ -4018,8 +4024,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       key.epilog = (struct agx_fs_epilog_key){
          .link = fs->info.fs.epilog_key,
          .nr_samples = MAX2(dyn->ms.rasterization_samples, 1),
-         .blend.alpha_to_coverage = dyn->ms.alpha_to_coverage_enable &&
-                                    !fs->info.fs.alpha_to_coverage,
+         .blend.alpha_to_coverage = epilog_a2c,
          .blend.alpha_to_one = dyn->ms.alpha_to_one_enable,
          .blend.logicop_enable = dyn->cb.logic_op_enable,
          .blend.logicop_func = vk_logic_op_to_pipe(dyn->cb.logic_op),

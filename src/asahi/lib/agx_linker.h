@@ -400,6 +400,17 @@ struct agx_fs_epilog_key {
    bool g15;
 };
 
+/* Whether an epilog with alpha to coverage takes it from a colour, and so runs
+ * the tests: it does nothing where the shader writes no colour to attachment 0,
+ * which has the output at LOCATION (negative: none).
+ */
+static inline bool
+agx_fs_epilog_covers_alpha(const struct agx_fs_epilog_link_info *link,
+                           int location)
+{
+   return location >= 0 && (link->loc_written & BITFIELD_BIT(location));
+}
+
 void agx_nir_vs_prolog(struct nir_builder *b, const void *key_);
 void agx_nir_fs_epilog(struct nir_builder *b, const void *key_);
 uint32_t agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
