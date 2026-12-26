@@ -563,6 +563,12 @@ typedef struct shader_info {
           */
          bool untyped_color_outputs:1;
 
+         /**
+          * The shader writes no gl_FragDepth of its own: a lowering added a
+          * write of the interpolated depth, which is each sample's.
+          */
+         bool writes_interpolated_depth:1;
+
          /** gl_FragDepth layout for ARB_conservative_depth. */
          enum gl_frag_depth_layout depth_layout;
 

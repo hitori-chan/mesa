@@ -3340,8 +3340,10 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       shader->info.fs.interp.flat =
          ~(nir->info.linear_varyings | nir->info.perspective_varyings);
 
-      if (dev->dev.params.gpu_generation >= 15)
+      if (dev->dev.params.gpu_generation >= 15) {
          NIR_PASS(_, nir, agx_nir_lower_stencil_only_g15);
+         NIR_PASS(_, nir, agx_nir_lower_late_tests_g15);
+      }
 
       /* A one-sample pipeline's alpha to coverage, in the main shader */
       bool a2c_main = false;
@@ -3366,8 +3368,11 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
          shader->info.fs.one_sample = true;
          shader->info.fs.alpha_to_coverage = a2c_main;
 
+         /* With side effects the epilog may write a depth for the draw's test
+          * (agx_fs_epilog_key::depth_never)
+          */
          if (!shader->info.fs.epilog_key.write_z &&
-             !shader->info.fs.epilog_key.write_s) {
+             !shader->info.fs.epilog_key.write_s && !nir->info.writes_memory) {
             NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_tests_zs_main,
                      nir_metadata_control_flow, NULL);
          }
