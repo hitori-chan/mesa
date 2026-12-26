@@ -36,6 +36,7 @@
 #include "util/log.h"
 #include "util/os_time.h"
 #include "util/ralloc.h"
+#include "util/u_atomic.h"
 #include "util/u_debug.h"
 #include "vk_alloc.h"
 #include "vk_log.h"
@@ -2870,7 +2871,8 @@ hk_video_execute(struct hk_device *dev, struct hk_cmd_buffer *cmd)
          break;
 
       case HK_VIDEO_OP_EVENT:
-         *op->event.event->status = op->event.value;
+         /* A release: the commands before it wrote on this thread */
+         p_atomic_set(op->event.event->status, op->event.value);
          break;
       }
    }
