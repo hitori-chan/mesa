@@ -323,7 +323,11 @@ agx_bo_import(struct agx_device *dev, int fd)
       bo->handle = gem_handle;
       bo->prime_fd = os_dupfd_cloexec(fd);
       bo->label = "Imported BO";
-      assert(bo->prime_fd >= 0);
+
+      if (bo->prime_fd < 0) {
+         fprintf(stderr, "import failed: no file descriptor left\n");
+         goto error;
+      }
 
       p_atomic_set(&bo->refcnt, 1);
       bo->va = agx_va_alloc(dev, bo->size, bo->align, 0, 0);
@@ -384,52 +388,85 @@ agx_bo_import(struct agx_device *dev, int fd)
    return bo;
 
 error:
+   /* No BO has the handle: a size of 0 said so, under the lock */
    memset(bo, 0, sizeof(*bo));
+   drmIoctl(dev->fd, DRM_IOCTL_GEM_CLOSE,
+            &(struct drm_gem_close){.handle = gem_handle});
    pthread_mutex_unlock(&dev->bo_map_lock);
    return NULL;
 }
 
-void
+/* False with no file descriptor left: the BO stays unshared, and a later try
+ * may do
+ */
+bool
 agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo)
 {
    assert(bo->flags & AGX_BO_SHAREABLE);
+
+   /* Two threads may each export the BO first: the second waits for the file
+    * descriptor, where the flag alone would send it on with none
+    */
+   pthread_mutex_lock(&dev->bo_map_lock);
+
    if (bo->flags & AGX_BO_SHARED) {
       assert(bo->prime_fd >= 0);
-      return;
+      pthread_mutex_unlock(&dev->bo_map_lock);
+      return true;
    }
 
-   bo->flags |= AGX_BO_SHARED;
    assert(bo->prime_fd == -1);
 
-   int ret = drmPrimeHandleToFD(dev->fd, bo->handle, DRM_CLOEXEC | DRM_RDWR,
-                                &bo->prime_fd);
-   assert(ret == 0);
-   assert(bo->prime_fd >= 0);
+   int fd = -1;
+   if (drmPrimeHandleToFD(dev->fd, bo->handle, DRM_CLOEXEC | DRM_RDWR, &fd) ||
+       fd < 0) {
+      pthread_mutex_unlock(&dev->bo_map_lock);
+      return false;
+   }
+
+   bo->prime_fd = fd;
 
    /* If there is a pending writer to this BO, import it into the buffer
     * for implicit sync.
     */
-   uint64_t writer = p_atomic_read_relaxed(&bo->writer);
-   if (writer) {
+   uint64_t writer;
+   while ((writer = p_atomic_read_relaxed(&bo->writer))) {
       int out_sync_fd = -1;
       int ret = drmSyncobjExportSyncFile(dev->fd, agx_bo_writer_syncobj(writer),
                                          &out_sync_fd);
-      assert(ret >= 0);
-      assert(out_sync_fd >= 0);
+      if (!ret && out_sync_fd >= 0) {
+         ret = agx_import_sync_file(dev, bo, out_sync_fd);
+         assert(ret >= 0);
+         close(out_sync_fd);
+         break;
+      }
 
-      ret = agx_import_sync_file(dev, bo, out_sync_fd);
-      assert(ret >= 0);
-      close(out_sync_fd);
+      /* A writer that finished meanwhile may have taken its syncobj with it */
+      if (p_atomic_read(&bo->writer) != writer)
+         continue;
+
+      /* The BO's own descriptor may have been the last one left. Without the
+       * writer's fence the other side would not wait for it.
+       */
+      close(bo->prime_fd);
+      bo->prime_fd = -1;
+      pthread_mutex_unlock(&dev->bo_map_lock);
+      return false;
    }
+
+   /* Last: a submission reads the flag without the lock, then waits for the
+    * fences behind the descriptor
+    */
+   p_atomic_set(&bo->flags, bo->flags | AGX_BO_SHARED);
+
+   pthread_mutex_unlock(&dev->bo_map_lock);
+   return true;
 }
 
 int
 agx_bo_export(struct agx_device *dev, struct agx_bo *bo)
 {
-   agx_bo_make_shared(dev, bo);
-
-   assert(bo->prime_fd >= 0);
-   return os_dupfd_cloexec(bo->prime_fd);
+   return agx_bo_make_shared(dev, bo) ? os_dupfd_cloexec(bo->prime_fd) : -1;
 }
 
 static int
