@@ -108,6 +108,29 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    }
 
+   case nir_intrinsic_load_frag_coord_z:
+   case nir_intrinsic_load_frag_coord_w: {
+      /* With sample shading, gl_FragCoord is the sample's, not the centre's.
+       * Without multisampling the sample ID is 0, as below.
+       */
+      if (!b->shader->info.fs.uses_sample_shading)
+         return false;
+
+      nir_def *bary = nir_load_barycentric_at_sample(
+         b, 32, nir_load_sample_id(b),
+         .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+
+      nir_def_replace(
+         &intr->def,
+         nir_load_interpolated_input(
+            b, 1, 32, bary, nir_imm_int(b, 0),
+            .component = intr->intrinsic == nir_intrinsic_load_frag_coord_z ? 2 : 3,
+            .dest_type = nir_type_float32,
+            .io_semantics.location = VARYING_SLOT_POS,
+            .io_semantics.num_slots = 1));
+      return true;
+   }
+
    case nir_intrinsic_load_barycentric_sample: {
       /* Lower fragment varyings with "sample" interpolation to
        * interpolateAtSample() with the sample ID. If multisampling is disabled,
@@ -204,6 +227,12 @@ bool
 agx_nir_lower_sample_intrinsics(nir_shader *shader,
                                 bool ignore_sample_mask_without_msaa)
 {
+   /* The sample's Z and W are lowered below: the compiler splits the coordinate
+    * too late for it.
+    */
+   if (shader->info.fs.uses_sample_shading)
+      NIR_PASS(_, shader, nir_lower_frag_coord_to_pixel_coord);
+
    return nir_shader_intrinsics_pass(shader, lower, nir_metadata_control_flow,
                                      &ignore_sample_mask_without_msaa);
 }
