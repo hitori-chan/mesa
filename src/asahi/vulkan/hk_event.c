@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_event.h"
+#include "util/u_atomic.h"
 #include "vulkan/vulkan_core.h"
 
 #include "agx_bo.h"
@@ -62,7 +63,10 @@ hk_GetEventStatus(VkDevice device, VkEvent _event)
 {
    VK_FROM_HANDLE(hk_event, event, _event);
 
-   return *event->status;
+   /* An acquire: an application that sees it set reads what was written before
+    * it, which arm64 may otherwise load first
+    */
+   return p_atomic_read(event->status);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -70,7 +74,7 @@ hk_SetEvent(VkDevice device, VkEvent _event)
 {
    VK_FROM_HANDLE(hk_event, event, _event);
 
-   *event->status = VK_EVENT_SET;
+   p_atomic_set(event->status, VK_EVENT_SET);
 
    return VK_SUCCESS;
 }
@@ -80,7 +84,7 @@ hk_ResetEvent(VkDevice device, VkEvent _event)
 {
    VK_FROM_HANDLE(hk_event, event, _event);
 
-   *event->status = VK_EVENT_RESET;
+   p_atomic_set(event->status, VK_EVENT_RESET);
 
    return VK_SUCCESS;
 }
