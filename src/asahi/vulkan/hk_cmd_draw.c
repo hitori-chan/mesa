@@ -435,7 +435,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
           !incomplete_render_area) {
          float d = z->clearValue.depthStencil.depth;
          if (render->depth_att.vk_format == VK_FORMAT_D16_UNORM)
-            d = _mesa_float_to_unorm(d, 16) / 65535.0f;
+            d = agx_depth_to_unorm16(d) / 65535.0f;
 
          key.depth_op = AGX_BG_CLEAR;
          key.depth_clear = fui(d);
@@ -1062,7 +1062,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       float clear_depth = attach_z->clearValue.depthStencil.depth;
 
       if (z_layout->format == PIPE_FORMAT_Z16_UNORM) {
-         render->cr.isp_bgobjdepth = _mesa_float_to_unorm(clear_depth, 16);
+         render->cr.isp_bgobjdepth = agx_depth_to_unorm16(clear_depth);
       } else {
          render->cr.isp_bgobjdepth = fui(clear_depth);
       }
