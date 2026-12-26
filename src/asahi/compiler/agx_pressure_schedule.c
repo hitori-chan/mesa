@@ -145,6 +145,41 @@ mem_space(const struct sched_ctx *s, const agx_instr *I)
    }
 }
 
+/*
+ * Whether an instruction's result depends on which lanes run beside its own.
+ * A kill changes that: a quad whose last live pixel it takes ends there and
+ * then, so a ballot moved below the kill misses lanes that ran when the program
+ * took it, and one moved above counts lanes that had left. The derivatives, the
+ * sample mask and the helper lanes' register are of the coverage class already.
+ */
+static bool
+reads_other_lanes(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_BALLOT:
+   case AGX_OPCODE_ICMP_BALLOT:
+   case AGX_OPCODE_FCMP_BALLOT:
+   case AGX_OPCODE_QUAD_BALLOT:
+   case AGX_OPCODE_ICMP_QUAD_BALLOT:
+   case AGX_OPCODE_FCMP_QUAD_BALLOT:
+   case AGX_OPCODE_SIMD_REDUCE:
+   case AGX_OPCODE_SIMD_PREFIX:
+   case AGX_OPCODE_QUAD_REDUCE:
+   case AGX_OPCODE_QUAD_PREFIX:
+   case AGX_OPCODE_SHUFFLE:
+   case AGX_OPCODE_SHUFFLE_XOR:
+   case AGX_OPCODE_SHUFFLE_UP:
+   case AGX_OPCODE_SHUFFLE_DOWN:
+   case AGX_OPCODE_QUAD_SHUFFLE:
+   case AGX_OPCODE_QUAD_SHUFFLE_XOR:
+   case AGX_OPCODE_QUAD_SHUFFLE_UP:
+   case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
+      return true;
+   default:
+      return false;
+   }
+}
+
 /* last_write is all NULL on entry and on return */
 static struct dag *
 create_dag(agx_context *ctx, agx_block *block, void *memctx,
@@ -154,6 +189,12 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
 
    struct sched_node *coverage = NULL;
    struct sched_node *preload = NULL;
+
+   /* Last kill, and the reads of other lanes since: they keep no order among
+    * themselves */
+   struct sched_node *kill = NULL;
+   struct util_dynarray lanes;
+   util_dynarray_init(&lanes, memctx);
 
    /* Last memory load, to serialize stores against */
    struct sched_node *memory_load = NULL;
@@ -244,6 +285,16 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
 
       if (dep == AGX_SCHEDULE_CLASS_COVERAGE || barrier)
          serialize(node, &coverage);
+
+      if (reads_other_lanes(I)) {
+         add_dep(node, kill);
+         util_dynarray_append(&lanes, node);
+      } else if (discards) {
+         util_dynarray_foreach(&lanes, struct sched_node *, l)
+            add_dep(node, *l);
+         util_dynarray_clear(&lanes);
+         kill = node;
+      }
 
       /* Make sure side effects happen before a discard */
       if (discards) {

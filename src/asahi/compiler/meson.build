@@ -122,6 +122,7 @@ if with_tests
          'test/test-lower-parallel-copy.cpp',
          'test/test-lower-spill.cpp',
          'test/test-register-cache.cpp',
+         'test/test-schedule-kill.cpp',
          'test/test-spill-edge.cpp',
          'test/test-unread-phis.cpp',
          'test/test-unroll-shared.cpp',
