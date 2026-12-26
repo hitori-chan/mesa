@@ -1225,6 +1225,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
        * fast clearing and then storing.
        */
       cs->cr.process_empty_tiles = resolved_clear;
+      cs->clears = clear_count > 0;
    }
 }
 
@@ -1294,11 +1295,15 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
 
    /* The last control stream of the render pass is special since it gets its
-    * stores dropped. Swap it in.
+    * stores dropped. Swap it in, unless the pass is suspended: the stream that
+    * resumes it loads what this one stores.
     */
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (cs) {
-      cs->cr.eot.main = render->cr.eot.main;
+      cs->goes_on = render->flags & VK_RENDERING_SUSPENDING_BIT;
+      if (!cs->goes_on)
+         cs->cr.eot.main = render->cr.eot.main;
+
       cs->zls_full = cs->cr.zls_control;
       cs->zs_use = hk_render_zs_use(cmd);
       hk_trim_zls(cmd, cs);
