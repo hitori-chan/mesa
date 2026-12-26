@@ -36,6 +36,9 @@
  */
 #define TILE_TARGET_B_G15 (32 * 1024)
 
+/* The stored depth's 32-bit float (agx_tilebuffer_layout::depth_slot) */
+#define DEPTH_SLOT_B (4)
+
 /* Minimum tile size in pixels, architectural. */
 #define MIN_TILE_SIZE_PX (16 * 16)
 
@@ -79,18 +82,22 @@ format_align_B(enum pipe_format format)
    return MIN2(util_next_power_of_two(format_size_B(format)), 8);
 }
 
-struct agx_tilebuffer_layout
-agx_build_tilebuffer_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
-                            uint8_t nr_samples, bool layered, bool g15)
+static struct agx_tilebuffer_layout
+build_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
+             uint8_t nr_samples, bool layered, bool g15, bool depth_slot)
 {
    struct agx_tilebuffer_layout tib = {
       .nr_samples = nr_samples,
       .layered = layered,
       .g15 = g15,
+      .depth_slot = depth_slot,
    };
 
    unsigned max_sample_B =
       g15 ? MAX_BYTES_PER_SAMPLE_G15 : MAX_BYTES_PER_SAMPLE;
+
+   if (depth_slot)
+      max_sample_B -= DEPTH_SLOT_B;
 
    uint32_t offset_B = 0;
    uint8_t order[] = {0, 1, 2, 3, 4, 5, 6, 7};
@@ -132,6 +139,11 @@ agx_build_tilebuffer_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
 
    assert(offset_B <= max_sample_B && "loop invariant");
 
+   if (depth_slot) {
+      tib.depth_offset_B = ALIGN_POT(offset_B, DEPTH_SLOT_B);
+      offset_B = tib.depth_offset_B + DEPTH_SLOT_B;
+   }
+
    /* Multisampling needs a nonempty allocation.
     * XXX: Check this against hw
     */
@@ -153,6 +165,26 @@ agx_build_tilebuffer_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
 
    agx_tilebuffer_pack_usc(&tib);
    return tib;
+}
+
+struct agx_tilebuffer_layout
+agx_build_tilebuffer_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
+                            uint8_t nr_samples, bool layered, bool g15)
+{
+   return build_layout(formats, nr_cbufs, nr_samples, layered, g15, false);
+}
+
+/*
+ * Makes room for the stored depth after the render targets, whose offsets do
+ * not move. Only where they fill G15's 128 B does the last of them spill.
+ */
+void
+agx_tilebuffer_add_depth_slot(struct agx_tilebuffer_layout *tib)
+{
+   assert(tib->g15 && tib->nr_samples && !tib->depth_slot);
+
+   *tib = build_layout(tib->logical_format, ARRAY_SIZE(tib->logical_format),
+                       tib->nr_samples, tib->layered, tib->g15, true);
 }
 
 /*

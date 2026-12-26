@@ -241,6 +241,8 @@ hk_attachment_init(struct hk_attachment *att,
       .flags = vk_get_rendering_attachment_flags(info),
       .vk_format = iview->vk.format,
       .iview = iview,
+      .load_op = info->loadOp,
+      .store_op = info->storeOp,
    };
 
    if (info->resolveMode != VK_RESOLVE_MODE_NONE) {
@@ -248,6 +250,27 @@ hk_attachment_init(struct hk_attachment *att,
       att->resolve_mode = info->resolveMode;
       att->resolve_iview = res_iview;
    }
+}
+
+/* The attachment as the render pass began with it, for the background and
+ * end-of-tile programs */
+static VkRenderingAttachmentInfo
+hk_attachment_info(const struct hk_attachment *att)
+{
+   VkRenderingAttachmentInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(att->iview),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .resolveMode = att->resolve_mode,
+      .resolveImageView = hk_image_view_to_handle(att->resolve_iview),
+      .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = att->load_op,
+      .storeOp = att->store_op,
+   };
+
+   static_assert(sizeof(info.clearValue) == sizeof(att->clear_colour));
+   memcpy(&info.clearValue, att->clear_colour, sizeof(info.clearValue));
+   return info;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -401,6 +424,26 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       }
    }
 
+   /* The stored depth's copy (hk_add_depth_slot): the clear's value in the
+    * depth buffer's precision (D16's k as the hardware reads it back, k /
+    * 65535 rounded once), else the depth buffer's contents, which the stream
+    * before stored */
+   if (key.tib.depth_slot && !store) {
+      const VkRenderingAttachmentInfo *z = info->pDepthAttachment;
+
+      if (z->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && !partial_render &&
+          !incomplete_render_area) {
+         float d = z->clearValue.depthStencil.depth;
+         if (render->depth_att.vk_format == VK_FORMAT_D16_UNORM)
+            d = _mesa_float_to_unorm(d, 16) / 65535.0f;
+
+         key.depth_op = AGX_BG_CLEAR;
+         key.depth_clear = fui(d);
+      } else {
+         key.depth_op = AGX_BG_LOAD;
+      }
+   }
+
    /* G15 has no texture or sampler state registers (agx_bg_eot.h): a
     * loading program reads its render targets' descriptors through a table
     * at u0 (the texture of render target rt at entry 2 * rt) and its sampler
@@ -436,15 +479,35 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
     * entry 2 * rt, which the background program reads only for that load (a
     * spilled target's store takes its PBE at 2 * rt + 1). A spilled target
     * is loaded too, with VK_ATTACHMENT_STORE_OP_NONE (no_store_wa above). */
-   if (g15 && needs_textures_for_spilled_rts) {
-      g15_tex = hk_pool_alloc(cmd, AGX_SPILL_TABLE_G15_B, 64);
+   bool loads_depth = key.depth_op == AGX_BG_LOAD;
+   size_t depth_table_B = (AGX_BG_DEPTH_ENTRY_G15 + 1) * AGX_SPILL_ENTRY_G15_B;
+
+   if (g15 && (needs_textures_for_spilled_rts || loads_depth)) {
+      size_t size_B = loads_depth ? depth_table_B : AGX_SPILL_TABLE_G15_B;
+
+      g15_tex = hk_pool_alloc(cmd, size_B, 64);
       if (!g15_tex.cpu)
          return (struct hk_bg_eot){.usc = 0};
 
-      hk_spilled_rt_descs_g15(cmd, g15_tex.cpu);
+      if (loads_depth)
+         memset(g15_tex.cpu, 0, size_B);
+
+      if (needs_textures_for_spilled_rts)
+         hk_spilled_rt_descs_g15(cmd, g15_tex.cpu);
+
+      if (loads_depth) {
+         const struct hk_image_view *iview = render->depth_att.iview;
+         const struct agx_texture_packed *desc =
+            key.tib.layered ? &iview->planes[0].layered_background
+                            : &iview->planes[0].background;
+
+         memcpy((uint8_t *)g15_tex.cpu +
+                   AGX_BG_DEPTH_ENTRY_G15 * AGX_SPILL_ENTRY_G15_B,
+                desc, sizeof(*desc));
+      }
    }
 
-   bool uses_txf = false;
+   bool uses_txf = loads_depth;
    unsigned uniforms = 0;
    unsigned nr_tex = 0;
 
@@ -733,6 +796,82 @@ hk_add_slc_range(struct hk_render_registers *cr, uint64_t va,
    };
 }
 
+/* Whether the render area leaves out some of the attachments: no fast clear */
+static bool
+hk_incomplete_render_area(const struct hk_rendering_state *render)
+{
+   return render->area.offset.x > 0 || render->area.offset.y > 0 ||
+          render->area.extent.width < render->cr.width ||
+          render->area.extent.height < render->cr.height ||
+          (render->view_mask &&
+           render->view_mask != BITFIELD64_MASK(render->cr.layers));
+}
+
+/* Spilled render targets are accessed as uncompressed images: decompress what
+ * they hold, before the control stream to come */
+static void
+hk_decompress_spilled(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      struct hk_image_view *view = render->color_att[i].iview;
+      if (view) {
+         struct hk_image *image =
+            container_of(view->vk.image, struct hk_image, vk);
+
+         /* TODO: YCbCr interaction? */
+         uint8_t plane = 0;
+         uint8_t image_plane = view->planes[plane].image_plane;
+         struct ail_layout *layout = &image->planes[image_plane].layout;
+
+         if (ail_is_level_logically_compressed(layout,
+                                               view->vk.base_mip_level)) {
+
+            perf_debug(cmd, "Decompressing in-place");
+
+            unsigned level = view->vk.base_mip_level;
+            unsigned layer = view->vk.base_array_layer;
+            uint64_t base = hk_image_base_address(image, image_plane);
+
+            struct agx_grid grid =
+               agx_3d(ail_metadata_width_tl(layout, level) * 32,
+                      ail_metadata_height_tl(layout, level), render->cr.layers);
+
+            /* G15's kernel indexes 32 B slots and fetches with the txf
+             * sampler; a multisampled image is stored at the index its
+             * PBE's software word gives (compression.h) */
+            if (hk_cmd_buffer_device(cmd)->dev.params.gpu_generation >= 15) {
+               struct libagx_decompress_images_g15 imgs = {
+                  .compressed = view->planes[plane].emrt_texture,
+                  .uncompressed = view->planes[plane].emrt_pbe,
+               };
+
+               static_assert(sizeof(imgs.uncompressed_sw) ==
+                             sizeof(view->planes[plane].emrt_g15_sw));
+               memcpy(imgs.uncompressed_sw, &view->planes[plane].emrt_g15_sw,
+                      sizeof(imgs.uncompressed_sw));
+               agx_pack_txf_sampler(&imgs.txf);
+
+               libagx_decompress_g15(
+                  cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX, layout, layer,
+                  level, base, hk_pool_upload(cmd, &imgs, sizeof(imgs), 64));
+               continue;
+            }
+
+            struct libagx_decompress_images imgs = {
+               .compressed = view->planes[plane].emrt_texture,
+               .uncompressed = view->planes[plane].emrt_pbe,
+            };
+
+            libagx_decompress(cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX,
+                              layout, layer, level, base,
+                              hk_pool_upload(cmd, &imgs, sizeof(imgs), 64));
+         }
+      }
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -823,12 +962,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     * TODO: If it is incomplete but tile aligned, it should be possibly to fast
     * clear with the appropriate settings. This is critical for performance.
     */
-   bool incomplete_render_area =
-      render->area.offset.x > 0 || render->area.offset.y > 0 ||
-      render->area.extent.width < render->cr.width ||
-      render->area.extent.height < render->cr.height ||
-      (render->view_mask &&
-       render->view_mask != BITFIELD64_MASK(render->cr.layers));
+   bool incomplete_render_area = hk_incomplete_render_area(render);
 
    perf_debug(cmd, "Rendering %ux%ux%u@%u %s%s", render->cr.width,
               render->cr.height, render->cr.layers,
@@ -1087,63 +1221,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
     */
    if (agx_tilebuffer_spills(&render->tilebuffer)) {
       perf_debug(cmd, "eMRT render pass");
-
-      for (unsigned i = 0; i < render->color_att_count; ++i) {
-         struct hk_image_view *view = render->color_att[i].iview;
-         if (view) {
-            struct hk_image *image =
-               container_of(view->vk.image, struct hk_image, vk);
-
-            /* TODO: YCbCr interaction? */
-            uint8_t plane = 0;
-            uint8_t image_plane = view->planes[plane].image_plane;
-            struct ail_layout *layout = &image->planes[image_plane].layout;
-
-            if (ail_is_level_logically_compressed(layout,
-                                                  view->vk.base_mip_level)) {
-
-               perf_debug(cmd, "Decompressing in-place");
-
-               unsigned level = view->vk.base_mip_level;
-               unsigned layer = view->vk.base_array_layer;
-               uint64_t base = hk_image_base_address(image, image_plane);
-
-               struct agx_grid grid =
-                  agx_3d(ail_metadata_width_tl(layout, level) * 32,
-                         ail_metadata_height_tl(layout, level), layer_count);
-
-               /* G15's kernel indexes 32 B slots and fetches with the txf
-                * sampler; a multisampled image is stored at the index its
-                * PBE's software word gives (compression.h) */
-               if (hk_cmd_buffer_device(cmd)->dev.params.gpu_generation >= 15) {
-                  struct libagx_decompress_images_g15 imgs = {
-                     .compressed = view->planes[plane].emrt_texture,
-                     .uncompressed = view->planes[plane].emrt_pbe,
-                  };
-
-                  static_assert(sizeof(imgs.uncompressed_sw) ==
-                                sizeof(view->planes[plane].emrt_g15_sw));
-                  memcpy(imgs.uncompressed_sw, &view->planes[plane].emrt_g15_sw,
-                         sizeof(imgs.uncompressed_sw));
-                  agx_pack_txf_sampler(&imgs.txf);
-
-                  libagx_decompress_g15(
-                     cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX, layout, layer,
-                     level, base, hk_pool_upload(cmd, &imgs, sizeof(imgs), 64));
-                  continue;
-               }
-
-               struct libagx_decompress_images imgs = {
-                  .compressed = view->planes[plane].emrt_texture,
-                  .uncompressed = view->planes[plane].emrt_pbe,
-               };
-
-               libagx_decompress(cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX,
-                                 layout, layer, level, base,
-                                 hk_pool_upload(cmd, &imgs, sizeof(imgs), 64));
-            }
-         }
-      }
+      hk_decompress_spilled(cmd);
    }
 
    uint32_t clear_count = 0;
@@ -2532,7 +2610,8 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    /* TODO: prolog without fs needs to work too... */
    bool needs_prolog =
       key->prolog.statistics || key->prolog.cull_distance_size ||
-      key->prolog.conservative || key->prolog.api_sample_mask != 0xff;
+      key->prolog.conservative || key->prolog.api_sample_mask != 0xff ||
+      key->prolog.bounds_samples;
 
    struct agx_shader_part *prolog = NULL;
    if (needs_prolog) {
@@ -2546,8 +2625,9 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
     */
    bool epilog_stop = (key->nr_samples_shaded == 0);
 
+   /* The interpolated depth comes after the other parts' coefficients */
    struct agx_fs_epilog_key epilog_key = key->epilog;
-   if (agx_fs_epilog_reads_z(&epilog_key)) {
+   if (agx_fs_epilog_reads_z(&epilog_key) || epilog_key.store_depth) {
       epilog_key.cf_base = MAX2(shader->b.info.varyings.fs.nr_cf,
                                 prolog ? prolog->info.varyings.fs.nr_cf : 0);
    }
@@ -3758,6 +3838,9 @@ hk_fs_key_dirty(const struct hk_graphics_state *gfx,
                 const struct vk_dynamic_graphics_state *dyn, bool vgt_dirty,
                 bool fs_dirty, bool statistics)
 {
+   if (gfx->key.fs_depth_bounds != gfx->depth_bounds)
+      return true;
+
    /* The render targets' formats set the bits of the blend state
     * (hk_cmd_buffer_dirty_render_pass) */
    return vgt_dirty || fs_dirty || gfx->key.fs_statistics != statistics ||
@@ -3822,6 +3905,12 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       gfx->uses_blend_constant = uses_blend_constant(&dyn->cb);
    }
 
+   if (IS_DIRTY(DS_DEPTH_BOUNDS_TEST_BOUNDS)) {
+      desc->root.depth_bounds[0] = dyn->ds.depth.bounds_test.min;
+      desc->root.depth_bounds[1] = dyn->ds.depth.bounds_test.max;
+      desc->root_dirty = true;
+   }
+
    if (IS_DIRTY(MS_SAMPLE_MASK) || IS_DIRTY(MS_RASTERIZATION_SAMPLES)) {
       /* The fragment shader's input coverage has no bits past the samples */
       desc->root.draw.api_sample_mask =
@@ -3856,6 +3945,13 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       fs && (fs->b.info.early_fragment_tests &&
              (fs->b.info.writes_sample_mask || fs->info.fs.writes_memory));
 
+   /* The fragment shading comes before the depth bounds test, and its side
+    * effects happen for the samples that fail
+    */
+   bool late_bounds = (gfx->depth_bounds & HK_DBT_TEST) && fs &&
+                      fs->info.fs.writes_memory &&
+                      !fs->b.info.early_fragment_tests;
+
    /* Alpha to coverage runs in the epilog unless the main runs it */
    int location0 = dyn->cal.color_map[0] == MESA_VK_ATTACHMENT_UNUSED
                       ? -1
@@ -3864,7 +3960,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       dyn->ms.alpha_to_coverage_enable && fs &&
       !fs->info.fs.alpha_to_coverage &&
       agx_fs_epilog_covers_alpha(&fs->info.fs.epilog_key, location0);
-   bool epilog_discards = epilog_a2c ||
+   bool epilog_discards = epilog_a2c || late_bounds ||
                           desc->root.draw.force_never_in_shader ||
                           (fs && (fs->info.fs.epilog_key.write_z ||
                                   fs->info.fs.epilog_key.write_s));
@@ -3872,7 +3968,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (fs_dirty || IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
        IS_DIRTY(COLOR_ATTACHMENT_MAP) || IS_DIRTY(DS_DEPTH_TEST_ENABLE) ||
-       IS_DIRTY(DS_DEPTH_COMPARE_OP)) {
+       IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
+       gfx->key.fs_depth_bounds != gfx->depth_bounds) {
       desc->root.draw.no_epilog_discard = !epilog_discards ? ~0 : 0;
       desc->root_dirty = true;
    }
@@ -4035,8 +4132,16 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          .nr_samples_shaded = samples_shaded,
       };
 
+      if ((gfx->depth_bounds & HK_DBT_TEST) && !late_bounds) {
+         key.prolog.bounds_samples = gfx->render.tilebuffer.nr_samples;
+         key.prolog.depth_offset_B = gfx->render.tilebuffer.depth_offset_B;
+         key.prolog.bounds_root_B =
+            hk_root_descriptor_offset(depth_bounds);
+      }
+
       bool prolog_discards = has_sample_mask || key.prolog.cull_distance_size ||
-                             key.prolog.conservative;
+                             key.prolog.conservative ||
+                             key.prolog.bounds_samples;
 
       bool needs_prolog = key.prolog.statistics || prolog_discards;
 
@@ -4085,6 +4190,22 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       key.epilog.link.already_ran_zs |= nontrivial_force_early;
       key.epilog.g15 = dev->dev.params.gpu_generation >= 15;
       key.epilog.depth_never = desc->root.draw.force_never_in_shader;
+
+      if (gfx->depth_bounds) {
+         key.epilog.depth_slot = gfx->depth_bounds & HK_DBT_SLOT;
+         key.epilog.store_depth = gfx->depth_bounds & HK_DBT_STORE;
+
+         if (key.epilog.store_depth) {
+            key.epilog.depth_unorm16 =
+               gfx->render.depth_att.vk_format == VK_FORMAT_D16_UNORM;
+            key.epilog.clamp_root_B = hk_root_descriptor_offset(depth_clamp);
+         }
+
+         if (late_bounds) {
+            key.epilog.bounds_test = true;
+            key.epilog.bounds_root_B = hk_root_descriptor_offset(depth_bounds);
+         }
+      }
 
       /* A main shader built for its pipeline's one sample, alpha to coverage
        * off or run in the main (hk_fs_key::one_sample), is drawn so: both are
@@ -4150,6 +4271,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       gfx->key.fs_statistics = statistics;
       gfx->key.fs_conservative = gfx->conservative;
       gfx->key.fs_depth_never = desc->root.draw.force_never_in_shader;
+      gfx->key.fs_depth_bounds = gfx->depth_bounds;
    }
 
    /* If the vertex shader uses draw parameters, vertex uniforms are dirty every
@@ -4914,6 +5036,158 @@ hk_zls_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_zls_drop_depth_only(&cs->zls_full);
 }
 
+/*
+ * Depth bounds test on G15, which has no such test (Metal's setter for it is a
+ * trap) and whose fragment programs cannot read the depth buffer's tile. The
+ * tilebuffer keeps a copy of the stored depth in a slot of its own, which the
+ * background program loads, and the fragment prolog tests that copy
+ * (agx_nir_prolog_epilog.c, depth_bounds_test).
+ *
+ * The slot is added at the pass's first draw that tests: with no draw before
+ * it, to its stream, whose background program takes the depth's clear or load;
+ * else to a new stream, the depth stored between as in any split. A draw that
+ * writes depth leaves the slot stale, and the next draw that tests starts a new
+ * stream; one that tests too also stores its depth in the slot, for its own
+ * later fragments (store_depth_slot). A deferred renderer's light volumes, after
+ * its depth is drawn, take one split at most.
+ */
+static void
+hk_add_depth_slot(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_cs *cs = cmd->current_cs.gfx;
+
+   if (cs && cs->stats.cmds) {
+      perf_debug(cmd, "Splitting control stream for the depth bounds test");
+      hk_cmd_buffer_end_graphics(cmd);
+      cs = NULL;
+   }
+
+   render->depth_slot_stale = false;
+
+   /* The new stream's background program loads the slot */
+   if (render->tilebuffer.depth_slot)
+      return;
+
+   bool spilled = agx_tilebuffer_spills(&render->tilebuffer);
+   agx_tilebuffer_add_depth_slot(&render->tilebuffer);
+
+   if (!spilled && agx_tilebuffer_spills(&render->tilebuffer)) {
+      perf_debug(cmd, "Spilling a render target for the depth bounds test");
+      hk_decompress_spilled(cmd);
+   }
+
+   VkRenderingAttachmentInfo color[HK_MAX_RTS], depth;
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      color[i] = hk_attachment_info(&render->color_att[i]);
+   depth = hk_attachment_info(&render->depth_att);
+
+   const VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = render->area,
+      .layerCount = render->layer_count,
+      .viewMask = render->view_mask,
+      .colorAttachmentCount = render->color_att_count,
+      .pColorAttachments = color,
+      .pDepthAttachment = &depth,
+   };
+
+   bool incomplete = hk_incomplete_render_area(render);
+   bool first = cs && cs->cr.bg.main.usc == render->cr.bg.main.usc;
+
+   render->cr.bg.main = hk_build_bg_eot(cmd, &info, false, false, incomplete);
+   render->cr.eot.main = hk_build_bg_eot(cmd, &info, true, false, incomplete);
+   render->cr.bg.partial = hk_build_bg_eot(cmd, &info, false, true, incomplete);
+   render->cr.eot.partial = hk_build_bg_eot(cmd, &info, true, true, incomplete);
+
+   /* Metal's mark of a pass with no colour output is not known to run the
+    * programs a slot needs */
+   if (render->zls_args.depth_only) {
+      render->zls_args.depth_only = false;
+      hk_zls_drop_depth_only(&render->cr.zls_control);
+      hk_zls_drop_depth_only(&render->cr.zls_control_partial);
+
+      if (cs) {
+         hk_zls_drop_depth_only(&cs->cr.zls_control);
+         hk_zls_drop_depth_only(&cs->zls_full);
+      }
+   }
+
+   if (cs) {
+      cs->tib = render->tilebuffer;
+      cs->cr.bg.main = first ? render->cr.bg.main : render->cr.bg.partial;
+      cs->cr.eot.main = render->cr.eot.partial;
+      cs->cr.bg.partial = render->cr.bg.partial;
+      cs->cr.eot.partial = render->cr.eot.partial;
+   }
+
+   /* The parts and their entry programs hold the tilebuffer's layout */
+   hk_cmd_buffer_dirty_all(cmd);
+}
+
+/* The draw's depth bounds test, before the draw takes its control stream */
+static void
+hk_flush_depth_bounds(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_rendering_state *render = &gfx->render;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+
+   bool test = dyn->ds.depth.bounds_test.enable && render->depth_att.iview &&
+               dev->dev.params.gpu_generation >= 15;
+
+   /* Nothing to do for almost every draw */
+   if (!test && !render->tilebuffer.depth_slot) {
+      gfx->depth_bounds = 0;
+      return;
+   }
+
+   /* Every depth a buffer may hold passes */
+   if (test && dyn->ds.depth.bounds_test.min <= 0.0f &&
+       dyn->ds.depth.bounds_test.max >= 1.0f &&
+       (render->depth_att.vk_format == VK_FORMAT_D16_UNORM ||
+        !dev->vk.enabled_extensions.EXT_depth_range_unrestricted))
+      test = false;
+
+   if (test && (!render->tilebuffer.depth_slot || render->depth_slot_stale))
+      hk_add_depth_slot(cmd);
+
+   bool writes = gfx->ds.depth.test_enable && gfx->ds.depth.write_enable;
+
+   if (render->tilebuffer.depth_slot && writes)
+      render->depth_slot_stale = true;
+
+   if (test && writes) {
+      float range[2] = {-INFINITY, INFINITY};
+
+      if (dyn->rs.depth_clamp_enable) {
+         /* One range for every viewport: the fragment's is not known here */
+         SWAP(range[0], range[1]);
+
+         for (unsigned i = 0; i < dyn->vp.viewport_count; ++i) {
+            const VkViewport *vp = &dyn->vp.viewports[i];
+            range[0] = MIN3(range[0], vp->minDepth, vp->maxDepth);
+            range[1] = MAX3(range[1], vp->minDepth, vp->maxDepth);
+         }
+      }
+
+      struct hk_root_descriptor_table *root = &gfx->descriptors.root;
+      if (memcmp(root->depth_clamp, range, sizeof(range))) {
+         memcpy(root->depth_clamp, range, sizeof(range));
+         gfx->descriptors.root_dirty = true;
+      }
+   }
+
+   if (test && !(gfx->depth_bounds & HK_DBT_TEST))
+      gfx->descriptors.root_dirty = true;
+
+   gfx->depth_bounds = (test ? HK_DBT_TEST : 0) |
+                       (test && writes ? HK_DBT_STORE : 0) |
+                       (render->tilebuffer.depth_slot ? HK_DBT_SLOT : 0);
+}
+
 static struct hk_cs *
 hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                    const struct agx_draw *draw)
@@ -4922,14 +5196,16 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
 
-   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
 
+   hk_update_ds(cmd);
+   hk_flush_depth_bounds(cmd);
+
+   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
    if (!cs)
       return NULL;
 
-   hk_update_ds(cmd);
    gfx->render.zs_access |= hk_zs_access(cmd);
    hk_zls_draw(cmd, cs);
 
