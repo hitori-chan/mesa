@@ -924,7 +924,7 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
            " candidates (%" PRIu64 " after a suspension); refused: barrier %" PRIu64 " event %" PRIu64
            " pass %" PRIu64 " targets %" PRIu64 " clear %" PRIu64
            " store-none %" PRIu64 " stream %" PRIu64 " stores %" PRIu64
-           " release %" PRIu64
+           " inputs %" PRIu64 " release %" PRIu64
            "; across command buffers joined %" PRIu64 " of %" PRIu64
            " candidates; refused: head %" PRIu64 " barrier %" PRIu64
            " pass %" PRIu64 " render %" PRIu64 " release %" PRIu64 "%s\n",
@@ -932,7 +932,7 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
            c[HK_RPM_BARRIER],
            c[HK_RPM_EVENT], c[HK_RPM_PASS], c[HK_RPM_TARGETS], c[HK_RPM_CLEAR],
            c[HK_RPM_STORE_NONE], c[HK_RPM_STREAM], c[HK_RPM_STORES],
-           c[HK_RPM_RELEASE], c[HK_RPM_XJOINED], c[HK_RPM_XCANDIDATE],
+           c[HK_RPM_INPUTS], c[HK_RPM_RELEASE], c[HK_RPM_XJOINED], c[HK_RPM_XCANDIDATE],
            c[HK_RPM_XHEAD], c[HK_RPM_XBARRIER], c[HK_RPM_XPASS],
            c[HK_RPM_XSTREAM], c[HK_RPM_XRELEASE],
            final ? " (end)" : "");
@@ -1470,7 +1470,8 @@ hk_rp_merge_ops(const VkRenderingInfo *info, bool incomplete_render_area,
  * VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT (which a feedback loop
  * needs: VUID-VkRenderingAttachmentInfo-imageView-10780). None of the pass's
  * commands may access such an attachment other than as an attachment
- * (VUID-vkCmdDraw-None-10795, 10796, 10797), and a later command that does
+ * (VUID-vkCmdDraw-None-10795, 10796, 10797; as an input attachment they may,
+ * which hk_chain_reads_attachments sees), and a later command that does
  * waits for the pass's own stores through a barrier after the pass: a
  * barrier before it that makes the attachment's memory available to such
  * accesses orders nothing that joining the pass to the one before moves

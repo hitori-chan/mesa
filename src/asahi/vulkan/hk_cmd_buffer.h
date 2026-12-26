@@ -863,8 +863,10 @@ struct hk_cs {
       VkPipelineStageFlags2 reach;
    } xrpm;
 
-   /* VDM: a draw's fragment shader writes memory */
+   /* VDM: a draw's fragment shader writes memory, and reads input
+    * attachments */
    bool fs_stores;
+   bool fs_input_attachments;
 
    /* VDM: the ZLS word before hk_trim_zls, and the depth and stencil
     * accesses of its pass's draws (HK_ZS_*; all of its attachments' for a
