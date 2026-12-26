@@ -198,7 +198,9 @@ uint32_t agx_g15_minlod(void);
  * than 8 halves (agx_register_allocate); join, a join's live-in values where
  * its dominator had them (reserve_live_in); split, a vector split into a
  * join's sources where the join's other sources are (pick_regs); edge, no
- * register held back for the copies between slots (emit_edge_copies) */
+ * register held back for the copies between slots (emit_edge_copies); immonce,
+ * an edge's constant moved once for every slot it goes to
+ * (copy_constants_once) */
 enum agx_g15_spill {
    AGX_G15_SPILL_ST   = BITFIELD_BIT(0),
    AGX_G15_SPILL_SWAP = BITFIELD_BIT(1),
@@ -213,6 +215,7 @@ enum agx_g15_spill {
    AGX_G15_SPILL_WAR = BITFIELD_BIT(10),
    AGX_G15_SPILL_NEARPHI = BITFIELD_BIT(11),
    AGX_G15_SPILL_EDGE = BITFIELD_BIT(12),
+   AGX_G15_SPILL_IMMONCE = BITFIELD_BIT(13),
 };
 
 #define AGX_G15_SPILL_DEFAULT                                                  \
@@ -220,7 +223,7 @@ enum agx_g15_spill {
     AGX_G15_SPILL_WANT | AGX_G15_SPILL_PACK | AGX_G15_SPILL_IMMPHI |          \
     AGX_G15_SPILL_FAR | AGX_G15_SPILL_TOP | AGX_G15_SPILL_JOIN |             \
     AGX_G15_SPILL_SPLIT | AGX_G15_SPILL_WAR | AGX_G15_SPILL_NEARPHI |         \
-    AGX_G15_SPILL_EDGE)
+    AGX_G15_SPILL_EDGE | AGX_G15_SPILL_IMMONCE)
 
 /* AGX_G15_PRE, the preamble's code beside Apple's constant programs (default
  * all; none turns them off): scal, a uniform store of each element, not of a
