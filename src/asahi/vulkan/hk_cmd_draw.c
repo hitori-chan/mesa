@@ -2519,9 +2519,15 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
     */
    bool epilog_stop = (key->nr_samples_shaded == 0);
 
+   struct agx_fs_epilog_key epilog_key = key->epilog;
+   if (agx_fs_epilog_reads_z(&epilog_key)) {
+      epilog_key.cf_base = MAX2(shader->b.info.varyings.fs.nr_cf,
+                                prolog ? prolog->info.varyings.fs.nr_cf : 0);
+   }
+
    struct agx_shader_part *epilog = hk_get_prolog_epilog(
-      dev, &key->epilog, sizeof(key->epilog), agx_nir_fs_epilog, true,
-      epilog_stop, 0, key->epilog.nr_samples);
+      dev, &epilog_key, sizeof(epilog_key), agx_nir_fs_epilog, true,
+      epilog_stop, epilog_key.cf_base, epilog_key.nr_samples);
 
    struct hk_linked_shader *linked =
       hk_fast_link(dev, true, shader, prolog, epilog, key->nr_samples_shaded,

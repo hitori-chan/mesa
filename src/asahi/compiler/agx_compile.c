@@ -1758,6 +1758,38 @@ agx_test_releases_fence_g15(agx_builder *b, nir_intrinsic_instr *instr)
    return ops == 1;
 }
 
+/* Whether no depth or stencil output follows in this program on any path, so
+ * that fence 1 may be released after this one. A program that writes each
+ * sample's own has several, its sample loop unrolled: a release after the first
+ * would let a later fragment test the other samples too early.
+ */
+static bool
+agx_last_store_zs(nir_intrinsic_instr *instr)
+{
+   nir_block *block = instr->instr.block;
+   if (block->cf_node.parent->type != nir_cf_node_function)
+      return false;
+
+   for (nir_instr *i = nir_instr_next(&instr->instr); i;
+        i = nir_instr_next(i)) {
+      if (i->type == nir_instr_type_intrinsic &&
+          nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_store_zs_agx)
+         return false;
+   }
+
+   for (nir_block *next = nir_block_cf_tree_next(block); next;
+        next = nir_block_cf_tree_next(next)) {
+      nir_foreach_instr(i, next) {
+         if (i->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(i)->intrinsic ==
+                nir_intrinsic_store_zs_agx)
+            return false;
+      }
+   }
+
+   return true;
+}
+
 static agx_instr *
 agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
 {
@@ -1811,10 +1843,10 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
 
    agx_instr *I = agx_zs_emit(b, word, zs, base);
 
-   /* Apple's shader releases fence 1 right after its zs_emit. A sample loop
+   /* Apple's shader releases fence 1 right after its last zs_emit. A sample loop
     * waits again in its next pass, so it leaves the fence to the trailer.
     */
-   if (!b->shader->key->fs.inside_sample_loop) {
+   if (!b->shader->key->fs.inside_sample_loop && agx_last_store_zs(instr)) {
       agx_signal_pix(b, 0x1);
       b->shader->out->pix_signal_mask |= 0x1;
    }

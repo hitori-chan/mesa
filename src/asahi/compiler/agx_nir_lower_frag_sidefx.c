@@ -76,7 +76,8 @@ stencil_with_z(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 /* G15's zs_emit writes no stencil alone (its stencil-only code, 0, leaves the
  * stencil as it was on the hardware), so a shader that writes only stencil
- * also writes its own depth, as for side effects above.
+ * also writes its own depth, as for side effects above; the epilog interpolates
+ * it for each sample (writes_interpolated_depth).
  */
 bool
 agx_nir_lower_stencil_only_g15(nir_shader *s)

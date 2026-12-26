@@ -606,6 +606,21 @@ shared_product_last(nir_builder *b, nir_alu_instr *alu, void *data)
    return true;
 }
 
+/* The depth interpolated at the sample the epilog runs for */
+static nir_def *
+load_sample_z(nir_builder *b)
+{
+   b->shader->info.fs.uses_sample_shading = true;
+
+   nir_def *bary = nir_load_barycentric_at_sample(
+      b, 32, nir_load_sample_id(b), .interp_mode = INTERP_MODE_NOPERSPECTIVE);
+
+   return nir_load_interpolated_input(
+      b, 1, 32, bary, nir_imm_int(b, 0), .component = 2,
+      .dest_type = nir_type_float32, .io_semantics.location = VARYING_SLOT_POS,
+      .io_semantics.num_slots = 1);
+}
+
 void
 agx_nir_fs_epilog(nir_builder *b, const void *key_)
 {
@@ -745,9 +760,12 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
    bool write_z = key->link.write_z || key->depth_never;
 
    if (write_z || key->link.write_s) {
-      nir_def *z = key->depth_never
-                      ? nir_imm_float(b, NAN)
-                      : nir_load_exported_agx(b, 1, 32, .base = AGX_ABI_FOUT_Z);
+      /* The main shader's interpolated depth is the pixel centre's */
+      nir_def *z =
+         key->depth_never             ? nir_imm_float(b, NAN)
+         : agx_fs_epilog_reads_z(key) ? load_sample_z(b)
+                                      : nir_load_exported_agx(
+                                           b, 1, 32, .base = AGX_ABI_FOUT_Z);
 
       nir_store_zs_agx(
          b, nir_imm_intN_t(b, 0xFF, 16), z,
@@ -934,6 +952,8 @@ lower_output_to_epilog(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       unsigned base = nir_intrinsic_base(intr);
       info->write_z = !!(base & 1);
       info->write_s = !!(base & 2);
+      info->interpolated_z =
+         info->write_z && b->shader->info.fs.writes_interpolated_depth;
 
       if (info->write_z)
          nir_export_agx(b, intr->src[1].ssa, .base = AGX_ABI_FOUT_Z);

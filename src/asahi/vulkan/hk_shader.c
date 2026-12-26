@@ -3340,10 +3340,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       shader->info.fs.interp.flat =
          ~(nir->info.linear_varyings | nir->info.perspective_varyings);
 
-      if (dev->dev.params.gpu_generation >= 15) {
-         NIR_PASS(_, nir, agx_nir_lower_stencil_only_g15);
+      if (dev->dev.params.gpu_generation >= 15)
          NIR_PASS(_, nir, agx_nir_lower_late_tests_g15);
-      }
 
       /* A one-sample pipeline's alpha to coverage, in the main shader */
       bool a2c_main = false;
@@ -3734,6 +3732,10 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
          nir_discard_if(&b, nir_imm_false(&b));
          nir->info.fs.uses_discard = true;
       }
+
+      /* Its depth is the sample's under sample shading (the lowering below) */
+      if (dev->dev.params.gpu_generation >= 15)
+         NIR_PASS(_, nir, agx_nir_lower_stencil_only_g15);
 
       NIR_PASS(_, nir, agx_nir_lower_bary_coord);
       NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, false);
