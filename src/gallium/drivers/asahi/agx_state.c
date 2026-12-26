@@ -2598,10 +2598,16 @@ agx_update_fs(struct agx_batch *batch)
                                         b.alpha_src_factor, b.alpha_dst_factor);
    }
 
-   link_key.epilog.fs.blend.alpha_to_coverage &= msaa;
+   link_key.epilog.fs.blend.alpha_to_coverage &=
+      msaa && agx_fs_epilog_covers_alpha(&link_key.epilog.fs.link,
+                                         link_key.epilog.fs.remap[0]);
 
-   /* The main shader must not run tests if the epilog will */
-   bool epilog_discards = link_key.epilog.fs.blend.alpha_to_coverage;
+   /* The main shader and the prolog must not run tests if the epilog will: with
+    * alpha to coverage, or by its depth or stencil output
+    */
+   bool epilog_discards = link_key.epilog.fs.blend.alpha_to_coverage ||
+                          link_key.epilog.fs.link.write_z ||
+                          link_key.epilog.fs.link.write_s;
    batch->uniforms.no_epilog_discard = !epilog_discards ? ~0 : 0;
 
    bool prolog_discards = (link_key.prolog.fs.api_sample_mask != 0xff ||
