@@ -1007,7 +1007,7 @@ join_source(struct ra_ctx *rctx)
 
 /* Each block's immediate dominator (Cooper, Harvey and Kennedy): the blocks are
  * in source order, where a dominator precedes what it dominates */
-static agx_block **
+agx_block **
 agx_idoms(agx_context *ctx)
 {
    agx_block **idom = calloc(ctx->num_blocks, sizeof(*idom));
