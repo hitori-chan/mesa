@@ -3729,6 +3729,8 @@ hk_fs_key_dirty(const struct hk_graphics_state *gfx,
     * (hk_cmd_buffer_dirty_render_pass) */
    return vgt_dirty || fs_dirty || gfx->key.fs_statistics != statistics ||
           gfx->key.fs_conservative != gfx->conservative ||
+          gfx->key.fs_depth_never !=
+             (bool)gfx->descriptors.root.draw.force_never_in_shader ||
           IS_DIRTY(MS_RASTERIZATION_SAMPLES) || IS_DIRTY(MS_SAMPLE_MASK) ||
           IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
           IS_DIRTY(MS_ALPHA_TO_ONE_ENABLE) || IS_DIRTY(CB_LOGIC_OP) ||
@@ -3811,7 +3813,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       desc->root.draw.force_never_in_shader =
          z_test && dyn->ds.depth.compare_op == VK_COMPARE_OP_NEVER && fs &&
-         fs->info.fs.writes_memory;
+         fs->info.fs.writes_memory && !fs->b.info.early_fragment_tests;
 
       desc->root_dirty = true;
    }
@@ -3830,12 +3832,14 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       !fs->info.fs.alpha_to_coverage &&
       agx_fs_epilog_covers_alpha(&fs->info.fs.epilog_key, location0);
    bool epilog_discards = epilog_a2c ||
+                          desc->root.draw.force_never_in_shader ||
                           (fs && (fs->info.fs.epilog_key.write_z ||
                                   fs->info.fs.epilog_key.write_s));
    epilog_discards &= !nontrivial_force_early;
 
    if (fs_dirty || IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
-       IS_DIRTY(COLOR_ATTACHMENT_MAP)) {
+       IS_DIRTY(COLOR_ATTACHMENT_MAP) || IS_DIRTY(DS_DEPTH_TEST_ENABLE) ||
+       IS_DIRTY(DS_DEPTH_COMPARE_OP)) {
       desc->root.draw.no_epilog_discard = !epilog_discards ? ~0 : 0;
       desc->root_dirty = true;
    }
@@ -4047,6 +4051,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
       key.epilog.link.already_ran_zs |= nontrivial_force_early;
       key.epilog.g15 = dev->dev.params.gpu_generation >= 15;
+      key.epilog.depth_never = desc->root.draw.force_never_in_shader;
 
       /* A main shader built for its pipeline's one sample, alpha to coverage
        * off or run in the main (hk_fs_key::one_sample), is drawn so: both are
@@ -4111,6 +4116,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_update_fast_linked(cmd, fs, &key);
       gfx->key.fs_statistics = statistics;
       gfx->key.fs_conservative = gfx->conservative;
+      gfx->key.fs_depth_never = desc->root.draw.force_never_in_shader;
    }
 
    /* If the vertex shader uses draw parameters, vertex uniforms are dirty every

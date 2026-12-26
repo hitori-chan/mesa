@@ -398,6 +398,12 @@ struct agx_fs_epilog_key {
    /* G15: texture handles count 32 B entries, spilled render targets are
     * read by a fetch (agx_tilebuffer_layout::g15) */
    bool g15;
+
+   /* The depth test is NEVER and the shader has side effects, its tests late.
+    * The hardware would drop the draw, so it tests ALWAYS and the epilog writes
+    * NaN, which fails.
+    */
+   bool depth_never;
 };
 
 /* Whether an epilog with alpha to coverage takes it from a colour, and so runs
