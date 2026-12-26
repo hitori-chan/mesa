@@ -415,7 +415,8 @@ struct hk_rendering_state {
    uint8_t zs_access;
    uint32_t nr_gfx_cs;
 
-   /* A barrier came in the pass: a resumed one with no stream yet does not
+   /* A barrier came in the pass, or before it in a part with no stream
+    * (hk_cmd_buffer::resume_apart): a resumed one with no stream yet does not
     * join the suspended one's render (hk_cs::resumes) */
    bool barrier;
 
@@ -1102,6 +1103,12 @@ struct hk_cmd_buffer {
     * (rendered) */
    bool tail_dep, tail_soft, rendered;
    VkPipelineStageFlags2 tail_avail;
+
+   /* The render pass instance suspended last has no control stream in its last
+    * part, and that part began it or had a barrier: the part that resumes it
+    * joins no render before it (hk_cs::resumes; in a later command buffer,
+    * hk_chain_apart). */
+   bool resume_apart;
 
    /* rpmerge: the render pass instance that ended last, which
     * the next may continue as one render (hk_rp_merge_begin) */
