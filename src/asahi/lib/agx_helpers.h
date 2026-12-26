@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <math.h>
 #include <stdbool.h>
 #include "asahi/compiler/agx_compile.h"
 #include "asahi/compiler/agx_nir_texture.h"
@@ -283,6 +284,17 @@ agx_pack_pbe_g15_software(void *out, const struct ail_layout *layout,
          cfg.layer_stride = layout->layer_stride_B;
       }
    }
+}
+
+/* A depth as D16 stores it: the exact product rounded to nearest, as the
+ * hardware rounds a drawn one (agx_nir_prolog_epilog.c, depth_as_unorm16), so
+ * that a clear and a draw at one depth store one value. The product of a float
+ * and 65535 is exact in double, and rounded in float it is a step off for 1
+ * depth in 770. */
+static inline uint16_t
+agx_depth_to_unorm16(float z)
+{
+   return z > 0.0f ? (uint16_t)floor(MIN2(z, 1.0f) * 65535.0 + 0.5) : 0;
 }
 
 static inline enum agx_zls_tiling

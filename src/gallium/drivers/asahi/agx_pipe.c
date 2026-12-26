@@ -1609,10 +1609,7 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
          }
 
          if (zres->base.format == PIPE_FORMAT_Z16_UNORM) {
-            const float scale = 0xffff;
-            c->isp_bgobjdepth =
-               (uint16_t)(SATURATE(clear_depth) * scale + 0.5f);
-
+            c->isp_bgobjdepth = agx_depth_to_unorm16(clear_depth);
             c->flags |= DRM_ASAHI_RENDER_DBIAS_IS_INT;
          } else {
             c->isp_bgobjdepth = fui(clear_depth);

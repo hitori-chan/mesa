@@ -61,10 +61,11 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
 
          enum pipe_format format = view_format ? view_format : layout->format;
          bool stencil = format == PIPE_FORMAT_S8_UINT;
+         bool depth16 = format == PIPE_FORMAT_Z16_UNORM;
 
          if (stencil) {
             format = PIPE_FORMAT_R8_UINT;
-         } else if (format == PIPE_FORMAT_Z16_UNORM) {
+         } else if (depth16) {
             format = PIPE_FORMAT_R16_UNORM;
          } else if (format == PIPE_FORMAT_Z32_FLOAT) {
             format = PIPE_FORMAT_R32_FLOAT;
@@ -76,6 +77,9 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
 
          uint32_t c[4];
          util_format_pack_rgba(format, c, &clear_value[stencil ? 1 : 0], 1);
+
+         if (depth16)
+            c[0] = agx_depth_to_unorm16(uif(clear_value[0]));
 
          unsigned blocksize_B = util_format_get_blocksize(format);
          assert(util_is_power_of_two_nonzero(blocksize_B) && blocksize_B <= 16);
