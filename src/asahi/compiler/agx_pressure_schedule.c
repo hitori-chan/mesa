@@ -145,41 +145,6 @@ mem_space(const struct sched_ctx *s, const agx_instr *I)
    }
 }
 
-/*
- * Whether an instruction's result depends on which lanes run beside its own.
- * A kill changes that: a quad whose last live pixel it takes ends there and
- * then, so a ballot moved below the kill misses lanes that ran when the program
- * took it, and one moved above counts lanes that had left. The derivatives, the
- * sample mask and the helper lanes' register are of the coverage class already.
- */
-static bool
-reads_other_lanes(const agx_instr *I)
-{
-   switch (I->op) {
-   case AGX_OPCODE_BALLOT:
-   case AGX_OPCODE_ICMP_BALLOT:
-   case AGX_OPCODE_FCMP_BALLOT:
-   case AGX_OPCODE_QUAD_BALLOT:
-   case AGX_OPCODE_ICMP_QUAD_BALLOT:
-   case AGX_OPCODE_FCMP_QUAD_BALLOT:
-   case AGX_OPCODE_SIMD_REDUCE:
-   case AGX_OPCODE_SIMD_PREFIX:
-   case AGX_OPCODE_QUAD_REDUCE:
-   case AGX_OPCODE_QUAD_PREFIX:
-   case AGX_OPCODE_SHUFFLE:
-   case AGX_OPCODE_SHUFFLE_XOR:
-   case AGX_OPCODE_SHUFFLE_UP:
-   case AGX_OPCODE_SHUFFLE_DOWN:
-   case AGX_OPCODE_QUAD_SHUFFLE:
-   case AGX_OPCODE_QUAD_SHUFFLE_XOR:
-   case AGX_OPCODE_QUAD_SHUFFLE_UP:
-   case AGX_OPCODE_QUAD_SHUFFLE_DOWN:
-      return true;
-   default:
-      return false;
-   }
-}
-
 /* last_write is all NULL on entry and on return */
 static struct dag *
 create_dag(agx_context *ctx, agx_block *block, void *memctx,
@@ -253,8 +218,7 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
          dep = AGX_SCHEDULE_CLASS_LOAD;
 
       bool barrier = dep == AGX_SCHEDULE_CLASS_BARRIER;
-      bool discards =
-         I->op == AGX_OPCODE_SAMPLE_MASK || I->op == AGX_OPCODE_ZS_EMIT;
+      bool discards = agx_may_kill(I);
 
       if (dep == AGX_SCHEDULE_CLASS_STORE)
          add_dep(node, memory_load);
@@ -286,7 +250,7 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
       if (dep == AGX_SCHEDULE_CLASS_COVERAGE || barrier)
          serialize(node, &coverage);
 
-      if (reads_other_lanes(I)) {
+      if (agx_reads_other_lanes(I)) {
          add_dep(node, kill);
          util_dynarray_append(&lanes, node);
       } else if (discards) {
