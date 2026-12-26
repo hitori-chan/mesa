@@ -15,7 +15,8 @@
 /* A shader run for one invocation: ALU, ifs, loops and phis, its inputs
  * unit_test_uniform_input (shared, shifted right by the base) and
  * unit_test_divergent_input (own), its results unit_test_output. A
- * load_constant_agx and a txf read, and a store_agx writes, eight words. */
+ * load_constant_agx and a txf read, and a store_agx writes, eight words. A
+ * texture's handle and a derivative are some function of what they read. */
 class NirRun {
  public:
    struct result {
@@ -109,6 +110,10 @@ class NirRun {
             nir_tex_instr *tex = nir_instr_as_tex(instr);
             nir_def *at = nir_get_tex_src(tex, nir_tex_src_coord);
             uint32_t x = s.v.at(at)[0].u32, y = s.v.at(at)[1].u32;
+            nir_def *handle = nir_get_tex_src(tex, nir_tex_src_texture_handle);
+
+            if (handle)
+               y ^= s.v.at(handle)[0].u32;
 
             s.v[&tex->def].clear();
             for (unsigned c = 0; c < tex->def.num_components; ++c)
@@ -136,6 +141,31 @@ class NirRun {
                s.v[&intr->def] =
                   value(1, nir_const_value_for_uint(s.memory[x % 8], 32));
                ++s.r.reads;
+            } else if (intr->intrinsic == nir_intrinsic_bindless_image_load) {
+               nir_def *at = intr->src[1].ssa;
+               uint32_t x = s.v.at(at)[0].u32, y = s.v.at(at)[1].u32;
+
+               y ^= s.v.at(intr->src[0].ssa)[0].u32;
+               s.v[&intr->def].clear();
+               for (unsigned c = 0; c < intr->def.num_components; ++c)
+                  s.v[&intr->def].push_back(nir_const_value_for_uint(
+                     s.memory[(x + c) % 8] * 31 + y, 32));
+               ++s.r.reads;
+            } else if (intr->intrinsic ==
+                       nir_intrinsic_bindless_image_base_agx) {
+               uint64_t base = s.v.at(intr->src[1].ssa)[0].u64;
+               s.v[&intr->def] = value(
+                  1,
+                  nir_const_value_for_uint(s.v.at(intr->src[0].ssa)[0].u32 * 5 +
+                                              (uint32_t)(base ^ (base >> 32)),
+                                           32));
+            } else if (intr->intrinsic == nir_intrinsic_ddx_coarse ||
+                       intr->intrinsic == nir_intrinsic_ddy_coarse) {
+               bool y = intr->intrinsic == nir_intrinsic_ddy_coarse;
+               s.v[&intr->def] = value(
+                  1,
+                  nir_const_value_for_uint(
+                     (s.v.at(intr->src[0].ssa)[0].u32 >> y) * 0x9e3779b1, 32));
             } else if (intr->intrinsic == nir_intrinsic_store_agx) {
                uint32_t x = s.v.at(intr->src[2].ssa)[0].u32;
                s.memory[x % 8] = s.v.at(intr->src[0].ssa)[0].u32;
