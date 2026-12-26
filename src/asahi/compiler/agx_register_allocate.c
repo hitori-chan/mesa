@@ -2008,6 +2008,24 @@ emit_edge_copies(agx_context *ctx, agx_builder *b, agx_block *block,
    agx_emit_parallel_copies_temp(b, copies, nr_regs,
                                  ctx->max_used_register_slots, cycle_temp);
 
+   /* AGX_G15_SPILL=immonce: a constant that a register takes on this edge goes
+    * to the slots from there */
+   agx_index *constant = calloc(nr, sizeof(*constant));
+
+   for (unsigned i = 0;
+        i < nr_mem && (agx_g15_spill() & AGX_G15_SPILL_IMMONCE); ++i) {
+      agx_index src = constant[i] = mem[i].src;
+
+      for (unsigned j = 0; j < nr_regs && !src.memory; ++j) {
+         if (copies[j].src.type == src.type &&
+             copies[j].src.value == src.value &&
+             copies[j].src.size == src.size) {
+            mem[i].src = agx_register(copies[j].dest, src.size);
+            break;
+         }
+      }
+   }
+
    for (unsigned r = 0; r < bound; ++r) {
       uint32_t v = block->reg_to_ssa_out[RA_GPR][r];
       if (v != ~0u && u_sparse_bitset_test(&succ->live_in, v))
@@ -2051,6 +2069,16 @@ emit_edge_copies(agx_context *ctx, agx_builder *b, agx_block *block,
             MAX2(ctx->scratch_size_B, ctx->spill_base_B + (slot[i] + 2) * 2);
          agx_mov_to(b, agx_memory_register(slot[i], AGX_SIZE_32),
                     agx_register(temp[i], AGX_SIZE_32));
+
+         /* The copies write the pair before the constants' turn: what was to
+          * be read there comes from the constant itself */
+         for (unsigned j = 0; j < nr_mem; ++j) {
+            if (mem[j].src.type == AGX_INDEX_REGISTER && !mem[j].src.memory &&
+                mem[j].src.value < temp[i] + 2 &&
+                mem[j].src.value + agx_size_align_16(mem[j].src.size) >
+                   temp[i])
+               mem[j].src = constant[j];
+         }
       }
 
       BITSET_SET_COUNT(busy, temp[i], 2);
@@ -2067,6 +2095,7 @@ emit_edge_copies(agx_context *ctx, agx_builder *b, agx_block *block,
       }
    }
 
+   free(constant);
    free(mem);
 }
 

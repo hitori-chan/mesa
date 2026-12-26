@@ -3,6 +3,7 @@
  */
 
 #include <map>
+#include <random>
 #include "agx_debug.h"
 #include "agx_test.h"
 
@@ -14,6 +15,11 @@
 class SpillEdge : public testing::TestWithParam<bool> {
  protected:
    SpillEdge()
+   {
+      init();
+   }
+
+   void init()
    {
       mem_ctx = ralloc_context(NULL);
       key.dev.gpu_generation = 15;
@@ -45,6 +51,26 @@ class SpillEdge : public testing::TestWithParam<bool> {
    /* The first phis have one source on both sides, for the spiller to keep in
     * registers past the edges, as many as the smaller file holds */
    static const unsigned SAME = 63;
+
+   /* The right side's constant for each phi, or negative */
+   int constant[NR];
+
+   void constants(bool shared)
+   {
+      for (unsigned i = 0; i < NR; ++i) {
+         unsigned every = shared ? 10 : 30;
+         bool c = i >= SAME && i + 1 != NR && i % every == every - 1;
+         constant[i] = !c ? -1 : shared ? 7 : (int)i;
+      }
+   }
+
+   /* Whether a slot past the allocator's is where a pair was saved */
+   bool saved()
+   {
+      return ctx->scratch_size_B > ctx->spill_base_B + ctx->edge_save_slot * 2;
+   }
+
+   void join();
 
    void *mem_ctx;
    struct agx_shader_key key = {};
@@ -124,23 +150,24 @@ class SpillEdge : public testing::TestWithParam<bool> {
 
 /* The slots' copies on one side are cycles of two and longer, on the other a
  * chain with constants and a uniform at its end */
-TEST_P(SpillEdge, JoinOfMoreThanTheFile)
+void
+SpillEdge::join()
 {
    agx_block *entry = agx_start_block(ctx);
    agx_block *left = agx_test_block(ctx);
    agx_block *right = agx_test_block(ctx);
-   agx_block *join = agx_test_block(ctx);
+   agx_block *after = agx_test_block(ctx);
    agx_block_add_successor(entry, left);
    agx_block_add_successor(entry, right);
-   agx_block_add_successor(left, join);
-   agx_block_add_successor(right, join);
+   agx_block_add_successor(left, after);
+   agx_block_add_successor(right, after);
 
    agx_index v[NR], phi[NR];
    for (unsigned i = 0; i < NR; ++i)
       v[i] = agx_mov(b, agx_uniform(2 * i, AGX_SIZE_32));
 
    unsigned from_left[NR], from_right[NR];
-   b->cursor = agx_after_block(join);
+   b->cursor = agx_after_block(after);
 
    for (unsigned i = 0; i < NR; ++i) {
       from_left[i] = i < SAME ? i : SAME + (i - SAME + 7) % (NR - SAME);
@@ -152,8 +179,8 @@ TEST_P(SpillEdge, JoinOfMoreThanTheFile)
 
       if (i + 1 == NR)
          I->src[1] = agx_uniform(2 * NR, AGX_SIZE_32);
-      else if (i >= SAME && i % 30 == 29)
-         I->src[1] = agx_immediate(i);
+      else if (constant[i] >= 0)
+         I->src[1] = agx_immediate(constant[i]);
       else
          I->src[1] = v[from_right[i]];
    }
@@ -167,10 +194,6 @@ TEST_P(SpillEdge, JoinOfMoreThanTheFile)
    agx_ra(ctx);
    ASSERT_FALSE(ctx->ra_failed);
 
-   /* A slot past the allocator's is where a pair is saved */
-   EXPECT_EQ(ctx->scratch_size_B > ctx->spill_base_B + ctx->edge_save_slot * 2,
-             GetParam());
-
    for (unsigned side = 0; side < 2; ++side) {
       reg.clear();
       stack.clear();
@@ -179,7 +202,7 @@ TEST_P(SpillEdge, JoinOfMoreThanTheFile)
 
       run(entry);
       run(side ? right : left);
-      run(join);
+      run(after);
 
       EXPECT_GT(stores, 0u);
       ASSERT_EQ(read.size(), 2 * NR);
@@ -187,8 +210,8 @@ TEST_P(SpillEdge, JoinOfMoreThanTheFile)
       for (unsigned i = 0; i < NR; ++i) {
          unsigned lo, hi;
 
-         if (side && i >= SAME && i % 30 == 29 && i + 1 != NR) {
-            lo = i;
+         if (side && constant[i] >= 0) {
+            lo = constant[i];
             hi = 0;
          } else {
             unsigned u = 2 * (side ? from_right[i] : from_left[i]);
@@ -199,6 +222,61 @@ TEST_P(SpillEdge, JoinOfMoreThanTheFile)
          EXPECT_EQ(read[2 * i], lo) << "side " << side << " phi " << i;
          EXPECT_EQ(read[2 * i + 1], hi) << "side " << side << " phi " << i;
       }
+   }
+}
+
+TEST_P(SpillEdge, JoinOfMoreThanTheFile)
+{
+   constants(false);
+   join();
+   EXPECT_EQ(saved(), GetParam());
+}
+
+/* AGX_G15_SPILL=immonce: a slot takes the constant from a register that takes
+ * it too, with no move of its own */
+TEST_P(SpillEdge, OneConstantForSeveralSlots)
+{
+   constants(true);
+   join();
+
+   if (agx_g15_spill() & AGX_G15_SPILL_IMMONCE) {
+      agx_block *right = list_entry(agx_start_block(ctx)->link.next->next,
+                                    agx_block, link);
+      unsigned moves = 0;
+
+      agx_foreach_instr_in_block(right, I)
+         moves += I->op == AGX_OPCODE_MOV_IMM && I->imm == 7;
+
+      /* 69 to 109 take it, some of them in registers */
+      EXPECT_LT(moves, 5u);
+   }
+}
+
+/* A few constants for any phis, in registers and slots: where the copies save a
+ * pair for themselves, not one that a constant is still to be read from */
+TEST_P(SpillEdge, ConstantsAnywhere)
+{
+   unsigned pairs = 0;
+
+   for (unsigned seed = 0; seed < 300 && !HasFailure(); ++seed) {
+      if (seed) {
+         ralloc_free(mem_ctx);
+         init();
+      }
+
+      std::mt19937 rng(seed);
+      unsigned one_in = 2 + rng() % 12;
+      for (unsigned i = 0; i < NR; ++i)
+         constant[i] = i + 1 != NR && rng() % one_in == 0 ? 7 + rng() % 3 : -1;
+
+      join();
+      pairs += saved();
+      if (HasFailure())
+         ADD_FAILURE() << "seed " << seed;
+   }
+
+   if (GetParam()) {
+      EXPECT_GT(pairs, 0u);
    }
 }
 
