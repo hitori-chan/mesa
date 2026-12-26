@@ -1841,6 +1841,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
     * XXX: perf. */
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_buffer_end_graphics(cmd);
+
+   /* In a render pass, what follows may read its attachments from memory */
+   cmd->state.gfx.render.barrier = true;
+
    hk_zero_initialized_transitions(cmd, pDependencyInfo);
 }
 
@@ -2729,7 +2733,7 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* The first stream of a render pass instance that resumes one suspended
     * before it: a submission may run the two as one render (hk_queue.c) */
    cs->resumes = (render->flags & VK_RENDERING_RESUMING_BIT) &&
-                 render->nr_gfx_cs == 0;
+                 render->nr_gfx_cs == 0 && !render->barrier;
    cs->merge_prev = render->merge && render->nr_gfx_cs == 0;
    cs->merge_order = render->merge_order;
    render->nr_gfx_cs++;
