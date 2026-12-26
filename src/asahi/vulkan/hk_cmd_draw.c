@@ -3953,13 +3953,9 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                       !fs->b.info.early_fragment_tests;
 
    /* Alpha to coverage runs in the epilog unless the main runs it */
-   int location0 = dyn->cal.color_map[0] == MESA_VK_ATTACHMENT_UNUSED
-                      ? -1
-                      : dyn->cal.color_map[0];
-   bool epilog_a2c =
-      dyn->ms.alpha_to_coverage_enable && fs &&
-      !fs->info.fs.alpha_to_coverage &&
-      agx_fs_epilog_covers_alpha(&fs->info.fs.epilog_key, location0);
+   bool epilog_a2c = dyn->ms.alpha_to_coverage_enable && fs &&
+                     !fs->info.fs.alpha_to_coverage &&
+                     agx_fs_epilog_covers_alpha(&fs->info.fs.epilog_key);
    bool epilog_discards = epilog_a2c || late_bounds ||
                           desc->root.draw.force_never_in_shader ||
                           (fs && (fs->info.fs.epilog_key.write_z ||
@@ -3967,8 +3963,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    epilog_discards &= !nontrivial_force_early;
 
    if (fs_dirty || IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
-       IS_DIRTY(COLOR_ATTACHMENT_MAP) || IS_DIRTY(DS_DEPTH_TEST_ENABLE) ||
-       IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
+       IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
        gfx->key.fs_depth_bounds != gfx->depth_bounds) {
       desc->root.draw.no_epilog_discard = !epilog_discards ? ~0 : 0;
       desc->root_dirty = true;

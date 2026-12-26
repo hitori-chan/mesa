@@ -440,14 +440,13 @@ struct agx_fs_epilog_key {
 };
 
 /* Whether an epilog with alpha to coverage takes it from a colour, and so runs
- * the tests: it does nothing where the shader writes no colour to attachment 0,
- * which has the output at LOCATION (negative: none).
+ * the tests: the alpha is that of the output at location 0, whichever attachment
+ * receives it, and without that output there is nothing to do.
  */
 static inline bool
-agx_fs_epilog_covers_alpha(const struct agx_fs_epilog_link_info *link,
-                           int location)
+agx_fs_epilog_covers_alpha(const struct agx_fs_epilog_link_info *link)
 {
-   return location >= 0 && (link->loc_written & BITFIELD_BIT(location));
+   return link->loc_written & BITFIELD_BIT(0);
 }
 
 /* A shader that runs once per pixel exports one depth. Where that stands for

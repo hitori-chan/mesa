@@ -768,6 +768,15 @@ store_depth_slot(nir_builder *b, const struct agx_fs_epilog_key *key,
                              .write_mask = 1, .format = PIPE_FORMAT_R32_UINT);
 }
 
+static void
+lower_alpha_to_coverage(nir_builder *b, const struct agx_fs_epilog_key *key)
+{
+   if (key->nr_samples == 1)
+      NIR_PASS(_, b->shader, nir_lower_alpha_to_coverage_single_sample, NULL);
+   else
+      NIR_PASS(_, b->shader, nir_lower_alpha_to_coverage, false, NULL);
+}
+
 void
 agx_nir_fs_epilog(nir_builder *b, const void *key_)
 {
@@ -779,6 +788,22 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
     * the value.
     */
    nir_def *channels[32] = {NULL};
+
+   /* Alpha to coverage takes the alpha of location 0 (Vulkan, "Multisample
+    * Coverage"), the passes that of attachment 0. Where another location goes
+    * there, or none, location 0's colour stands in for it until they have run.
+    */
+   bool coverage_apart = key->blend.alpha_to_coverage && key->remap[0] != 0;
+
+   if (coverage_apart) {
+      assert(agx_fs_epilog_covers_alpha(&key->link));
+      copy_colour(b, key, 0, 0, false, channels);
+
+      nir_instr *store = nir_block_last_instr(nir_impl_last_block(b->impl));
+      lower_alpha_to_coverage(b, key);
+      nir_instr_remove(store);
+      b->cursor = nir_after_impl(b->impl);
+   }
 
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->remap); ++rt) {
       int location = key->remap[rt];
@@ -893,11 +918,8 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
    }
 
    /* Alpha-to-coverage must be lowered before alpha-to-one */
-   if (key->blend.alpha_to_coverage && key->nr_samples == 1)
-      NIR_PASS(_, b->shader, nir_lower_alpha_to_coverage_single_sample, NULL);
-   else if (key->blend.alpha_to_coverage)
-      NIR_PASS(_, b->shader, nir_lower_alpha_to_coverage, false,
-               NULL);
+   if (key->blend.alpha_to_coverage && !coverage_apart)
+      lower_alpha_to_coverage(b, key);
 
    if (key->bounds_test) {
       depth_bounds_test(b,

@@ -2609,8 +2609,7 @@ agx_update_fs(struct agx_batch *batch)
    }
 
    link_key.epilog.fs.blend.alpha_to_coverage &=
-      msaa && agx_fs_epilog_covers_alpha(&link_key.epilog.fs.link,
-                                         link_key.epilog.fs.remap[0]);
+      msaa && agx_fs_epilog_covers_alpha(&link_key.epilog.fs.link);
 
    /* The main shader and the prolog must not run tests if the epilog will: with
     * alpha to coverage, or by its depth or stencil output
