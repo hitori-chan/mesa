@@ -351,7 +351,10 @@ struct agx_fs_epilog_link_info {
     */
    bool sample_mask_after_force_early : 1;
 
-   unsigned padding : 1;
+   /* With write_z: the depth is the interpolated one, each sample's own
+    * (shader_info::fs.writes_interpolated_depth).
+    */
+   bool interpolated_z : 1;
 
    /* Bit 4 * location + component set if that channel holds the value of an
     * earlier channel, alias_of[channel]: the main shader exports the value
@@ -404,6 +407,11 @@ struct agx_fs_epilog_key {
     * NaN, which fails.
     */
    bool depth_never;
+
+   /* If the epilog interpolates the depth (agx_fs_epilog_reads_z), the
+    * coefficient register for it, past the main shader's and the prolog's.
+    */
+   uint8_t cf_base;
 };
 
 /* Whether an epilog with alpha to coverage takes it from a colour, and so runs
@@ -415,6 +423,16 @@ agx_fs_epilog_covers_alpha(const struct agx_fs_epilog_link_info *link,
                            int location)
 {
    return location >= 0 && (link->loc_written & BITFIELD_BIT(location));
+}
+
+/* A shader that runs once per pixel exports one depth. Where that stands for
+ * the interpolated depth of several samples, the epilog interpolates theirs.
+ */
+static inline bool
+agx_fs_epilog_reads_z(const struct agx_fs_epilog_key *key)
+{
+   return key->link.write_z && key->link.interpolated_z && !key->depth_never &&
+          !key->link.sample_shading && key->nr_samples > 1;
 }
 
 void agx_nir_vs_prolog(struct nir_builder *b, const void *key_);

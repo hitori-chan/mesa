@@ -1789,10 +1789,8 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
    } else if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       struct asahi_fs_shader_key *key = &key_->fs;
 
-      if (dev->params.gpu_generation >= 15) {
-         NIR_PASS(_, nir, agx_nir_lower_stencil_only_g15);
+      if (dev->params.gpu_generation >= 15)
          NIR_PASS(_, nir, agx_nir_lower_late_tests_g15);
-      }
 
       /* Discards must be lowering before lowering MSAA to handle discards */
       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
@@ -2081,6 +2079,10 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
    }
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      /* Its depth is the sample's under sample shading (the lowering below) */
+      if (dev->params.gpu_generation >= 15)
+         NIR_PASS(_, nir, agx_nir_lower_stencil_only_g15);
+
       NIR_PASS(_, nir, agx_nir_lower_sample_intrinsics, true);
    }
 
@@ -2352,9 +2354,15 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
          ctx, build_fs_prolog, &key->prolog.fs, sizeof(key->prolog.fs), true,
          false, key->prolog.fs.cf_base, false, 0);
 
+      struct agx_fs_epilog_key epilog_key = key->epilog.fs;
+      if (agx_fs_epilog_reads_z(&epilog_key)) {
+         epilog_key.cf_base = MAX2(key->main->b.info.varyings.fs.nr_cf,
+                                   prolog->b.info.varyings.fs.nr_cf);
+      }
+
       epilog = agx_build_meta_shader_internal(
-         ctx, agx_nir_fs_epilog, &key->epilog.fs, sizeof(key->epilog.fs), false,
-         true, 0, false, key->epilog.fs.nr_samples);
+         ctx, agx_nir_fs_epilog, &epilog_key, sizeof(epilog_key), false, true,
+         epilog_key.cf_base, false, epilog_key.nr_samples);
 
    } else if (so->type == MESA_SHADER_TESS_EVAL) {
       /* No prolog/epilog needed */
