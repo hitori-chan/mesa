@@ -1455,9 +1455,18 @@ hk_heap(struct hk_cmd_buffer *cmd)
       perf_debug(cmd, "Freeing heap");
       uint64_t addr = dev->rodata.heap;
 
-      /* Zeroing the allocated index frees everything */
-      hk_queue_write(cmd, addr + offsetof(struct poly_heap, bottom), 0,
-                     true /* after gfx */);
+      /* Zeroing the allocated index frees everything. Ahead of the pass, its
+       * first launch: every compute command waits for the renders before it
+       * (hk_submit_cs), so what they took from the heap is read by then, and
+       * no stream runs between this render and the next for it alone.
+       */
+      addr += offsetof(struct poly_heap, bottom);
+      if (dev->dev.params.gpu_generation >= 15) {
+         libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, addr,
+                          0);
+      } else {
+         hk_queue_write(cmd, addr, 0, true /* after gfx */);
+      }
 
       cmd->uses_heap = true;
    }
