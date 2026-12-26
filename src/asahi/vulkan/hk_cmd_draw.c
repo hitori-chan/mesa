@@ -1021,9 +1021,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    render->z_layout = z_layout;
    render->s_layout = s_layout;
 
-   hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
-                       attach_z, attach_s, incomplete_render_area, true,
-                       depth_only);
+   struct agx_zls partial = hk_pack_zls_control(
+      &render->cr.zls_control_partial, z_layout, s_layout, attach_z, attach_s,
+      incomplete_render_area, true, depth_only);
+
+   /* A resumed pass has no stream that clears, whatever the load ops: its first
+    * one loads what the suspended pass stored, after hk_trim_zls too */
+   if (render->flags & VK_RENDERING_RESUMING_BIT)
+      render->zls_args = partial;
 
    /* If multiview is disabled, always read 0. If multiview is enabled,
     * hk_set_view_index will dirty the root each draw.
