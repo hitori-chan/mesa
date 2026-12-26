@@ -2135,10 +2135,12 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_access, &access_options);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      NIR_PASS(_, nir, nir_lower_input_attachments,
+      bool reads_input_attachments = false;
+      NIR_PASS(reads_input_attachments, nir, nir_lower_input_attachments,
                &(nir_input_attachment_options){
                   .use_view_id_for_layer = is_multiview,
                });
+      nir->info.fs.reads_input_attachments = reads_input_attachments;
 
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_subpass_dim, nir_metadata_all,
                NULL);
@@ -3336,6 +3338,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                nir_metadata_control_flow, NULL);
 
       shader->info.fs.writes_memory = nir->info.writes_memory;
+      shader->info.fs.reads_input_attachments =
+         nir->info.fs.reads_input_attachments;
       shader->info.fs.interp.linear = nir->info.linear_varyings;
       shader->info.fs.interp.flat =
          ~(nir->info.linear_varyings | nir->info.perspective_varyings);

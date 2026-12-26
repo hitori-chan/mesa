@@ -5015,7 +5015,10 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       gfx->xfb_enabled || (hw_vs && hw_vs->b.info.writes_memory);
 
    struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
-   cs->fs_stores |= fs && fs->info.fs.writes_memory;
+   if (fs) {
+      cs->fs_stores |= fs->info.fs.writes_memory;
+      cs->fs_input_attachments |= fs->info.fs.reads_input_attachments;
+   }
 
    /* Only a plain vertex shader's accesses are followed */
    if (!cs->cr.vertex_images) {

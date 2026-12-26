@@ -569,6 +569,12 @@ typedef struct shader_info {
           */
          bool writes_interpolated_depth:1;
 
+         /**
+          * The shader read input attachments, which a lowering made texture
+          * fetches.
+          */
+         bool reads_input_attachments:1;
+
          /** gl_FragDepth layout for ARB_conservative_depth. */
          enum gl_frag_depth_layout depth_layout;
 

@@ -105,9 +105,11 @@ enum hk_rpm {
    HK_RPM_STORE_NONE,
    /* Refused at submission: another stream between them, another render
     * shape or the chain's limits, shader stores that the barriers between
-    * order */
+    * order, a read of the attachments as input attachments (this last across
+    * command buffers too) */
    HK_RPM_STREAM,
    HK_RPM_STORES,
+   HK_RPM_INPUTS,
    /* xrpm: a barrier between made the attachments' memory available to
     * other accesses inside a render, and the second pass may make them
     * (it does not store each such attachment, or has a feedback loop) */
