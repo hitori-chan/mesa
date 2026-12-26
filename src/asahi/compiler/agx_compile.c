@@ -8434,7 +8434,12 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
        */
       enum gl_frag_depth_layout layout = nir->info.fs.depth_layout;
 
-      if (!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)))
+      /* Side effects happen whether the late tests pass or not, so the hardware
+       * may drop no fragment by its depth before the shading
+       */
+      if (nir->info.writes_memory && !nir->info.fs.early_fragment_tests)
+         info->depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+      else if (!(nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)))
          info->depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
       else if (layout == FRAG_DEPTH_LAYOUT_NONE)
          info->depth_layout = FRAG_DEPTH_LAYOUT_ANY;
