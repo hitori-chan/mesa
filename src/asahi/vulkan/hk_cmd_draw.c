@@ -743,6 +743,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    memset(render, 0, sizeof(*render));
 
    render->flags = pRenderingInfo->flags;
+   render->barrier =
+      cmd->resume_apart && (render->flags & VK_RENDERING_RESUMING_BIT);
+   cmd->resume_apart = false;
    render->cr.wait_stores = cmd->resolving;
    render->area = pRenderingInfo->renderArea;
    render->view_mask = pRenderingInfo->viewMask;
@@ -1408,8 +1411,13 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       .pStencilAttachment = &vk_stencil_att,
    };
 
-   if (render->flags & VK_RENDERING_SUSPENDING_BIT)
+   if (render->flags & VK_RENDERING_SUSPENDING_BIT) {
       need_resolve = false;
+
+      cmd->resume_apart =
+         render->nr_gfx_cs == 0 &&
+         (render->barrier || !(render->flags & VK_RENDERING_RESUMING_BIT));
+   }
 
    memset(render, 0, sizeof(*render));
 

@@ -1368,6 +1368,21 @@ hk_chain_xmerges(struct hk_device *dev, struct hk_cs **all, unsigned n,
    return true;
 }
 
+/* Whether a part with no stream, between a suspended stream in the command
+ * buffer from and the one that resumes its pass in the command buffer to,
+ * keeps the two apart (hk_cmd_buffer::resume_apart) */
+static bool
+hk_chain_apart(struct vk_command_buffer *const *cmds, unsigned from,
+               unsigned to)
+{
+   for (unsigned i = from; i < to; ++i) {
+      if (container_of(cmds[i], struct hk_cmd_buffer, vk)->resume_apart)
+         return true;
+   }
+
+   return false;
+}
+
 /* The submission's streams in spans: each stream alone, or a render chain */
 static unsigned
 hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
@@ -1406,7 +1421,8 @@ hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
                   while (k < n && hk_chain_movable(all[k]))
                      ++k;
 
-                  resumed = k < n && hk_chain_resumes(first, all[k], dbias);
+                  resumed = k < n && hk_chain_resumes(first, all[k], dbias) &&
+                            !hk_chain_apart(cmds, cbi[last], cbi[k]);
                }
 
                /* Else the next command buffer's first pass may continue
