@@ -1814,6 +1814,11 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
                   &translucent);
       }
 
+      /* Before the sample shading's lowering, which keeps each pass to its own
+       * sample: a test this added after it would run on every sample.
+       */
+      NIR_PASS(_, nir, agx_nir_lower_sample_mask);
+
       if (nir->info.fs.uses_sample_shading) {
          /* Ensure the sample ID is preserved in register */
          nir_builder b =
@@ -1826,7 +1831,6 @@ agx_compile_variant(struct agx_device *dev, struct pipe_context *pctx,
          NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
       }
 
-      NIR_PASS(_, nir, agx_nir_lower_sample_mask);
       NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
    }
 
