@@ -142,7 +142,7 @@ debug_get_option_should_print(void)
    static bool initialized = false;
    static bool value = false;
 
-   if (unlikely(!p_atomic_read_relaxed(&initialized))) {
+   if (unlikely(!p_atomic_read(&initialized))) {
       bool parsed_value = debug_parse_bool_option(os_get_option("GALLIUM_PRINT_OPTIONS"), false);
       p_atomic_set(&value, parsed_value);
       p_atomic_set(&initialized, true);
