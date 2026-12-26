@@ -204,6 +204,7 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->current_cs.cs = NULL;
    cmd->current_cs.post_gfx = NULL;
    cmd->current_cs.pre_gfx = NULL;
+   cmd->resume_apart = false;
    memset(&cmd->rpm, 0, sizeof(cmd->rpm));
    cmd->xrpm.open = true;
    cmd->xrpm.refused = cmd->xrpm.resume_end = false;
