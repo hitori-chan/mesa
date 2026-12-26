@@ -168,6 +168,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"unswitch", AGX_G15_CF_UNSWITCH, "G15: a loop that asks in every pass what the whole draw knows, a constant buffer's flag, is two loops behind one test, each without the side it does not take (agx_nir_unswitch_loops)"},
    {"selbranch", AGX_G15_CF_SELBRANCH, "G15: a block's selects on what the whole draw knows, a constant buffer's flag, are one if where one side is 12 instructions or more, a texture counting 8, which the draw then skips (agx_nir_branch_selects)"},
    {"cmpjoin", AGX_G15_CF_CMPJOIN, "G15: a branch's or select's condition of n compares is n - 1 selects of what the last compare reads and that compare, not n selects of a bool and a compare with zero (agx_nir_join_compares)"},
+   {"ahead", AGX_G15_CF_AHEAD, "G15: the texture and image reads right behind an if, whose coordinates the if does not make, are issued before it, beside the reads the if waits for: a filter's next tap (agx_nir_hoist_join_reads). Dropped where it makes the program spill more"},
    {"selchain", AGX_G15_CF_SELCHAIN, "G15: with selneg, the other value may be another select of float ALU results: min(min(|a|, |b|), |c|) as two selects, no third instruction for |c| (agx_optimizer_sel_fmov)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
@@ -6615,7 +6616,7 @@ agx_nir_share_add_imms(nir_shader *nir)
 
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
-                 uint8_t *ts_count, uint8_t *ss_count, bool g15)
+                 uint8_t *ts_count, uint8_t *ss_count, bool g15, bool *ahead)
 {
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -6923,6 +6924,14 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
    /* Last, when what the constant program computes has left the sides */
    if (g15 && (agx_g15_cf() & AGX_G15_CF_SELBRANCH))
       NIR_PASS(_, nir, agx_nir_branch_selects);
+
+   /* After the last pass that makes or removes an if, before the sinking,
+    * which leaves the coordinates beside their reads
+    */
+   if (*ahead) {
+      *ahead = false;
+      NIR_PASS(*ahead, nir, agx_nir_hoist_join_reads);
+   }
 
    /* Cleanup optimizations */
    nir_move_options move_all = nir_move_const_undef | nir_move_load_ubo |
@@ -8166,7 +8175,8 @@ agx_loop_gathers(nir_shader *nir)
 
 static void
 agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
-                            struct agx_shader_part *out, bool no_preamble)
+                            struct agx_shader_part *out, bool no_preamble,
+                            bool *ahead)
 {
    agx_compiler_debug = agx_get_compiler_debug();
    struct agx_shader_info *info = &out->info;
@@ -8319,7 +8329,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,
       (!preamble || !key->promote_textures) ? NULL : &info->texture_state_count,
       (!preamble || !key->promote_textures) ? NULL : &info->sampler_state_count,
-      key->dev.gpu_generation >= 15);
+      key->dev.gpu_generation >= 15, ahead);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->dev.gpu_generation >= 15 && agx_one_sample_g15(key)) {
@@ -8389,11 +8399,6 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
          agx3_stop_offset((uint8_t *)binary.data + info->preamble_offset,
                           binary.size - info->preamble_offset);
       info->preamble_size = MAX2(stop, 0);
-   }
-
-   if (agx_should_dump(nir, AGX_DBG_SHADERDB)) {
-      agx2_stats_fprintf(stderr, _mesa_shader_stage_to_abbrev(nir->info.stage),
-                         &out->info.stats);
    }
 
    info->stage = nir->info.stage;
@@ -8501,6 +8506,52 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    info->binary_size = binary.size;
 }
 
+/* AGX_G15_CF=ahead: a read moved over an if holds its registers across it. That
+ * is worth a step of the occupancy table: Cyberpunk 2077's ray-traced denoiser
+ * 886 runs 14 % faster at 832 threads with its next tap's reads ahead than at
+ * 1,024 without, while every tap's reads at the top, at 576, gave 5 % (the
+ * 5365-taps client). A program that spills more for it is compiled without.
+ *
+ * Only one that spills is compiled again to know. Of 211 programs of Cyberpunk
+ * 2077 and Elden Ring that did not, none had spilled without the rule either,
+ * and what an if may take (MAX_HALVES) kept each over three quarters of its
+ * threads. None can fall under half the most: the register file ends at 188
+ * halves (AGX_G15_MAX_HALFREGS), 512 threads. nir: the shader as it came,
+ * consumed. Returns whether the reads stay ahead.
+ */
+static bool
+agx_keep_reads_ahead(nir_shader *nir, struct agx_shader_key *key,
+                     struct agx_shader_part *out, bool no_preamble)
+{
+   const struct agx2_stats *with = &out->info.stats;
+
+   if (!(with->spills + with->fills))
+      return true;
+
+   struct agx_shader_part part;
+   const struct agx2_stats *without = &part.info.stats;
+   bool ahead = false;
+   agx_compile_shader_nir_impl(nir, key, &part, no_preamble, &ahead);
+
+   /* The preamble is made before the reads move */
+   assert(!part.info.preamble_too_big);
+
+   /* More spills may fit in the same scratch, whose size is rounded */
+   bool keep = with->scratch <= without->scratch &&
+               with->spills + with->fills <= without->spills + without->fills;
+
+   if (agx_should_dump(nir, AGX_DBG_SHADERS)) {
+      printf("Reads ahead: of the last two programs the %s is kept\n\n",
+             keep ? "first" : "second");
+   }
+
+   if (!keep)
+      SWAP(*out, part);
+
+   free(part.binary);
+   return keep;
+}
+
 void
 agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                        struct agx_shader_part *out)
@@ -8514,10 +8565,40 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
    if (key->dev.gpu_generation >= 15 && !key->secondary)
       copy = nir_shader_clone(NULL, nir);
 
-   agx_compile_shader_nir_impl(nir, key, out, false);
+   /* In, whether reads may move over an if; out, whether any did */
+   bool allow =
+      copy && !nir->info.internal && (agx_g15_cf() & AGX_G15_CF_AHEAD);
+   bool ahead = allow, no_preamble = false;
 
-   if (out->info.preamble_too_big)
-      agx_compile_shader_nir_impl(copy, key, out, true);
+   agx_compile_shader_nir_impl(nir, key, out, false, &ahead);
+
+   if (out->info.preamble_too_big) {
+      nir_shader *again = allow ? nir_shader_clone(NULL, copy) : copy;
+
+      ahead = allow;
+      no_preamble = true;
+      agx_compile_shader_nir_impl(again, key, out, true, &ahead);
+
+      if (again == copy)
+         copy = NULL;
+
+      /* The caller may print the NIR: that of the program that is kept */
+      nir_shader_replace(nir, again);
+   }
+
+   if (ahead && !agx_keep_reads_ahead(copy, key, out, no_preamble)) {
+      ahead = false;
+      nir_shader_replace(nir, copy);
+      copy = NULL;
+   }
+
+   /* Once a shader, of the program that is kept */
+   if (agx_should_dump(nir, AGX_DBG_SHADERDB)) {
+      agx2_stats_fprintf(stderr, _mesa_shader_stage_to_abbrev(nir->info.stage),
+                         &out->info.stats);
+      if (ahead)
+         fprintf(stderr, "Reads ahead of an if\n");
+   }
 
    ralloc_free(copy);
 }
