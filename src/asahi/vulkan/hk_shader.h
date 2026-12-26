@@ -128,6 +128,7 @@ struct hk_shader_info {
          bool uses_sample_shading;
          bool early_fragment_tests;
          bool writes_memory;
+         bool reads_input_attachments;
 
          /* Builds a coverage word, built for its pipeline's one sample
           * (hk_fs_key::one_sample) with alpha to coverage off, or on and run
@@ -135,7 +136,7 @@ struct hk_shader_info {
          bool one_sample;
          bool alpha_to_coverage;
 
-         uint8_t _pad[5];
+         uint8_t _pad[4];
       } fs;
 
       struct {

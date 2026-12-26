@@ -28,6 +28,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_physical_device.h"
 
 #include <xf86drm.h>
@@ -1195,6 +1196,29 @@ hk_chain_movable(const struct hk_cs *cs)
           !cs->timestamp.start.handle && !cs->uses_ray_unit;
 }
 
+/* Whether a draw of cs reads one of its attachments as an input attachment. It
+ * reads it as a texture, from memory (hk_shader.c), where a chain stores only
+ * at its end: what an earlier pass or part wrote is there for cs only if cs
+ * starts a render of its own. The barrier such a read needs does not tell: it
+ * may lie ahead of a part between, and one that allows the read may have none
+ * after it. */
+static bool
+hk_chain_reads_attachments(const struct hk_cs *cs)
+{
+   if (likely(!cs->fs_input_attachments))
+      return false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cs->att_views); ++i) {
+      const struct hk_image_view *view = cs->att_views[i];
+
+      if (view && ((view->vk.image->usage | view->vk.image->stencil_usage) &
+                   VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+         return true;
+   }
+
+   return false;
+}
+
 /* Whether cs resumes the render pass instance whose chain starts at first, of
  * which dbias is the depth bias kind so far. Vulkan has the resuming instance
  * take the suspended one's attachments; they are checked all the same.
@@ -1206,6 +1230,7 @@ hk_chain_resumes(const struct hk_cs *first, struct hk_cs *cs,
    const struct hk_render_registers *a = &first->cr, *b = &cs->cr;
 
    return cs->type == HK_CS_VDM && cs->resumes && !cs->cmd->simultaneous &&
+          !hk_chain_reads_attachments(cs) &&
           !agx_tilebuffer_spills(&cs->tib) &&
           !memcmp(first->att_views, cs->att_views, sizeof(cs->att_views)) &&
           !memcmp(&first->tib, &cs->tib, sizeof(cs->tib)) &&
@@ -1289,6 +1314,11 @@ hk_chain_merges(struct hk_device *dev, struct hk_cs **all, unsigned n,
       return false;
    }
 
+   if (hk_chain_reads_attachments(cs)) {
+      hk_rp_merge_count(dev, HK_RPM_INPUTS);
+      return false;
+   }
+
    return true;
 }
 
@@ -1326,6 +1356,11 @@ hk_chain_xmerges(struct hk_device *dev, struct hk_cs **all, unsigned n,
    if (!hk_chain_same_render(all[first], b, dbias) ||
        hk_chain_ordered_stores(all, first, last, b, order)) {
       hk_rp_merge_count(dev, HK_RPM_XSTREAM);
+      return false;
+   }
+
+   if (hk_chain_reads_attachments(b)) {
+      hk_rp_merge_count(dev, HK_RPM_INPUTS);
       return false;
    }
 
