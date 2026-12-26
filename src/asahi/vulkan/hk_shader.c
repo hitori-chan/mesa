@@ -3499,6 +3499,18 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
        !(agx_get_compiler_debug() & AGX_DBG_OLDEPILOG))
       backend_key.fs.float_colour_exports = true;
 
+   /* Ahead of the compile, which may put another copy of the NIR in this one's
+    * place, and xfb_info may be the NIR's own
+    */
+   if (xfb_info) {
+      assert(xfb_info->output_count < ARRAY_SIZE(shader->info.xfb_outputs));
+
+      memcpy(&shader->info.xfb_info, xfb_info,
+             nir_xfb_info_size(xfb_info->output_count));
+
+      typed_memcpy(shader->info.xfb_stride, nir->info.xfb_stride, 4);
+   }
+
    simple_mtx_t *lock = NULL;
    if (agx_get_compiler_debug())
       lock = &hk_device_physical(dev)->debug_compile_lock;
@@ -3555,15 +3567,6 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       typed_memcpy(shader->info.fs.epilog_key.colour_src,
                    shader->b.info.colour_src,
                    ARRAY_SIZE(shader->info.fs.epilog_key.colour_src));
-   }
-
-   if (xfb_info) {
-      assert(xfb_info->output_count < ARRAY_SIZE(shader->info.xfb_outputs));
-
-      memcpy(&shader->info.xfb_info, xfb_info,
-             nir_xfb_info_size(xfb_info->output_count));
-
-      typed_memcpy(shader->info.xfb_stride, nir->info.xfb_stride, 4);
    }
 
    if (nir->constant_data_size > 0) {

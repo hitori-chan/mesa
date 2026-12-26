@@ -8,6 +8,7 @@ libasahi_agx_files = files(
   'agx_liveness.c',
   'agx_insert_waits.c',
   'agx_nir_branch_selects.c',
+  'agx_nir_hoist_join_reads.c',
   'agx_nir_join_compares.c',
   'agx_nir_lower_address.c',
   'agx_nir_lower_cull_distance.c',
@@ -115,6 +116,7 @@ if with_tests
       files(
          'test/test-branch-selects.cpp',
          'test/test-compact-constants.cpp',
+         'test/test-hoist-join-reads.cpp',
          'test/test-join-compares.cpp',
          'test/test-minifloat.cpp',
          'test/test-optimizer.cpp',
