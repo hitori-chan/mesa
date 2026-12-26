@@ -6,6 +6,7 @@
 
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 
 UNUSED static void
 print_copy(const struct agx_copy *cp)
@@ -250,6 +251,46 @@ break_cycle_with_temp(agx_builder *b, struct copy_ctx *ctx, unsigned temp)
    return false;
 }
 
+/* AGX_G15_SPILL=immonce: the slots' constants and uniforms after the copies
+ * between slots, each moved to the temporary once for every slot it goes to
+ * (a join's running sums, all zero on the edge around the code that adds to
+ * them). What reads their slots is done by then, but for the cycles, which
+ * hold none of them. */
+static void
+copy_constants_once(agx_builder *b, struct copy_ctx *ctx,
+                    const unsigned *mem_temp)
+{
+   for (unsigned i = 0; i < ctx->entry_count; i++) {
+      struct agx_copy *entry = &ctx->entries[i];
+
+      if (entry->done || is_real(entry))
+         continue;
+
+      assert(!entry_blocked(entry, ctx));
+      do_copy(b, entry, mem_temp);
+      entry->done = true;
+
+      /* Straight from a register, which holds it still */
+      if (entry->src.type == AGX_INDEX_REGISTER)
+         continue;
+
+      for (unsigned j = i + 1; j < ctx->entry_count; j++) {
+         struct agx_copy *same = &ctx->entries[j];
+
+         if (same->done || is_real(same) ||
+             same->src.type != entry->src.type ||
+             same->src.value != entry->src.value ||
+             same->src.size != entry->src.size)
+            continue;
+
+         assert(!entry_blocked(same, ctx));
+         agx_mov_to(b, agx_memory_register(same->dest, same->src.size),
+                    agx_register(mem_temp[0], same->src.size));
+         same->done = true;
+      }
+   }
+}
+
 static void
 agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                                    unsigned num_copies, unsigned num_regs,
@@ -262,6 +303,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
    struct agx_copy *copies2 = calloc(sizeof(copies[0]), num_copies * 2);
    unsigned num_copies2 = 0;
    bool g15 = b->shader->key && b->shader->key->dev.gpu_generation >= 15;
+   bool once = cls && g15 && (agx_g15_spill() & AGX_G15_SPILL_IMMONCE);
 
    for (unsigned i = 0; i < num_copies; ++i) {
       struct agx_copy copy = copies[i];
@@ -377,6 +419,9 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
 
       for (unsigned i = 0; i < ctx->entry_count; i++) {
          struct agx_copy *entry = &ctx->entries[i];
+         if (once && !is_real(entry))
+            continue;
+
          if (!entry->done && !entry_blocked(entry, ctx)) {
             entry->done = true;
             progress = true;
@@ -422,6 +467,9 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       if (!cls && temp != ~0)
          progress = break_cycle_with_temp(b, ctx, temp);
    }
+
+   if (once)
+      copy_constants_once(b, ctx, mem_temp);
 
    /* Step 3: resolve cycles through swapping.
     *

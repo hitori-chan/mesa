@@ -5,6 +5,7 @@
 
 #include "agx_builder.h"
 #include "agx_compiler.h"
+#include "agx_debug.h"
 #include "agx_test.h"
 
 #include <gtest/gtest.h>
@@ -322,3 +323,79 @@ TEST_F(LowerParallelCopy, LooksLikeASwap) {
    });
 }
 #endif
+
+/* G15: a constant that several slots take goes through the register once, after
+ * the copies that read those slots (AGX_G15_SPILL=immonce) */
+TEST_F(LowerParallelCopy, SlotConstantsOnce)
+{
+   if (!(agx_g15_spill() & AGX_G15_SPILL_IMMONCE))
+      GTEST_SKIP() << "AGX_G15_SPILL without immonce";
+
+   agx_index zero = agx_immediate(0), half = agx_immediate(0);
+   agx_index seven = agx_immediate(7);
+   zero.size = seven.size = AGX_SIZE_32;
+   half.size = AGX_SIZE_16;
+
+   struct agx_copy test[] = {
+      {.dest = 10, .dest_mem = true, .src = zero},
+      {.dest = 12, .dest_mem = true, .src = seven},
+      {.dest = 14, .dest_mem = true, .src = zero},
+      {.dest = 16, .dest_mem = true, .src = half},
+      {.dest = 18, .dest_mem = true, .src = agx_register(40, AGX_SIZE_32)},
+      {.dest = 20,
+       .dest_mem = true,
+       .src = agx_memory_register(14, AGX_SIZE_32)},
+      {.dest = 22, .dest_mem = true, .src = zero},
+      {.dest = 24, .dest_mem = true, .src = agx_uniform(8, AGX_SIZE_32)},
+      {.dest = 26, .dest_mem = true, .src = agx_uniform(8, AGX_SIZE_32)},
+
+      /* A cycle, whose slots the range of a constant's value covers */
+      {.dest = 6, .dest_mem = true, .src = agx_memory_register(8, AGX_SIZE_32)},
+      {.dest = 8, .dest_mem = true, .src = agx_memory_register(6, AGX_SIZE_32)},
+   };
+
+   struct agx_shader_key key = {};
+   key.dev.gpu_generation = 15;
+
+   agx_builder *A = agx_test_builder(mem_ctx);
+   agx_builder *b = agx_test_builder(mem_ctx);
+   A->shader->key = b->shader->key = &key;
+
+   const unsigned temp[3] = {30, 30, 32};
+   agx_emit_memory_copies(A, test, ARRAY_SIZE(test), 1024, temp);
+
+   agx_index t32 = agx_register(30, AGX_SIZE_32);
+   agx_index t16 = agx_register(30, AGX_SIZE_16);
+   agx_index second = agx_register(32, AGX_SIZE_32);
+   auto slot = [](unsigned s, enum agx_size size) {
+      return agx_memory_register(s, size);
+   };
+
+   /* What reads a slot that a constant takes */
+   agx_mov_to(b, t32, slot(14, AGX_SIZE_32));
+   agx_mov_to(b, slot(20, AGX_SIZE_32), t32);
+
+   agx_mov_imm_to(b, t32, 0);
+   agx_mov_to(b, slot(10, AGX_SIZE_32), t32);
+   agx_mov_to(b, slot(14, AGX_SIZE_32), t32);
+   agx_mov_to(b, slot(22, AGX_SIZE_32), t32);
+
+   agx_mov_imm_to(b, t32, 7);
+   agx_mov_to(b, slot(12, AGX_SIZE_32), t32);
+
+   agx_mov_imm_to(b, t16, 0);
+   agx_mov_to(b, slot(16, AGX_SIZE_16), t16);
+
+   agx_mov_to(b, slot(18, AGX_SIZE_32), agx_register(40, AGX_SIZE_32));
+
+   agx_mov_to(b, t32, agx_uniform(8, AGX_SIZE_32));
+   agx_mov_to(b, slot(24, AGX_SIZE_32), t32);
+   agx_mov_to(b, slot(26, AGX_SIZE_32), t32);
+
+   agx_mov_to(b, t32, slot(6, AGX_SIZE_32));
+   agx_mov_to(b, second, slot(8, AGX_SIZE_32));
+   agx_mov_to(b, slot(8, AGX_SIZE_32), t32);
+   agx_mov_to(b, slot(6, AGX_SIZE_32), second);
+
+   ASSERT_SHADER_EQUAL(A->shader, b->shader);
+}

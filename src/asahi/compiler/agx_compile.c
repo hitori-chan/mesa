@@ -284,6 +284,7 @@ static const struct debug_named_value agx_g15_spill_options[] = {
    {"war", AGX_G15_SPILL_WAR, "G15: a spill to a stack register waits for the fills of it still in flight, as Apple's (agx3_wait_fills)"},
    {"nearphi", AGX_G15_SPILL_NEARPHI, "G15: a phi used soon after its join stays a register candidate when a predecessor has its source in memory: that edge fills the source (once for every phi it feeds) instead of every predecessor storing its own and the join filling them all (compute_w_entry)"},
    {"edge", AGX_G15_SPILL_EDGE, "G15: the copies between spill slots on a join's edge go through registers free there, or saved around them, and a program that spills holds none back for them: r1-r3, and below the table base pairs what those left unused (emit_edge_copies)"},
+   {"immonce", AGX_G15_SPILL_IMMONCE, "G15: a constant or uniform that a join's edge puts in several spill slots is moved to the copies' register once, or taken from the register it goes to on that edge (copy_constants_once)"},
    {"top", AGX_G15_SPILL_TOP, "G15: where no value is wider than 8 halves, the register file ends at r93 as Apple's, not at r91, the last multiple of 8 halves: r92 and r93 hold values of 4 halves or fewer (agx_g15_file_align), in a program with no value bound below the file (live range splitting's fallback for one can find no region for what it moves: Elden Ring)"},
    DEBUG_NAMED_VALUE_END
 };
