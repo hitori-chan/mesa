@@ -67,6 +67,13 @@ struct agx_tilebuffer_layout {
    /* Selected tile size in pixels. Either 32*32, 32*16, or 16*16. */
    uint16_t tile_size;
 
+   /* G15: a 32-bit float after the render targets holds the sample's stored
+    * depth, for the emulated depth bounds test: no G15 fragment program reads
+    * the depth buffer's tile. The background program loads it; nothing stores
+    * it (agx_tilebuffer_add_depth_slot). */
+   bool depth_slot;
+   uint8_t depth_offset_B;
+
    /* USC word corresponding to this configuration of the tilebuffer (G13's;
     * G15's entry program takes the layout itself) */
    struct agx_usc_shared_packed usc;
@@ -110,6 +117,8 @@ agx_build_tilebuffer_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
 
 void agx_tilebuffer_set_samples(struct agx_tilebuffer_layout *tib,
                                 unsigned nr_samples);
+
+void agx_tilebuffer_add_depth_slot(struct agx_tilebuffer_layout *tib);
 
 bool agx_nir_lower_tilebuffer(struct nir_shader *shader,
                               struct agx_tilebuffer_layout *tib,

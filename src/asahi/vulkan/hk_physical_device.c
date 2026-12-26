@@ -307,7 +307,8 @@ hk_get_device_features(
       .depthClamp = true,
       .depthBiasClamp = true,
       .fillModeNonSolid = true,
-      .depthBounds = false,
+      /* Emulated on G15 (hk_add_depth_slot) */
+      .depthBounds = dev->params.gpu_generation >= 15,
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = true,

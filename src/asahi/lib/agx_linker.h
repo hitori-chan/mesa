@@ -207,6 +207,15 @@ struct agx_fs_prolog_key {
    /* If we discard, whether we need to run Z/S tests */
    bool run_zs_tests;
 
+   /* Depth bounds test (G15): the samples of the pixel whose stored depth, in
+    * the tilebuffer at depth_offset_B (agx_tilebuffer_layout::depth_slot), is
+    * tested against the two floats at bounds_root_B of the root table. No
+    * samples: no test.
+    */
+   uint8_t bounds_samples;
+   uint8_t depth_offset_B;
+   uint16_t bounds_root_B;
+
    /* If we emulate cull distance or conservative rasterization, the base
     * offset for our allocated coefficient registers so we don't interfere with
     * the main shader.
@@ -408,10 +417,26 @@ struct agx_fs_epilog_key {
     */
    bool depth_never;
 
-   /* If the epilog interpolates the depth (agx_fs_epilog_reads_z), the
-    * coefficient register for it, past the main shader's and the prolog's.
+   /* If the epilog interpolates the depth (agx_fs_epilog_reads_z or
+    * store_depth), the coefficient register for it, past the main shader's and
+    * the prolog's.
     */
    uint8_t cf_base;
+
+   /* The tilebuffer holds the stored depth (agx_tilebuffer_layout::depth_slot),
+    * and this draw writes it there, to 16 bits' precision for a D16 buffer.
+    */
+   bool depth_slot, store_depth, depth_unorm16;
+
+   /* The depth bounds test runs here, not in the prolog: the shader has side
+    * effects, and its tests are late.
+    */
+   bool bounds_test;
+
+   /* In the root table: the two bounds, and the two floats the written depth is
+    * clamped to
+    */
+   uint16_t bounds_root_B, clamp_root_B;
 };
 
 /* Whether an epilog with alpha to coverage takes it from a colour, and so runs

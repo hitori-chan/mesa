@@ -621,6 +621,153 @@ load_sample_z(nir_builder *b)
       .io_semantics.num_slots = 1);
 }
 
+/* The depth the epilog writes: the main shader's, whose interpolated depth is
+ * the pixel centre's
+ */
+static nir_def *
+load_written_z(nir_builder *b, const struct agx_fs_epilog_key *key)
+{
+   if (key->depth_never)
+      return nir_imm_float(b, NAN);
+   else if (agx_fs_epilog_reads_z(key))
+      return load_sample_z(b);
+   else
+      return nir_load_exported_agx(b, 1, 32, .base = AGX_ABI_FOUT_Z);
+}
+
+/* The tilebuffer an epilog's key describes */
+static struct agx_tilebuffer_layout
+epilog_tilebuffer(const struct agx_fs_epilog_key *key)
+{
+   struct agx_tilebuffer_layout tib =
+      agx_build_tilebuffer_layout(key->rt_formats, ARRAY_SIZE(key->rt_formats),
+                                  key->nr_samples, true, key->g15);
+
+   if (key->depth_slot)
+      agx_tilebuffer_add_depth_slot(&tib);
+
+   return tib;
+}
+
+/*
+ * Depth bounds test: "If zmin <= za <= zmax, then the coverage mask is not
+ * modified. Otherwise the sample's coverage bit is set to 0", za being the
+ * depth in the attachment at the sample (Vulkan, fragops-dbt). It comes before
+ * the stencil and depth tests and does not depend on the fragment's own depth,
+ * so the prolog runs it, as its other discards, and spares the shading.
+ *
+ * Unless the shader has side effects without early tests forced: those happen
+ * for the samples that fail too, the test coming after the fragment shading,
+ * and the epilog runs it. The tilebuffer's copy of the depth is read in the
+ * pixel's order, after every earlier fragment's.
+ */
+static void
+depth_bounds_test(nir_builder *b, nir_def *root, unsigned nr_samples,
+                  unsigned depth_offset_B, unsigned bounds_root_B)
+{
+   nir_def *bounds = nir_load_global_constant(
+      b, 2, 32, nir_iadd_imm(b, root, bounds_root_B), .align_mul = 4);
+   nir_def *fail = nir_imm_intN_t(b, 0, 16);
+
+   for (unsigned s = 0; s < nr_samples; ++s) {
+      nir_def *z = nir_load_local_pixel_agx(
+         b, 1, 32, nir_imm_intN_t(b, BITFIELD_BIT(s), 16),
+         .base = depth_offset_B, .format = PIPE_FORMAT_R32_UINT);
+
+      nir_def *pass = nir_iand(b, nir_fge(b, z, nir_channel(b, bounds, 0)),
+                               nir_fge(b, nir_channel(b, bounds, 1), z));
+
+      fail = nir_ior(b, fail,
+                     nir_bcsel(b, pass, nir_imm_intN_t(b, 0, 16),
+                               nir_imm_intN_t(b, BITFIELD_BIT(s), 16)));
+   }
+
+   nir_demote_samples(b, fail);
+   b->shader->info.fs.uses_discard = true;
+   b->shader->info.fs.uses_fbfetch_output = true;
+}
+
+/*
+ * A depth as D16 stores and reads it. The hardware rounds the exact product
+ * z * 65535 to nearest (its one tie, z = 0.5, up) and reads k back as k / 65535
+ * rounded once (M3 Max: each half way between two values with its neighbours,
+ * and 8.9 million random depths). A float product rounds first, which is wrong
+ * for 1 random depth in 770, hence the residual; k * (1 / 65535) is wrong for 1
+ * value in 128. Both forms here equal the exact ones for every float in 0..1
+ * and every k (computed on the CPU).
+ */
+static nir_def *
+depth_as_unorm16(nir_builder *b, nir_def *z)
+{
+   uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_exact;
+
+   z = nir_fsat(b, z);
+   nir_def *k = nir_ffloor(b, nir_fmul_imm(b, z, 65535.0));
+   nir_def *half = nir_ffma(b, z, nir_imm_float(b, 65535.0),
+                            nir_fneg(b, nir_fadd_imm(b, k, 0.5)));
+   k = nir_fadd(b, k, nir_b2f32(b, nir_fge_imm(b, half, 0.0)));
+
+   nir_def *x = nir_fmul_imm(b, k, 0x1p-16);
+   z = nir_ffma(b, x, nir_imm_float(b, 0x1p-16f + 0x1p-32f), x);
+
+   b->fp_math_ctrl = fp_math_ctrl;
+   return z;
+}
+
+/*
+ * Depth bounds: a draw that tests the stored depth and writes it too keeps the
+ * tilebuffer's copy current, for its own later fragments; the next draw that
+ * tests loads the depth buffer again (hk_flush_depth_bounds). As the colours,
+ * the store reaches only the samples that passed the tests the epilog or an
+ * earlier part ran. With early tests forced, a sample the main shader discards
+ * later has its depth written all the same: no write_samples here.
+ *
+ * The depth a fragment program interpolates has the depth bias but not the
+ * viewport's clamp, and is not always the one the hardware stores. On an M3
+ * Max it was always within 2^-24 + 2.4e-7 x slope of it, the slope being the
+ * depth's change a pixel, or a step of D16 more. That covers the largest seen
+ * in 1.1e9 samples of random triangles, edge-on ones too; it is not a proven
+ * limit. The distance is a share of the slope, as an error of position is, but
+ * the share does not grow away from the origin: at most 2.0e-7 there, 1.8e-7 at
+ * the far ends of a 16384 x 16384 target (at four samples in x and in y; in
+ * both at one sample only).
+ *
+ * It concerns only a draw that tests the bounds, writes depth and overlaps
+ * itself: a sample it wrote that close to a bound may take the test's other
+ * side. Exporting the copy as the fragment's depth would make the two equal,
+ * but then the depth write mask would change the depth tested, which Vulkan's
+ * invariance rule 2 forbids.
+ */
+static void
+store_depth_slot(nir_builder *b, const struct agx_fs_epilog_key *key,
+                 const struct agx_tilebuffer_layout *tib)
+{
+   nir_def *z;
+
+   if (key->link.write_z)
+      z = load_written_z(b, key);
+   else if (key->nr_samples > 1)
+      z = load_sample_z(b);
+   else
+      z = nir_load_frag_coord_z(b);
+
+   nir_def *range = nir_load_global_constant(
+      b, 2, 32,
+      nir_iadd_imm(b, nir_load_preamble(b, 1, 64, .base = AGX_ABI_FUNI_ROOT),
+                   key->clamp_root_B),
+      .align_mul = 4);
+   z = nir_fmin(b, nir_fmax(b, z, nir_channel(b, range, 0)),
+                nir_channel(b, range, 1));
+
+   if (key->depth_unorm16)
+      z = depth_as_unorm16(b, z);
+
+   nir_store_local_pixel_agx(b, z, nir_imm_intN_t(b, 0xFF, 16),
+                             nir_undef(b, 2, 16), .base = tib->depth_offset_B,
+                             .write_mask = 1, .format = PIPE_FORMAT_R32_UINT);
+}
+
 void
 agx_nir_fs_epilog(nir_builder *b, const void *key_)
 {
@@ -669,9 +816,7 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
    }
 
    /* Now lower the resulting program using the key */
-   struct agx_tilebuffer_layout tib =
-      agx_build_tilebuffer_layout(key->rt_formats, ARRAY_SIZE(key->rt_formats),
-                                  key->nr_samples, true, key->g15);
+   struct agx_tilebuffer_layout tib = epilog_tilebuffer(key);
 
    if (key->force_small_tile)
       tib.tile_size = 16 * 16;
@@ -754,21 +899,21 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
       NIR_PASS(_, b->shader, nir_lower_alpha_to_coverage, false,
                NULL);
 
+   if (key->bounds_test) {
+      depth_bounds_test(b,
+                        nir_load_preamble(b, 1, 64, .base = AGX_ABI_FUNI_ROOT),
+                        key->nr_samples, tib.depth_offset_B,
+                        key->bounds_root_B);
+   }
+
    /* Depth/stencil writes must be deferred until after all discards,
     * particularly alpha-to-coverage.
     */
    bool write_z = key->link.write_z || key->depth_never;
 
    if (write_z || key->link.write_s) {
-      /* The main shader's interpolated depth is the pixel centre's */
-      nir_def *z =
-         key->depth_never             ? nir_imm_float(b, NAN)
-         : agx_fs_epilog_reads_z(key) ? load_sample_z(b)
-                                      : nir_load_exported_agx(
-                                           b, 1, 32, .base = AGX_ABI_FOUT_Z);
-
       nir_store_zs_agx(
-         b, nir_imm_intN_t(b, 0xFF, 16), z,
+         b, nir_imm_intN_t(b, 0xFF, 16), load_written_z(b, key),
          nir_load_exported_agx(b, 1, 16, .base = AGX_ABI_FOUT_S),
          .base = (write_z ? 1 : 0) | (key->link.write_s ? 2 : 0));
 
@@ -778,6 +923,9 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
       if (key->link.write_s)
          b->shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_STENCIL);
    }
+
+   if (key->store_depth)
+      store_depth_slot(b, key, &tib);
 
    /* Alpha-to-one must be lowered before blending */
    if (key->blend.alpha_to_one)
@@ -818,7 +966,7 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
        * the pixel shaded path. Must be done before agx_nir_lower_to_per_sample
        * to avoid duplicating tests.
        */
-      if (key->blend.alpha_to_coverage) {
+      if (key->blend.alpha_to_coverage || key->bounds_test) {
          NIR_PASS(_, b->shader, agx_nir_lower_sample_mask);
       }
 
@@ -884,9 +1032,7 @@ agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
    if (fc.pass_type != AGX_PASS_TYPE_OPAQUE && !punch)
       return 0;
 
-   struct agx_tilebuffer_layout tib =
-      agx_build_tilebuffer_layout(key->rt_formats, ARRAY_SIZE(key->rt_formats),
-                                  key->nr_samples, true, key->g15);
+   struct agx_tilebuffer_layout tib = epilog_tilebuffer(key);
    unsigned words = DIV_ROUND_UP(tib.sample_size_B, 4);
    if (words > 17)
       return 0;
@@ -895,6 +1041,10 @@ agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
       PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
       PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
    uint64_t held = 0, written = 0;
+
+   /* The stored depth outlives a draw that covers the colours */
+   if (tib.depth_slot)
+      held |= BITFIELD64_RANGE(tib.depth_offset_B, 4);
 
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->rt_formats); ++rt) {
       enum pipe_format format = key->rt_formats[rt];
@@ -1257,6 +1407,11 @@ agx_nir_fs_prolog(nir_builder *b, const void *key_)
       /* Kill samples that are NOT covered by the mask */
       nir_demote_samples(b, nir_imm_intN_t(b, key->api_sample_mask ^ 0xff, 16));
       b->shader->info.fs.uses_discard = true;
+   }
+
+   if (key->bounds_samples) {
+      depth_bounds_test(b, nir_load_root_agx(b), key->bounds_samples,
+                        key->depth_offset_B, key->bounds_root_B);
    }
 
    if (key->statistics) {

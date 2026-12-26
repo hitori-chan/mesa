@@ -59,6 +59,11 @@ enum agx_bg_eot_op {
  * * rt */
 #define AGX_G15_MAX_BG_SAMPLER_UNIFORM 60
 
+/* The depth buffer's texture in that table, for the stored depth's slot of the
+ * tilebuffer (agx_tilebuffer_layout::depth_slot): past the spilled render
+ * targets' entries and their sampler */
+#define AGX_BG_DEPTH_ENTRY_G15 (AGX_SPILL_TXF_G15 + 1)
+
 struct agx_bg_eot_key {
    struct agx_tilebuffer_layout tib;
    enum agx_bg_eot_op op[8];
@@ -72,13 +77,18 @@ struct agx_bg_eot_key {
    /* G15, loading programs: the uniform (in 16-bit halves) of the sampler
     * table's base */
    unsigned g15_sampler_uniform;
+
+   /* Background programs of a tilebuffer with the stored depth's slot: where
+    * it comes from, and the clear's value as float bits */
+   enum agx_bg_eot_op depth_op;
+   uint32_t depth_clear;
 };
 
 /* G15: places a loading program's sampler uniform (above) */
 static inline void
 agx_bg_eot_key_set_g15_sampler(struct agx_bg_eot_key *key)
 {
-   bool loads = false;
+   bool loads = key->depth_op == AGX_BG_LOAD;
    unsigned first_free = 4;
 
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
