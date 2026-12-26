@@ -260,6 +260,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"fillearly", AGX_G15_LAT_FILLEARLY, "G15: a fill (a stack load after RA) takes the free register its block left untouched longest and issues as early in its block as that register allows, as Apple's are, not just before its reader (agx_opt_hoist_fills)"},
    {"pretry", AGX_G15_LAT_PRETRY, "G15: a preamble the allocator cannot fit is scheduled again with less of the file (120, then 88 halves) before it is dropped"},
    {"shrink", AGX_G15_LAT_SHRINK, "a vector load reads only the words its readers use, from the first of them, as Apple's (nir_opt_shrink_vectors in agx_optimize_loop_nir)"},
+   {"licm",   AGX_G15_LAT_LICM, "G15: arithmetic a loop does the same in every pass done once before it, while the loop's registers stay within the program's peak or its occupancy tier (agx_opt_loop_motion)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -7503,18 +7504,33 @@ agx_should_dump(nir_shader *nir, unsigned agx_dbg_bit)
       agx_validate(ctx, #pass);                                                \
    } while (0)
 
+/* What a program is compiled again without (agx_compile_function_nir);
+ * AGX_KEEP_MOTION: with the loop motion after all, asked for no more */
+#define AGX_WITHOUT_LOWER_TIER (1 << 0)
+#define AGX_WITHOUT_MOTION     (1 << 1)
+#define AGX_KEEP_MOTION        (1 << 2)
+
+struct agx_again {
+   /* What a compile asks of the next, 0 when its program stands */
+   unsigned without;
+
+   /* The threads the loop motion left, for the compile without it to beat */
+   unsigned motion_threads;
+};
+
 static unsigned
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
                               struct util_dynarray *binary,
-                              struct agx_shader_info *out, bool own_tier,
-                              bool *again, unsigned preamble_halfregs)
+                              struct agx_shader_info *out, unsigned without,
+                              struct agx_again *again,
+                              unsigned preamble_halfregs)
 {
    nir_index_blocks(impl);
    nir_index_ssa_defs(impl);
 
    agx_context *ctx = rzalloc(NULL, agx_context);
-   ctx->early_own_tier = own_tier;
+   ctx->early_own_tier = without & AGX_WITHOUT_LOWER_TIER;
    ctx->preamble_halfregs = preamble_halfregs;
    ctx->nir = nir;
    ctx->is_preamble = impl->function->is_preamble;
@@ -7592,6 +7608,13 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    /* RA correctness depends on DCE */
    AGX_PASS(ctx, agx_dce, true);
 
+   /* The values the passes above left in loops, before the scheduler counts
+    * the registers */
+   if (ctx->key->dev.gpu_generation >= 15 && !ctx->is_preamble &&
+       likely(!(agx_compiler_debug & AGX_DBG_NOOPT)) &&
+       (agx_g15_latency() & AGX_G15_LAT_LICM) && !(without & AGX_WITHOUT_MOTION))
+      AGX_PASS(ctx, agx_opt_loop_motion);
+
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       agx_print_shader(ctx, stdout);
 
@@ -7625,10 +7648,36 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
     * halves, none). Such a program is compiled again within its own tier, as is
     * one that fits only without the spiller's registers (edge_temps).
     */
-   if (again && ctx->early_past_own &&
-       (ctx->scratch_size_B > ctx->spill_base_B || ctx->edge_temps) &&
+   bool spills = ctx->scratch_size_B > ctx->spill_base_B || ctx->edge_temps;
+
+   if (again && ctx->early_past_own && spills &&
        (agx_g15_latency() & AGX_G15_LAT_FITSPILL)) {
-      *again = true;
+      again->without = AGX_WITHOUT_LOWER_TIER;
+      ralloc_free(ctx);
+      return 0;
+   }
+
+   /* AGX_G15_LAT=licm keeps to the registers of the scheduler's count, and the
+    * early issue or the allocator may still take the program to a lower tier
+    * with the moved values held through the loop: four of Elden Ring's fragment
+    * shaders, 95 to 111 halves. Fewer threads cost more than the loop saves, so
+    * a program that might have had more is compiled without the motion, and
+    * with it again when that has no more. One that spills goes without. */
+   unsigned threads =
+      agx_occupancy_for_register_count(ctx->max_reg).max_threads;
+
+   if (again && ctx->motion_threads && !(without & AGX_KEEP_MOTION) &&
+       (spills || threads < ctx->motion_threads)) {
+      again->without = AGX_WITHOUT_MOTION;
+      again->motion_threads = spills ? 0 : threads;
+      ralloc_free(ctx);
+      return 0;
+   }
+
+   if (again && (without & AGX_WITHOUT_MOTION) && again->motion_threads &&
+       (spills || threads <= again->motion_threads)) {
+      again->without = AGX_KEEP_MOTION;
+      again->motion_threads = 0;
       ralloc_free(ctx);
       return 0;
    }
@@ -8051,8 +8100,8 @@ lower_printf_buffer(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
 }
 
 /* A function's code appended to BINARY, its offset returned. A main program
- * that AGX_G15_LAT=fitspill compiles again starts from the same NIR and the
- * info as it was, so the first attempt leaves nothing behind.
+ * that AGX_G15_LAT=fitspill or licm compiles again starts from the same NIR and
+ * the info as it was, so an attempt leaves nothing behind.
  */
 static unsigned
 agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
@@ -8060,12 +8109,29 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
                          struct util_dynarray *binary,
                          struct agx_shader_info *out)
 {
-   bool again = false;
    bool g15 = key->dev.gpu_generation >= 15 && !impl->function->is_preamble;
    struct agx_shader_info before = *out;
+   struct agx_again again = {0};
+   unsigned offset, without = 0, with_motion = 0;
 
-   unsigned offset = agx_compile_function_nir_impl(
-      nir, impl, key, binary, out, false, g15 ? &again : NULL, 0);
+   /* Each cause asks once at most, but fitspill once with the loop motion and
+    * once without, where the early issue may fit: five compiles at most */
+   do {
+      *out = before;
+      again.without = 0;
+      offset = agx_compile_function_nir_impl(nir, impl, key, binary, out,
+                                             without, g15 ? &again : NULL, 0);
+      assert(!(again.without & without));
+
+      if (again.without == AGX_WITHOUT_MOTION) {
+         with_motion = without;
+         without = 0;
+      } else if (again.without == AGX_KEEP_MOTION) {
+         without = with_motion;
+      }
+
+      without |= again.without;
+   } while (again.without);
 
    /* AGX_G15_LAT=pretry: a preamble cannot spill, and one the allocator
     * cannot fit was dropped whole, its work moved into the main program. The
@@ -8084,17 +8150,12 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
       for (unsigned i = 0; i < ARRAY_SIZE(halfregs) && out->preamble_too_big;
            ++i) {
          *out = before;
-         offset = agx_compile_function_nir_impl(nir, impl, key, binary, out,
-                                                false, NULL, halfregs[i]);
+         offset = agx_compile_function_nir_impl(nir, impl, key, binary, out, 0,
+                                                NULL, halfregs[i]);
       }
    }
 
-   if (!again)
-      return offset;
-
-   *out = before;
-   return agx_compile_function_nir_impl(nir, impl, key, binary, out, true,
-                                        NULL, 0);
+   return offset;
 }
 
 /* Whether a compute shader reads nothing of how its launch groups its

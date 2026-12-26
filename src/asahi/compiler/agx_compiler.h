@@ -580,6 +580,12 @@ typedef struct {
    bool early_own_tier;
    bool early_past_own;
 
+   /* G15, AGX_G15_LAT=licm: the most threads the program's own demand might
+    * have allowed before values moved out of its loops, 0 when none did
+    * (agx_opt_loop_motion)
+    */
+   unsigned motion_threads;
+
    /* G15, AGX_G15_LAT=pretry: the halves a preamble's level schedule may
     * take, 0 for the default (agx_pressure_schedule)
     */
@@ -1164,6 +1170,15 @@ void agx_lower_pseudo(agx_context *ctx);
 void agx_lower_spill(agx_context *ctx);
 void agx_lower_uniform_sources(agx_context *ctx);
 void agx_opt_cse(agx_context *ctx);
+
+/* Whether two instructions compute the same, their destinations' types too */
+bool agx_instrs_equal(const agx_instr *a, const agx_instr *b);
+
+/* Each block's immediate dominator, by index; the caller frees it */
+agx_block **agx_idoms(agx_context *ctx);
+
+/* AGX_G15_LAT=licm */
+bool agx_opt_loop_motion(agx_context *ctx);
 void agx_opt_compact_constants(agx_context *ctx);
 void agx_opt_split_collect(agx_context *ctx);
 void agx_opt_promote_constants(agx_context *ctx);

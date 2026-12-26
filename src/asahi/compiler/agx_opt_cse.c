@@ -72,6 +72,8 @@ instrs_equal(const void *_i1, const void *_i2)
          return false;
    }
 
+   if (i1->icond != i2->icond)
+      return false;
    if (i1->imm != i2->imm)
       return false;
    if (i1->invert_cond != i2->invert_cond)
@@ -90,6 +92,14 @@ instrs_equal(const void *_i1, const void *_i2)
       return false;
 
    return true;
+}
+
+/* The set above compares the hashes too: a field the hash alone covers must be
+ * compared here as well */
+bool
+agx_instrs_equal(const agx_instr *a, const agx_instr *b)
+{
+   return instrs_equal(a, b);
 }
 
 /* Determines what instructions the above routines have to handle */
