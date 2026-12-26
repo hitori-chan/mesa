@@ -6,8 +6,11 @@
  */
 #include "hk_wsi.h"
 #include "hk_device_memory.h"
+#include "hk_image.h"
 #include "hk_instance.h"
 #include "wsi_common.h"
+
+#include "drm-uapi/drm_fourcc.h"
 
 #include <xf86drm.h>
 
@@ -55,6 +58,12 @@ hk_init_wsi(struct hk_physical_device *pdev)
 
    pdev->wsi_device.supports_scanout = false;
    pdev->wsi_device.supports_modifiers = true;
+   /* The DCP has no compression class for RGBA8 */
+   if (hk_can_interchange(&pdev->dev, VK_FORMAT_B8G8R8A8_UNORM, 64, 64, 1, 0,
+                          0, NULL)) {
+      pdev->wsi_device.wayland.bgra8_only_modifier =
+         DRM_FORMAT_MOD_APPLE_INTERCHANGE;
+   }
    pdev->wsi_device.can_present_on_device = hk_wsi_can_present_on_device;
    if (pdev->dev.is_virtio)
       pdev->wsi_device.set_memory_ownership = hk_wsi_set_memory_ownership;

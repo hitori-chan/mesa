@@ -181,6 +181,15 @@ struct wsi_device {
    struct {
       /* Don't use the commit-timing protocol for pacing */
       bool disable_timestamps;
+
+      /* A modifier the display engine scans out in BGRA8 and not in RGBA8,
+       * or 0 for none. Where the compositor takes BGRA8 with it, RGBA8 is
+       * left out of a surface's formats, as on X11, where a window has no
+       * such order: a client that asks for the one its own images have (DXVK,
+       * vkd3d-proton) would keep its window off the plane, for a copy it
+       * makes either way.
+       */
+      uint64_t bgra8_only_modifier;
    } wayland;
 
    /*

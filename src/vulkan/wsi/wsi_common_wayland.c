@@ -2284,6 +2284,40 @@ wsi_wl_surface_get_capabilities2(VkIcdSurfaceBase *surface,
    return result;
 }
 
+/* See wsi_device::wayland.bgra8_only_modifier */
+static bool
+wsi_wl_display_hides_format(const struct wsi_device *wsi_device,
+                            struct wsi_wl_display *display, VkFormat vk_format)
+{
+   VkFormat bgra;
+
+   if (!wsi_device->wayland.bgra8_only_modifier)
+      return false;
+
+   switch (vk_format) {
+   case VK_FORMAT_R8G8B8A8_UNORM:
+      bgra = VK_FORMAT_B8G8R8A8_UNORM;
+      break;
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      bgra = VK_FORMAT_B8G8R8A8_SRGB;
+      break;
+   default:
+      return false;
+   }
+
+   struct wsi_wl_format *f = find_format(&display->formats, bgra);
+   if (!f || !(f->flags & WSI_WL_FMT_ALPHA) || !(f->flags & WSI_WL_FMT_OPAQUE))
+      return false;
+
+   const uint64_t *mod;
+   u_vector_foreach(mod, &f->modifiers) {
+      if (*mod == wsi_device->wayland.bgra8_only_modifier)
+         return true;
+   }
+
+   return false;
+}
+
 static VkResult
 wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
                            struct wsi_device *wsi_device,
@@ -2315,6 +2349,10 @@ wsi_wl_surface_get_formats(VkIcdSurfaceBase *icd_surface,
             !(disp_fmt->flags & WSI_WL_FMT_OPAQUE)) {
             continue;
          }
+
+         if (wsi_wl_display_hides_format(wsi_device, &display,
+                                         disp_fmt->vk_format))
+            continue;
 
          vk_outarray_append_typed(VkSurfaceFormatKHR, &out, out_fmt) {
             out_fmt->format = disp_fmt->vk_format;
@@ -2360,6 +2398,10 @@ wsi_wl_surface_get_formats2(VkIcdSurfaceBase *icd_surface,
             !(disp_fmt->flags & WSI_WL_FMT_OPAQUE)) {
             continue;
          }
+
+         if (wsi_wl_display_hides_format(wsi_device, &display,
+                                         disp_fmt->vk_format))
+            continue;
 
          vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, out_fmt) {
             out_fmt->surfaceFormat.format = disp_fmt->vk_format;
