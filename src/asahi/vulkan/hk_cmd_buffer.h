@@ -414,6 +414,11 @@ struct hk_rendering_state {
     * it only if it writes it (hk_CmdEndRendering2KHR) */
    uint8_t zs_access;
    uint32_t nr_gfx_cs;
+
+   /* A barrier came in the pass: a resumed one with no stream yet does not
+    * join the suspended one's render (hk_cs::resumes) */
+   bool barrier;
+
    struct agx_zls zls_args;
    struct ail_layout *z_layout, *s_layout;
 
