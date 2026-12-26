@@ -168,6 +168,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"unswitch", AGX_G15_CF_UNSWITCH, "G15: a loop that asks in every pass what the whole draw knows, a constant buffer's flag, is two loops behind one test, each without the side it does not take (agx_nir_unswitch_loops)"},
    {"selbranch", AGX_G15_CF_SELBRANCH, "G15: a block's selects on what the whole draw knows, a constant buffer's flag, are one if where one side is 12 instructions or more, a texture counting 8, which the draw then skips (agx_nir_branch_selects)"},
    {"cmpjoin", AGX_G15_CF_CMPJOIN, "G15: a branch's or select's condition of n compares is n - 1 selects of what the last compare reads and that compare, not n selects of a bool and a compare with zero (agx_nir_join_compares)"},
+   {"tailif", AGX_G15_CF_TAILIF, "G15: an if without an else, or a loop, that ends another if keeps no level of its own: its lanes wait for the outer pop_exec, and its own is gone (agx_opt_tail_ifs)"},
    {"ahead", AGX_G15_CF_AHEAD, "G15: the texture and image reads right behind an if, whose coordinates the if does not make, are issued before it, beside the reads the if waits for: a filter's next tap (agx_nir_hoist_join_reads). Dropped where it makes the program spill more"},
    {"brkcopy", AGX_G15_CF_BRKCOPY, "G15: a conditional break's copies of the loop's results are made before its if, which becomes one instruction with the break, as Apple's (agx_opt_break_copies)"},
    {"selchain", AGX_G15_CF_SELCHAIN, "G15: with selneg, the other value may be another select of float ALU results: min(min(|a|, |b|), |c|) as two selects, no third instruction for |c| (agx_optimizer_sel_fmov)"},
@@ -7691,6 +7692,9 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    agx_opt_empty_else(ctx);
    agx_opt_break_if(ctx);
    agx_opt_jmp_none(ctx);
+
+   if (ctx->key->dev.gpu_generation >= 15 && (agx_g15_cf() & AGX_G15_CF_TAILIF))
+      agx_opt_tail_ifs(ctx);
 
    if (ctx->any_quad_divergent_shuffle)
       agx_lower_divergent_shuffle(ctx);

@@ -1208,6 +1208,9 @@ void agx_opt_uniform_dest_g15(agx_context *ctx);
 unsigned agx3_packed_count(const agx_instr *I);
 void agx_opt_break_if(agx_context *ctx);
 void agx_opt_jmp_none(agx_context *ctx);
+
+/* AGX_G15_CF=tailif */
+bool agx_opt_tail_ifs(agx_context *ctx);
 void agx_pack_binary(agx_context *ctx, struct util_dynarray *emission);
 
 /* The last load and the last texture read packed, at the offset last in the
