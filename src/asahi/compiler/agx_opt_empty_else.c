@@ -168,7 +168,7 @@ hoistable(agx_block *F, agx_block *P, agx_block *T, agx_instr *if_,
 
    unsigned r = d.value, n = agx_index_size_16(d);
 
-   /* The then side reads nothing of it, the if does not */
+   /* The other side reads nothing of it, the if does not */
    for (unsigned i = 0; i < n; ++i) {
       if (BITSET_TEST(T->reg_live_in, r + i))
          return false;
@@ -237,6 +237,71 @@ agx_opt_else_copies(agx_context *ctx)
 
       agx_foreach_instr_in_block_safe(P, I) {
          if (I == first || I == last)
+            continue;
+
+         list_del(&I->link);
+         list_addtail(&I->link, &if_->link);
+      }
+   }
+}
+
+/*
+ * G15: a conditional break whose side holds copies too, a loop's results by the
+ * exit taken, has them made before its if, so that agx_opt_break_if makes the
+ * if, the break and the pop_exec one instruction, as Apple's code has there.
+ * Only copies into registers that the lanes that stay in the loop never read;
+ * a lane that has left does not run them. At most as many as no jmp_exec_none
+ * passes over (agx_opt_jmp_none), so every trip ran them already.
+ */
+void
+agx_opt_break_copies(agx_context *ctx)
+{
+   bool live = false;
+
+   agx_foreach_block(ctx, T) {
+      agx_instr *first = agx_first_instr(T), *brk = agx_last_instr(T);
+
+      if (!brk || brk->op != AGX_OPCODE_BREAK || first == brk ||
+          agx_num_predecessors(T) != 1)
+         continue;
+
+      agx_block *F = *util_dynarray_element(&T->predecessors, agx_block *, 0);
+      agx_block *E = F->successors[1];
+      agx_instr *if_ = agx_last_instr(F);
+
+      if (!if_ ||
+          (if_->op != AGX_OPCODE_IF_ICMP && if_->op != AGX_OPCODE_IF_FCMP) ||
+          if_->nest != 1 || F->successors[0] != T || !E)
+         continue;
+
+      /* Nothing on the other side, else agx_opt_break_if leaves the if */
+      agx_instr *other = agx_first_instr(E), *pop = agx_last_instr(E);
+
+      if (!pop || pop->op != AGX_OPCODE_POP_EXEC || pop->nest != 1 ||
+          (other != pop && (other->op != AGX_OPCODE_ELSE_FCMP ||
+                            agx_next_op(other) != pop)))
+         continue;
+
+      if (!live) {
+         agx_compute_postra_liveness(ctx);
+         live = true;
+      }
+
+      unsigned n = 0;
+      bool all = true;
+
+      agx_foreach_instr_in_block(T, I) {
+         if (I != brk && (++n > 3 || !hoistable(F, T, E, if_, I))) {
+            all = false;
+            break;
+         }
+      }
+
+      if (!all)
+         continue;
+
+      agx_foreach_instr_in_block_safe(T, I) {
+         if (I == brk)
             continue;
 
          list_del(&I->link);
