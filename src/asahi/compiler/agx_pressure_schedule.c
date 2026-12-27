@@ -16,9 +16,25 @@
 #include "agx_debug.h"
 #include "agx_opcodes.h"
 
+/* The candidates by what choose_instr may do with them: put off to the block's
+ * start, taken at once, issued early (a local load by a budget of its own) */
+enum heap {
+   HEAP_LAST,
+   HEAP_WAIT_PIX,
+   HEAP_READ,
+   HEAP_LOCAL,
+   HEAP_OTHER,
+   NUM_HEAPS,
+};
+
 struct sched_ctx {
    /* Dependency graph */
    struct dag *dag;
+
+   /* The candidates of schedule_by_pressure, and the nodes in the order in
+    * which they became one */
+   struct util_dynarray heaps[NUM_HEAPS];
+   struct util_dynarray arrived;
 
    /* Live set, dense: calculate_pressure_delta tests it for every source of
     * every candidate at every step */
@@ -74,14 +90,15 @@ struct sched_node {
    /* Instruction this node represents */
    agx_instr *instr;
 
-   /* calculate_pressure_delta of the instruction, unless dirty: only a source
-    * becoming live changes it once the node is a candidate, since its readers
-    * are scheduled by then */
+   /* calculate_pressure_delta of the instruction, once it is a candidate: only
+    * a source becoming live changes it then, since its readers are scheduled,
+    * and makes it less */
    int32_t delta;
-   bool dirty;
+   bool candidate, done;
+   enum heap heap;
 
-   /* The node's place in the block */
-   unsigned index;
+   /* The node's place in the block, and in sched_ctx.arrived */
+   unsigned index, arrival;
 };
 
 /* A value's reader, once a node, the block's last one first */
@@ -183,7 +200,6 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx,
 
       struct sched_node *node = rzalloc(memctx, struct sched_node);
       node->instr = I;
-      node->dirty = true;
       dag_init_node(dag, &node->dag);
 
       node->index = index++;
@@ -348,84 +364,213 @@ is_texture(const struct sched_ctx *s, const agx_instr *I)
           (s->early_tg && I->op == AGX_OPCODE_LOCAL_LOAD);
 }
 
+static enum heap
+heap_of(const struct sched_ctx *s, const agx_instr *I)
+{
+   switch (I->op) {
+   /* Heuristic: hoist sample_mask/zs_emit. This allows depth/stencil tests to
+    * run earlier, and potentially to discard the entire quad invocation earlier,
+    * reducing how much redundant fragment shader we run.
+    *
+    * Since we schedule backwards, we make that happen by only choosing
+    * sample_mask when all other instructions have been exhausted.
+    *
+    * G15's release of fence 1 after a test likewise, so that it follows the test
+    * as Apple's does (movmsk, signal_pix 1) and a later fragment on the pixel
+    * tests without waiting through this one's shading.
+    */
+   case AGX_OPCODE_SAMPLE_MASK:
+   case AGX_OPCODE_ZS_EMIT:
+      return HEAP_LAST;
+   case AGX_OPCODE_SIGNAL_PIX:
+      return I->writeout == 0x1 ? HEAP_LAST : HEAP_OTHER;
+
+   /* Heuristic: sink wait_pix to increase parallelism. Since wait_pix does not
+    * read or write registers, this has no effect on pressure.
+    */
+   case AGX_OPCODE_WAIT_PIX:
+      return HEAP_WAIT_PIX;
+
+   default:
+      return !s->early_tex || !is_texture(s, I)  ? HEAP_OTHER
+             : I->op == AGX_OPCODE_LOCAL_LOAD ? HEAP_LOCAL
+                                              : HEAP_READ;
+   }
+}
+
+/* A heap's entries, the least first: by the delta, then by the arrival. A node
+ * whose delta fell has one for each it had, of which the last comes first. */
+static uint64_t
+heap_key(const struct sched_node *n)
+{
+   return ((uint64_t)((uint32_t)n->delta ^ 0x80000000u) << 32) | n->arrival;
+}
+
+static void
+heap_push(struct util_dynarray *heap, uint64_t key)
+{
+   unsigned i = util_dynarray_num_elements(heap, uint64_t);
+
+   util_dynarray_append(heap, key);
+   uint64_t *k = heap->data;
+
+   for (; i && key < k[(i - 1) / 2]; i = (i - 1) / 2)
+      k[i] = k[(i - 1) / 2];
+
+   k[i] = key;
+}
+
+static void
+heap_pop(struct util_dynarray *heap)
+{
+   uint64_t key = util_dynarray_pop(heap, uint64_t), *k = heap->data;
+   unsigned n = util_dynarray_num_elements(heap, uint64_t), i = 0;
+
+   if (!n)
+      return;
+
+   for (unsigned c; (c = 2 * i + 1) < n; i = c) {
+      c += c + 1 < n && k[c + 1] < k[c];
+      if (key <= k[c])
+         break;
+
+      k[i] = k[c];
+   }
+
+   k[i] = key;
+}
+
+static struct sched_node *
+heap_first(struct sched_ctx *s, enum heap which)
+{
+   struct util_dynarray *heap = &s->heaps[which];
+
+   while (util_dynarray_num_elements(heap, uint64_t)) {
+      uint32_t arrival = *(uint64_t *)heap->data;
+      struct sched_node *n =
+         *util_dynarray_element(&s->arrived, struct sched_node *, arrival);
+
+      if (!n->done) {
+         assert(heap_key(n) == *(uint64_t *)heap->data);
+         assert(which < HEAP_READ ||
+                n->delta == calculate_pressure_delta(n->instr, s->live));
+         return n;
+      }
+
+      heap_pop(heap);
+   }
+
+   return NULL;
+}
+
+static struct sched_node *
+first_of(struct sched_node *a, struct sched_node *b)
+{
+   return !a ? b : !b ? a : heap_key(b) < heap_key(a) ? b : a;
+}
+
+static void
+add_candidate(struct sched_ctx *s, struct sched_node *n)
+{
+   n->heap = heap_of(s, n->instr);
+   n->arrival = util_dynarray_num_elements(&s->arrived, struct sched_node *);
+   n->candidate = true;
+
+   /* Those two in the order they came */
+   n->delta = n->heap == HEAP_LAST || n->heap == HEAP_WAIT_PIX
+                 ? 0
+                 : calculate_pressure_delta(n->instr, s->live);
+
+   util_dynarray_append(&s->arrived, n);
+   heap_push(&s->heaps[n->heap], heap_key(n));
+}
+
+/* V becomes live: the candidates that read it change the pressure by less */
+static void
+add_live(struct sched_ctx *s, unsigned v)
+{
+   BITSET_SET(s->live, v);
+
+   for (int32_t r = s->first_reader[v]; r >= 0;) {
+      const struct sched_reader *e =
+         util_dynarray_element(&s->readers, struct sched_reader, r);
+      struct sched_node *n = e->node;
+
+      if (n->candidate && !n->done && n->heap >= HEAP_READ) {
+         signed delta = calculate_pressure_delta(n->instr, s->live);
+
+         assert(delta <= n->delta);
+         if (delta != n->delta) {
+            n->delta = delta;
+            heap_push(&s->heaps[n->heap], heap_key(n));
+         }
+      }
+
+      r = e->next;
+   }
+}
+
+/* Takes n off the candidates, updates the live set as live_update and adds what
+ * waited for n alone */
+static void
+take_candidate(struct sched_ctx *s, struct sched_node *n)
+{
+   n->done = true;
+
+   agx_foreach_ssa_dest(n->instr, d)
+      BITSET_CLEAR(s->live, n->instr->dest[d].value);
+
+   agx_foreach_ssa_src(n->instr, src) {
+      if (!BITSET_TEST(s->live, n->instr->src[src].value))
+         add_live(s, n->instr->src[src].value);
+   }
+
+   util_dynarray_foreach(&n->dag.edges, struct dag_edge, e) {
+      if (--e->child->parent_count == 0)
+         add_candidate(s, container_of(e->child, struct sched_node, dag));
+   }
+}
+
 /*
  * Choose the next instruction, bottom-up. For now we use a simple greedy
- * heuristic: choose the instruction that has the best effect on liveness, while
- * hoisting sample_mask.
+ * heuristic: choose the instruction that has the best effect on liveness, the
+ * first that became a candidate of those.
  */
 static struct sched_node *
 choose_instr(struct sched_ctx *s)
 {
-   int32_t min_delta = INT32_MAX, tex_delta = INT32_MAX;
-   struct sched_node *best = NULL, *tex = NULL, *last = NULL;
+   struct sched_node *wait = heap_first(s, HEAP_WAIT_PIX);
+   if (wait)
+      return wait;
 
-   list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
-      /* Heuristic: hoist sample_mask/zs_emit. This allows depth/stencil tests
-       * to run earlier, and potentially to discard the entire quad invocation
-       * earlier, reducing how much redundant fragment shader we run.
-       *
-       * Since we schedule backwards, we make that happen by only choosing
-       * sample_mask when all other instructions have been exhausted.
-       *
-       * G15's release of fence 1 after a test likewise, so that it follows
-       * the test as Apple's does (movmsk, signal_pix 1) and a later fragment
-       * on the pixel tests without waiting through this one's shading.
-       */
-      if (n->instr->op == AGX_OPCODE_SAMPLE_MASK ||
-          n->instr->op == AGX_OPCODE_ZS_EMIT ||
-          (n->instr->op == AGX_OPCODE_SIGNAL_PIX &&
-           n->instr->writeout == 0x1)) {
+   /* G15 heuristic: hide a texture's latency by choosing it after the
+    * instructions that do not need it, so that it issues before them, the
+    * textures of a block together, and their readers wait late, as Apple's B1
+    * code samples back to back. Its result stays live meanwhile, so only while
+    * the pressure allows.
+    */
+   bool early = s->pressure <= s->target;
+   bool early_local = early && s->pressure <= s->tg_budget;
 
-         if (!last)
-            last = n;
+   struct sched_node *read = heap_first(s, HEAP_READ);
+   struct sched_node *local = heap_first(s, HEAP_LOCAL);
+   struct sched_node *best = heap_first(s, HEAP_OTHER), *tex = NULL;
 
-         continue;
-      }
+   if (early)
+      tex = first_of(tex, read);
+   else
+      best = first_of(best, read);
 
-      /* Heuristic: sink wait_pix to increase parallelism. Since wait_pix does
-       * not read or write registers, this has no effect on pressure.
-       */
-      if (n->instr->op == AGX_OPCODE_WAIT_PIX)
-         return n;
-
-      if (n->dirty) {
-         n->delta = calculate_pressure_delta(n->instr, s->live);
-         n->dirty = false;
-      }
-
-      int32_t delta = n->delta;
-
-      /* G15 heuristic: hide a texture's latency by choosing it after the
-       * instructions that do not need it, so that it issues before them, the
-       * textures of a block together, and their readers wait late, as
-       * Apple's B1 code samples back to back. Its result stays live meanwhile,
-       * so only while the pressure allows.
-       */
-      bool early = s->early_tex && is_texture(s, n->instr) &&
-                   s->pressure <= s->target;
-      if (early && n->instr->op == AGX_OPCODE_LOCAL_LOAD)
-         early = s->pressure <= MIN2(s->target, s->tg_budget);
-
-      if (early) {
-         if (delta < tex_delta) {
-            tex = n;
-            tex_delta = delta;
-         }
-
-         continue;
-      }
-
-      if (delta < min_delta) {
-         best = n;
-         min_delta = delta;
-      }
-   }
+   if (early_local)
+      tex = first_of(tex, local);
+   else
+      best = first_of(best, local);
 
    /* ...and not past the budget: a schedule over it is not kept */
-   if (best && tex && s->pressure + min_delta > s->target)
+   if (best && tex && s->pressure + best->delta > s->target)
       return tex;
 
-   return best ? best : tex ? tex : last;
+   return best ? best : tex ? tex : heap_first(s, HEAP_LAST);
 }
 
 /* The live set at a block's end */
@@ -859,30 +1004,23 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    struct sched_node **schedule = calloc(nr_ins, sizeof(struct sched_node *));
    nr_ins = 0;
 
-   while (!list_is_empty(&s->dag->heads)) {
-      struct sched_node *node = choose_instr(s);
-      signed delta = calculate_pressure_delta(node->instr, s->live);
+   util_dynarray_clear(&s->arrived);
+   for (unsigned i = 0; i < NUM_HEAPS; ++i)
+      util_dynarray_clear(&s->heaps[i]);
+
+   list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link)
+      add_candidate(s, n);
+
+   for (struct sched_node *node; (node = choose_instr(s));) {
+      signed delta = node->heap >= HEAP_READ
+                        ? node->delta
+                        : calculate_pressure_delta(node->instr, s->live);
       pressure += delta;
       s->pressure += delta;
       max_pressure = MAX2(pressure, max_pressure);
-      dag_prune_head(s->dag, &node->dag);
 
       schedule[nr_ins++] = node;
-
-      /* A source becoming live changes the deltas of its other readers */
-      agx_foreach_ssa_src(node->instr, src) {
-         unsigned v = node->instr->src[src].value;
-         if (!BITSET_TEST(s->live, v)) {
-            for (int32_t r = s->first_reader[v]; r >= 0;) {
-               struct sched_reader *e = util_dynarray_element(
-                  &s->readers, struct sched_reader, r);
-               e->node->dirty = true;
-               r = e->next;
-            }
-         }
-      }
-
-      live_update(s->live, node->instr);
+      take_candidate(s, node);
    }
 
    /* Bail if it looks like it's worse, unless it issues textures early within
@@ -1407,6 +1545,9 @@ agx_pressure_schedule(agx_context *ctx)
       .first_reader = first_reader,
    };
    util_dynarray_init(&sctx.readers, memctx);
+   util_dynarray_init(&sctx.arrived, memctx);
+   for (unsigned i = 0; i < NUM_HEAPS; ++i)
+      util_dynarray_init(&sctx.heaps[i], memctx);
 
    /* AGX_G15_LAT=fit: a block whose early schedule went past the budget is
     * scheduled again with choose_instr's target lowered by the excess (up to
