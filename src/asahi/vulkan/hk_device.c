@@ -332,7 +332,7 @@ hk_check_status(struct vk_device *device)
    vk_foreach_queue(vk_queue, device) {
       struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
       if (hk_queue_check_status(dev, queue) != VK_SUCCESS)
-         return vk_device_set_lost(&dev->vk, "The GPU faulted or hung");
+         return vk_device_set_lost(&dev->vk, "The GPU's work was lost");
    }
 
    return vk_check_printf_status(&dev->vk, &dev->dev.printf);
