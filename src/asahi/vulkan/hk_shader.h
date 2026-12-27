@@ -370,6 +370,10 @@ struct hk_api_shader {
    /* The compile's result, an error when it failed after creation returned */
    VkResult result;
 
+   /* One past the last of the root's dynamic buffers that its set layouts let it
+    * read, bound or not (hk_descriptor_state::dynamic_end) */
+   uint8_t dynamic_end;
+
    /* While compiling, the disk cache the shader puts itself in once compiled
     * and its key (put_when_compiled) */
    simple_mtx_t later_lock;

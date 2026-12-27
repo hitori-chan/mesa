@@ -3701,6 +3701,33 @@ static void dump_shader_ir(
       struct hk_api_shader *obj, struct hk_shader* shader, nir_shader* nir,
       FILE *debug_nir_stream, FILE *debug_agx_stream);
 
+/* hk_api_shader::dynamic_end: where a lower set's layout is not known, the
+ * shader reads its start from the root (load_dynamic_buffer_start) and may reach
+ * any
+ */
+static uint8_t
+hk_dynamic_end(const struct vk_shader_compile_info *info)
+{
+   const uint32_t set_count = hk_uses_heaps(info) ? 0 : info->set_layout_count;
+   uint32_t end = 0;
+   bool known = true;
+
+   for (uint32_t s = 0; s < set_count; s++) {
+      if (info->set_layouts[s] == NULL) {
+         known = false;
+         continue;
+      }
+
+      uint32_t count = info->set_layouts[s]->dynamic_descriptor_count;
+      if (count > 0 && !known)
+         return HK_MAX_DYNAMIC_BUFFERS;
+
+      end += count;
+   }
+
+   return MIN2(end, HK_MAX_DYNAMIC_BUFFERS);
+}
+
 /* RT_KERNEL: a ray-tracing pipeline's kernel, which hk_rt_pipeline.c runs as
  * the dispatcher when its stack passes what a thread can have, so its stack
  * is not refused here
@@ -3724,6 +3751,8 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
       ralloc_free(nir);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
+
+   obj->dynamic_end = hk_dynamic_end(info);
 
    if (!nir->info.io_lowered) {
       hk_lower_nir(dev, nir, info, false, features);
@@ -4549,6 +4578,7 @@ hk_api_shader_take(struct hk_device *dev, struct hk_api_shader *obj,
                    struct hk_api_shader *built)
 {
    obj->is_passthrough = built->is_passthrough;
+   obj->dynamic_end = built->dynamic_end;
    obj->debug_nir_dump = built->debug_nir_dump;
    obj->debug_agx_dump = built->debug_agx_dump;
    memcpy(obj->variants, built->variants,
@@ -4858,6 +4888,10 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    if (obj == NULL)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   /* MIN2 would read it twice */
+   const uint8_t dynamic_end = blob_read_uint8(blob);
+   obj->dynamic_end = MIN2(dynamic_end, HK_MAX_DYNAMIC_BUFFERS);
+
    hk_foreach_variant(obj, shader) {
       VkResult result = hk_deserialize_shader(dev, blob, shader);
 
@@ -4927,6 +4961,7 @@ hk_api_shader_serialize_compiled(struct vk_device *vk_dev,
       return false;
 
    blob_write_uint8(blob, obj->vk.stage);
+   blob_write_uint8(blob, obj->dynamic_end);
 
    hk_foreach_variant(obj, shader) {
       hk_shader_serialize(vk_dev, shader, blob);

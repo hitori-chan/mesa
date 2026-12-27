@@ -150,9 +150,6 @@ struct hk_root_descriptor_table {
    /* Client push constants */
    uint8_t push[HK_MAX_PUSH_SIZE];
 
-   /* Dynamic buffer bindings */
-   struct hk_buffer_address dynamic_buffers[HK_MAX_DYNAMIC_BUFFERS];
-
    /* Start index in dynamic_buffers where each set starts */
    uint8_t set_dynamic_buffer_start[HK_MAX_SETS];
 
@@ -160,6 +157,11 @@ struct hk_root_descriptor_table {
     * table entry, so the table is 32 B aligned (HK_ROOT_ALIGNMENT) */
    struct agx_sampler_packed txf_sampler;
    uint32_t _pad_txf_sampler[6];
+
+   /* Dynamic buffer bindings: the upload ends with the last one bound or in
+    * reach of a shader (hk_descriptor_state::dynamic_end), here for most
+    * applications */
+   struct hk_buffer_address dynamic_buffers[HK_MAX_DYNAMIC_BUFFERS];
 
    /* The vertex input of a vertex shader reading more than HK_ROOT_ATTRIBS
     * slots, last */
@@ -227,6 +229,10 @@ struct hk_descriptor_state {
    struct hk_descriptor_set *sets[HK_MAX_SETS];
    uint32_t sets_dirty;
 
+   /* The end of what binds have written to root.dynamic_buffers and of what the
+    * shaders bound so far can read there: the upload ends with it */
+   uint8_t dynamic_end;
+
    /* The root's first HK_HEAP_SETS sets are the descriptor heaps' addresses
     * (hk_descriptor_heap.h): no set is bound */
    bool heap;
@@ -234,6 +240,18 @@ struct hk_descriptor_state {
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    uint32_t push_dirty;
 };
+
+/* A shader that reads a dynamic buffer nobody bound gets the root's zeros, not
+ * what lies behind a shorter table */
+static inline void
+hk_descriptor_state_bind_shader(struct hk_descriptor_state *desc,
+                                const struct hk_api_shader *shader)
+{
+   if (shader != NULL && shader->dynamic_end > desc->dynamic_end) {
+      desc->dynamic_end = shader->dynamic_end;
+      desc->root_dirty = true;
+   }
+}
 
 struct hk_attachment {
    VkRenderingAttachmentFlagBitsKHR flags;

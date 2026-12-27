@@ -1959,6 +1959,12 @@ hk_bind_descriptor_sets(UNUSED struct hk_cmd_buffer *cmd,
       }
    }
    assert(dyn_buffer_start <= HK_MAX_DYNAMIC_BUFFERS);
+
+   /* The root's upload copies the dynamic buffers up to here */
+   if (dyn_buffer_start > desc->dynamic_end) {
+      desc->dynamic_end = dyn_buffer_start;
+      changed = true;
+   }
    assert(next_dyn_offset <= info->dynamicOffsetCount);
 
    desc->root_dirty |= changed;
@@ -2136,13 +2142,16 @@ hk_cmd_buffer_upload_root(struct hk_cmd_buffer *cmd,
    struct hk_root_descriptor_table *root = &desc->root;
 
    /* The vi32 arrays and the depth bounds, last, only for a vertex shader that
-    * reads them or a draw that tests */
+    * reads them or a draw that tests, and the dynamic buffers before them up to
+    * the last one bound or in reach of a bound shader
+    */
    size_t size =
       bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
             (cmd->state.gfx.vi32 ||
              (cmd->state.gfx.depth_bounds & HK_DBT_TEST))
          ? sizeof(*root)
-         : offsetof(struct hk_root_descriptor_table, vi32);
+         : offsetof(struct hk_root_descriptor_table, dynamic_buffers) +
+              desc->dynamic_end * sizeof(root->dynamic_buffers[0]);
 
    struct agx_ptr root_ptr;
 
