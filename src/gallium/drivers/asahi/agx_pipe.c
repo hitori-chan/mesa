@@ -1999,6 +1999,9 @@ agx_destroy_context(struct pipe_context *pctx)
    agx_scratch_fini(&ctx->scratch_fs);
    agx_scratch_fini(&ctx->scratch_cs);
 
+   if (ctx->loss)
+      agx_loss_finish(dev, ctx->loss);
+
    agx_destroy_command_queue(dev, ctx->queue_id);
 
    ralloc_free(ctx);
@@ -2049,7 +2052,13 @@ asahi_get_device_reset_status(struct pipe_context *pipe)
 {
    struct agx_context *ctx = agx_context(pipe);
 
-   return ctx->any_faults ? PIPE_GUILTY_CONTEXT_RESET : PIPE_NO_RESET;
+   uint32_t lost =
+      ctx->loss ? agx_loss_state(agx_device(pipe->screen), ctx->loss) : 0;
+
+   if (ctx->any_faults || (lost & DRM_ASAHI_QUEUE_LOST_OWN))
+      return PIPE_GUILTY_CONTEXT_RESET;
+
+   return lost ? PIPE_INNOCENT_CONTEXT_RESET : PIPE_NO_RESET;
 }
 
 static void
@@ -2144,6 +2153,9 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
       return NULL;
    }
    ctx->virt_ring_idx = priority + 1;
+
+   if (flags & PIPE_CONTEXT_COMPUTE_ONLY)
+      ctx->loss = agx_loss_create(ctx->queue_id);
 
    pctx->destroy = agx_destroy_context;
    pctx->flush = agx_flush;
