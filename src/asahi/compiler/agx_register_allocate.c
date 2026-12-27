@@ -472,6 +472,19 @@ agx_calc_register_demand(agx_context *ctx, bool remat, unsigned least)
    return max_demand;
 }
 
+/* The registers of a group of 8 halves that are used, and of the next */
+static unsigned
+used_group(const BITSET_WORD *used, unsigned group)
+{
+   unsigned w = group / BITSET_WORDBITS, shift = group % BITSET_WORDBITS;
+   unsigned bits = used[w] >> shift;
+
+   if (shift > BITSET_WORDBITS - 16 && w + 1 < BITSET_WORDS(AGX_NUM_REGS))
+      bits |= used[w + 1] << (BITSET_WORDBITS - shift);
+
+   return bits & BITFIELD_MASK(16);
+}
+
 /* AGX_G15_SPILL=pack: the free registers in the fullest group of 8 halves, of
  * those the ones nothing else wants */
 static bool
@@ -483,23 +496,42 @@ find_regs_packed(struct ra_ctx *rctx, unsigned count, unsigned align,
    if (count >= 8)
       return false;
 
-   for (unsigned reg = 0; reg + count <= bound; reg += align) {
-      if (BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], reg, count))
+   assert(util_is_power_of_two_nonzero(align));
+
+   for (unsigned group = 0; group + count <= bound; group += 8) {
+      unsigned used = used_group(rctx->used_regs[RA_GPR], group);
+      unsigned free =
+         util_bitcount(~used & BITFIELD_MASK(MIN2(8, bound - group)));
+
+      if (free * 2 >= best)
          continue;
 
-      bool wanted = false;
-      for (unsigned i = 0; rctx->wanted && i < count; ++i)
-         wanted |= rctx->wanted[reg + i] != 0;
+      /* Where count free registers start */
+      unsigned taken = used;
+      for (unsigned i = 1; i < count; ++i)
+         taken |= used >> i;
 
-      unsigned group = ROUND_DOWN_TO(reg, 8), free = 0;
-      for (unsigned i = group; i < MIN2(group + 8, bound); ++i)
-         free += !BITSET_TEST(rctx->used_regs[RA_GPR], i);
+      unsigned starts =
+         ~taken & BITFIELD_MASK(MIN2(8, bound - count - group + 1));
 
-      unsigned score = free * 2 + wanted;
+      u_foreach_bit(i, starts) {
+         unsigned reg = group + i;
+         if (reg & (align - 1))
+            continue;
 
-      if (score < best) {
-         best = score;
-         *out = reg;
+         bool wanted = false;
+         for (unsigned c = 0; rctx->wanted && c < count; ++c)
+            wanted |= rctx->wanted[reg + c] != 0;
+
+         unsigned score = free * 2 + wanted;
+
+         if (score < best) {
+            best = score;
+            *out = reg;
+         }
+
+         if (!wanted)
+            break;
       }
    }
 
