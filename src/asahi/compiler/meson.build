@@ -132,6 +132,7 @@ if with_tests
          'test/test-register-cache.cpp',
          'test/test-schedule-kill.cpp',
          'test/test-spill-edge.cpp',
+         'test/test-switches.cpp',
          'test/test-unread-phis.cpp',
          'test/test-unroll-shared.cpp',
          'test/test-unswitch-loops.cpp',

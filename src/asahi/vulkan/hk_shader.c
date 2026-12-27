@@ -769,8 +769,8 @@ static const struct debug_named_value hk_g15_robust_options[] = {
 };
 /* clang-format on */
 
-DEBUG_GET_ONCE_FLAGS_OPTION(hk_g15_robust_opt, "HK_G15_ROBUST",
-                            hk_g15_robust_options, HK_G15_ROB_DEFAULT)
+AGX_G15_SWITCHES(hk_g15_robust_opt, "HK_G15_ROBUST", hk_g15_robust_options,
+                 HK_G15_ROB_DEFAULT)
 
 uint32_t
 hk_g15_robust(void)

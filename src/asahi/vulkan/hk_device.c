@@ -16,6 +16,7 @@
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 
+#include "asahi/compiler/agx_debug.h"
 #include "asahi/genxml/agx_pack.h"
 #include "asahi/lib/agx_bo.h"
 #include "asahi/lib/agx_device.h"
@@ -89,7 +90,7 @@ static const struct debug_named_value hk_perf_options[] = {
 };
 /* clang-format on */
 
-DEBUG_GET_ONCE_FLAGS_OPTION(hk_perftest_env, "HK_PERFTEST", hk_perf_options, 0)
+AGX_G15_SWITCHES(hk_perftest_env, "HK_PERFTEST", hk_perf_options, 0)
 
 uint64_t
 hk_perftest_env(void)
@@ -102,8 +103,7 @@ hk_parse_perftest(const struct hk_physical_device *pdev)
 {
    const struct hk_instance *instance =
       hk_physical_device_instance((struct hk_physical_device *)pdev);
-   uint64_t perftest =
-      debug_get_flags_option("HK_PERFTEST", hk_perf_options, 0);
+   uint64_t perftest = hk_perftest_env();
 
    if (instance->drirc.misc.disable_border_emulation)
       perftest |= HK_PERF_NOBORDER;
