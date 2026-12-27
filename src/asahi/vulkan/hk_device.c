@@ -336,6 +336,17 @@ static VkResult
 hk_check_status(struct vk_device *device)
 {
    struct hk_device *dev = container_of(device, struct hk_device, vk);
+
+   /* vk_device_set_lost counts the device as lost before it returns: another
+    * thread may have marked the queue and not counted it yet. Debug messengers
+    * get the queue's reason too, as the application may make no other call.
+    */
+   vk_foreach_queue(vk_queue, device) {
+      struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
+      if (hk_queue_check_status(dev, queue) != VK_SUCCESS)
+         return vk_device_set_lost(&dev->vk, "The GPU faulted or hung");
+   }
+
    return vk_check_printf_status(&dev->vk, &dev->dev.printf);
 }
 
