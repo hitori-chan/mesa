@@ -31,8 +31,8 @@ agx_translate_index_size(uint8_t size_B)
    return __builtin_ctz(size_B);
 }
 
-static inline unsigned
-agx_indices_to_B(unsigned x, enum agx_index_size size)
+static inline uint64_t
+agx_indices_to_B(uint64_t x, enum agx_index_size size)
 {
    return x << size;
 }
@@ -209,7 +209,8 @@ agx_draw_index_buffer(struct agx_draw d)
 static bool
 agx_direct_draw_overreads_indices(struct agx_draw d)
 {
-   uint32_t range_B = agx_indices_to_B(d.start + d.b.count[0], d.index_size);
+   uint64_t range_B =
+      agx_indices_to_B((uint64_t)d.start + d.b.count[0], d.index_size);
    return range_B > d.index_buffer_range_B;
 }
 
