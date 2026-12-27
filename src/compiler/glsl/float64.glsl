@@ -532,7 +532,7 @@ __roundAndPackFloat64(uint zSign,
          zFrac0, zFrac1, zFrac2, -zExp, zFrac0, zFrac1, zFrac2);
       zExp = 0;
       if (roundNearestEven) {
-         increment = zFrac2 < 0u;
+         increment = int(zFrac2) < 0;
       } else {
          if (zSign != 0u) {
             increment = (FLOAT_ROUNDING_MODE == FLOAT_ROUND_DOWN) &&
@@ -546,7 +546,7 @@ __roundAndPackFloat64(uint zSign,
 
    if (increment) {
       __add64(zFrac0, zFrac1, 0u, 1u, zFrac0, zFrac1);
-      zFrac1 &= ~((zFrac2 + uint(zFrac2 == 0u)) & uint(roundNearestEven));
+      zFrac1 &= ~(uint(zFrac2 + zFrac2 == 0u) & uint(roundNearestEven));
    } else {
       zExp = mix(zExp, 0, (zFrac0 | zFrac1) == 0u);
    }
@@ -561,9 +561,7 @@ __roundAndPackUInt64(uint zSign, uint zFrac0, uint zFrac1, uint zFrac2)
    uint64_t default_nan = 0xFFFFFFFFFFFFFFFFUL;
 
    roundNearestEven = FLOAT_ROUNDING_MODE == FLOAT_ROUND_NEAREST_EVEN;
-
-   if (zFrac2 >= 0x80000000u)
-      increment = false;
+   increment = false;
 
    if (!roundNearestEven) {
       if (zSign != 0u) {
@@ -594,9 +592,7 @@ __roundAndPackInt64(uint zSign, uint zFrac0, uint zFrac1, uint zFrac2)
    int64_t default_PosNaN = 0xFFFFFFFFFFFFFFFFL;
 
    roundNearestEven = FLOAT_ROUNDING_MODE == FLOAT_ROUND_NEAREST_EVEN;
-
-   if (zFrac2 >= 0x80000000u)
-      increment = false;
+   increment = false;
 
    if (!roundNearestEven) {
       if (zSign != 0u) {
@@ -1344,276 +1340,163 @@ __fp32_to_fp64(float f)
    return __packFloat64(aSign, aExp + 0x380, zFrac0, zFrac1);
 }
 
-/* Adds the 96-bit value formed by concatenating `a0', `a1', and `a2' to the
- * 96-bit value formed by concatenating `b0', `b1', and `b2'.  Addition is
- * modulo 2^96, so any carry out is lost.  The result is broken into three
- * 32-bit pieces which are stored at the locations pointed to by `z0Ptr',
- * `z1Ptr', and `z2Ptr'.
+/* Splits the finite, non-zero `a' into its significand, normalized to
+ * [2^52, 2^53), and the exponent field that goes with it, zero or less for a
+ * subnormal number.
  */
-void
-__add96(uint a0, uint a1, uint a2,
-        uint b0, uint b1, uint b2,
-        out uint z0Ptr,
-        out uint z1Ptr,
-        out uint z2Ptr)
+uint64_t
+__normalizedSignificand(uint64_t a, out int zExpPtr)
 {
-   uint z2 = a2 + b2;
-   uint carry1 = uint(z2 < a2);
-   uint z1 = a1 + b1;
-   uint carry0 = uint(z1 < a1);
-   uint z0 = a0 + b0;
-   z1 += carry1;
-   z0 += uint(z1 < carry1);
-   z0 += carry0;
-   z2Ptr = z2;
-   z1Ptr = z1;
-   z0Ptr = z0;
+   uint aFracLo = __extractFloat64FracLo(a);
+   uint aFracHi = __extractFloat64FracHi(a);
+   int aExp = __extractFloat64Exp(a);
+
+   if (aExp == 0)
+      __normalizeFloat64Subnormal(aFracHi, aFracLo, aExp, aFracHi, aFracLo);
+
+   zExpPtr = aExp;
+   return packUint2x32(uvec2(aFracLo, aFracHi | 0x00100000u));
 }
 
-/* Subtracts the 96-bit value formed by concatenating `b0', `b1', and `b2' from
- * the 96-bit value formed by concatenating `a0', `a1', and `a2'.  Subtraction
- * is modulo 2^96, so any borrow out (carry out) is lost.  The result is broken
- * into three 32-bit pieces which are stored at the locations pointed to by
- * `z0Ptr', `z1Ptr', and `z2Ptr'.
+/* Returns the result of dividing the double-precision floating-point value `a'
+ * by `b', rounded according to the IEEE Standard for Floating-Point Arithmetic.
+ *
+ * The quotient's 54 or 55 bits come 18 at a time, each group from a
+ * single-precision estimate. The estimate is scaled by 1 - 2^-20, more than the
+ * estimate's roundings and a reciprocal wrong by a few ULPs add up to, so it is
+ * never above the true value, and is below it by less than one and two thirds.
+ * So the remainder is exact in 64 bits, never negative and under two divisors.
  */
-void
-__sub96(uint a0, uint a1, uint a2,
-        uint b0, uint b1, uint b2,
-        out uint z0Ptr,
-        out uint z1Ptr,
-        out uint z2Ptr)
+uint64_t
+__fdiv64(uint64_t a, uint64_t b)
 {
-   uint z2 = a2 - b2;
-   uint borrow1 = uint(a2 < b2);
-   uint z1 = a1 - b1;
-   uint borrow0 = uint(a1 < b1);
-   uint z0 = a0 - b0;
-   z0 -= uint(z1 < borrow1);
-   z1 -= borrow1;
-   z0 -= borrow0;
-   z2Ptr = z2;
-   z1Ptr = z1;
-   z0Ptr = z0;
-}
+   uint zSign = __extractFloat64Sign(a) ^ __extractFloat64Sign(b);
+   uint64_t absA = __fabs64(a);
+   uint64_t absB = __fabs64(b);
+   bool aIsSpecial = absA == 0ul || __extractFloat64Exp(a) == 0x7FF;
+   bool bIsSpecial = absB == 0ul || __extractFloat64Exp(b) == 0x7FF;
 
-/* Returns an approximation to the 32-bit integer quotient obtained by dividing
- * `b' into the 64-bit value formed by concatenating `a0' and `a1'.  The
- * divisor `b' must be at least 2^31.  If q is the exact quotient truncated
- * toward zero, the approximation returned lies between q and q + 2 inclusive.
- * If the exact quotient q is larger than 32 bits, the maximum positive 32-bit
- * unsigned integer is returned.
- */
-uint
-__estimateDiv64To32(uint a0, uint a1, uint b)
-{
-   uint b0;
-   uint b1;
-   uint rem0 = 0u;
-   uint rem1 = 0u;
-   uint term0 = 0u;
-   uint term1 = 0u;
-   uint z;
+   if (aIsSpecial || bIsSpecial) {
+      const uint64_t inf = 0x7FF0000000000000ul;
+      bool nan = absA > inf || absB > inf ||
+                 (absA == absB && aIsSpecial && bIsSpecial);
+      bool toInf = absA == inf || absB == 0ul;
 
-   if (b <= a0)
-      return 0xFFFFFFFFu;
-   b0 = b>>16;
-   z = (b0<<16 <= a0) ? 0xFFFF0000u : (a0 / b0)<<16;
-   umulExtended(b, z, term0, term1);
-   __sub64(a0, a1, term0, term1, rem0, rem1);
-   while (int(rem0) < 0) {
-      z -= 0x10000u;
-      b1 = b<<16;
-      __add64(rem0, rem1, b0, b1, rem0, rem1);
+      return mix(__packFloat64(zSign, mix(0, 0x7FF, toInf), 0u, 0u),
+                 0x7FF8000000000000ul, nan);
    }
-   rem0 = (rem0<<16) | (rem1>>16);
-   z |= (b0<<16 <= rem0) ? 0xFFFFu : rem0 / b0;
-   return z;
+
+   int aExp, bExp;
+   uint64_t rem = __normalizedSignificand(a, aExp);
+   uint64_t div = __normalizedSignificand(b, bExp);
+
+   precise float rcp = 524287.5 / float(uint(div >> 21));
+
+   precise float estimate = float(uint(rem >> 22)) * rcp;
+   uint quotient = uint(estimate);
+   uint64_t z = uint64_t(quotient);
+   rem = (rem << 18) - uint64_t(quotient) * div;
+
+   estimate = float(uint(rem >> 22)) * rcp;
+   quotient = uint(estimate);
+   z = (z << 18) + uint64_t(quotient);
+   rem = (rem << 18) - uint64_t(quotient) * div;
+
+   estimate = float(uint(rem >> 22)) * rcp;
+   quotient = uint(estimate);
+   z = (z << 18) + uint64_t(quotient);
+   rem = (rem << 18) - uint64_t(quotient) * div;
+
+   bool more = rem >= div;
+   rem = mix(rem, rem - div, more);
+   z += uint64_t(more);
+
+   /* z is a / b * 2^54: a bit or two under the significand's 53, then whether
+    * anything is left
+    */
+   uvec2 zFrac = unpackUint2x32(z);
+   bool below = zFrac.y < 0x00400000u;
+   int shiftCount = mix(2, 1, below);
+   uint zFrac2 = (zFrac.x << (32 - shiftCount)) | uint(rem != 0ul);
+   uint zFrac1 = (zFrac.x >> shiftCount) | (zFrac.y << (32 - shiftCount));
+
+   return __roundAndPackFloat64(zSign, aExp - bExp + mix(0x3FE, 0x3FD, below),
+                                zFrac.y >> shiftCount, zFrac1, zFrac2);
 }
 
-uint
-__sqrtOddAdjustments(int index)
+/* Takes the next integer for the root `z' if what remains allows it */
+void
+__raiseRoot(inout uint64_t z, inout uint64_t rem)
 {
-   uint res = 0u;
-   if (index == 0)
-      res = 0x0004u;
-   if (index == 1)
-      res = 0x0022u;
-   if (index == 2)
-      res = 0x005Du;
-   if (index == 3)
-      res = 0x00B1u;
-   if (index == 4)
-      res = 0x011Du;
-   if (index == 5)
-      res = 0x019Fu;
-   if (index == 6)
-      res = 0x0236u;
-   if (index == 7)
-      res = 0x02E0u;
-   if (index == 8)
-      res = 0x039Cu;
-   if (index == 9)
-      res = 0x0468u;
-   if (index == 10)
-      res = 0x0545u;
-   if (index == 11)
-      res = 0x631u;
-   if (index == 12)
-      res = 0x072Bu;
-   if (index == 13)
-      res = 0x0832u;
-   if (index == 14)
-      res = 0x0946u;
-   if (index == 15)
-      res = 0x0A67u;
-
-   return res;
+   uint64_t next = (z << 1) + 1ul;
+   bool more = rem >= next;
+   rem = mix(rem, rem - next, more);
+   z += uint64_t(more);
 }
 
-uint
-__sqrtEvenAdjustments(int index)
-{
-   uint res = 0u;
-   if (index == 0)
-      res = 0x0A2Du;
-   if (index == 1)
-      res = 0x08AFu;
-   if (index == 2)
-      res = 0x075Au;
-   if (index == 3)
-      res = 0x0629u;
-   if (index == 4)
-      res = 0x051Au;
-   if (index == 5)
-      res = 0x0429u;
-   if (index == 6)
-      res = 0x0356u;
-   if (index == 7)
-      res = 0x029Eu;
-   if (index == 8)
-      res = 0x0200u;
-   if (index == 9)
-      res = 0x0179u;
-   if (index == 10)
-      res = 0x0109u;
-   if (index == 11)
-      res = 0x00AFu;
-   if (index == 12)
-      res = 0x0068u;
-   if (index == 13)
-      res = 0x0034u;
-   if (index == 14)
-      res = 0x0012u;
-   if (index == 15)
-      res = 0x0002u;
-
-   return res;
-}
-
-/* Returns an approximation to the square root of the 32-bit significand given
- * by `a'.  Considered as an integer, `a' must be at least 2^31.  If bit 0 of
- * `aExp' (the least significant bit) is 1, the integer returned approximates
- * 2^31*sqrt(`a'/2^31), where `a' is considered an integer.  If bit 0 of `aExp'
- * is 0, the integer returned approximates 2^31*sqrt(`a'/2^30).  In either
- * case, the approximation returned lies strictly within +/-2 of the exact
- * value.
- */
-uint
-__estimateSqrt32(int aExp, uint a)
-{
-   uint z;
-
-   int index = int(a>>27 & 15u);
-   if ((aExp & 1) != 0) {
-      z = 0x4000u + (a>>17) - __sqrtOddAdjustments(index);
-      z = ((a / z)<<14) + (z<<15);
-      a >>= 1;
-   } else {
-      z = 0x8000u + (a>>17) - __sqrtEvenAdjustments(index);
-      z = a / z + z;
-      z = (0x20000u <= z) ? 0xFFFF8000u : (z<<15);
-      if (z <= a)
-         return uint(int(a)>>1);
-   }
-   return ((__estimateDiv64To32(a, 0u, z))>>1) + (z>>1);
-}
-
-/* Returns the square root of the double-precision floating-point value `a'.
- * The operation is performed according to the IEEE Standard for Floating-Point
- * Arithmetic.
+/* Returns the square root of the double-precision floating-point value `a',
+ * rounded according to the IEEE Standard for Floating-Point Arithmetic.
+ *
+ * The root's 54 bits come 18 at a time, estimated as __fdiv64's: never above
+ * the true value. No root of 53 bits is half way between two doubles, so the
+ * last bit alone rounds it.
  */
 uint64_t
 __fsqrt64(uint64_t a)
 {
-   uint zFrac0 = 0u;
-   uint zFrac1 = 0u;
-   uint zFrac2 = 0u;
-   uint doubleZFrac0 = 0u;
-   uint rem0 = 0u;
-   uint rem1 = 0u;
-   uint rem2 = 0u;
-   uint rem3 = 0u;
-   uint term0 = 0u;
-   uint term1 = 0u;
-   uint term2 = 0u;
-   uint term3 = 0u;
-   uint64_t default_nan = 0xFFFFFFFFFFFFFFFFUL;
+   uint64_t absA = __fabs64(a);
 
-   uint aFracLo = __extractFloat64FracLo(a);
-   uint aFracHi = __extractFloat64FracHi(a);
-   int aExp = __extractFloat64Exp(a);
-   uint aSign = __extractFloat64Sign(a);
-   if (aExp == 0x7FF) {
-      if ((aFracHi | aFracLo) != 0u)
-         return __propagateFloat64NaN(a, a);
-      if (aSign == 0u)
-         return a;
-      return default_nan;
-   }
-   if (aSign != 0u) {
-      if ((uint(aExp) | aFracHi | aFracLo) == 0u)
-         return a;
-      return default_nan;
-   }
-   if (aExp == 0) {
-      if ((aFracHi | aFracLo) == 0u)
-         return __packFloat64(0u, 0, 0u, 0u);
-      __normalizeFloat64Subnormal(aFracHi, aFracLo, aExp, aFracHi, aFracLo);
-   }
-   int zExp = ((aExp - 0x3FF)>>1) + 0x3FE;
-   aFracHi |= 0x00100000u;
-   __shortShift64Left(aFracHi, aFracLo, 11, term0, term1);
-   zFrac0 = (__estimateSqrt32(aExp, term0)>>1) + 1u;
-   if (zFrac0 == 0u)
-      zFrac0 = 0x7FFFFFFFu;
-   doubleZFrac0 = zFrac0 + zFrac0;
-   __shortShift64Left(aFracHi, aFracLo, 9 - (aExp & 1), aFracHi, aFracLo);
-   umulExtended(zFrac0, zFrac0, term0, term1);
-   __sub64(aFracHi, aFracLo, term0, term1, rem0, rem1);
-   while (int(rem0) < 0) {
-      --zFrac0;
-      doubleZFrac0 -= 2u;
-      __add64(rem0, rem1, 0u, doubleZFrac0 | 1u, rem0, rem1);
-   }
-   zFrac1 = __estimateDiv64To32(rem1, 0u, doubleZFrac0);
-   if ((zFrac1 & 0x1FFu) <= 5u) {
-      if (zFrac1 == 0u)
-         zFrac1 = 1u;
-      umulExtended(doubleZFrac0, zFrac1, term1, term2);
-      __sub64(rem1, 0u, term1, term2, rem1, rem2);
-      umulExtended(zFrac1, zFrac1, term2, term3);
-      __sub96(rem1, rem2, 0u, 0u, term2, term3, rem1, rem2, rem3);
-      while (int(rem1) < 0) {
-         --zFrac1;
-         __shortShift64Left(0u, zFrac1, 1, term2, term3);
-         term3 |= 1u;
-         term2 |= doubleZFrac0;
-         __add96(rem1, rem2, rem3, 0u, term2, term3, rem1, rem2, rem3);
-      }
-      zFrac1 |= uint((rem1 | rem2 | rem3) != 0u);
-   }
-   __shift64ExtraRightJamming(zFrac0, zFrac1, 0u, 10, zFrac0, zFrac1, zFrac2);
-   return __roundAndPackFloat64(0u, zExp, zFrac0, zFrac1, zFrac2);
+   /* Zeros and positive infinity are their own roots */
+   if (absA == 0ul || a >= 0x7FF0000000000000ul)
+      return mix(0x7FF8000000000000ul, a,
+                 absA == 0ul || a == 0x7FF0000000000000ul);
+
+   int aExp;
+   uint64_t frac = __normalizedSignificand(a, aExp);
+   aExp -= 0x3FF;
+   frac <<= (aExp & 1);
+
+   /* The root z is sqrt(top) * 2^38 */
+   float top = float(uint(frac >> 22));
+   precise float rsq = inversesqrt(top) * 0.99999904632568359375;
+
+   precise float estimate = top * rsq * 4.0;
+   uint root = uint(estimate);
+   uint64_t z = uint64_t(root);
+   uint64_t rem = frac - ((z * z) << 18);
+
+   /* The remainder is what is left of `frac' * 2^18, then * 2^54 */
+   precise float scale = rsq * 32.0;
+   estimate = float(uint(rem >> 8)) * scale;
+   root = uint(estimate);
+   rem = (rem << 18) - ((z << 19) + uint64_t(root)) * uint64_t(root);
+   z = (z << 18) + uint64_t(root);
+
+   estimate = float(uint(rem >> 8)) * scale;
+   root = uint(estimate);
+   rem = (rem << 36) - ((z << 19) + uint64_t(root)) * uint64_t(root);
+   z = (z << 18) + uint64_t(root);
+
+   /* Under three short */
+   __raiseRoot(z, rem);
+   __raiseRoot(z, rem);
+
+   uvec2 zFrac = unpackUint2x32((z >> 1) + (z & 1ul));
+   return __packFloat64(0u, (aExp >> 1) + 0x3FE, zFrac.y, zFrac.x);
+}
+
+/* Returns `a' * 2^`n', rounded once */
+uint64_t
+__fldexp64(uint64_t a, int n)
+{
+   if (__fabs64(a) == 0ul || __extractFloat64Exp(a) == 0x7FF)
+      return a;
+
+   int aExp;
+   uvec2 aFrac = unpackUint2x32(__normalizedSignificand(a, aExp));
+   n = clamp(n, -0x1000, 0x1000);
+   return __roundAndPackFloat64(__extractFloat64Sign(a), aExp + n - 1,
+                                aFrac.y, aFrac.x, 0u);
 }
 
 uint64_t
@@ -1632,7 +1515,7 @@ __ftrunc64(uint64_t __a)
    zHi = maskHi & a.y;
 
    zLo = mix(zLo, 0u, unbiasedExp < 0);
-   zHi = mix(zHi, 0u, unbiasedExp < 0);
+   zHi = mix(zHi, a.y & 0x80000000u, unbiasedExp < 0);
    zLo = mix(zLo, a.x, unbiasedExp > 52);
    zHi = mix(zHi, a.y, unbiasedExp > 52);
    return packUint2x32(uvec2(zLo, zHi));
@@ -1673,35 +1556,36 @@ __fround64(uint64_t __a)
 
    if (unbiasedExp < 20) {
       if (unbiasedExp < 0) {
-         if ((aHi & 0x80000000u) != 0u && aLo == 0u) {
-            return 0ul;
-         }
+         /* One half goes to even, zero; more goes to one */
+         bool one = unbiasedExp == -1 && ((aHi & 0x000FFFFFu) | aLo) != 0u;
          aHi &= 0x80000000u;
-         if ((a.y & 0x000FFFFFu) == 0u && a.x == 0u) {
-            aLo = 0u;
-            return packUint2x32(uvec2(aLo, aHi));
-         }
-         aHi = mix(aHi, (aHi | 0x3FF00000u), unbiasedExp == -1);
-         aLo = 0u;
+         aHi = mix(aHi, aHi | 0x3FF00000u, one);
       } else {
          uint maskExp = 0x000FFFFFu >> unbiasedExp;
          uint lastBit = maskExp + 1;
          aHi += 0x00080000u >> unbiasedExp;
-         if ((aHi & maskExp) == 0u)
+         if (((aHi & maskExp) | aLo) == 0u)
             aHi &= ~lastBit;
          aHi &= ~maskExp;
-         aLo = 0u;
       }
-   } else if (unbiasedExp > 51 || unbiasedExp == 1024) {
+      aLo = 0u;
+   } else if (unbiasedExp > 51) {
       return __a;
    } else {
       uint maskExp = 0xFFFFFFFFu >> (unbiasedExp - 20);
-      if ((aLo & maskExp) == 0u)
-         return __a;
       uint tmp = aLo + (1u << (51 - unbiasedExp));
-      if(tmp < aLo)
+      if (tmp < aLo)
          aHi += 1u;
       aLo = tmp;
+      /* A tie goes to even: the last bit of the integer is aHi's when the
+       * fraction fills aLo
+       */
+      if ((aLo & maskExp) == 0u) {
+         if (unbiasedExp == 20)
+            aHi &= ~1u;
+         else
+            aLo &= ~(maskExp + 1u);
+      }
       aLo &= ~maskExp;
    }
 
