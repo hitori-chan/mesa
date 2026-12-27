@@ -79,9 +79,17 @@ struct hk_mesh_hw_info {
 
    /* The threadgroup the hardware runs (pad_threadgroup) */
    uint16_t workgroup_size[3];
-   uint16_t _pad2[2];
+
+   /* A primitive's data in dwords, 0 for none, and in it the first dword of
+    * each user location that is a per-primitive output, else
+    * HK_MESH_HW_NO_PRIM_OUTPUT */
+   uint16_t prim_dwords;
+   uint16_t _pad2;
+   uint8_t prim_offset[32];
 };
-static_assert(sizeof(struct hk_mesh_hw_info) == 16, "packed");
+static_assert(sizeof(struct hk_mesh_hw_info) == 48, "packed");
+
+#define HK_MESH_HW_NO_PRIM_OUTPUT 0xff
 
 /* What root.draw.mesh_params points to in a hardware mesh draw */
 struct hk_mesh_hw_params {

@@ -122,6 +122,10 @@ struct hk_root_descriptor_table {
 
          /* Mapping from varying slots written by the last vertex stage to UVS
           * indices. This mapping must be compatible with the fragment shader.
+          *
+          * In a hardware mesh draw with per-primitive data, whose own slot
+          * (AGX_VARYING_SLOT_PRIMDATA) is not 0 then, a per-primitive output's
+          * is its first dword in that data.
           */
          uint8_t uvs_index[VARYING_SLOT_MAX];
       } draw;
@@ -671,6 +675,9 @@ struct hk_graphics_state {
    /* The draw's depth bounds test (HK_DBT_*) */
    uint8_t depth_bounds;
    bool generate_primitive_id;
+
+   /* The dwords of per-primitive data that the PPP was last told of */
+   uint32_t ppp_prim_dwords;
 
    /* Whether blend constants are required by the active blend state */
    bool uses_blend_constant;
@@ -1451,6 +1458,7 @@ hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
    gfx->dirty = ~0;
    gfx->shaders_dirty = ~0;
    gfx->linked_dirty = ~0;
+   gfx->ppp_prim_dwords = UINT32_MAX;
    gfx->descriptors.root_dirty = true;
 }
 

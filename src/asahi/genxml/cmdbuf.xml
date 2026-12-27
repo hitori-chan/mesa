@@ -686,6 +686,7 @@
     <field name="Clamp W" size="1" start="5" type="bool"/>
     <field name="Draw clipped edges" size="1" start="9" type="bool"/>
     <field name="Needs Primitive ID" size="1" start="12" type="bool"/>
+    <field name="Per-primitive data" size="1" start="13" type="bool"/>
     <field name="Rasterizer discard" size="1" start="17" type="bool"/>
   </struct>
 
