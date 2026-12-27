@@ -8,14 +8,38 @@
 #pragma once
 
 #include "pipe/p_state.h"
+#include "util/simple_mtx.h"
 
 struct agx_context;
+struct agx_device;
+
+/* What the queue of a compute-only context has lost (agx_loss_state). Its
+ * fences ask, and may outlive the queue. */
+struct agx_loss {
+   struct pipe_reference reference;
+   simple_mtx_t lock;
+   uint32_t queue_id;
+
+   /* DRM_ASAHI_QUEUE_LOST_*, final once the queue is gone */
+   uint32_t lost;
+   bool gone;
+};
+
+struct agx_loss *agx_loss_create(uint32_t queue_id);
+
+uint32_t agx_loss_state(struct agx_device *dev, struct agx_loss *loss);
+
+/* The context's end, its work done and its queue about to go */
+void agx_loss_finish(struct agx_device *dev, struct agx_loss *loss);
 
 struct pipe_fence_handle {
    struct pipe_reference reference;
    enum pipe_fd_type type;
    uint32_t syncobj;
    bool signaled;
+
+   /* Of a compute-only context's flush, else NULL */
+   struct agx_loss *loss;
 };
 
 void agx_fence_reference(struct pipe_screen *pscreen,
