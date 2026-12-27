@@ -2451,6 +2451,17 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
    }
 }
 
+/* The bound mesh shader's hardware variant */
+static const struct hk_mesh_hw_info *
+hk_mesh_hw_info(const struct hk_graphics_state *gfx)
+{
+   assert(gfx->mesh_hw);
+
+   return &gfx->shaders[MESA_SHADER_MESH]
+              ->variants[HK_MESH_VARIANT_HW]
+              .info.mesh_hw;
+}
+
 static void
 hk_flush_shaders(struct hk_cmd_buffer *cmd)
 {
@@ -2483,6 +2494,15 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
 
    for (unsigned i = 0; i < VARYING_SLOT_MAX; ++i) {
       desc->root.draw.uvs_index[i] = gfx->linked_varyings.slots[i];
+   }
+
+   if (gfx->shaders[MESA_SHADER_MESH] && gfx->mesh_hw) {
+      const uint8_t *offset = hk_mesh_hw_info(gfx)->prim_offset;
+
+      for (unsigned i = 0; i < 32; ++i) {
+         if (offset[i] != HK_MESH_HW_NO_PRIM_OUTPUT)
+            desc->root.draw.uvs_index[VARYING_SLOT_VAR0 + i] = offset[i];
+      }
    }
 }
 
@@ -3266,6 +3286,16 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    bool fc, fc2;
    size_t size = agx_ppp_update_size_gen(&dirty, dev->dev.params.gpu_generation,
                                          &fc, &fc2);
+
+   /* G15's element at bit 19: the dwords of a primitive's data (mesh.md) */
+   bool mesh_hw = gfx->shaders[MESA_SHADER_MESH] && gfx->mesh_hw;
+   uint32_t prim_dwords = mesh_hw ? hk_mesh_hw_info(gfx)->prim_dwords : 0;
+   if (g15 && varyings_dirty && prim_dwords != gfx->ppp_prim_dwords) {
+      gfx->ppp_prim_dwords = prim_dwords;
+      dirty.varying_counts_16 = true;
+      size += sizeof(prim_dwords);
+   }
+
    if (size == AGX_PPP_HEADER_LENGTH)
       return;
 
@@ -3392,6 +3422,11 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
                           VARYING_COUNTS);
    }
 
+   if (g15 && dirty.varying_counts_16) {
+      memcpy(ppp.head, &prim_dwords, sizeof(prim_dwords));
+      ppp.head += sizeof(prim_dwords);
+   }
+
    if (dirty.cull) {
       agx_ppp_push(&ppp, CULL, cfg) {
          cfg.cull_front = dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT;
@@ -3426,6 +3461,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    if (dirty.cull_2) {
       agx_ppp_push(&ppp, CULL_2, cfg) {
          cfg.needs_primitive_id = gfx->generate_primitive_id;
+         cfg.per_primitive_data = prim_dwords != 0;
          cfg.clamp_w = true;
       }
    }
@@ -3767,7 +3803,10 @@ hk_emit_mesh_hw_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t *out)
        * vertex, as in the vertex shader's VDM_STATE_VERTEX_UNKNOWN (guesses:
        * Metal's captures have neither) */
       0x10 | (hk_rast_discard(cmd) ? 0x20 : 0) |
-         translate_vdm_vertex(gfx->provoking),
+         translate_vdm_vertex(gfx->provoking) |
+         /* With per-primitive data, as Metal's: the primitive's ID is read,
+          * and the data is there */
+         (mi->prim_dwords ? (gfx->generate_primitive_id << 6) | (1 << 7) : 0),
 
       /* The view count - 1 (inferred; multiview draws as compute) */
       0,
@@ -3786,8 +3825,8 @@ hk_emit_mesh_hw_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t *out)
       mi->workgroup_size[0] | (mi->workgroup_size[1] << 11) |
          (mi->workgroup_size[2] << 22),
 
-      /* No per-primitive data */
-      0,
+      /* A threadgroup's per-primitive data in dwords */
+      max_prims * mi->prim_dwords,
 
       /* The vertex output in 16 B units, + 1 */
       DIV_ROUND_UP(mi->max_vertices * slots * 4, 16) + 1,
