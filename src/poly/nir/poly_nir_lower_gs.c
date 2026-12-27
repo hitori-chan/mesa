@@ -391,12 +391,33 @@ load_tes_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *_)
    if (intr->intrinsic != nir_intrinsic_load_primitive_id)
       return false;
 
+   /* A GS compiled alone finds what precedes it in the outputs it gets: only a
+    * TES writes the index.
+    */
+   bool known = b->shader->info.prev_stage == MESA_SHADER_TESS_EVAL;
+   nir_def *own = NULL;
+
    b->cursor = nir_before_instr(&intr->instr);
+
+   if (!known) {
+      own = nir_load_primitive_id(b);
+
+      nir_def *outputs =
+         poly_vertex_outputs(b, nir_load_vertex_param_buffer_poly(b));
+      nir_push_if(b, nir_test_mask(b, outputs, VARYING_BIT_PRIMITIVE_ID));
+   }
+
    nir_def *id = nir_load_per_vertex_input(
       b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, 0),
       .dest_type = nir_type_uint32,
       .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
       .io_semantics.num_slots = 1);
+
+   if (!known) {
+      nir_pop_if(b, NULL);
+      id = nir_if_phi(b, id, own);
+   }
+
    nir_def_replace(&intr->def, id);
    return true;
 }
@@ -1709,9 +1730,10 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
    }
 
    /* After tessellation, the primitive ID is the patch index the TES writes */
-   if (gs->info.prev_stage == MESA_SHADER_TESS_EVAL) {
+   if (gs->info.prev_stage == MESA_SHADER_TESS_EVAL ||
+       gs->info.prev_stage == MESA_SHADER_NONE) {
       NIR_PASS(_, gs, nir_shader_intrinsics_pass, load_tes_primitive_id,
-               nir_metadata_control_flow, NULL);
+               nir_metadata_none, NULL);
    }
 
    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_inputs,

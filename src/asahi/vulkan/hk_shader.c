@@ -3986,6 +3986,14 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
 
       VkShaderStageFlags next_stage = info->next_stage_mask;
 
+      /* poly_nir_lower_tes writes the patch's index for a geometry shader,
+       * linked or, as the mask allows it, bound later.
+       */
+      if (sw_stage == MESA_SHADER_TESS_EVAL &&
+          nir->info.next_stage == MESA_SHADER_NONE &&
+          !(next_stage & VK_SHADER_STAGE_GEOMETRY_BIT))
+         nir->info.next_stage = MESA_SHADER_FRAGMENT;
+
       /* Transform feedback and conservative rasterization are layered on top
        * of geometry shaders. If there is not a geometry shader in the
        * pipeline, we will compile a geometry shader for the purpose. Update
