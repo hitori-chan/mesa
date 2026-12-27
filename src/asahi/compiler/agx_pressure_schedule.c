@@ -1113,7 +1113,7 @@ early_tex_budget(agx_context *ctx, const uint8_t *size, void *memctx,
    signed slack = agx_g15_tex_slack();
 
    /* The shader's own tier, which the threads it runs with do not change
-    * (AGX_G15_LAT=tg's local loads, mgain's level order) */
+    * (AGX_G15_LAT=tg's local loads) */
    *own = MIN3(regs, AGX_G15_MAX_HALFREGS, max + slack + 16) - 16;
 
    /* AGX_G15_TEX_BUDGET=N (default -2) trades occupancy for samples and
@@ -1316,12 +1316,11 @@ block_through(agx_context *ctx, void *memctx, BITSET_WORD **thru)
    }
 }
 
-/* The best of level_try's orders within max halves, into l->best: the first
- * try's where it takes less than good, else the fastest of those that do, else
- * the first try's or the fastest under time. least is level_init's. */
+/* One of level_try's orders within max halves that takes less than time, into
+ * l->best: the first try's, else the fastest. least is level_init's. */
 static bool
 level_best(struct sched_ctx *s, struct level *l, const uint8_t *size,
-           signed max, uint32_t least, uint32_t good, uint32_t time)
+           signed max, uint32_t least, uint32_t time)
 {
    static const struct {
       uint8_t less;
@@ -1329,7 +1328,6 @@ level_best(struct sched_ctx *s, struct level *l, const uint8_t *size,
    } tries[] = {{0, ~0}, {16, ~0}, {32, ~0}, {0, 256},
                 {16, 256}, {16, 128}, {16, 64}, {16, 32}};
    signed most[ARRAY_SIZE(tries)];
-   uint32_t limit = time;
    bool found = false;
 
    if (least >= time)
@@ -1351,19 +1349,14 @@ level_best(struct sched_ctx *s, struct level *l, const uint8_t *size,
       if (same)
          continue;
 
-      uint32_t t = level_try(s, l, size, max, window, limit, &most[i]);
-      if (t < limit) {
+      uint32_t t = level_try(s, l, size, max, window, time, &most[i]);
+      if (t < time) {
          found = true;
-         limit = t;
+         time = t;
          SWAP(l->order, l->best);
 
-         /* Only an order under good is better than the first try's */
-         if (i == 0) {
-            if (t < good || least >= good)
-               break;
-
-            limit = good;
-         }
+         if (i == 0)
+            break;
       }
    }
 
@@ -1371,16 +1364,14 @@ level_best(struct sched_ctx *s, struct level *l, const uint8_t *size,
 }
 
 /* The block in the order of level_best where that takes less than time within
- * max halves, else where it takes less than any (0 for none) within lower */
+ * max halves */
 static bool
 schedule_by_level(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                   const uint8_t *size, void *memctx,
-                  struct sched_node **last_write, signed max, uint32_t time,
-                  signed lower, uint32_t any)
+                  struct sched_node **last_write, signed max, uint32_t time)
 {
    struct level *l = s->level;
    unsigned n = 0;
-   bool found;
 
    agx_foreach_instr_in_block(block, I) {
       if (instr_after_logical_end(I))
@@ -1392,20 +1383,14 @@ schedule_by_level(agx_context *ctx, agx_block *block, struct sched_ctx *s,
       return true;
 
    /* An instruction takes a cycle at least */
-   if (n >= MAX2(time, any))
+   if (n >= time)
       return false;
 
    util_dynarray_clear(s->nodes);
    s->dag = create_dag(ctx, block, memctx, last_write, s);
 
    uint32_t least = level_init(s, l, block, size);
-
-   if (any && lower == max) {
-      found = level_best(s, l, size, max, least, time, any);
-   } else {
-      found = level_best(s, l, size, max, least, time, time) ||
-              (any && level_best(s, l, size, lower, least, any, any));
-   }
+   bool found = level_best(s, l, size, max, least, time);
 
    /* Apply it, above what create_dag left at the block's end */
    if (found) {
@@ -1564,7 +1549,6 @@ agx_pressure_schedule(agx_context *ctx)
                  (agx_g15_latency() & AGX_G15_LAT_PLEVEL);
    bool mlevel = early_tex && !ctx->is_preamble &&
                  (agx_g15_latency() & AGX_G15_LAT_MLEVEL);
-   bool mgain = mlevel && (agx_g15_latency() & AGX_G15_LAT_MGAIN);
    if (plevel || mlevel)
       sctx.level = level_create(ctx, memctx);
 
@@ -1625,7 +1609,7 @@ agx_pressure_schedule(agx_context *ctx)
             signed halfregs = ctx->preamble_halfregs ? ctx->preamble_halfregs
                                                      : PREAMBLE_HALFREGS;
             if (schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
-                                  halfregs, UINT32_MAX, 0, 0))
+                                  halfregs, UINT32_MAX))
                continue;
 
             sctx.target = budget;
@@ -1685,17 +1669,11 @@ agx_pressure_schedule(agx_context *ctx)
                sctx.nodes = &nodes;
 
                /* A level order that takes a quarter less time may take the
-                * budget's lower tiers. With AGX_G15_LAT=mgain one that takes less
-                * at all is kept within the shader's own tier, where it costs no
-                * threads: Grim Dawn's shadowed light (DXVK fea63194) then issues
-                * its G-buffer samples beside the depth that its shadow map's
-                * coordinates wait for, and reads its four shadow taps 43-52
-                * instructions after they issue, as Apple's program for the same
-                * draw (0x5f, 27.2.1's capture) does, not 7-13 */
-               bool gain = mgain && peak <= MIN2(max, own);
+                * budget's lower tiers. One that takes less at all, within the
+                * shader's own tier, was tried (mgain): more frames, and more
+                * joules for each */
                schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
-                                 max, time - time / 4, MIN2(max, own),
-                                 gain ? time : 0);
+                                 max, time - time / 4);
 
                sctx.nodes = NULL;
             }
