@@ -162,21 +162,20 @@ hk_dgc_attribs(struct hk_cmd_buffer *cmd,
       if (slot >= nr_slots)
          break;
 
-      if (dyn->vi->attributes_valid & BITFIELD_BIT(a)) {
-         struct vk_vertex_attribute_state attr = dyn->vi->attributes[a];
-
+      struct hk_vertex_location attr;
+      if (hk_vertex_location(dyn->vi, a, &attr)) {
          for (unsigned i = 0; i < layout->vk.n_vb_layouts; ++i) {
             if (layout->vk.vb_layouts[i].binding != attr.binding)
                continue;
 
-            enum pipe_format fmt = hk_format_to_pipe_format(attr.format);
-            enum pipe_format interchange = agx_vbo_internal_format(fmt);
+            enum pipe_format interchange =
+               agx_vbo_internal_format(attr.format);
 
             p->attribs[p->nr_attribs++] = (struct libagx_dgc_attrib){
                .src_B = layout->vk.vb_layouts[i].src_offset_B,
                .slot = slot,
-               .offset_B = attr.offset,
-               .element_B = util_format_get_blocksize(fmt),
+               .offset_B = attr.offset_B,
+               .element_B = attr.size_B,
                .interchange_B = util_format_get_blocksize(interchange),
             };
          }
