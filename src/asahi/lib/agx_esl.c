@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "compiler/agx_compile.h"
+#include "compiler/agx_debug.h"
 #include "util/bitset.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
@@ -612,7 +613,7 @@ static const struct debug_named_value esl_modes[] = {
    DEBUG_NAMED_VALUE_END,
 };
 
-DEBUG_GET_ONCE_FLAGS_OPTION(esl_mode, "AGX_G15_ESL", esl_modes, 0)
+AGX_G15_SWITCHES(esl_mode, "AGX_G15_ESL", esl_modes, 0)
 
 /* The option, by a plain load: every draw reads it, and the acquiring one of
  * the option's own once-flag waits, after a lock's release, for the writes
