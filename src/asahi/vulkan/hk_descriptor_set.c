@@ -922,17 +922,135 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
 static void hk_descriptor_pool_free(struct hk_descriptor_pool *pool,
                                     uint64_t addr, uint64_t size);
 
+static struct hk_descriptor_set_chunk *
+hk_descriptor_set_chunk_create(struct hk_device *dev, uint64_t size)
+{
+   struct hk_descriptor_set_chunk *chunk =
+      vk_alloc(&dev->vk.alloc, sizeof(*chunk) + size, 8,
+               VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (chunk != NULL) {
+      chunk->next = NULL;
+      chunk->size = size;
+   }
+   return chunk;
+}
+
+static uint32_t
+hk_descriptor_set_struct_size(const struct hk_descriptor_set_layout *layout)
+{
+   return sizeof(struct hk_descriptor_set) +
+          layout->vk.dynamic_descriptor_count *
+             sizeof(struct hk_buffer_address);
+}
+
+/* Room for a set's struct: in order in the pool's chunks, or its own */
+static struct hk_descriptor_set *
+hk_descriptor_set_alloc(struct hk_device *dev, struct hk_descriptor_pool *pool,
+                        uint32_t size)
+{
+   if (pool->chunks == NULL)
+      return vk_object_zalloc(&dev->vk, NULL, size,
+                              VK_OBJECT_TYPE_DESCRIPTOR_SET);
+
+   struct hk_descriptor_set *set = NULL;
+
+   if (size > pool->chunk->size - pool->chunk_used) {
+      /* One freed all the same, if any: its size is its struct's then */
+      list_for_each_entry(struct hk_descriptor_set, freed, &pool->freed, link) {
+         if (freed->size == size) {
+            list_del(&freed->link);
+            set = freed;
+            goto init;
+         }
+      }
+
+      struct hk_descriptor_set_chunk *next = pool->chunk->next;
+
+      if (next == NULL || size > next->size) {
+         next = hk_descriptor_set_chunk_create(
+            dev, MAX3(pool->chunks->size, size, 4096));
+         if (next == NULL)
+            return NULL;
+
+         next->next = pool->chunk->next;
+         pool->chunk->next = next;
+      }
+
+      pool->chunk = next;
+      pool->chunk_used = 0;
+   }
+
+   set = (struct hk_descriptor_set *)(pool->chunk->data + pool->chunk_used);
+   pool->chunk_used += size;
+
+init:
+   memset(set, 0, size);
+   vk_object_base_init(&dev->vk, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   return set;
+}
+
+/* The struct of a set that was never handed out, or is no more */
+static void
+hk_descriptor_set_free(struct hk_device *dev, struct hk_descriptor_pool *pool,
+                       struct hk_descriptor_set *set, uint32_t size)
+{
+   if (pool->chunks == NULL) {
+      vk_object_free(&dev->vk, NULL, set);
+      return;
+   }
+
+   vk_object_base_finish(&set->base);
+   set->size = size;
+   list_addtail(&set->link, &pool->freed);
+}
+
+/* free_memory: the set's descriptors go back to the heap, otherwise the caller
+ * takes them back with others
+ */
 static void
 hk_descriptor_set_destroy(struct hk_device *dev,
                           struct hk_descriptor_pool *pool,
-                          struct hk_descriptor_set *set)
+                          struct hk_descriptor_set *set, bool free_memory)
 {
+   uint32_t struct_size = hk_descriptor_set_struct_size(set->layout);
+
    list_del(&set->link);
-   if (set->size > 0)
+   if (free_memory && set->size > 0)
       hk_descriptor_pool_free(pool, set->addr, set->size);
    vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
 
-   vk_object_free(&dev->vk, NULL, set);
+   hk_descriptor_set_free(dev, pool, set, struct_size);
+}
+
+/* Every set at once, for a reset: hk_descriptor_pool_init_memory follows, or
+ * the pool's end
+ */
+static void
+hk_descriptor_pool_clear(struct hk_device *dev, struct hk_descriptor_pool *pool)
+{
+   list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link) {
+      vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
+
+      if (pool->chunks != NULL)
+         vk_object_base_finish(&set->base);
+      else
+         vk_object_free(&dev->vk, NULL, set);
+   }
+
+   list_inithead(&pool->sets);
+   util_vma_heap_finish(&pool->heap);
+}
+
+/* All of the pool's memory is free: in order, or in the heap */
+static void
+hk_descriptor_pool_init_memory(struct hk_descriptor_pool *pool)
+{
+   pool->chunk = pool->chunks;
+   pool->chunk_used = 0;
+   pool->used = 0;
+   list_inithead(&pool->freed);
+   util_vma_heap_init(&pool->heap, pool->base_addr,
+                      pool->chunks != NULL ? 0 : pool->size);
 }
 
 static void
@@ -940,10 +1058,12 @@ hk_destroy_descriptor_pool(struct hk_device *dev,
                            const VkAllocationCallbacks *pAllocator,
                            struct hk_descriptor_pool *pool)
 {
-   list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
-      hk_descriptor_set_destroy(dev, pool, set);
+   hk_descriptor_pool_clear(dev, pool);
 
-   util_vma_heap_finish(&pool->heap);
+   for (struct hk_descriptor_set_chunk *next, *c = pool->chunks; c; c = next) {
+      next = c->next;
+      vk_free(&dev->vk.alloc, c);
+   }
 
    if (pool->bo)
       agx_bo_unreference(&dev->dev, pool->bo);
@@ -991,7 +1111,13 @@ hk_CreateDescriptorPool(VkDevice _device,
    }
 
    uint64_t bo_size = 0;
+   uint64_t dynamic_count = 0;
    for (unsigned i = 0; i < pCreateInfo->poolSizeCount; ++i) {
+      VkDescriptorType type = pCreateInfo->pPoolSizes[i].type;
+      if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+          type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+         dynamic_count += pCreateInfo->pPoolSizes[i].descriptorCount;
+
       const VkMutableDescriptorTypeListEXT *type_list = NULL;
       if (pCreateInfo->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
           mutable_info && i < mutable_info->mutableDescriptorTypeListCount)
@@ -1059,7 +1185,19 @@ hk_CreateDescriptorPool(VkDevice _device,
       pool->size = pool->bo->size;
    }
 
-   util_vma_heap_init(&pool->heap, pool->base_addr, pool->size);
+   if (!(pCreateInfo->flags &
+         VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) {
+      pool->chunks = hk_descriptor_set_chunk_create(
+         dev,
+         (uint64_t)pCreateInfo->maxSets * sizeof(struct hk_descriptor_set) +
+            dynamic_count * sizeof(struct hk_buffer_address));
+      if (!pool->chunks) {
+         hk_destroy_descriptor_pool(dev, pAllocator, pool);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   hk_descriptor_pool_init_memory(pool);
 
    *pDescriptorPool = hk_descriptor_pool_to_handle(pool);
    return VK_SUCCESS;
@@ -1070,9 +1208,18 @@ hk_descriptor_pool_alloc(struct hk_descriptor_pool *pool, uint64_t size,
                          uint64_t alignment, uint64_t *addr_out, void **map_out)
 {
    assert(size > 0);
-   uint64_t addr = util_vma_heap_alloc(&pool->heap, size, alignment);
-   if (addr == 0)
-      return VK_ERROR_OUT_OF_POOL_MEMORY;
+   uint64_t addr;
+
+   if (pool->chunks != NULL && size <= pool->size - pool->used) {
+      /* Every size is a multiple of the alignment, as is the first address */
+      assert(size % alignment == 0 && pool->base_addr % alignment == 0);
+      addr = pool->base_addr + pool->used;
+      pool->used += size;
+   } else {
+      addr = util_vma_heap_alloc(&pool->heap, size, alignment);
+      if (addr == 0)
+         return VK_ERROR_OUT_OF_POOL_MEMORY;
+   }
 
    assert(addr >= pool->base_addr);
    assert(addr + size <= pool->base_addr + pool->size);
@@ -1103,12 +1250,9 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    struct hk_descriptor_set *set;
    VkResult result;
 
-   uint32_t mem_size =
-      sizeof(struct hk_descriptor_set) +
-      layout->vk.dynamic_descriptor_count * sizeof(struct hk_buffer_address);
+   uint32_t mem_size = hk_descriptor_set_struct_size(layout);
 
-   set =
-      vk_object_zalloc(&dev->vk, NULL, mem_size, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   set = hk_descriptor_set_alloc(dev, pool, mem_size);
    if (!set)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -1134,7 +1278,7 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       result = hk_descriptor_pool_alloc(pool, set->size, HK_MIN_UBO_ALIGNMENT,
                                         &set->addr, &set->mapped_ptr);
       if (result != VK_SUCCESS) {
-         vk_object_free(&dev->vk, NULL, set);
+         hk_descriptor_set_free(dev, pool, set, mem_size);
          return result;
       }
    }
@@ -1142,7 +1286,8 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    vk_descriptor_set_layout_ref(&layout->vk);
    set->layout = layout;
 
-   for (uint32_t b = 0; b < layout->binding_count; b++) {
+   for (uint32_t b = 0;
+        layout->immutable_sampler_count > 0 && b < layout->binding_count; b++) {
       if (layout->binding[b].type != VK_DESCRIPTOR_TYPE_SAMPLER &&
           layout->binding[b].type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
          continue;
@@ -1177,6 +1322,7 @@ hk_AllocateDescriptorSets(VkDevice device,
 
    VkResult result = VK_SUCCESS;
    uint32_t i;
+   uint64_t used = pool->used;
 
    struct hk_descriptor_set *set = NULL;
 
@@ -1206,8 +1352,15 @@ hk_AllocateDescriptorSets(VkDevice device,
    }
 
    if (result != VK_SUCCESS) {
-      hk_FreeDescriptorSets(device, pAllocateInfo->descriptorPool, i,
-                            pDescriptorSets);
+      /* Memory that came in order goes back by the mark */
+      while (i--) {
+         VK_FROM_HANDLE(hk_descriptor_set, taken, pDescriptorSets[i]);
+         bool in_order =
+            pool->chunks != NULL && taken->addr >= pool->base_addr + used;
+
+         hk_descriptor_set_destroy(dev, pool, taken, !in_order);
+      }
+      pool->used = used;
       for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
          pDescriptorSets[i] = VK_NULL_HANDLE;
       }
@@ -1223,11 +1376,20 @@ hk_FreeDescriptorSets(VkDevice device, VkDescriptorPool descriptorPool,
    VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_descriptor_pool, pool, descriptorPool);
 
+   /* A program that frees without the pool's bit all the same: what is left in
+    * order joins the heap, whose holes then grow together as in any other pool
+    */
+   if (pool->chunks != NULL && pool->used < pool->size) {
+      util_vma_heap_free(&pool->heap, pool->base_addr + pool->used,
+                         pool->size - pool->used);
+      pool->used = pool->size;
+   }
+
    for (uint32_t i = 0; i < descriptorSetCount; i++) {
       VK_FROM_HANDLE(hk_descriptor_set, set, pDescriptorSets[i]);
 
       if (set)
-         hk_descriptor_set_destroy(dev, pool, set);
+         hk_descriptor_set_destroy(dev, pool, set, true);
    }
    return VK_SUCCESS;
 }
@@ -1252,8 +1414,8 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_descriptor_pool, pool, descriptorPool);
 
-   list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
-      hk_descriptor_set_destroy(dev, pool, set);
+   hk_descriptor_pool_clear(dev, pool);
+   hk_descriptor_pool_init_memory(pool);
 
    return VK_SUCCESS;
 }
