@@ -431,6 +431,34 @@ libagx_mesh_setup_from_task(global struct poly_mesh_params *p,
 }
 
 /*
+ * The same for the mesh hardware (hk_nir_lower_mesh_hw.c), which needs no
+ * records: grid = {x, y, z, total}, the launched workgroups the first total of
+ * a grid at least as large, whose sides are within the hardware's.
+ */
+KERNEL(1024)
+libagx_mesh_setup_hw_from_task(global struct poly_mesh_params *p,
+                               global uint *grid)
+{
+   local uint scratch[32];
+   poly_prefix_sum(scratch, p->launches, p->task_count, 4 /* words */,
+                   3 /* word */, 1024);
+
+   barrier(CLK_LOCAL_MEM_FENCE);
+   if (cl_local_id.x != 0)
+      return;
+
+   uint total = p->task_count ? p->launches[(p->task_count * 4) - 1] : 0;
+   if (total > POLY_MAX_MESH_WORKGROUPS)
+      total = 0;
+
+   bool line = total <= 65535;
+   grid[0] = line ? total : 1024;
+   grid[1] = line ? 1 : DIV_ROUND_UP(total, 1024);
+   grid[2] = 1;
+   grid[3] = total;
+}
+
+/*
  * A mesh draw's queries, after its mesh stage: the task and mesh invocations
  * are its grids' threads; the primitives, counted for the mesh primitives
  * generated query and the clipping statistics, are what each mesh workgroup's

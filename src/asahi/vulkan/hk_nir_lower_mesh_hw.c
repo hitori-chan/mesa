@@ -4,6 +4,7 @@
  */
 
 #include "compiler/nir/nir_builder.h"
+#include "poly/cl/libpoly.h"
 #include "util/bitscan.h"
 #include "util/macros.h"
 #include "util/u_math.h"
@@ -41,9 +42,13 @@
  * more workgroups than an object threadgroup launches takes several
  * (mesh_boxes).
  *
- * Not covered, so drawn as compute: a task shader (its payload needs the
- * kernel's buffer, and a task draw of many groups loses some of them:
- * work/scratch/agents/mesh-hw.md), the primitive's ID, layer, viewport and
+ * A task shader runs as compute before the pass, as for the compute path, and
+ * its launches become one grid (libagx_mesh_setup_hw_from_task), in which each
+ * mesh workgroup finds its launch and its payload, in memory
+ * (emit_task_workgroup). The hardware's own object stage is not taken: mesh
+ * workgroups read zeros for its payload in passes rendered in parts.
+ *
+ * Not covered, so drawn as compute: the primitive's ID, layer, viewport and
  * culling, cull distances, outputs other than 32-bit, more than Metal's 256
  * vertices or 512 primitives, threadgroup memory past 32 KiB.
  */
@@ -61,10 +66,17 @@ load_param(nir_builder *b, unsigned offset, unsigned components,
    load_param(b, offsetof(struct hk_mesh_hw_params, field), components,        \
               bit_size)
 
-/* The draw's grid */
+#define LOAD_TASK_PARAM(b, field, components, bit_size)                        \
+   load_param(b, offsetof(struct hk_mesh_hw_task_params, field), components,   \
+              bit_size)
+
+/* The draw's grid, with a task shader the one that holds what it launched */
 static nir_def *
-load_grid(nir_builder *b)
+load_grid(nir_builder *b, bool task)
 {
+   if (task)
+      return LOAD_TASK_PARAM(b, grid, 3, 32);
+
    return nir_load_global_constant(b, 3, 32, LOAD_PARAM(b, grid, 1, 64),
                                    .align_mul = 4);
 }
@@ -121,9 +133,9 @@ grid_workgroups(nir_builder *b, nir_def *grid)
 
 /* What object threadgroup box launches of the grid */
 static nir_def *
-box_launch(nir_builder *b, nir_def *box)
+box_launch(nir_builder *b, nir_def *box, bool task)
 {
-   nir_def *grid = load_grid(b);
+   nir_def *grid = load_grid(b, task);
    nir_def *total = grid_workgroups(b, grid);
    nir_def *none = nir_imm_zero(b, 3, 32);
 
@@ -161,8 +173,9 @@ struct mesh_hw_state {
    uint32_t prim_outputs;
    nir_variable *vertex_count, *primitive_count;
 
-   /* The workgroup's ID in the draw's grid (emit_workgroup_id) */
-   nir_variable *workgroup_id;
+   /* The workgroup's ID in its grid (emit_workgroup_id), with a task shader
+    * that grid and the payload's address too */
+   nir_variable *workgroup_id, *num_workgroups, *payload;
 };
 
 static void
@@ -225,7 +238,7 @@ gather(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    /* A payload without a task shader */
    case nir_intrinsic_load_task_payload:
-      s->unsupported = true;
+      s->unsupported |= !s->info->task;
       return false;
 
    case nir_intrinsic_store_per_vertex_output:
@@ -551,12 +564,26 @@ lower_mesh(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    case nir_intrinsic_load_num_workgroups:
-      repl = load_grid(b);
+      repl = s->info->task ? nir_load_var(b, s->num_workgroups)
+                           : load_grid(b, false);
       break;
 
    case nir_intrinsic_load_draw_id:
-      repl = LOAD_PARAM(b, draw_id, 1, 32);
+      repl = s->info->task ? LOAD_TASK_PARAM(b, task.draw_id, 1, 32)
+                           : LOAD_PARAM(b, draw_id, 1, 32);
       break;
+
+   case nir_intrinsic_load_task_payload: {
+      nir_def *offset = nir_iadd_imm(b, nir_get_io_offset_src(intr)->ssa,
+                                     nir_intrinsic_base(intr));
+
+      repl = nir_load_global(
+         b, intr->def.num_components, intr->def.bit_size,
+         nir_iadd(b, nir_load_var(b, s->payload), nir_u2u64(b, offset)),
+         .align_mul = nir_intrinsic_align_mul(intr),
+         .align_offset = nir_intrinsic_align_offset(intr));
+      break;
+   }
 
    case nir_intrinsic_load_global_invocation_id: {
       const uint16_t *wg = b->shader->info.workgroup_size;
@@ -652,6 +679,28 @@ pad_threadgroup(nir_shader *nir, struct hk_mesh_hw_info *info)
 }
 
 /*
+ * With a task shader, workgroup w of all it launched: the task workgroup that
+ * launched it, its ID in that one's grid and the payload.
+ */
+static void
+emit_task_workgroup(nir_builder *b, struct mesh_hw_state *s, nir_def *w)
+{
+   nir_def *p = nir_load_mesh_param_buffer_poly(b);
+   nir_def *t = poly_mesh_task_index(b, p, w);
+   nir_def *launch = nir_iadd(b, LOAD_TASK_PARAM(b, task.launches, 1, 64),
+                              nir_u2u64(b, nir_imul_imm(b, t, 16)));
+   nir_def *stride = LOAD_TASK_PARAM(b, task.payload_stride, 1, 32);
+
+   nir_store_var(b, s->workgroup_id, poly_mesh_workgroup_id(b, p, t, w), 0x7);
+   nir_store_var(b, s->num_workgroups,
+                 nir_load_global(b, 3, 32, launch, .align_mul = 16), 0x7);
+   nir_store_var(b, s->payload,
+                 nir_iadd(b, LOAD_TASK_PARAM(b, task.payloads, 1, 64),
+                          nir_imul_2x32_64(b, t, stride)),
+                 0x1);
+}
+
+/*
  * The workgroup's ID in the draw's grid: the hardware's, but for a grid that
  * takes several boxes. The shader, all of impl, runs only for the threadgroups
  * that are one of its workgroups; the others have no vertices.
@@ -668,7 +717,7 @@ emit_workgroup_id(nir_function_impl *impl, struct mesh_hw_state *s)
    nir_store_var(b, s->vertex_count, zero, 1);
    nir_store_var(b, s->primitive_count, zero, 1);
 
-   nir_def *grid = load_grid(b);
+   nir_def *grid = load_grid(b, s->info->task);
    nir_def *total = grid_workgroups(b, grid);
    nir_def *id = nir_load_workgroup_id(b), *boxed_id, *boxed_runs;
 
@@ -701,11 +750,25 @@ emit_workgroup_id(nir_function_impl *impl, struct mesh_hw_state *s)
 
    id = nir_if_phi(b, boxed_id, id);
    nir_def *runs = nir_if_phi(b, boxed_runs, always);
-   nir_store_var(b, s->workgroup_id, id, 0x7);
+
+   nir_def *w = NULL;
+   if (s->info->task) {
+      w = nir_iadd(b, nir_channel(b, id, 0),
+                   nir_imul(b, nir_channel(b, id, 1), nir_channel(b, grid, 0)));
+      runs = nir_iand(b, runs, nir_ult(b, w, LOAD_TASK_PARAM(b, total, 1, 32)));
+   } else {
+      nir_store_var(b, s->workgroup_id, id, 0x7);
+   }
 
    nir_push_if(b, runs);
+   if (w)
+      emit_task_workgroup(b, s, w);
+
    nir_cf_reinsert(&body, b->cursor);
    nir_pop_if(b, NULL);
+
+   /* A library call numbers the defs anew, without the body's */
+   nir_index_ssa_defs(impl);
 }
 
 /* Apple's agc.mesh.write_uvb (mesh.md), on SIMD group 0 */
@@ -868,7 +931,7 @@ emit_epilogue(nir_builder *b, struct mesh_hw_state *s)
  * The shader is the mesh stage before poly_nir_lower_mesh, its I/O lowered.
  */
 bool
-hk_nir_lower_mesh_hw(nir_shader *nir, struct hk_mesh_hw_info *info,
+hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
                      struct agx_unlinked_uvs_layout *uvs)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -878,6 +941,7 @@ hk_nir_lower_mesh_hw(nir_shader *nir, struct hk_mesh_hw_info *info,
       .max_vertices = nir->info.mesh.max_vertices_out,
       .max_primitives = nir->info.mesh.max_primitives_out,
       .prim = prim,
+      .task = task,
       .workgroup_size = {nir->info.workgroup_size[0],
                          nir->info.workgroup_size[1],
                          nir->info.workgroup_size[2]},
@@ -918,6 +982,11 @@ hk_nir_lower_mesh_hw(nir_shader *nir, struct hk_mesh_hw_info *info,
    s.primitive_count = nir_local_variable_create(impl, glsl_uint_type(), NULL);
    s.workgroup_id = nir_local_variable_create(
       impl, glsl_vector_type(GLSL_TYPE_UINT, 3), NULL);
+   if (task) {
+      s.num_workgroups = nir_local_variable_create(
+         impl, glsl_vector_type(GLSL_TYPE_UINT, 3), NULL);
+      s.payload = nir_local_variable_create(impl, glsl_uint64_t_type(), NULL);
+   }
 
    nir_shader_intrinsics_pass(nir, lower_mesh, nir_metadata_none, &s);
    pad_threadgroup(nir, info);
@@ -942,7 +1011,8 @@ hk_nir_lower_mesh_hw(nir_shader *nir, struct hk_mesh_hw_info *info,
  * the grid's component t (a uvsw with no slot), here its box's. No payload, so
  * no barrier. */
 nir_shader *
-hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
+hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options,
+                             bool task)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options,
                                                   "mesh passthrough object");
@@ -957,7 +1027,7 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
    nir_def *box = nir_channel(&b, nir_load_workgroup_id(&b), 0);
 
    nir_store_mesh_child_count_agx(
-      &b, nir_vector_extract(&b, box_launch(&b, box),
+      &b, nir_vector_extract(&b, box_launch(&b, box, task),
                              nir_load_local_invocation_index(&b)));
 
    return s;

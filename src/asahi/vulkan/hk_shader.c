@@ -4156,14 +4156,13 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
       bool multiview = state && state->mv && state->mv->view_mask;
       bool conservative = hk_may_rasterize_conservative(dev, state);
 
-      /* Without a task shader, the hardware variants too, from the shader
-       * before the compute lowering: the mesh program and Metal's
-       * passthrough object program */
-      if (!task && hk_mesh_hw_enabled(dev)) {
+      /* The hardware variants too, from the shader before the compute
+       * lowering: the mesh program and Metal's passthrough object program */
+      if (hk_mesh_hw_enabled(dev)) {
          nir_shader *hw = nir_shader_clone(NULL, nir);
          struct hk_shader *variant = &obj->variants[HK_MESH_VARIANT_HW];
 
-         if (hk_nir_lower_mesh_hw(hw, &variant->info.mesh_hw,
+         if (hk_nir_lower_mesh_hw(hw, task, &variant->info.mesh_hw,
                                   &variant->info.uvs)) {
             result = hk_compile_mesh_hw_variant(dev, pAllocator, info, hw,
                                                 features, variant, sw_stage);
@@ -4171,7 +4170,7 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
             if (result == VK_SUCCESS) {
                result = hk_compile_mesh_hw_variant(
                   dev, pAllocator, info,
-                  hk_build_mesh_hw_passthrough(nir->options), features,
+                  hk_build_mesh_hw_passthrough(nir->options, task), features,
                   &obj->variants[HK_MESH_VARIANT_HW_OBJECT], sw_stage);
             }
 
