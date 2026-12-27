@@ -69,6 +69,15 @@ struct a3_overlaps {
    struct a3_seg seg[];
 };
 
+/* What packing one IR instruction emitted: how many instructions, and where a
+ * load or a texture read is among them (read_n before it, at the offset read)
+ */
+struct a3_emitted {
+   unsigned n;
+   unsigned read, read_n;
+   bool reads;
+};
+
 struct a3 {
    const agx_instr *I;
    const struct agx3_pack_spec *spec;
@@ -85,9 +94,9 @@ struct a3 {
    unsigned scratch_B;
 
    /* The register-cache hints the operands may carry (A3_CACHE, A3_LU), and
-    * the count of instructions emitted */
+    * what it emitted */
    uint32_t hints;
-   unsigned *emitted;
+   struct a3_emitted *emitted;
 
    /* While a shorter form is tried, a3_fail returns here */
    jmp_buf *trial;
@@ -753,7 +762,7 @@ a3_check(const struct a3 *a, uint8_t *out, bool report)
     * without a wait field, or with one group's and another set, does not
     * hold it */
    unsigned wait = (a->I->op != AGX_OPCODE_WAIT &&
-                    (!a->emitted || !*a->emitted))
+                    (!a->emitted || !a->emitted->n))
                       ? a->I->g15_wait
                       : 0;
    if (wait) {
@@ -803,7 +812,7 @@ a3_put(struct a3 *a, const uint8_t *out, struct util_dynarray *emission)
 {
    memcpy(util_dynarray_grow_bytes(emission, 1, a->length), out, a->length);
    if (a->emitted)
-      (*a->emitted)++;
+      a->emitted->n++;
 }
 
 static void
@@ -829,6 +838,17 @@ a3_emit(struct a3 *a, struct util_dynarray *emission)
    }
 
    a3_put(a, out, emission);
+}
+
+/* The instruction just emitted is a load or a texture read (agx3_mark_run) */
+static void
+a3_emitted_read(struct a3 *a, const struct util_dynarray *emission)
+{
+   if (a->emitted) {
+      a->emitted->reads = true;
+      a->emitted->read = emission->size - a->length;
+      a->emitted->read_n = a->emitted->n - 1;
+   }
 }
 
 /* G13 special registers to G15 (AGX3.xml's sr names) */
@@ -2006,16 +2026,19 @@ a3_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
                             : I->shift + a3_format_shift(I->format)));
    a3_set(a, MEM_OFFSET, 0);
    if (!store) {
-      /* q0 (bit 20): another load follows at once (agx3_batch_reads); q1
-       * (bit 74): the base's last use, the index's its own operand's */
+      /* q0 (bit 20): another load follows, set once it does
+       * (agx3_mark_run), 1 without; q1 (bit 74): the base's last use, the
+       * index's its own operand's */
       if (agx_g15_latency() & AGX_G15_LAT_BATCH)
-         a3_set(a, a3_op_at_bit(a, 20), I->g15_more);
+         a3_set(a, a3_op_at_bit(a, 20), 0);
       if (agx_g15_latency() & AGX_G15_LAT_LASTUSE) {
          a3_set(a, a3_op_at_bit(a, 74),
                 base.type == AGX_INDEX_REGISTER && base.discard);
       }
    }
    a3_emit(a, emission);
+   if (!store)
+      a3_emitted_read(a, emission);
 }
 
 /* The IR's local_load and local_atomic are synchronous; G15's ldtg and
@@ -3201,10 +3224,11 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_set(a, TEX_CR, a3_kind_value(a, TEX_CR, A3_CR, cr, 0));
    /* the crs' last use, as Apple's: 0 where a later texture reads them */
    a3_set(a, TEX_Q1, !I->g15_cr_keep);
-   /* 0 for a fetch and Apple's sample at a level in cr3 (gradients: a
+   /* The last of a run until another read follows (agx3_mark_run). Without:
+    * 0 for a fetch and Apple's sample at a level in cr3 (gradients: a
     * guess) */
    if (agx_g15_latency() & AGX_G15_LAT_BATCH)
-      a3_set(a, TEX_Q2, !I->g15_more);
+      a3_set(a, TEX_Q2, 1);
    else
       a3_set(a, TEX_Q2, (load || grad || (lodw && !bias)) ? 0 : 1);
    /* shared crs: the texture that wrote them has waited */
@@ -3239,6 +3263,7 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
       a3_set(a, TEX_MODE_LODH, lod.value >> 5);
 
    a3_emit(a, emission);
+   a3_emitted_read(a, emission);
 
    /* The table pairs in registers: bits 83 and 82, which no operand holds */
    if (I->src[2].type == AGX_INDEX_REGISTER ||
@@ -3542,37 +3567,6 @@ a3_reads_lanes(const agx_instr *I)
    }
 }
 
-/* AGX_G15_LAT=batch: which loads and texture reads have another close behind
- * in their block. Apple's compiler sets a load's q0 to 1 when the next load is
- * at most three instructions on and to 0 at the last of a run, and a texture's
- * q2 to 0 in a run and 1 at its last (D3DMetal's Cyberpunk 2077 shaders: 285 of
- * 285 and 19 of 20 loads; 50 of 53 and 39 of 45 textures). Read as "more to
- * come": a run is issued as one. */
-void
-agx3_batch_reads(agx_context *ctx)
-{
-   if (!(agx_g15_latency() & AGX_G15_LAT_BATCH))
-      return;
-
-   agx_foreach_block(ctx, block) {
-      unsigned load = UINT16_MAX, tex = UINT16_MAX;
-
-      agx_foreach_instr_in_block_rev(block, I) {
-         bool is_load = I->op == AGX_OPCODE_DEVICE_LOAD;
-         bool is_tex = I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
-                       I->op == AGX_OPCODE_TEXTURE_LOAD;
-
-         if (is_load)
-            I->g15_more = load <= 3;
-         else if (is_tex)
-            I->g15_more = tex <= 5;
-
-         load = is_load ? 0 : load + 1;
-         tex = is_tex ? 0 : tex + 1;
-      }
-   }
-}
-
 void
 agx3_end_helpers(agx_context *ctx)
 {
@@ -3782,10 +3776,10 @@ agx3_direct_crs(agx_block *block, agx_instr *I)
  *   cr, the crs free (no wait due), and only where its packing takes the cr
  *   (a trial pack). An fmul_cf does so in every texture, not only samples.
  */
-static unsigned a3_pack_hinted(struct util_dynarray *emission,
-                               struct util_dynarray *fixups,
-                               const agx_instr *I, unsigned scratch_B,
-                               jmp_buf *trial);
+static struct a3_emitted a3_pack_hinted(struct util_dynarray *emission,
+                                        struct util_dynarray *fixups,
+                                        const agx_instr *I, unsigned scratch_B,
+                                        jmp_buf *trial);
 
 static bool
 a3_reg_overlaps(agx_index x, unsigned r, unsigned n)
@@ -3961,7 +3955,7 @@ a3_takes_cr(const agx_instr *J, unsigned cr, unsigned scratch_B)
    util_dynarray_init(&fixups, NULL);
 
    if (!setjmp(trial))
-      ok = a3_pack_hinted(&emission, &fixups, &K, scratch_B, &trial) > 0;
+      ok = a3_pack_hinted(&emission, &fixups, &K, scratch_B, &trial).n > 0;
 
    util_dynarray_fini(&emission);
    util_dynarray_fini(&fixups);
@@ -6556,18 +6550,19 @@ a3_hints(const agx_instr *I)
 
 static void a3_pack_instr(struct util_dynarray *emission,
                           struct util_dynarray *fixups, const agx_instr *I,
-                          unsigned scratch_B, uint32_t hints, unsigned *emitted,
-                          jmp_buf *trial);
+                          unsigned scratch_B, uint32_t hints,
+                          struct a3_emitted *emitted, jmp_buf *trial);
 
 /* An instruction the packer splits reads a source more than once (iter's
  * channels its coordinates), so a last use there frees it before the last
  * read: such an instruction is packed again without them. */
-static unsigned
+static struct a3_emitted
 a3_pack_hinted(struct util_dynarray *emission, struct util_dynarray *fixups,
                const agx_instr *I, unsigned scratch_B, jmp_buf *trial)
 {
    uint32_t hints = a3_hints(I);
-   unsigned start = emission->size, emitted = 0;
+   unsigned start = emission->size;
+   struct a3_emitted emitted = {0};
 
    a3_pack_instr(emission, fixups, I, scratch_B, hints, &emitted, trial);
 
@@ -6578,9 +6573,9 @@ a3_pack_hinted(struct util_dynarray *emission, struct util_dynarray *fixups,
                I->op == AGX_OPCODE_BREAK_IF_ICMP ||
                I->op == AGX_OPCODE_BREAK_IF_FCMP;
 
-   if (emitted > 1 && (hints & BITFIELD_BIT(A3_LU)) && !once) {
+   if (emitted.n > 1 && (hints & BITFIELD_BIT(A3_LU)) && !once) {
       emission->size = start;
-      emitted = 0;
+      emitted = (struct a3_emitted){0};
       a3_pack_instr(emission, fixups, I, scratch_B,
                     hints & ~BITFIELD_BIT(A3_LU), &emitted, trial);
    }
@@ -6588,11 +6583,55 @@ a3_pack_hinted(struct util_dynarray *emission, struct util_dynarray *fixups,
    return emitted;
 }
 
+/* AGX_G15_LAT=batch: a load and a texture read each say whether another of
+ * their kind follows close behind (a load's q0 is 1 then, a texture's q2 is 0),
+ * read as "more to come": a run is issued as one. By Apple's compiler, over the
+ * main programs of 2,699 of D3DMetal's Cyberpunk 2077 shaders, in the order of
+ * the code, past the ends of blocks too and every instruction counted: with up
+ * to 9 between two textures the first says so 7,028 times of 7,030, with 12 or
+ * more and no wait between twice of 435 (the edge is at 10); with up to 3
+ * between two loads 22,230 times of 22,236.
+ */
+static void
+agx3_mark_run(struct agx3_runs *runs, struct util_dynarray *emission,
+              const agx_instr *I, const struct a3_emitted *e)
+{
+   static const unsigned reach[] = {[AGX3_RUN_LOAD] = 3, [AGX3_RUN_TEX] = 9};
+   unsigned kind =
+      I->op == AGX_OPCODE_DEVICE_LOAD ? AGX3_RUN_LOAD : AGX3_RUN_TEX;
+
+   for (unsigned k = 0; k < ARRAY_SIZE(runs->run); ++k) {
+      struct agx3_run *run = &runs->run[k];
+
+      if (!e->reads || k != kind) {
+         run->since += e->n;
+         continue;
+      }
+
+      if (run->open && run->since + e->read_n <= reach[k]) {
+         uint8_t *last = (uint8_t *)emission->data + run->last;
+
+         if (k == AGX3_RUN_LOAD)
+            last[20 / 8] |= BITFIELD_BIT(20 % 8);
+         else
+            last[31 / 8] &= ~BITFIELD_BIT(31 % 8);
+      }
+
+      run->open = true;
+      run->last = e->read;
+      run->since = e->n - e->read_n - 1;
+   }
+}
+
+/* runs: the reads before I in the program, or NULL for an instruction alone */
 void
 agx3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
-                const agx_instr *I, unsigned scratch_B)
+                const agx_instr *I, unsigned scratch_B, struct agx3_runs *runs)
 {
-   a3_pack_hinted(emission, fixups, I, scratch_B, NULL);
+   struct a3_emitted e = a3_pack_hinted(emission, fixups, I, scratch_B, NULL);
+
+   if (runs && (agx_g15_latency() & AGX_G15_LAT_BATCH))
+      agx3_mark_run(runs, emission, I, &e);
 }
 
 /* Whether I packs with a wait for the load groups mask in its first
@@ -6610,7 +6649,7 @@ a3_takes_wait(const agx_instr *I, unsigned mask, unsigned scratch_B)
    util_dynarray_init(&fixups, NULL);
 
    if (!setjmp(trial))
-      ok = a3_pack_hinted(&emission, &fixups, &J, scratch_B, &trial) > 0;
+      ok = a3_pack_hinted(&emission, &fixups, &J, scratch_B, &trial).n > 0;
 
    util_dynarray_fini(&emission);
    util_dynarray_fini(&fixups);
@@ -6630,7 +6669,7 @@ agx3_packed_count(const agx_instr *I)
    util_dynarray_init(&fixups, NULL);
 
    if (!setjmp(trial))
-      n = a3_pack_hinted(&emission, &fixups, I, 0, &trial);
+      n = a3_pack_hinted(&emission, &fixups, I, 0, &trial).n;
 
    util_dynarray_fini(&emission);
    util_dynarray_fini(&fixups);
@@ -7127,7 +7166,7 @@ a3_init(void)
 static void
 a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
               const agx_instr *I, unsigned scratch_B, uint32_t hints,
-              unsigned *emitted, jmp_buf *trial)
+              struct a3_emitted *emitted, jmp_buf *trial)
 {
    struct a3 a = {.I = I,
                   .scratch_B = scratch_B,
@@ -7605,7 +7644,7 @@ a3_memo_pack(struct util_dynarray *out, uint64_t key, const agx_instr *I)
    }
 
    size_t at = out->size;
-   agx3_pack_instr(out, NULL, I, 0);
+   agx3_pack_instr(out, NULL, I, 0, NULL);
    size_t length = out->size - at;
 
    if (length > AGX3_MAX_BYTES)
@@ -7854,7 +7893,7 @@ agx3_emit_sample_loop_header(struct util_dynarray *out)
    agx_index r1l = agx_register(2, AGX_SIZE_16);
    agx_instr I = {.op = AGX_OPCODE_MOV_IMM, .imm = 1};
    I.dest = &r1l;
-   agx3_pack_instr(out, NULL, &I, 0);
+   agx3_pack_instr(out, NULL, &I, 0, NULL);
 }
 
 /* The footer at program offset footer_offset; the loop body starts at
@@ -7871,7 +7910,7 @@ agx3_emit_sample_loop_footer(struct util_dynarray *out, unsigned nr_samples,
       agx_instr I = {.op = AGX_OPCODE_IADD, .shift = 1};
       I.dest = &r1l;
       I.src = srcs;
-      agx3_pack_instr(out, NULL, &I, 0);
+      agx3_pack_instr(out, NULL, &I, 0, NULL);
    }
 
    /* Break the threads past the last sample: !(r1l < 1 << nr_samples) */
@@ -7884,7 +7923,7 @@ agx3_emit_sample_loop_footer(struct util_dynarray *out, unsigned nr_samples,
          .nest = 1,
       };
       I.src = srcs;
-      agx3_pack_instr(out, NULL, &I, 0);
+      agx3_pack_instr(out, NULL, &I, 0, NULL);
    }
 
    /* jmp_exec_any to the loop body, patched as agx3_fixup_branches does */
@@ -7906,7 +7945,7 @@ agx3_emit_sample_loop_footer(struct util_dynarray *out, unsigned nr_samples,
 
    {
       agx_instr I = {.op = AGX_OPCODE_POP_EXEC, .nest = 1};
-      agx3_pack_instr(out, NULL, &I, 0);
+      agx3_pack_instr(out, NULL, &I, 0, NULL);
    }
 }
 

@@ -508,10 +508,6 @@ typedef struct agx_instr_s {
 
    /* G15: such a fill waits for the spills still in flight (agx3_wait_spills) */
    bool g15_st_wait : 1;
-
-   /* G15: a load or a texture read with another close behind
-    * (agx3_batch_reads) */
-   bool g15_more : 1;
 } agx_instr;
 
 static inline void
@@ -1213,9 +1209,22 @@ unsigned agx3_packed_count(const agx_instr *I);
 void agx_opt_break_if(agx_context *ctx);
 void agx_opt_jmp_none(agx_context *ctx);
 void agx_pack_binary(agx_context *ctx, struct util_dynarray *emission);
+
+/* The last load and the last texture read packed, at the offset last in the
+ * binary, and the instructions since (agx3_mark_run)
+ */
+struct agx3_runs {
+   struct agx3_run {
+      bool open;
+      unsigned last, since;
+   } run[2];
+};
+#define AGX3_RUN_LOAD 0
+#define AGX3_RUN_TEX  1
+
 void agx3_pack_instr(struct util_dynarray *emission,
                      struct util_dynarray *fixups, const agx_instr *I,
-                     unsigned scratch_B);
+                     unsigned scratch_B, struct agx3_runs *runs);
 void agx3_fixup_branches(struct util_dynarray *emission,
                          struct util_dynarray *fixups);
 unsigned agx3_stack_size(const agx_instr *I, unsigned scratch_B);
@@ -1228,7 +1237,6 @@ void agx3_fold_waits(agx_context *ctx);
 void agx3_wait_spills(agx_context *ctx);
 void agx3_wait_fills(agx_context *ctx);
 void agx3_end_helpers(agx_context *ctx);
-void agx3_batch_reads(agx_context *ctx);
 
 #ifndef NDEBUG
 void agx_validate(agx_context *ctx, const char *after_str);
