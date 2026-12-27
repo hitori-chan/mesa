@@ -180,11 +180,12 @@ agx_draw_indexed_indirect(uint64_t ptr, uint64_t buf, uint32_t range_B,
 static inline unsigned
 agx_draw_index_range_B(struct agx_draw d)
 {
-   uint range_B = d.index_buffer_range_B;
-   if (!agx_is_indirect(d.b))
-      range_B -= agx_indices_to_B(d.start, d.index_size);
+   uint64_t start_B =
+      agx_is_indirect(d.b) ? 0 : agx_indices_to_B(d.start, d.index_size);
 
-   return range_B;
+   /* None is left for a draw that starts past the end */
+   return start_B < d.index_buffer_range_B ? d.index_buffer_range_B - start_B
+                                           : 0;
 }
 
 static inline unsigned
