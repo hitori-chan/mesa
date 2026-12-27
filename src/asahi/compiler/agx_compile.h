@@ -47,6 +47,11 @@ struct agx_cf_binding {
 #define AGX_VARYING_SLOT_BARY_PERSP  VARYING_SLOT_CLIP_VERTEX
 #define AGX_VARYING_SLOT_BARY_LINEAR VARYING_SLOT_EDGE
 
+/* Another, a varying of the last vertex stage: the address of a G15 mesh
+ * threadgroup's per-primitive data >> 16, on each of its vertices. It is flat.
+ */
+#define AGX_VARYING_SLOT_PRIMDATA VARYING_SLOT_BFC0
+
 /* Conservative bound, * 4 due to offsets (TODO: maybe worth eliminating
  * coefficient register aliasing?)
  */

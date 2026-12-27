@@ -165,6 +165,9 @@ SR = enum("sr", {
    259: 'patch_id',
    260: 'tess_u',
    261: 'tess_v',
+   # the mesh stage's per-primitive data, bits 31:0 and 47:32 (sr98, sr99)
+   262: 'mesh_primdata_lo',
+   263: 'mesh_primdata_hi',
 })
 
 ATOMIC_OPC = enum("atomic_opc", {

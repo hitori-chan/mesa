@@ -43,11 +43,9 @@
  *
  * Not covered, so drawn as compute: a task shader (its payload needs the
  * kernel's buffer, and a task draw of many groups loses some of them:
- * work/scratch/agents/mesh-hw.md), per-primitive outputs (user ones, the
- * primitive ID, layer, viewport, culling: Apple's go through memory the
- * fragment shader reads, mesh.md), cull distances, outputs other than 32-bit,
- * more than Metal's 256 vertices or 512 primitives, threadgroup memory past
- * 32 KiB.
+ * work/scratch/agents/mesh-hw.md), the primitive's ID, layer, viewport and
+ * culling, cull distances, outputs other than 32-bit, more than Metal's 256
+ * vertices or 512 primitives, threadgroup memory past 32 KiB.
  */
 
 static nir_def *
@@ -157,14 +155,62 @@ struct mesh_hw_state {
    /* A slot's array in vertices: max_vertices, 16 B aligned */
    unsigned vtx_stride;
    bool points, single_vary, psiz_written, unsupported;
+
+   /* The user's per-primitive outputs, whose dwords lie at info->prim_offset of
+    * a primitive's in the memory the hardware allocates */
+   uint32_t prim_outputs;
    nir_variable *vertex_count, *primitive_count;
 
    /* The workgroup's ID in the draw's grid (emit_workgroup_id) */
    nir_variable *workgroup_id;
 };
 
-/* Gather the per-vertex outputs' components, as agx_nir_lower_uvs, and what
- * the hardware path does not cover */
+static void
+gather_components(struct mesh_hw_state *s, nir_intrinsic_instr *intr,
+                  bool store)
+{
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   unsigned components = nir_intrinsic_component(intr) +
+                         (store ? util_last_bit(nir_intrinsic_write_mask(intr))
+                                : intr->def.num_components);
+
+   nir_src *offset = nir_get_io_offset_src(intr);
+   if (nir_src_is_const(*offset)) {
+      unsigned loc = sem.location + nir_src_as_uint(*offset);
+      s->components[loc] = MAX2(s->components[loc], components);
+   } else {
+      for (unsigned i = 0; i < sem.num_slots; ++i)
+         s->components[sem.location + i] = 4;
+   }
+}
+
+/* The user's 32-bit per-primitive outputs. The layer, the viewport, the
+ * primitive's ID and its culling are the rasterizer's or the primitive's own:
+ * how the hardware takes them is not known. */
+static void
+gather_primitive_output(struct mesh_hw_state *s, nir_intrinsic_instr *intr)
+{
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   bool store = intr->intrinsic == nir_intrinsic_store_per_primitive_output;
+   unsigned bit_size =
+      store ? nir_src_bit_size(intr->src[0]) : intr->def.bit_size;
+
+   if (sem.location == VARYING_SLOT_PRIMITIVE_INDICES)
+      return;
+
+   if (bit_size != 32 || sem.location < VARYING_SLOT_VAR0 ||
+       sem.location + sem.num_slots > 64) {
+      s->unsupported = true;
+      return;
+   }
+
+   s->prim_outputs |=
+      BITFIELD_RANGE(sem.location - VARYING_SLOT_VAR0, sem.num_slots);
+   gather_components(s, intr, store);
+}
+
+/* Gather the outputs' components, as agx_nir_lower_uvs, and what the hardware
+ * path does not cover */
 static bool
 gather(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -174,9 +220,7 @@ gather(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    switch (intr->intrinsic) {
    case nir_intrinsic_store_per_primitive_output:
    case nir_intrinsic_load_per_primitive_output:
-      if (nir_intrinsic_io_semantics(intr).location !=
-          VARYING_SLOT_PRIMITIVE_INDICES)
-         s->unsupported = true;
+      gather_primitive_output(s, intr);
       return false;
 
    /* A payload without a task shader */
@@ -212,20 +256,29 @@ gather(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
    }
 
-   unsigned components = nir_intrinsic_component(intr) +
-                         (store ? util_last_bit(nir_intrinsic_write_mask(intr))
-                                : intr->def.num_components);
+   gather_components(s, intr, store);
+   return false;
+}
 
-   nir_src *offset = nir_get_io_offset_src(intr);
-   if (nir_src_is_const(*offset)) {
-      unsigned loc = sem.location + nir_src_as_uint(*offset);
-      s->components[loc] = MAX2(s->components[loc], components);
-   } else {
-      for (unsigned i = 0; i < sem.num_slots; ++i)
-         s->components[sem.location + i] = 4;
+/* A primitive's data: its outputs in the order of their locations, each as many
+ * dwords as it has components. The fragment shader finds an output by the
+ * root's table, and the data by its address on every vertex. */
+static void
+layout_primitives(struct mesh_hw_state *s)
+{
+   unsigned n = 0;
+
+   memset(s->info->prim_offset, HK_MESH_HW_NO_PRIM_OUTPUT,
+          sizeof(s->info->prim_offset));
+
+   u_foreach_bit(i, s->prim_outputs) {
+      s->info->prim_offset[i] = n;
+      n += s->components[VARYING_SLOT_VAR0 + i];
+      s->components[VARYING_SLOT_VAR0 + i] = 0;
    }
 
-   return false;
+   s->info->prim_dwords = n;
+   s->components[AGX_VARYING_SLOT_PRIMDATA] = n ? 1 : 0;
 }
 
 /* The UVS layout, as agx_nir_lower_uvs computes a vertex shader's */
@@ -374,6 +427,54 @@ lower_vertex_output(nir_builder *b, nir_intrinsic_instr *intr,
    }
 }
 
+static nir_def *
+primdata_base(nir_builder *b)
+{
+   return nir_pack_64_2x32_split(
+      b, nir_load_mesh_primdata_lo_agx(b),
+      nir_u2u32(b, nir_load_mesh_primdata_hi_agx(b)));
+}
+
+/* A per-primitive output but the indices. The hardware allocated the data of
+ * max_primitives before the threadgroup ran. */
+static void
+lower_primitive_output(nir_builder *b, nir_intrinsic_instr *intr,
+                       struct mesh_hw_state *s)
+{
+   const struct hk_mesh_hw_info *info = s->info;
+   bool store = intr->intrinsic == nir_intrinsic_store_per_primitive_output;
+   nir_def *primitive = nir_u2u32(b, intr->src[store ? 1 : 0].ssa);
+   nir_def *slot = nir_u2u32(b, nir_get_io_offset_src(intr)->ssa);
+
+   /* An output reached by an index has four components in each slot */
+   unsigned loc = nir_intrinsic_io_semantics(intr).location;
+   nir_def *dw = nir_iadd(b, nir_imul_imm(b, primitive, info->prim_dwords),
+                          nir_imul_imm(b, slot, 4));
+
+   if (nir_src_is_const(*nir_get_io_offset_src(intr))) {
+      loc += nir_src_as_uint(*nir_get_io_offset_src(intr));
+      dw = nir_imul_imm(b, primitive, info->prim_dwords);
+   }
+
+   dw = nir_iadd_imm(b, dw,
+                     info->prim_offset[loc - VARYING_SLOT_VAR0] +
+                        nir_intrinsic_component(intr));
+
+   nir_def *addr =
+      nir_iadd(b, primdata_base(b), nir_u2u64(b, nir_imul_imm(b, dw, 4)));
+
+   if (store) {
+      u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
+         nir_store_global(b, nir_channel(b, intr->src[0].ssa, i),
+                          nir_iadd_imm(b, addr, 4 * i), .align_mul = 4);
+      }
+   } else {
+      nir_def_rewrite_uses(
+         &intr->def, nir_load_global(b, intr->def.num_components, 32, addr,
+                                     .align_mul = 4));
+   }
+}
+
 /* The indices, a byte per corner, primitive after primitive */
 static void
 lower_indices(nir_builder *b, nir_intrinsic_instr *intr,
@@ -423,7 +524,12 @@ lower_mesh(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    case nir_intrinsic_store_per_primitive_output:
    case nir_intrinsic_load_per_primitive_output:
-      lower_indices(b, intr, s);
+      if (nir_intrinsic_io_semantics(intr).location ==
+          VARYING_SLOT_PRIMITIVE_INDICES)
+         lower_indices(b, intr, s);
+      else
+         lower_primitive_output(b, intr, s);
+
       nir_instr_remove(&intr->instr);
       return true;
 
@@ -697,6 +803,21 @@ emit_epilogue(nir_builder *b, struct mesh_hw_state *s)
 
                nir_store_shared(b, size, addr, .align_mul = 4);
             }
+
+            /* Where the fragment shader finds the primitives' data */
+            if (info->prim_dwords) {
+               nir_io_semantics sem = {
+                  .location = AGX_VARYING_SLOT_PRIMDATA,
+                  .num_slots = 1,
+               };
+               nir_def *slot =
+                  uvs_index(b, s, sem, 0, nir_imm_intN_t(b, 0, 16));
+               nir_def *hi =
+                  nir_u2u32(b, nir_ushr_imm(b, primdata_base(b), 16));
+
+               nir_store_shared(b, hi, vertex_address(b, s, slot, v),
+                                .align_mul = 4);
+            }
          }
          nir_pop_if(b, NULL);
       }
@@ -779,6 +900,7 @@ hk_nir_lower_mesh_hw(nir_shader *nir, struct hk_mesh_hw_info *info,
    if (s.unsupported)
       return false;
 
+   layout_primitives(&s);
    layout_uvs(nir, &s);
 
    s.idx_base = align(nir->info.shared_size, 16);

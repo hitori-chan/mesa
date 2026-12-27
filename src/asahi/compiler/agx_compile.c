@@ -4547,6 +4547,12 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       return agx_uvb_store(b, agx_src_index(&instr->src[0]),
                            nir_intrinsic_base(instr));
 
+   case nir_intrinsic_load_mesh_primdata_lo_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_MESH_PRIMDATA_LO);
+
+   case nir_intrinsic_load_mesh_primdata_hi_agx:
+      return agx_get_sr_to(b, dst, AGX_SR_MESH_PRIMDATA_HI);
+
    case nir_intrinsic_store_mesh_child_count_agx:
       assert(b->shader->key->dev.gpu_generation >= 15);
       return agx_st_child_count(b, agx_src_index(&instr->src[0]));

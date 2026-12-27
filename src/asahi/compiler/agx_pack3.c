@@ -905,6 +905,11 @@ a3_sr(const struct a3 *a, enum agx_sr sr)
       return 90;
    case AGX_SR_TESS_V:
       return 91;
+   /* Apple's mesh programs (spec agx-g15c/isa/mesh.md, Per-primitive data) */
+   case AGX_SR_MESH_PRIMDATA_LO:
+      return 98;
+   case AGX_SR_MESH_PRIMDATA_HI:
+      return 99;
    default:
       a3_fail(a, "special register not mapped");
    }

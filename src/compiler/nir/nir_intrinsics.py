@@ -2911,6 +2911,9 @@ intrinsic("allocate_uvb_agx", src_comp=[1, 1])
 # src[] = { slot | first element << 16, threadgroup address << 32 (64-bit) }.
 # BASE = the kind (0 the indices, 2 a vertex slot) and a wait after it.
 intrinsic("store_uvb_agx", src_comp=[1], indices=[BASE])
+# G15: where the mesh threadgroup's per-primitive data goes, bits 31:0 and 47:32
+system_value("mesh_primdata_lo_agx", 1, bit_sizes=[32])
+system_value("mesh_primdata_hi_agx", 1, bit_sizes=[16])
 # src[] = { the mesh grid's component of the thread's index (32-bit) }.
 intrinsic("store_mesh_child_count_agx", src_comp=[1])
 
