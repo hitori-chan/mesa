@@ -777,8 +777,12 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
    vp->outputs = vs_outputs;
 
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      /* An empty draw takes nothing, as the alignment alone could overflow a
+       * full heap */
       const uint32_t index_offset =
-         poly_heap_alloc_offs(heap, (uint64_t)p->draw.index_count * 4, 16);
+         p->draw.index_count
+            ? poly_heap_alloc_offs(heap, (uint64_t)p->draw.index_count * 4, 16)
+            : 0;
       p->draw.first_index = index_offset / 4;
       p->output_index_buffer = (global uint *)(heap->base + index_offset);
    }
