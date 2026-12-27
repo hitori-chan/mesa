@@ -34,7 +34,9 @@
 #include <xf86drm.h>
 #include "util/bitset.h"
 #include "util/list.h"
+#include "util/log.h"
 #include "util/macros.h"
+#include "util/u_atomic.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 
@@ -2163,6 +2165,38 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    return result;
 }
 
+/* Loses the queue, and so the device, once the kernel has killed a job of it:
+ * no wait tells (agx_command_queue_state).
+ *
+ * A job lost for another reason, mostly a reset for another process's, goes to
+ * the log alone: the device lives on as it always has.
+ */
+VkResult
+hk_queue_check_status(struct hk_device *dev, struct hk_queue *queue)
+{
+   if (queue->video)
+      return VK_SUCCESS;
+
+   if (vk_queue_is_lost(&queue->vk))
+      return VK_ERROR_DEVICE_LOST;
+
+   uint32_t state = agx_command_queue_state(&dev->dev, queue->drm.id);
+
+   if (unlikely(state & DRM_ASAHI_QUEUE_LOST_OWN)) {
+      /* A release build's vk_log reaches debug messengers alone */
+      if (!p_atomic_xchg(&queue->lost_own_logged, 1))
+         mesa_loge("hk: the GPU faulted or hung: the device is lost");
+
+      return vk_queue_set_lost(&queue->vk, "The GPU faulted or hung");
+   }
+
+   if (unlikely(state & DRM_ASAHI_QUEUE_LOST_OTHER) &&
+       !p_atomic_xchg(&queue->lost_other_logged, 1))
+      mesa_logw("hk: the GPU was reset for another queue: work was lost");
+
+   return VK_SUCCESS;
+}
+
 static VkResult
 hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -2175,6 +2209,8 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    VkResult result = queue_submit(dev, queue, submit);
    if (result != VK_SUCCESS)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
+   else
+      result = hk_queue_check_status(dev, queue);
 
    hk_clear_fast_report(dev, false);
 

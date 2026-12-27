@@ -99,6 +99,10 @@ struct hk_queue {
 
    /* The BOs the submissions in flight hold (struct hk_held_bo, hk_queue.c) */
    struct util_dynarray held_bos;
+
+   /* The log has the queue's own loss, and the jobs lost to another queue's
+    * (hk_queue_check_status) */
+   uint32_t lost_own_logged, lost_other_logged;
 };
 
 static inline struct hk_device *
@@ -112,5 +116,7 @@ VkResult hk_queue_init(struct hk_device *dev,
                        uint32_t index_in_family);
 
 void hk_queue_finish(struct hk_device *dev, struct hk_queue *queue);
+
+VkResult hk_queue_check_status(struct hk_device *dev, struct hk_queue *queue);
 
 void hk_queue_free_held(struct hk_device *dev, struct hk_queue *queue);

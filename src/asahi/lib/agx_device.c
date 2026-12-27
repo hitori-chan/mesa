@@ -904,6 +904,32 @@ agx_destroy_command_queue(struct agx_device *dev, uint32_t queue_id)
                              &queue_destroy);
 }
 
+/* What a queue has lost, DRM_ASAHI_QUEUE_LOST_*: a wait on a
+ * syncobj succeeds for a job that was killed too, and the error its fence has
+ * is gone once a later point joins the timeline. 0 for a kernel that can't
+ * tell.
+ */
+uint32_t
+agx_command_queue_state(struct agx_device *dev, uint32_t queue_id)
+{
+   if (dev->is_virtio ||
+       !(dev->params.features & DRM_ASAHI_FEATURE_QUEUE_STATE))
+      return 0;
+
+   struct drm_asahi_queue_state state = {.queue_id = queue_id};
+   struct drm_asahi_get_params get_param = {
+      .param_group = DRM_ASAHI_PARAM_GROUP_QUEUE_STATE,
+      .pointer = (uint64_t)(uintptr_t)&state,
+      .size = sizeof(state),
+   };
+
+   ASSERTED int ret =
+      drmIoctl(dev->fd, DRM_IOCTL_ASAHI_GET_PARAMS, &get_param);
+   assert(!ret && "the queue is there and the kernel knows the group");
+
+   return state.state;
+}
+
 int
 agx_import_sync_file(struct agx_device *dev, struct agx_bo *bo, int fd)
 {

@@ -60,7 +60,8 @@ static const struct drm_asahi_params_global params_g15c = {
     * soft-fault path, as on the Mac */
    .features = DRM_ASAHI_FEATURE_SOFT_FAULTS | DRM_ASAHI_FEATURE_RAY_QUERY |
                DRM_ASAHI_FEATURE_RENDER_RAY_QUERY |
-               DRM_ASAHI_FEATURE_RAY_QUERY_STACK,
+               DRM_ASAHI_FEATURE_RAY_QUERY_STACK |
+               DRM_ASAHI_FEATURE_QUEUE_STATE,
 };
 
 struct asahi_bind {
@@ -249,6 +250,15 @@ asahi_ioctl_get_param(int fd, unsigned long request, void *arg)
       assert(gp->size == sizeof(struct drm_asahi_params_global));
       memcpy((void *)gp->pointer, &params, gp->size);
       return 0;
+
+   case DRM_ASAHI_PARAM_GROUP_QUEUE_STATE: {
+      /* ASAHI_SHIM_LOST: the DRM_ASAHI_QUEUE_LOST_* of every queue */
+      const char *lost = getenv("ASAHI_SHIM_LOST");
+      struct drm_asahi_queue_state *state = (void *)(uintptr_t)gp->pointer;
+      assert(gp->size == sizeof(*state) && !gp->pad && !state->state);
+      state->state = lost ? strtoul(lost, NULL, 0) : 0;
+      return 0;
+   }
 
    default:
       fprintf(stderr, "Unknown DRM_IOCTL_ASAHI_GET_PARAMS %d\n",
