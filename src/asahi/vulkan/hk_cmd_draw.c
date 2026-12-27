@@ -2015,12 +2015,18 @@ hk_upload_mesh_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
        */
       uint32_t launch = task ? hk_only_variant(task)->info.mesh.max_launch : 0;
 
-      if (task && alloc && launch != UINT32_MAX) {
+      if (task && alloc && launch != UINT32_MAX && !gfx->mesh_hw) {
          uint64_t records = total * launch * mesh->info.mesh.record_stride;
 
          if (records && records <= HK_MESH_RECORDS_MAX_B)
             params.outputs = hk_pool_alloc(cmd, records, 16).gpu;
       }
+   }
+
+   /* The mesh hardware's grid of the launches follows, for the setup kernel */
+   if (task && gfx->mesh_hw) {
+      struct hk_mesh_hw_task_params hw = {.task = params};
+      return hk_pool_upload(cmd, &hw, sizeof(hw), 8);
    }
 
    return hk_pool_upload(cmd, &params, sizeof(params), 8);
@@ -4485,7 +4491,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       gfx->descriptors.root_dirty = true;
    }
 
-   if (mesh && gfx->mesh_hw) {
+   if (mesh && gfx->mesh_hw && !gfx->shaders[MESA_SHADER_TASK]) {
       gfx->descriptors.root.draw.mesh_params =
          hk_upload_mesh_hw_params(cmd, draw_id, draw->b);
       gfx->descriptors.root_dirty = true;
@@ -4783,8 +4789,8 @@ hk_mesh_conservative(struct hk_cmd_buffer *cmd)
 
 /*
  * Whether a mesh draw runs in G15's mesh hardware (hk_nir_lower_mesh_hw.c):
- * its variants compiled (a mesh shader without a task shader, which the path
- * covers, unless HK_PERFTEST=swmesh), and none of what it does not cover:
+ * its variants compiled (a mesh shader the path covers, unless
+ * HK_PERFTEST=swmesh), and none of what it does not cover:
  * conservative rasterization (the compute path's rasterization shader widens
  * the triangles), multiview (the view count is presumably the state's third
  * word, not verified) and the queries the compute path counts after its mesh
@@ -4798,7 +4804,7 @@ hk_mesh_hw_usable(struct hk_cmd_buffer *cmd)
    struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
 
    /* A shader binary from a run under swmesh keeps no variants */
-   if (!(dev->perftest & HK_PERF_HWMESH) || gfx->shaders[MESA_SHADER_TASK] ||
+   if (!(dev->perftest & HK_PERF_HWMESH) ||
        !mesh->variants[HK_MESH_VARIANT_HW].code_size ||
        !mesh->variants[HK_MESH_VARIANT_HW_OBJECT].code_size)
       return false;
@@ -6564,18 +6570,14 @@ hk_mesh_queries(struct hk_cmd_buffer *cmd, uint64_t params, bool task,
  * drawMeshThreadgroups, AGXMetalG15X_M1_272 0x24c3f72dc): the object grid in
  * threads, then its threadgroup, a passthrough threadgroup of 3 threads. One
  * launches a grid of up to HK_MESH_HW_MAX_CHILDREN; a larger one takes
- * HK_MESH_HW_BOXES, and so does an indirect draw, whose grid the programs read.
+ * HK_MESH_HW_BOXES, and so does one that only the programs read, an indirect
+ * draw's or a task shader's launches (hk_mesh_hw_one).
  */
 static void
-hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                struct agx_grid grid)
+hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs, bool one)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    uint32_t *out = cs->current;
-
-   bool one = !agx_is_indirect(grid) &&
-              (uint64_t)grid.count[0] * grid.count[1] * grid.count[2] <=
-                 HK_MESH_HW_MAX_CHILDREN;
 
    *(out++) = HK_MESH_HW_DISPATCH | (gfx->topology << 8);
 
@@ -6592,10 +6594,30 @@ hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->stats.cmds++;
 }
 
+/* Whether one object threadgroup launches all of a draw's mesh workgroups,
+ * known when it is recorded: by its grid, or with a task shader by the most
+ * that each of its workgroups launches */
+static bool
+hk_mesh_hw_one(struct agx_grid grid, struct hk_shader *ts)
+{
+   if (agx_is_indirect(grid))
+      return false;
+
+   uint64_t total = (uint64_t)grid.count[0] * grid.count[1] * grid.count[2];
+   if (!ts)
+      return total <= HK_MESH_HW_MAX_CHILDREN;
+
+   /* Their grid is rounded up to 1,024 by libagx_mesh_setup_hw_from_task */
+   uint32_t launch = ts->info.mesh.max_launch;
+   return launch != UINT32_MAX && total <= POLY_MAX_MESH_WORKGROUPS &&
+          total * launch <= HK_MESH_HW_MAX_CHILDREN - 1023;
+}
+
 /*
  * Mesh draws run the task and mesh stages as compute before the render pass,
  * then rasterize the mesh workgroups' outputs (poly_nir_lower_mesh.c), or on
- * G15 in the mesh hardware (hk_draw_mesh_hw).
+ * G15 run the mesh stage in the mesh hardware (hk_draw_mesh_hw), with the task
+ * stage as compute still.
  */
 void
 hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_grid grid)
@@ -6616,8 +6638,11 @@ hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_grid grid)
       if (!cs)
          return;
 
-      if (gfx->mesh_hw) {
-         hk_draw_mesh_hw(cmd, cs, grid);
+      struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
+      struct hk_shader *ts = task ? hk_only_variant(task) : NULL;
+
+      if (gfx->mesh_hw && !ts) {
+         hk_draw_mesh_hw(cmd, cs, hk_mesh_hw_one(grid, NULL));
          continue;
       }
 
@@ -6626,8 +6651,6 @@ hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_grid grid)
       if (!ccs)
          return;
 
-      struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
-      struct hk_shader *ts = task ? hk_only_variant(task) : NULL;
       struct hk_shader *main =
          &gfx->shaders[MESA_SHADER_MESH]->variants[HK_MESH_VARIANT_MAIN];
 
@@ -6651,6 +6674,15 @@ hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_grid grid)
             agx_grid_indirect_local(
                params + offsetof(struct poly_mesh_params, task_grid)),
             agx_workgroup(wg[0], wg[1], wg[2]), true);
+
+         if (gfx->mesh_hw) {
+            libagx_mesh_setup_hw_from_task(
+               cmd, agx_1d(1024), AGX_BARRIER_ALL | AGX_PREGFX, params,
+               params + offsetof(struct hk_mesh_hw_task_params, grid));
+
+            hk_draw_mesh_hw(cmd, cs, hk_mesh_hw_one(grid, ts));
+            continue;
+         }
 
          hk_mesh_workgroup(main, wg);
          libagx_mesh_setup_from_task(

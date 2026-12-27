@@ -66,16 +66,18 @@ hk_tess_info_merge(struct hk_tess_info a, struct hk_tess_info b)
 /*
  * G15's mesh stage in hardware (hk_nir_lower_mesh_hw.c, spec/agx-g15c/mesh.md):
  * a mesh draw is one VDM state update and one dispatch, the object and mesh
- * programs compute-form programs the VDM runs. A mesh shader without a task
- * shader, on G15 unless HK_PERFTEST=swmesh; a draw it does not cover runs as
- * compute (hk_mesh_hw_usable).
+ * programs compute-form programs the VDM runs. On G15 unless
+ * HK_PERFTEST=swmesh; a draw it does not cover runs as compute
+ * (hk_mesh_hw_usable), and a task shader always does.
  */
 struct hk_mesh_hw_info {
    /* The declared maxima and the primitive (an enum mesa_prim) */
    uint16_t max_vertices;
    uint16_t max_primitives;
    uint8_t prim;
-   uint8_t _pad;
+
+   /* A task shader launches the workgroups (struct hk_mesh_hw_task_params) */
+   uint8_t task;
 
    /* The threadgroup the hardware runs (pad_threadgroup) */
    uint16_t workgroup_size[3];
@@ -97,6 +99,16 @@ struct hk_mesh_hw_params {
    uint64_t grid;
    uint32_t draw_id;
    uint32_t _pad;
+};
+
+/* The same with a task shader, whose stage runs as compute ahead of the pass:
+ * its own parameters, then a grid that holds the mesh workgroups its
+ * workgroups launched, total of them, the first ones by x and then y
+ * (libagx_mesh_setup_hw_from_task) */
+struct hk_mesh_hw_task_params {
+   struct poly_mesh_params task;
+   uint32_t grid[3];
+   uint32_t total;
 };
 
 /* The mesh threadgroups an object threadgroup may launch: from one that
@@ -605,10 +617,12 @@ bool hk_nir_lower_sparse_texel_buffers_g15(nir_shader *nir, bool heap);
 
 bool hk_nir_lower_atomic64(nir_shader *nir);
 
-bool hk_nir_lower_mesh_hw(nir_shader *nir, struct hk_mesh_hw_info *info,
+bool hk_nir_lower_mesh_hw(nir_shader *nir, bool task,
+                          struct hk_mesh_hw_info *info,
                           struct agx_unlinked_uvs_layout *uvs);
 nir_shader *
-hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options);
+hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options,
+                             bool task);
 bool hk_nir_lower_shared_atomic64(nir_shader *nir);
 bool hk_nir_lower_image_r64(nir_shader *nir);
 
