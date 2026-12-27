@@ -3956,11 +3956,21 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    bool epilog_a2c = dyn->ms.alpha_to_coverage_enable && fs &&
                      !fs->info.fs.alpha_to_coverage &&
                      agx_fs_epilog_covers_alpha(&fs->info.fs.epilog_key);
-   bool epilog_discards = epilog_a2c || late_bounds ||
+
+   /* Early tests come before that coverage. The epilog then kills nothing, it
+    * leaves the samples out of its colours' stores: the hardware tests before
+    * the program, or the prolog or the main shader does if it kills some.
+    */
+   bool early_before_a2c = epilog_a2c && fs->b.info.early_fragment_tests;
+
+   bool epilog_discards = (epilog_a2c && !early_before_a2c) || late_bounds ||
                           desc->root.draw.force_never_in_shader ||
                           (fs && (fs->info.fs.epilog_key.write_z ||
                                   fs->info.fs.epilog_key.write_s));
    epilog_discards &= !nontrivial_force_early;
+
+   /* The epilog never tests again after them */
+   assert(!early_before_a2c || !epilog_discards);
 
    if (fs_dirty || IS_DIRTY(MS_ALPHA_TO_COVERAGE_ENABLE) ||
        IS_DIRTY(DS_DEPTH_TEST_ENABLE) || IS_DIRTY(DS_DEPTH_COMPARE_OP) ||
@@ -4182,7 +4192,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             dyn->cb.logic_op_enable ? " logic-op" : "");
       }
 
-      key.epilog.link.already_ran_zs |= nontrivial_force_early;
+      key.epilog.link.already_ran_zs |=
+         nontrivial_force_early || early_before_a2c;
       key.epilog.g15 = dev->dev.params.gpu_generation >= 15;
       key.epilog.depth_never = desc->root.draw.force_never_in_shader;
 
