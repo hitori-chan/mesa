@@ -203,7 +203,10 @@ match_value(const nir_algebraic_table *table,
             unsigned num_components, const uint8_t *swizzle,
             struct match_state *state)
 {
-   uint8_t new_swizzle[NIR_MAX_VEC_COMPONENTS];
+   /* Zero past num_components, so that whole swizzles are compared and copied:
+    * a call for each would cost more than the rest of a scalar's match.
+    */
+   uint8_t new_swizzle[NIR_MAX_VEC_COMPONENTS] = {0};
 
    /* If the source is an explicitly sized source, then we need to reset
     * both the number of components and the swizzle.
@@ -247,15 +250,14 @@ match_value(const nir_algebraic_table *table,
              state->variables[var->variable].num_components != num_components)
             return false;
 
-         return !memcmp(state->variables[var->variable].src.swizzle, new_swizzle, num_components);
+         return !memcmp(state->variables[var->variable].src.swizzle, new_swizzle, sizeof(new_swizzle));
       } else {
          state->variables_seen |= (1 << var->variable);
          nir_match_variable *dst = &state->variables[var->variable];
          dst->num_components = num_components;
          dst->src.src = instr->src[src].src;
 
-         memcpy(dst->src.swizzle, new_swizzle, num_components);
-         memset(dst->src.swizzle + num_components, 0, NIR_MAX_VEC_COMPONENTS - num_components);
+         memcpy(dst->src.swizzle, new_swizzle, sizeof(new_swizzle));
 
          return true;
       }
@@ -875,7 +877,10 @@ nir_algebraic_instr(nir_builder *build, nir_instr *instr,
    for (const struct transform *xform = &table->transforms[table->transform_offsets[xform_idx]];
         xform->condition_flag_offset != UINT16_MAX;
         xform++) {
+      const int8_t bit_size = table->values[xform->search].value.bit_size;
+
       if (condition_flags[xform->condition_flag_offset] &&
+          (bit_size <= 0 || bit_size == alu->def.bit_size) &&
           nir_replace_instr(build, alu, state, states, table, xform->cond_index,
                             &table->values[xform->search].expression,
                             &table->values[xform->replace].value, worklist, dead_instrs)) {
