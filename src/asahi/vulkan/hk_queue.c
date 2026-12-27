@@ -27,6 +27,7 @@
 #include "decode.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_physical_device.h"
@@ -42,6 +43,7 @@
 
 #include "hk_private.h"
 #include "layout.h"
+#include "vk_common_entrypoints.h"
 #include "vk_drm_syncobj.h"
 #include "vk_sync.h"
 
@@ -2170,8 +2172,12 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 /* Loses the queue, and so the device, once the kernel has killed a job of it:
  * no wait tells (agx_command_queue_state).
  *
- * A job lost for another reason, mostly a reset for another process's, goes to
- * the log alone: the device lives on as it always has.
+ * A job lost for another reason (a reset for another process's, or one that
+ * is laid to none) goes to the log alone where the device shows its work, in a
+ * swapchain or through memory it shares: a frame is wrong and the next is
+ * right. A device that never did either computes, or draws to read back, and
+ * would take what was never made for its results: it is lost too. A program's
+ * uploads before its swapchain are such work, wrong until it ends.
  */
 VkResult
 hk_queue_check_status(struct hk_device *dev, struct hk_queue *queue)
@@ -2192,11 +2198,49 @@ hk_queue_check_status(struct hk_device *dev, struct hk_queue *queue)
       return vk_queue_set_lost(&queue->vk, "The GPU faulted or hung");
    }
 
-   if (unlikely(state & DRM_ASAHI_QUEUE_LOST_OTHER) &&
-       !p_atomic_xchg(&queue->lost_other_logged, 1))
-      mesa_logw("hk: the GPU was reset for another queue: work was lost");
+   if (likely(!(state & DRM_ASAHI_QUEUE_LOST_OTHER)))
+      return VK_SUCCESS;
 
-   return VK_SUCCESS;
+   bool shows = p_atomic_read(&dev->shows);
+
+   if (!p_atomic_xchg(&queue->lost_other_logged, 1)) {
+      if (shows)
+         mesa_logw("hk: the GPU was reset: work was lost");
+      else
+         mesa_loge("hk: the GPU was reset and work was lost: the device, which "
+                   "shows none of it, is lost");
+   }
+
+   return shows ? VK_SUCCESS
+                : vk_queue_set_lost(&queue->vk, "The GPU was reset");
+}
+
+/* A program may poll and never wait. One that shows its work learns of a loss
+ * from its next submission, and pays nothing here. */
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetFenceStatus(VkDevice device, VkFence fence)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VkResult result = vk_common_GetFenceStatus(device, fence);
+
+   if (result == VK_SUCCESS && !p_atomic_read(&dev->shows))
+      result = vk_device_check_status(&dev->vk);
+
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore,
+                            uint64_t *pValue)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VkResult result =
+      vk_common_GetSemaphoreCounterValue(device, semaphore, pValue);
+
+   if (result == VK_SUCCESS && !p_atomic_read(&dev->shows))
+      result = vk_device_check_status(&dev->vk);
+
+   return result;
 }
 
 static VkResult
