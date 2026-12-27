@@ -364,7 +364,7 @@ hk_get_device_features(
       .storageBuffer16BitAccess = true,
       .uniformAndStorageBuffer16BitAccess = true,
       .storagePushConstant16 = true,
-      .storageInputOutput16 = false,
+      .storageInputOutput16 = true,
       .multiview = true,
       .multiviewGeometryShader = false,
       .multiviewTessellationShader = false,

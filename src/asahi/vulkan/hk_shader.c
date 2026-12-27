@@ -2042,6 +2042,60 @@ lower_viewport_fs(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
    return true;
 }
 
+/*
+ * 16-bit inputs and outputs (storageInputOutput16) are carried as 32-bit ones,
+ * in every stage and on both sides of an interface: a value converts there and
+ * back exactly, and interpolation, blending and the vertex formats keep their
+ * 32-bit paths. A shader without them is not changed.
+ */
+static bool
+widen_16bit_io(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_input_vertex:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_per_vertex_input:
+   case nir_intrinsic_load_per_primitive_input:
+   case nir_intrinsic_load_output:
+   case nir_intrinsic_load_per_vertex_output:
+   case nir_intrinsic_load_per_primitive_output: {
+      if (intr->def.bit_size != 16)
+         return false;
+
+      nir_alu_type base =
+         nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+
+      b->cursor = nir_after_instr(&intr->instr);
+      intr->def.bit_size = 32;
+      nir_intrinsic_set_dest_type(intr, base | 32);
+      nir_def_rewrite_uses_after(
+         &intr->def, nir_convert_to_bit_size(b, &intr->def, base, 16));
+      return true;
+   }
+
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_store_per_primitive_output: {
+      nir_def *value = intr->src[0].ssa;
+      if (value->bit_size != 16)
+         return false;
+
+      nir_alu_type base =
+         nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[0],
+                      nir_convert_to_bit_size(b, value, base, 32));
+      nir_intrinsic_set_src_type(intr, base | 32);
+      return true;
+   }
+
+   default:
+      return false;
+   }
+}
+
 static bool
 lower_subpass_dim(nir_builder *b, nir_tex_instr *tex, UNUSED void *_data)
 {
@@ -2426,6 +2480,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
             glsl_type_size,
             nir_lower_io_lower_64bit_to_32 |
                nir_lower_io_use_interpolated_input_intrinsics);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, widen_16bit_io,
+            nir_metadata_control_flow, NULL);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_viewport_fs,
