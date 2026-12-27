@@ -308,6 +308,12 @@ struct agx3_case {{
    uint8_t table_mod; /* the table modifier's slot (0xff = none) */
 }};
 
+/* Instruction bits that an operand shares with another one, operand j: len of
+ * them, from bit vpos of its own value and bit j_vpos of j's */
+struct agx3_shared {{
+   uint8_t j, vpos, j_vpos, len;
+}};
+
 struct agx3_pack_spec {{
    const char *name;
 
@@ -328,6 +334,10 @@ struct agx3_pack_spec {{
    const uint16_t *op_start;
    const struct agx3_field *fields;
    const uint64_t *op_pad;
+
+   /* What operand i shares is shared[shared_start[i]..shared_start[i + 1]) */
+   const struct agx3_shared *shared;
+   const uint16_t *shared_start;
 
    /* The operand cases: operand i's start in the flat case array and
     * its count (0 for an operand without an encoding, e.g. modifiers
@@ -602,6 +612,19 @@ for k, instr in isa.instrs.items():
         op_start.append(len(fields))
         op_pad.append(pad)
 
+    # The bits each operand shares with the others
+    shared = []
+    shared_start = [0]
+    for i in range(len(ops)):
+        for start, size, vpos in fields[op_start[i]:op_start[i + 1]]:
+            for j in range(len(ops)):
+                for start_j, size_j, vpos_j in fields[op_start[j]:op_start[j + 1]]:
+                    lo = max(start, start_j)
+                    hi = min(start + size, start_j + size_j)
+                    if j != i and lo < hi:
+                        shared.append((j, vpos + lo - start, vpos_j + lo - start_j, hi - lo))
+        shared_start.append(len(shared))
+
     # The operand cases
     cases = []
     case_start = [0]
@@ -668,6 +691,14 @@ for k, instr in isa.instrs.items():
     decls.append(
         f'static const uint16_t {name}_case_start[] = '
         f'{{{", ".join(str(x) for x in case_start)}}};\n')
+    if shared:
+        decls.append(
+            f'static const struct agx3_shared {name}_shared[] = {{\n'
+            + ''.join(f'   {{{", ".join(str(y) for y in x)}}},\n' for x in shared)
+            + '};\n')
+    decls.append(
+        f'static const uint16_t {name}_shared_start[] = '
+        f'{{{", ".join(str(x) for x in shared_start)}}};\n')
     if cases:
         decls.append(
             f'static const struct agx3_case {name}_cases[] = {{\n'
@@ -689,6 +720,9 @@ for k, instr in isa.instrs.items():
         + (f'      .fields = {name}_fields,\n' if fields
            else '      .fields = NULL,\n')
         + f'      .op_pad = {name}_op_pad,\n'
+        + (f'      .shared = {name}_shared,\n' if shared
+           else '      .shared = NULL,\n')
+        + f'      .shared_start = {name}_shared_start,\n'
         + (f'      .cases = {name}_cases,\n' if cases
            else '      .cases = NULL,\n')
         + f'      .case_start = {name}_case_start,\n'

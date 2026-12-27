@@ -55,20 +55,6 @@ enum a3_mod {
 
 #define A3_MAX_OPS 32
 
-/* A run of instruction bits two operands' fields both hold: len value bits at
- * vpos in the operand and at j_vpos in operand j */
-struct a3_seg {
-   uint8_t j, vpos, j_vpos, len;
-};
-
-/* A spec's runs by operand (operand i's in seg[start[i]..start[i + 1])): what
- * a3_set clears in the other operands and a3_shared reads from them, found
- * once per spec rather than bit by bit per instruction */
-struct a3_overlaps {
-   uint16_t start[A3_MAX_OPS + 1];
-   struct a3_seg seg[];
-};
-
 /* What packing one IR instruction emitted: how many instructions, and where a
  * load or a texture read is among them (read_n before it, at the offset read)
  */
@@ -81,7 +67,6 @@ struct a3_emitted {
 struct a3 {
    const agx_instr *I;
    const struct agx3_pack_spec *spec;
-   const struct a3_overlaps *ovl;
    unsigned length;
    uint64_t ops[A3_MAX_OPS];
    uint64_t tmpl[A3_MAX_OPS];
@@ -102,102 +87,29 @@ struct a3 {
    jmp_buf *trial;
 };
 
-static struct a3_overlaps *a3_overlaps_cache[AGX3_NUM_INSTRS];
-
-static const struct a3_overlaps *
-a3_overlaps(enum agx3_instr instr)
-{
-   struct a3_overlaps *o = p_atomic_read(&a3_overlaps_cache[instr]);
-   if (likely(o))
-      return o;
-
-   const struct agx3_pack_spec *s = agx3_spec(instr);
-   unsigned n = 0;
-
-   /* Count the runs, then fill them */
-   for (unsigned pass = 0; pass < 2; pass++) {
-      for (unsigned op = 0; op < s->nops; op++) {
-         if (pass)
-            o->start[op] = n;
-
-         for (unsigned f = s->op_start[op]; f < s->op_start[op + 1]; f++) {
-            const struct agx3_field *fo = &s->fields[f];
-
-            for (unsigned j = 0; j < s->nops; j++) {
-               if (j == op)
-                  continue;
-
-               for (unsigned g = s->op_start[j]; g < s->op_start[j + 1]; g++) {
-                  const struct agx3_field *fj = &s->fields[g];
-                  unsigned lo = MAX2(fo->start, fj->start);
-                  unsigned hi = MIN2(fo->start + fo->size, fj->start + fj->size);
-
-                  if (lo >= hi)
-                     continue;
-
-                  if (pass) {
-                     o->seg[n] = (struct a3_seg){
-                        .j = j,
-                        .vpos = fo->vpos + (lo - fo->start),
-                        .j_vpos = fj->vpos + (lo - fj->start),
-                        .len = hi - lo,
-                     };
-                  }
-
-                  n++;
-               }
-            }
-         }
-      }
-
-      if (!pass) {
-         o = calloc(1, sizeof(*o) + n * sizeof(o->seg[0]));
-         n = 0;
-      }
-   }
-
-   o->start[s->nops] = n;
-
-   struct a3_overlaps *old =
-      p_atomic_cmpxchg(&a3_overlaps_cache[instr], NULL, o);
-   if (old) {
-      free(o);
-      return old;
-   }
-
-   return o;
-}
-
 static unsigned
 a3_hex(char c)
 {
    return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10;
 }
 
-/* A template's operands, unpacked once a process: a form tried began with some
- * hundreds of instructions of it. The templates are string constants, so the
- * address names one; an instruction has a few at most. */
+/* The templates' operands, each unpacked once a process: a form tried began with
+ * some hundreds of instructions of it. The templates are string constants, so
+ * the address names one; an instruction has a few at most. */
 struct a3_template {
    const char *tmpl;
-   struct a3_template *next;
+   const struct a3_template *next;
    unsigned length;
    uint64_t ops[A3_MAX_OPS];
 };
 
-static struct a3_template *a3_templates[AGX3_NUM_INSTRS];
+static const struct a3_template *a3_templates[AGX3_NUM_INSTRS];
 
-static const struct a3_template *
-a3_template(enum agx3_instr instr, const char *tmpl)
+static void
+a3_unpack_template(struct a3_template *t, enum agx3_instr instr,
+                   const char *tmpl)
 {
-   struct a3_template *first = p_atomic_read(&a3_templates[instr]);
-
-   for (struct a3_template *t = first; t; t = t->next) {
-      if (t->tmpl == tmpl)
-         return t;
-   }
-
    const struct agx3_pack_spec *spec = agx3_spec(instr);
-   struct a3_template *t = calloc(1, sizeof(*t));
    uint8_t in[AGX3_MAX_BYTES] = {0};
    unsigned n = strlen(tmpl) / 2;
 
@@ -208,28 +120,49 @@ a3_template(enum agx3_instr instr, const char *tmpl)
 
    t->tmpl = tmpl;
    t->length = n;
+   memset(t->ops, 0, sizeof(t->ops));
    agx3_unpack(in, spec, n, t->ops);
-
-   /* Two threads may each add it: the same values, and one is found first */
-   for (;;) {
-      t->next = first;
-      struct a3_template *old =
-         p_atomic_cmpxchg(&a3_templates[instr], first, t);
-      if (old == first)
-         return t;
-      first = old;
-   }
 }
 
 static void
 a3_begin(struct a3 *a, const agx_instr *I, enum agx3_instr instr,
          const char *tmpl)
 {
-   const struct a3_template *t = a3_template(instr, tmpl);
+   /* Not on the heap, which the driver's unload would lose, nor freed at its
+    * end, when another thread may still compile. With none left a template is
+    * unpacked at each use. */
+   static struct a3_template pool[256];
+   static unsigned pooled;
+
+   const struct a3_template *first = p_atomic_read(&a3_templates[instr]);
+   const struct a3_template *t = first;
+   struct a3_template once;
+
+   while (t && t->tmpl != tmpl)
+      t = t->next;
+
+   if (!t) {
+      unsigned i = p_atomic_read(&pooled) < ARRAY_SIZE(pool)
+                      ? p_atomic_fetch_add(&pooled, 1)
+                      : ARRAY_SIZE(pool);
+      struct a3_template *new = i < ARRAY_SIZE(pool) ? &pool[i] : &once;
+
+      a3_unpack_template(new, instr, tmpl);
+      t = new;
+
+      /* Two threads may each add it: the same values, and one is found first */
+      while (new != &once) {
+         new->next = first;
+         const struct a3_template *old =
+            p_atomic_cmpxchg(&a3_templates[instr], first, new);
+         if (old == first)
+            break;
+         first = old;
+      }
+   }
 
    a->I = I;
    a->spec = agx3_spec(instr);
-   a->ovl = a3_overlaps(instr);
    a->length = t->length;
    a->set = 0;
    memcpy(a->ops, t->ops, sizeof(a->ops));
@@ -306,7 +239,7 @@ a3_shared_bits(const struct a3 *a, unsigned op, uint64_t *val)
 static void
 a3_set(struct a3 *a, unsigned op, uint64_t v)
 {
-   const struct a3_overlaps *o = a->ovl;
+   const struct agx3_pack_spec *s = a->spec;
 
    assert(op < a->spec->nops);
 #ifndef NDEBUG
@@ -315,8 +248,8 @@ a3_set(struct a3 *a, unsigned op, uint64_t v)
    a3_set_clear_bits(a->spec, check, op);
 #endif
 
-   for (unsigned i = o->start[op]; i < o->start[op + 1]; i++) {
-      const struct a3_seg *g = &o->seg[i];
+   for (unsigned i = s->shared_start[op]; i < s->shared_start[op + 1]; i++) {
+      const struct agx3_shared *g = &s->shared[i];
       a->ops[g->j] &= ~(BITFIELD64_MASK(g->len) << g->j_vpos);
    }
 
@@ -375,12 +308,12 @@ a3_case(const struct a3 *a, unsigned op, enum a3_kind kind, unsigned size,
 static uint64_t
 a3_shared(const struct a3 *a, unsigned op, uint64_t *val)
 {
-   const struct a3_overlaps *o = a->ovl;
+   const struct agx3_pack_spec *s = a->spec;
    uint64_t mask = 0;
 
    *val = 0;
-   for (unsigned i = o->start[op]; i < o->start[op + 1]; i++) {
-      const struct a3_seg *g = &o->seg[i];
+   for (unsigned i = s->shared_start[op]; i < s->shared_start[op + 1]; i++) {
+      const struct agx3_shared *g = &s->shared[i];
       if (!(a->set & BITFIELD_BIT(g->j)))
          continue;
 
