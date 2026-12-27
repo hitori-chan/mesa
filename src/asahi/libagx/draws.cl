@@ -291,13 +291,20 @@ libagx_memcpy_to_aligned(global uint *dst, constant uchar *src, uint len,
                                group_size);
 }
 
-/* Precondition: len must be < the group size */
+/* Precondition: count must be <= the group size */
 static void
-libagx_memset_small(global uchar *dst, uchar b, int len, uint tid)
+libagx_zero_indices(global uchar *dst, enum agx_index_size size, uint count,
+                    uint tid)
 {
-   if (tid < len) {
-      dst[tid] = b;
-   }
+   if (tid >= count)
+      return;
+
+   if (size == AGX_INDEX_SIZE_U32)
+      ((global uint *)dst)[tid] = 0;
+   else if (size == AGX_INDEX_SIZE_U16)
+      ((global ushort *)dst)[tid] = 0;
+   else
+      dst[tid] = 0;
 }
 
 /*
@@ -385,8 +392,9 @@ libagx_robust_index_draw(global uint32_t *vdm, global struct poly_heap *heap,
       libagx_memcpy_to_aligned((global uint *)padded, in_buf, in_size_B, tid,
                                32);
 
-      /* Extend with up to 32 zeroes with a small memset */
-      libagx_memset_small(padded + in_size_B, 0, out_size_B - in_size_B, tid);
+      /* Extend with up to 32 zero indices, one a thread */
+      libagx_zero_indices(padded + in_size_B, index_size,
+                          out_size_el - in_size_el, tid);
    }
 
    if (first) {
