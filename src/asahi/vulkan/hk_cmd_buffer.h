@@ -1228,7 +1228,9 @@ struct hk_cmd_buffer {
    uint32_t geom_index_count;
    uint32_t geom_instance_count;
 
-   /* Does the command buffer use the geometry heap? */
+   /* The geometry heap whose address the command buffer recorded, a reference
+    * on it, and whether the current render has emptied it */
+   struct hk_geometry_heap *heap;
    bool uses_heap;
 
    /* Owned large BOs */

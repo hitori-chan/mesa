@@ -33,6 +33,8 @@ hk_files = files(
   'hk_event.c',
   'hk_event.h',
   'hk_format.c',
+  'hk_geometry_heap.c',
+  'hk_geometry_heap.h',
   'hk_image.c',
   'hk_image.h',
   'hk_image_view.c',
