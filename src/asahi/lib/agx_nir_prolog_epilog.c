@@ -768,13 +768,38 @@ store_depth_slot(nir_builder *b, const struct agx_fs_epilog_key *key,
                              .write_mask = 1, .format = PIPE_FORMAT_R32_UINT);
 }
 
-static void
+/* Returns the samples left to write where the tests ran before the epilog, else
+ * NULL: a tested sample cannot be killed (agx_nir_lower_sample_mask.c), so the
+ * colours' stores leave out those that the alpha does not cover.
+ */
+static nir_def *
 lower_alpha_to_coverage(nir_builder *b, const struct agx_fs_epilog_key *key)
 {
    if (key->nr_samples == 1)
       NIR_PASS(_, b->shader, nir_lower_alpha_to_coverage_single_sample, NULL);
    else
       NIR_PASS(_, b->shader, nir_lower_alpha_to_coverage, false, NULL);
+
+   if (!key->link.already_ran_zs)
+      return NULL;
+
+   nir_foreach_instr(instr, nir_impl_last_block(b->impl)) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_demote_samples)
+         continue;
+
+      b->cursor = nir_before_instr(instr);
+      nir_def *covered = nir_inot(b, nir_u2u16(b, intr->src[0].ssa));
+
+      nir_instr_remove(instr);
+      b->cursor = nir_after_impl(b->impl);
+      return covered;
+   }
+
+   return NULL;
 }
 
 void
@@ -794,13 +819,14 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
     * there, or none, location 0's colour stands in for it until they have run.
     */
    bool coverage_apart = key->blend.alpha_to_coverage && key->remap[0] != 0;
+   nir_def *covered = NULL;
 
    if (coverage_apart) {
       assert(agx_fs_epilog_covers_alpha(&key->link));
       copy_colour(b, key, 0, 0, false, channels);
 
       nir_instr *store = nir_block_last_instr(nir_impl_last_block(b->impl));
-      lower_alpha_to_coverage(b, key);
+      covered = lower_alpha_to_coverage(b, key);
       nir_instr_remove(store);
       b->cursor = nir_after_impl(b->impl);
    }
@@ -919,7 +945,12 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
 
    /* Alpha-to-coverage must be lowered before alpha-to-one */
    if (key->blend.alpha_to_coverage && !coverage_apart)
-      lower_alpha_to_coverage(b, key);
+      covered = lower_alpha_to_coverage(b, key);
+
+   if (covered && write_samples)
+      write_samples = nir_iand(b, write_samples, covered);
+   else if (covered)
+      write_samples = covered;
 
    if (key->bounds_test) {
       depth_bounds_test(b,
