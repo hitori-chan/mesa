@@ -699,6 +699,9 @@ struct agx_context {
 
    bool any_faults;
 
+   /* A compute-only context's (OpenCL's), else NULL */
+   struct agx_loss *loss;
+
    uint32_t syncobj;
    uint32_t dummy_syncobj;
    int in_sync_fd;
