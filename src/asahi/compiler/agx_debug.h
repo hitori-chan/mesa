@@ -62,7 +62,7 @@ uint64_t agx_get_compiler_debug(void);
  * drivers' cache keys.
  *
  * AGX_G15_LAT, hiding load and sample latency (default every arm but check,
- * uniload, gcm and mgain), and AGX_G15_TEX_BUDGET, the occupancy tiers the
+ * uniload and gcm), and AGX_G15_TEX_BUDGET, the occupancy tiers the
  * early issue may take (agx_pressure_schedule; default -2), and
  * AGX_G15_CS_TEX_BUDGET, the same for compute programs (default -8). check, debug builds
  * only, verifies every wait (agx_check_waits) and is off by default. fence and
@@ -97,7 +97,6 @@ enum agx_g15_lat {
    AGX_G15_LAT_VEC8 = BITFIELD_BIT(22),
    AGX_G15_LAT_CR3D = BITFIELD_BIT(23),
    AGX_G15_LAT_TG = BITFIELD_BIT(24),
-   AGX_G15_LAT_MGAIN = BITFIELD_BIT(25),
    AGX_G15_LAT_CRGRAD = BITFIELD_BIT(26),
    AGX_G15_LAT_LOOPTHRU = BITFIELD_BIT(27),
    AGX_G15_LAT_SRED = BITFIELD_BIT(28),
