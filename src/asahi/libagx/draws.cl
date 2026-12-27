@@ -273,7 +273,7 @@ libagx_memcpy_to_aligned(global uint *dst, constant uchar *src, uint len,
    /* Copy a few bytes at the start */
    uint start_unaligned = ((uintptr_t)src) & 3;
    if (start_unaligned) {
-      uint need = 4 - start_unaligned;
+      uint need = min(4 - start_unaligned, len);
       libagx_memcpy_small((global uchar *)dst, src, need, tid);
       src += need;
       dst = (global uint *)((global uchar *)dst + need);
