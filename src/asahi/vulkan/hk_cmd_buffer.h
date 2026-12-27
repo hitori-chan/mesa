@@ -1801,6 +1801,21 @@ void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 void hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
                     bool after_gfx);
 
+/* What a vertex shader's location reads */
+struct hk_vertex_location {
+   uint32_t binding;
+   uint32_t offset_B;
+
+   /* From there to the attribute's end, for the bounds */
+   uint32_t size_B;
+
+   /* As the shader's 32-bit loads take it */
+   enum pipe_format format;
+};
+
+bool hk_vertex_location(const struct vk_vertex_input_state *vi, unsigned loc,
+                        struct hk_vertex_location *out);
+
 void agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
                          uint64_t attribs_read, struct agx_velem_key *keys,
                          unsigned nr_keys);

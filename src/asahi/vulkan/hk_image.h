@@ -121,6 +121,18 @@ hk_format_to_pipe_format(VkFormat vkformat)
    }
 }
 
+/* The dwords of a vertex format with 64-bit components, or 0 */
+static inline unsigned
+hk_vertex_format_64bit_words(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+
+   return desc->layout == UTIL_FORMAT_LAYOUT_PLAIN && desc->is_array &&
+                desc->channel[0].size == 64
+             ? desc->nr_channels * 2
+             : 0;
+}
+
 static inline uint8_t
 hk_image_aspects_to_plane(const struct hk_image *image,
                           VkImageAspectFlags aspectMask)

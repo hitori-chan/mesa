@@ -3574,6 +3574,41 @@ uses_blend_constant(const struct vk_color_blend_state *cb)
    return false;
 }
 
+/* A 64-bit input is loaded as two dwords a component (hk_lower_nir), so its
+ * formats are read as those. One of three or four components takes a second
+ * location, which no attribute describes. False without an attribute.
+ */
+bool
+hk_vertex_location(const struct vk_vertex_input_state *vi, unsigned loc,
+                   struct hk_vertex_location *out)
+{
+   bool second = !(vi->attributes_valid & BITFIELD_BIT(loc));
+   if (second && (!loc || !(vi->attributes_valid & BITFIELD_BIT(loc - 1))))
+      return false;
+
+   const struct vk_vertex_attribute_state *attr = &vi->attributes[loc - second];
+   enum pipe_format format = hk_format_to_pipe_format(attr->format);
+   unsigned words = hk_vertex_format_64bit_words(format);
+   unsigned skip_B = second ? 16 : 0;
+
+   if (second && words <= 4)
+      return false;
+
+   if (words) {
+      words = second ? words - 4 : MIN2(words, 4);
+      format = words == 2 ? PIPE_FORMAT_R32G32_UINT
+                          : PIPE_FORMAT_R32G32B32A32_UINT;
+   }
+
+   *out = (struct hk_vertex_location){
+      .binding = attr->binding,
+      .offset_B = attr->offset + skip_B,
+      .size_B = vk_format_get_blocksize(attr->format) - skip_B,
+      .format = format,
+   };
+   return true;
+}
+
 /* A key for each location in attribs_read, in the slot the shader reads it
  * from: nir_recompute_io_bases compacts the read locations, so the Nth read
  * location is slot N (with ~0, each location its own). Locations run to the
@@ -3594,18 +3629,17 @@ agx_fill_velem_keys(const struct vk_vertex_input_state *vi,
       if (slot >= nr_keys)
          break;
 
-      if (!(vi->attributes_valid & BITFIELD_BIT(a))) {
+      struct hk_vertex_location attr;
+      if (!hk_vertex_location(vi, a, &attr)) {
          keys[slot++] = (struct agx_velem_key){.format = PIPE_FORMAT_NONE};
          continue;
       }
-
-      struct vk_vertex_attribute_state attr = vi->attributes[a];
 
       assert(vi->bindings_valid & BITFIELD_BIT(attr.binding));
       struct vk_vertex_binding_state binding = vi->bindings[attr.binding];
 
       keys[slot++] = (struct agx_velem_key){
-         .format = hk_format_to_pipe_format(attr.format),
+         .format = attr.format,
          .stride = binding.stride,
          .divisor = binding.divisor,
          .instanced = binding.input_rate == VK_VERTEX_INPUT_RATE_INSTANCE,
@@ -3626,17 +3660,16 @@ hk_update_vb_slots(struct hk_graphics_state *gfx,
       if (slot >= nr)
          break;
 
-      if (vi->attributes_valid & BITFIELD_BIT(a)) {
-         const struct vk_vertex_attribute_state *attr = &vi->attributes[a];
-         enum pipe_format fmt = hk_format_to_pipe_format(attr->format);
+      struct hk_vertex_location attr;
+      if (hk_vertex_location(vi, a, &attr)) {
          unsigned interchange_B =
-            util_format_get_blocksize(agx_vbo_internal_format(fmt));
+            util_format_get_blocksize(agx_vbo_internal_format(attr.format));
 
          assert(util_is_power_of_two_nonzero(interchange_B));
-         gfx->vb_slots[slot].binding = attr->binding;
-         gfx->vb_slots[slot].elsize_B = util_format_get_blocksize(fmt);
+         gfx->vb_slots[slot].binding = attr.binding;
+         gfx->vb_slots[slot].elsize_B = attr.size_B;
          gfx->vb_slots[slot].shift = util_logbase2(interchange_B);
-         gfx->vb_slots[slot].offset_B = attr->offset;
+         gfx->vb_slots[slot].offset_B = attr.offset_B;
       } else {
          gfx->vb_slots[slot].elsize_B = 0;
       }
@@ -4094,11 +4127,12 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             if (slot >= ARRAY_SIZE(key.prolog.attribs))
                break;
 
-            if (dyn->vi->attributes_valid & BITFIELD_BIT(a)) {
+            struct hk_vertex_location attr;
+            if (hk_vertex_location(dyn->vi, a, &attr)) {
                key.prolog.attribs[slot].stride =
                   gfx->dgc.dynamic_strides
                      ? 0
-                     : dyn->vi_binding_strides[dyn->vi->attributes[a].binding];
+                     : dyn->vi_binding_strides[attr.binding];
             }
 
             ++slot;
