@@ -264,18 +264,18 @@ vectorize_store(nir_intrinsic_instr *chan[8], unsigned start, unsigned count,
                 step != merge_low_high_16_to_32);
       }
 
-      /* Now vectorize xfb info by merging the individual elements. */
+      /* Now vectorize xfb info by merging the individual elements: captured
+       * ones, a dword after the other, the unit of nir_io_xfb::offset.
+       */
       for (unsigned i = start; i < start + count; i++) {
-         /* mediump means that xfb upconverts to 32 bits when writing to
-          * memory.
-          */
-         unsigned xfb_comp_size =
-            nir_intrinsic_io_semantics(chan[i]).medium_precision ? 32 : chan[i]->src[0].ssa->bit_size;
+         if (!xfb[i / 4].out[i % 4].num_components)
+            continue;
 
          for (unsigned j = i + 1; j < start + count; j++) {
-            if (xfb[i / 4].out[i % 4].buffer != xfb[j / 4].out[j % 4].buffer ||
-                xfb[i / 4].out[i % 4].offset != xfb[j / 4].out[j % 4].offset +
-                                                   xfb_comp_size * (j - i))
+            if (!xfb[j / 4].out[j % 4].num_components ||
+                xfb[i / 4].out[i % 4].buffer != xfb[j / 4].out[j % 4].buffer ||
+                xfb[j / 4].out[j % 4].offset !=
+                   xfb[i / 4].out[i % 4].offset + (j - i))
                break;
 
             xfb[i / 4].out[i % 4].num_components++;
