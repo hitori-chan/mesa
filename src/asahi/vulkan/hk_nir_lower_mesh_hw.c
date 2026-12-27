@@ -36,7 +36,10 @@
  * 32) at a time.
  *
  * Without a task shader, Metal's passthrough object program of three threads
- * writes the draw's grid, thread t its component t (a uvsw with no slot).
+ * writes the draw's grid, thread t its component t (a uvsw with no slot). It
+ * reads it from memory, an indirect draw's from the command itself. A grid of
+ * more workgroups than an object threadgroup launches takes several
+ * (mesh_boxes).
  *
  * Not covered, so drawn as compute: a task shader (its payload needs the
  * kernel's buffer, and a task draw of many groups loses some of them:
@@ -68,6 +71,82 @@ load_grid(nir_builder *b)
                                    .align_mul = 4);
 }
 
+/*
+ * A grid of more workgroups than an object threadgroup launches takes five,
+ * each a box of w by h threadgroups. The mesh program does not know which of
+ * them launched it, so what a box counts is the part of it that no other box
+ * covers, x from x0 and y from y0: a threadgroup elsewhere does nothing. The
+ * parts hold 4,236,272 workgroups, more than the 2^22 of Vulkan's limit
+ * (POLY_MAX_MESH_WORKGROUPS), one after the other in the workgroups' order,
+ * which is the primitives'.
+ */
+static const struct {
+   uint16_t w, h, x0, y0;
+   uint32_t first;
+} mesh_boxes[HK_MESH_HW_BOXES] = {
+   {16, 65535, 0, 8191, 0},         {128, 8191, 16, 1023, 917504},
+   {1024, 1023, 128, 127, 1720320}, {8192, 127, 1024, 16, 2523136},
+   {65535, 16, 8192, 0, 3318784},
+};
+
+#define BOX(b, k, field)                                                       \
+   box_field(b, k,                                                             \
+             (uint32_t[]){mesh_boxes[0].field, mesh_boxes[1].field,            \
+                          mesh_boxes[2].field, mesh_boxes[3].field,            \
+                          mesh_boxes[4].field})
+
+static nir_def *
+box_field(nir_builder *b, nir_def *box, const uint32_t *values)
+{
+   nir_def *v = nir_imm_int(b, values[HK_MESH_HW_BOXES - 1]);
+
+   for (int i = HK_MESH_HW_BOXES - 2; i >= 0; --i)
+      v = nir_bcsel(b, nir_ieq_imm(b, box, i), nir_imm_int(b, values[i]), v);
+
+   return v;
+}
+
+/* A grid's workgroups, zero for one past the limits, which is undefined and
+ * launches nothing */
+static nir_def *
+grid_workgroups(nir_builder *b, nir_def *grid)
+{
+   nir_def *plane =
+      nir_imul(b, nir_channel(b, grid, 0), nir_channel(b, grid, 1));
+   nir_def *total = nir_umul_2x32_64(b, plane, nir_channel(b, grid, 2));
+
+   nir_def *valid = nir_iand(b, nir_ball(b, nir_ule_imm(b, grid, UINT16_MAX)),
+                             nir_ule_imm(b, total, POLY_MAX_MESH_WORKGROUPS));
+
+   return nir_bcsel(b, valid, nir_u2u32(b, total), nir_imm_int(b, 0));
+}
+
+/* What object threadgroup box launches of the grid */
+static nir_def *
+box_launch(nir_builder *b, nir_def *box)
+{
+   nir_def *grid = load_grid(b);
+   nir_def *total = grid_workgroups(b, grid);
+   nir_def *none = nir_imm_zero(b, 3, 32);
+
+   nir_def *whole =
+      nir_iand(b, nir_ieq_imm(b, box, 0), nir_ine_imm(b, total, 0));
+
+   nir_def *w = BOX(b, box, w), *y0 = BOX(b, box, y0);
+   nir_def *row = nir_isub(b, w, BOX(b, box, x0));
+   nir_def *rows = nir_isub(b, BOX(b, box, h), y0);
+   nir_def *left = nir_usub_sat(b, total, BOX(b, box, first));
+   rows = nir_umin(
+      b, rows, nir_udiv(b, nir_iadd(b, left, nir_iadd_imm(b, row, -1)), row));
+
+   nir_def *part =
+      nir_bcsel(b, nir_ieq_imm(b, left, 0), none,
+                nir_vec3(b, w, nir_iadd(b, y0, rows), nir_imm_int(b, 1)));
+
+   return nir_bcsel(b, nir_ule_imm(b, total, HK_MESH_HW_MAX_CHILDREN),
+                    nir_bcsel(b, whole, grid, none), part);
+}
+
 struct mesh_hw_state {
    struct hk_mesh_hw_info *info;
    struct agx_unlinked_uvs_layout *uvs;
@@ -79,6 +158,9 @@ struct mesh_hw_state {
    unsigned vtx_stride;
    bool points, single_vary, psiz_written, unsupported;
    nir_variable *vertex_count, *primitive_count;
+
+   /* The workgroup's ID in the draw's grid (emit_workgroup_id) */
+   nir_variable *workgroup_id;
 };
 
 /* Gather the per-vertex outputs' components, as agx_nir_lower_uvs, and what
@@ -374,11 +456,15 @@ lower_mesh(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       const uint16_t *wg = b->shader->info.workgroup_size;
 
       repl = nir_iadd(b,
-                      nir_imul(b, nir_load_workgroup_id(b),
+                      nir_imul(b, nir_load_var(b, s->workgroup_id),
                                nir_imm_ivec3(b, wg[0], wg[1], wg[2])),
                       nir_load_local_invocation_id(b));
       break;
    }
+
+   case nir_intrinsic_load_workgroup_id:
+      repl = nir_load_var(b, s->workgroup_id);
+      break;
 
    default:
       return false;
@@ -457,6 +543,63 @@ pad_threadgroup(nir_shader *nir, struct hk_mesh_hw_info *info)
    nir->info.workgroup_size[0] = 32;
    nir->info.workgroup_size[1] = 1;
    nir->info.workgroup_size[2] = 1;
+}
+
+/*
+ * The workgroup's ID in the draw's grid: the hardware's, but for a grid that
+ * takes several boxes. The shader, all of impl, runs only for the threadgroups
+ * that are one of its workgroups; the others have no vertices.
+ */
+static void
+emit_workgroup_id(nir_function_impl *impl, struct mesh_hw_state *s)
+{
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+
+   nir_builder b_ = nir_builder_at(nir_after_impl(impl)), *b = &b_;
+   nir_def *zero = nir_imm_int(b, 0), *always = nir_imm_true(b);
+
+   nir_store_var(b, s->vertex_count, zero, 1);
+   nir_store_var(b, s->primitive_count, zero, 1);
+
+   nir_def *grid = load_grid(b);
+   nir_def *total = grid_workgroups(b, grid);
+   nir_def *id = nir_load_workgroup_id(b), *boxed_id, *boxed_runs;
+
+   nir_push_if(b, nir_ugt_imm(b, total, HK_MESH_HW_MAX_CHILDREN));
+   {
+      nir_def *x = nir_channel(b, id, 0), *y = nir_channel(b, id, 1);
+      nir_def *box = zero;
+
+      for (unsigned i = 1; i < HK_MESH_HW_BOXES; ++i)
+         box =
+            nir_iadd(b, box, nir_b2i32(b, nir_uge_imm(b, x, mesh_boxes[i].x0)));
+
+      nir_def *x0 = BOX(b, box, x0), *y0 = BOX(b, box, y0);
+      nir_def *row = nir_isub(b, BOX(b, box, w), x0);
+      nir_def *index =
+         nir_iadd(b, nir_imul(b, nir_isub(b, y, y0), row), nir_isub(b, x, x0));
+      index = nir_iadd(b, index, BOX(b, box, first));
+
+      boxed_runs = nir_iand(
+         b, nir_iand(b, nir_uge(b, y, y0), nir_ult(b, y, BOX(b, box, h))),
+         nir_ult(b, index, total));
+
+      nir_def *gx = nir_channel(b, grid, 0), *gy = nir_channel(b, grid, 1);
+      nir_def *line = nir_udiv(b, index, gx);
+
+      boxed_id = nir_vec3(b, nir_isub(b, index, nir_imul(b, line, gx)),
+                          nir_umod(b, line, gy), nir_udiv(b, line, gy));
+   }
+   nir_pop_if(b, NULL);
+
+   id = nir_if_phi(b, boxed_id, id);
+   nir_def *runs = nir_if_phi(b, boxed_runs, always);
+   nir_store_var(b, s->workgroup_id, id, 0x7);
+
+   nir_push_if(b, runs);
+   nir_cf_reinsert(&body, b->cursor);
+   nir_pop_if(b, NULL);
 }
 
 /* Apple's agc.mesh.write_uvb (mesh.md), on SIMD group 0 */
@@ -649,16 +792,16 @@ hk_nir_lower_mesh_hw(nir_shader *nir, struct hk_mesh_hw_info *info,
    /* Every invocation reaches the epilogue's barrier */
    NIR_PASS(_, nir, nir_lower_returns);
 
-   nir_builder b = nir_builder_at(nir_before_impl(impl));
    s.vertex_count = nir_local_variable_create(impl, glsl_uint_type(), NULL);
    s.primitive_count = nir_local_variable_create(impl, glsl_uint_type(), NULL);
-   nir_store_var(&b, s.vertex_count, nir_imm_int(&b, 0), 1);
-   nir_store_var(&b, s.primitive_count, nir_imm_int(&b, 0), 1);
+   s.workgroup_id = nir_local_variable_create(
+      impl, glsl_vector_type(GLSL_TYPE_UINT, 3), NULL);
 
    nir_shader_intrinsics_pass(nir, lower_mesh, nir_metadata_none, &s);
    pad_threadgroup(nir, info);
+   emit_workgroup_id(impl, &s);
 
-   b.cursor = nir_after_impl(impl);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
    emit_epilogue(&b, &s);
 
    nir->info.shared_size = shared_B;
@@ -673,8 +816,8 @@ hk_nir_lower_mesh_hw(nir_shader *nir, struct hk_mesh_hw_info *info,
 }
 
 /* Metal's passthrough object program for a mesh pipeline without an object
- * function (mesh.md, the 2026-10-31 capture): three threads, thread t loads
- * the grid's component t and writes it (a uvsw with no slot). No payload, so
+ * function (mesh.md, the 2026-10-31 capture): three threads, thread t writes
+ * the grid's component t (a uvsw with no slot), here its box's. No payload, so
  * no barrier. */
 nir_shader *
 hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
@@ -689,12 +832,11 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options)
    s->info.workgroup_size[1] = 1;
    s->info.workgroup_size[2] = 1;
 
-   nir_def *t = nir_load_local_invocation_index(&b);
-   nir_def *grid = LOAD_PARAM(&b, grid, 1, 64);
-   nir_def *addr = nir_iadd(&b, grid, nir_u2u64(&b, nir_imul_imm(&b, t, 4)));
+   nir_def *box = nir_channel(&b, nir_load_workgroup_id(&b), 0);
 
    nir_store_mesh_child_count_agx(
-      &b, nir_load_global_constant(&b, 1, 32, addr, .align_mul = 4));
+      &b, nir_vector_extract(&b, box_launch(&b, box),
+                             nir_load_local_invocation_index(&b)));
 
    return s;
 }
