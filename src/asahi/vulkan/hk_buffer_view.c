@@ -31,7 +31,8 @@ hk_get_buffer_format_features(struct hk_physical_device *pdev,
    if (p_format == PIPE_FORMAT_NONE)
       return 0;
 
-   if (agx_vbo_supports_format(p_format))
+   if (agx_vbo_supports_format(p_format) ||
+       hk_vertex_format_64bit_words(p_format))
       features |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
 
    if (ail_pixel_format[p_format].texturable &&
