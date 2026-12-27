@@ -24,6 +24,7 @@
 #include "hk_private.h"
 
 #include "hk_descriptor_table.h"
+#include "hk_geometry_heap.h"
 #include "hk_queue.h"
 #include "vk_device.h"
 #include "vk_meta.h"
@@ -168,7 +169,6 @@ struct hk_device {
 
    struct {
       struct agx_bo *bo;
-      uint64_t heap;
    } rodata;
 
    /* HK_ATOMIC64_LOCKS 32-bit locks for 64-bit atomics, zeroed */
@@ -190,9 +190,25 @@ struct hk_device {
     * Control streams accessing the heap must be serialized: only draws take
     * it, and the graphics family has one queue (hk_physical_device.c), whose
     * commands run in order.
+    *
+    * Made at its first use; it grows and shrinks (hk_geometry_heap.c).
     */
-   struct agx_bo *heap;
-   util_once_flag heap_init_once;
+   struct {
+      simple_mtx_t lock;
+
+      /* The one that command buffers take */
+      struct hk_geometry_heap *current;
+
+      /* A grown one's windows: how many have ended, their length, and the
+       * current one's end, 0 when there is nothing to shrink */
+      uint32_t window;
+      uint64_t window_ns;
+      int64_t window_end_ns;
+
+      /* It shrank since it grew last, to be made this large at its next use */
+      bool shrunk;
+      uint64_t shrunk_B;
+   } heap;
 
    struct {
       struct agx_scratch vs, fs, cs;
@@ -407,6 +423,14 @@ VkResult hk_sampler_heap_add(struct hk_device *dev,
                              struct hk_rc_sampler **out);
 
 void hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc);
+
+/* Lets go of a grown geometry heap that is no longer needed, at a submission */
+static inline void
+hk_geometry_heap_trim(struct hk_device *dev)
+{
+   if (unlikely(p_atomic_read(&dev->heap.window_end_ns)))
+      hk_geometry_heap_end_window(dev);
+}
 
 static inline struct agx_scratch *
 hk_device_scratch(struct hk_device *dev, mesa_shader_stage stage)

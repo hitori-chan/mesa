@@ -146,22 +146,23 @@ poly_setup_unroll_for_draw(global struct poly_heap *heap,
    uint64_t max_verts = (uint64_t)max_prims * mesa_vertices_per_prim(mode);
    uint64_t alloc_size = max_verts * out_index_size_B;
 
-   /* An indirect draw's count may be anything, one that is negative to
-    * u_decomposed_prims_for_vertices included.
+   /* Allocate unrolled index buffer. An indirect draw's count may be anything,
+    * one that is negative to u_decomposed_prims_for_vertices included: no heap
+    * holds that one, and none is asked to grow for it.
+    *
+    * TODO: For multidraw, should be atomic. But multidraw+unroll isn't
+    * currently wired up in any driver.
     */
-   if (in_draw[0] > INT_MAX || !poly_heap_has_room(heap, alloc_size + 16)) {
+   uint old_heap_bottom_B = POLY_HEAP_FULL;
+   if (in_draw[0] <= INT_MAX)
+      old_heap_bottom_B = poly_heap_try_alloc_offs(heap, alloc_size, 16);
+
+   if (old_heap_bottom_B == POLY_HEAP_FULL) {
       for (uint i = 0; i < 5; ++i)
          out_draw[i] = 0;
 
       return NULL;
    }
-
-   /* Allocate unrolled index buffer.
-    *
-    * TODO: For multidraw, should be atomic. But multidraw+unroll isn't
-    * currently wired up in any driver.
-    */
-   uint old_heap_bottom_B = poly_heap_alloc_offs(heap, alloc_size, 16);
 
    /* Setup most of the descriptor. Count will be determined after unroll. */
    uint vertex_offset_idx = in_index_size_B > 0 ? 3 : 2;

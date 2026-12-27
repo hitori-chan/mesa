@@ -352,19 +352,35 @@ libagx_robust_index_draw(global uint32_t *vdm, global struct poly_heap *heap,
       uint out_size_el = draw.b.count[0];
       uint64_t out_size_B = (uint64_t)out_size_el << index_size;
 
-      /* Allocate memory for the shadow index buffer */
-      global uchar *padded;
+      /* Allocate memory for the shadow index buffer. Without room the draw is
+       * left out.
+       */
+      uint padded_B;
       if (first) {
-         padded = poly_heap_alloc(heap, out_size_B, 16);
+         padded_B = poly_heap_try_alloc_offs(heap, out_size_B, 16);
       }
-      padded = (global uchar *)sub_group_broadcast((uintptr_t)padded, 0);
+      padded_B = sub_group_broadcast(padded_B, 0);
+
+      if (padded_B == POLY_HEAP_FULL) {
+         if (first) {
+            draw.index_buffer = AGX_ZERO_PAGE_ADDRESS;
+            draw.index_buffer_range_B = 4;
+            draw.start = 0;
+            draw.b.count[0] = draw.b.count[1] = 0;
+            agx_vdm_draw(vdm, chip, draw, topology);
+         }
+
+         return;
+      }
+
+      global uchar *padded = heap->base + padded_B;
 
       draw.index_buffer = (uintptr_t)padded;
       draw.index_buffer_range_B = out_size_B;
       draw.start = 0;
 
       /* Clone the index buffer. The destination is aligned as a post-condition
-       * of poly_heap_alloc_nonatomic.
+       * of poly_heap_try_alloc_offs.
        */
       libagx_memcpy_to_aligned((global uint *)padded, in_buf, in_size_B, tid,
                                32);

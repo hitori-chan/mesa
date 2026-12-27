@@ -37,6 +37,9 @@ enum agx_bo_flags {
    /* BO is read-only from the GPU side
     */
    AGX_BO_READONLY = 1 << 5,
+
+   /* BO goes back to the system once unused, as it is large */
+   AGX_BO_NOT_CACHED = 1 << 6,
 };
 
 enum agx_va_flags {

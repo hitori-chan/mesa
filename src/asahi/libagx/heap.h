@@ -13,13 +13,17 @@
 #ifdef __OPENCL_VERSION__
 #include "poly/geometry.h"
 
-/* Whether the heap holds size_B more, alignment included. One filled to its
- * last byte aborts in poly_heap_alloc_offs.
+/* Whether the heap holds size_B more, alignment included. The heap keeps note
+ * of what it could not hold, for the driver to make a larger one.
  */
 static inline bool
 libagx_heap_fits(global struct poly_heap *heap, uint64_t size_B)
 {
-   return poly_heap_has_room(heap, size_B);
+   if (poly_heap_has_room(heap, size_B))
+      return true;
+
+   poly_heap_refuse(heap, size_B);
+   return false;
 }
 
 /* Allocate from the heap, or return 0 if it would overflow: the draw is then
