@@ -2438,6 +2438,7 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
 
    cmd->state.gfx.shaders[stage] = shader;
    cmd->state.gfx.shaders_dirty |= BITFIELD_BIT(stage);
+   hk_descriptor_state_bind_shader(&cmd->state.gfx.descriptors, shader);
 
    if (stage == MESA_SHADER_FRAGMENT) {
       BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);

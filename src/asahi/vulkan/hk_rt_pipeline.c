@@ -718,4 +718,6 @@ hk_cmd_bind_rt_shader(struct vk_command_buffer *vk_cmd,
 
    cmd->state.rt.shader =
       shader != NULL ? container_of(shader, struct hk_api_shader, vk) : NULL;
+   hk_descriptor_state_bind_shader(&cmd->state.rt.descriptors,
+                                   cmd->state.rt.shader);
 }
