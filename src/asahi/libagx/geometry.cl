@@ -14,6 +14,19 @@
 #include "heap.h"
 #include "libagx_dgc.h"
 
+/* Free all of a heap's allocations, once the most that a render took or was
+ * refused has them (struct hk_heap_tail) */
+KERNEL(1)
+libagx_heap_reset(global struct poly_heap *heap, global uint32_t *peak)
+{
+   uint taken = min(heap->bottom, heap->size) / POLY_HEAP_UNIT_B;
+   uint refused = min(heap->refused, POLY_HEAP_WANTED_MAX);
+
+   *peak = max(*peak, taken + refused);
+   heap->bottom = 0;
+   heap->refused = 0;
+}
+
 KERNEL(1)
 libagx_increment_ia(global uint32_t *ia_vertices,
                     global uint32_t *ia_primitives,
@@ -328,14 +341,20 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
    /* The last element of an inclusive prefix sum is the total sum */
    uint total = p->nr_patches > 0 ? p->counts[p->nr_patches - 1] : 0;
 
-   /* Allocate 4-byte indices. The tessellator's second pass writes them
-    * whatever the draw below says, so a heap with no room for them aborts,
-    * as any size from the heap's own on does.
+   /* Allocate 4-byte indices. Without room the draw is dropped: no index
+    * buffer tells the tessellator's second pass.
     */
    uint32_t elsize_B = sizeof(uint32_t);
-   uint size_B = min((uint64_t)total * elsize_B, (uint64_t)p->heap->size);
-   uint alloc_B = total ? poly_heap_alloc_offs(p->heap, size_B, 16) : 0;
-   p->index_buffer = (global uint32_t *)(p->heap->base + alloc_B);
+   uint alloc_B = 0;
+
+   if (!libagx_heap_fits(p->heap, ((uint64_t)total * elsize_B) + 16))
+      total = 0;
+
+   if (total)
+      alloc_B = poly_heap_alloc_offs(p->heap, total * elsize_B, 16);
+
+   p->index_buffer =
+      total ? (global uint32_t *)(p->heap->base + alloc_B) : NULL;
 
    /* ...and now we can generate the API indexed draw */
    global uint32_t *desc = p->out_draws;
