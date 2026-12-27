@@ -4918,26 +4918,6 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, gs);
 }
 
-/* Whether the fragment shader reads gl_PrimitiveID, which the hardware would
- * generate per triangle
- */
-static bool
-hk_fs_reads_primitive_id(struct hk_graphics_state *gfx)
-{
-   struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
-   if (!fs)
-      return false;
-
-   const struct agx_varyings_fs *v = &fs->b.info.varyings.fs;
-
-   for (unsigned i = 0; i < v->nr_bindings; ++i) {
-      if (v->bindings[i].slot == VARYING_SLOT_PRIMITIVE_ID)
-         return true;
-   }
-
-   return false;
-}
-
 /*
  * Whether a tessellated draw runs on G15's hardware tessellator
  * (unless HK_PERFTEST=swtess): a direct draw of triangles or quads outside
@@ -4991,14 +4971,6 @@ hk_tess_use_hw(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
        hk_stat_enabled(hk_pipeline_stat_addr(
           cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT))) {
       perf_debug(cmd, "Hardware tessellation: statistics in software");
-      return false;
-   }
-
-   /* The patch ID would have to come from the TES: the hardware's counts
-    * something else (not verified which), the software path's triangles
-    */
-   if (hk_fs_reads_primitive_id(gfx)) {
-      perf_debug(cmd, "Hardware tessellation: primitive ID in software");
       return false;
    }
 
