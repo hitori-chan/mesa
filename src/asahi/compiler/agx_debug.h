@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include "compiler/shader_enums.h"
 #include "util/macros.h"
+#include "util/u_atomic.h"
+#include "util/u_debug.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -337,6 +339,25 @@ enum agx_g15_cf {
     AGX_G15_CF_BRKCOPY)
 
 uint32_t agx_g15_cf(void);
+
+uint64_t agx_g15_parse_switches(const char *name, const char *str,
+                                const struct debug_named_value *switches,
+                                uint64_t dfault);
+
+/* DEBUG_GET_ONCE_FLAGS_OPTION by that parser */
+#define AGX_G15_SWITCHES(suffix, name, switches, dfault)                       \
+   static uint64_t debug_get_option_##suffix(void)                             \
+   {                                                                           \
+      static bool initialized = false;                                         \
+      static uint64_t value;                                                   \
+      if (unlikely(!p_atomic_read(&initialized))) {                            \
+         const char *str = debug_get_option_cached(name, NULL);                \
+         p_atomic_set(&value,                                                  \
+                      agx_g15_parse_switches(name, str, switches, dfault));    \
+         p_atomic_set(&initialized, true);                                     \
+      }                                                                        \
+      return value;                                                            \
+   }
 
 /* AGX_G15_UNPACK, NIR's unpack_unorm_4x8 in the hardware's unpack (Apple's
  * normflt), not four extracts, conversions and multiplies (agx_emit_alu;

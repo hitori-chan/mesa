@@ -6,6 +6,7 @@
  */
 
 #include "agx_compile.h"
+#include <ctype.h>
 #include "asahi/clc/asahi_clc.h"
 #include "asahi/isa/disasm.h"
 #include "asahi/layout/layout.h"
@@ -100,10 +101,71 @@ agx_get_compiler_debug(void)
    return debug_get_option_agx_compiler_debug();
 }
 
-/* G15's code generation arms (agx_debug.h), each on by default. A variable
- * set to an empty value turns its flags off ("AGX_G15_LAT=check" alone turns
- * every arm off and checks the waits); AGX_G15_TEX_BUDGET=0 keeps the early
- * issue within the shader's own occupancy tier. */
+/* G15's code generation arms (agx_debug.h), each on by default. A list with
+ * signs changes the default ("AGX_G15_LAT=-licm,+check"); one without replaces
+ * it, as Mesa's other lists do: "AGX_G15_LAT=check" alone turns every arm off
+ * and checks the waits, an empty one turns them off. A name that is not there
+ * is told: a switch misspelt, or of another build, else measures as one without
+ * effect. A list of names with signs and without is told too, and taken by its
+ * first name. AGX_G15_TEX_BUDGET=0 keeps the early issue within the shader's own
+ * occupancy tier. */
+uint64_t
+agx_g15_parse_switches(const char *name, const char *str,
+                       const struct debug_named_value *switches,
+                       uint64_t dfault)
+{
+   if (!str || !strcmp(str, "help"))
+      return debug_parse_flags_option(name, str, switches, dfault);
+
+   uint64_t all = 0, value = 0;
+   unsigned names = 0, with_sign = 0;
+   bool change = false;
+
+   for (const struct debug_named_value *it = switches; it->name; ++it)
+      all |= it->value;
+
+   /* Names end where they do for Mesa's parser, but a sign belongs to its name */
+   for (const char *s = str; *s;) {
+      bool sign = *s == '+' || *s == '-', off = *s == '-';
+      s += sign;
+
+      size_t n = 0;
+      while (isalnum((unsigned char)s[n]) || s[n] == '_')
+         ++n;
+
+      if (!n && !sign) {
+         ++s;
+         continue;
+      }
+
+      if (!names++ && sign) {
+         change = true;
+         value = dfault;
+      }
+      with_sign += sign;
+
+      const struct debug_named_value *it = switches;
+
+      while (it->name && (strlen(it->name) != n || strncmp(it->name, s, n)))
+         ++it;
+
+      if (it->name)
+         value = off ? value & ~it->value : value | it->value;
+      else if (n == 3 && !strncmp(s, "all", n))
+         value = off ? 0 : all;
+      else if (n != 4 || strncmp(s, "none", n))
+         fprintf(stderr, "%s: no switch \"%.*s\"\n", name, (int)n, s);
+
+      s += n;
+   }
+
+   if (with_sign && with_sign != names) {
+      fprintf(stderr, "%s=%s: names with signs and without, taken as %s\n", name,
+              str, change ? "a change of the default" : "a list of its own");
+   }
+
+   return value;
+}
 
 /* clang-format off */
 static const struct debug_named_value agx_g15_minlod_options[] = {
@@ -117,8 +179,8 @@ static const struct debug_named_value agx_g15_minlod_options[] = {
 };
 /* clang-format on */
 
-DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_minlod_opt, "AGX_G15_MINLOD",
-                            agx_g15_minlod_options, AGX_G15_MINLOD_DEFAULT)
+AGX_G15_SWITCHES(agx_g15_minlod_opt, "AGX_G15_MINLOD",
+                 agx_g15_minlod_options, AGX_G15_MINLOD_DEFAULT)
 
 uint32_t
 agx_g15_minlod(void)
@@ -138,8 +200,8 @@ static const struct debug_named_value agx_g15_pre_options[] = {
 };
 /* clang-format on */
 
-DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_pre_opt, "AGX_G15_PRE",
-                            agx_g15_pre_options, AGX_G15_PRE_DEFAULT)
+AGX_G15_SWITCHES(agx_g15_pre_opt, "AGX_G15_PRE",
+                 agx_g15_pre_options, AGX_G15_PRE_DEFAULT)
 
 uint32_t
 agx_g15_pre(void)
@@ -177,8 +239,8 @@ static const struct debug_named_value agx_g15_cf_options[] = {
 };
 /* clang-format on */
 
-DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_cf_opt, "AGX_G15_CF", agx_g15_cf_options,
-                            AGX_G15_CF_DEFAULT)
+AGX_G15_SWITCHES(agx_g15_cf_opt, "AGX_G15_CF", agx_g15_cf_options,
+                 AGX_G15_CF_DEFAULT)
 
 uint32_t
 agx_g15_cf(void)
@@ -201,8 +263,8 @@ static const struct debug_named_value agx_g15_fs_options[] = {
 };
 /* clang-format on */
 
-DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_unpack_opt, "AGX_G15_UNPACK",
-                            agx_g15_unpack_options, AGX_G15_UNPACK_DEFAULT)
+AGX_G15_SWITCHES(agx_g15_unpack_opt, "AGX_G15_UNPACK",
+                 agx_g15_unpack_options, AGX_G15_UNPACK_DEFAULT)
 
 uint32_t
 agx_g15_unpack(void)
@@ -210,8 +272,8 @@ agx_g15_unpack(void)
    return debug_get_option_agx_g15_unpack_opt();
 }
 
-DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_fs_opt, "AGX_G15_FS", agx_g15_fs_options,
-                            AGX_G15_FS_DEFAULT)
+AGX_G15_SWITCHES(agx_g15_fs_opt, "AGX_G15_FS", agx_g15_fs_options,
+                 AGX_G15_FS_DEFAULT)
 
 uint32_t
 agx_g15_fs(void)
@@ -266,8 +328,8 @@ static const struct debug_named_value agx_g15_lat_options[] = {
 };
 /* clang-format on */
 
-DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
-                            AGX_G15_LAT_DEFAULT)
+AGX_G15_SWITCHES(agx_g15_lat, "AGX_G15_LAT", agx_g15_lat_options,
+                 AGX_G15_LAT_DEFAULT)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_tex_budget, "AGX_G15_TEX_BUDGET", -2)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_cs_tex_budget, "AGX_G15_CS_TEX_BUDGET", -8)
 DEBUG_GET_ONCE_NUM_OPTION(agx_g15_spill_budget, "AGX_G15_SPILL_BUDGET", 0)
@@ -292,8 +354,8 @@ static const struct debug_named_value agx_g15_spill_options[] = {
 };
 /* clang-format on */
 
-DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_spill, "AGX_G15_SPILL",
-                            agx_g15_spill_options, AGX_G15_SPILL_DEFAULT)
+AGX_G15_SWITCHES(agx_g15_spill, "AGX_G15_SPILL",
+                 agx_g15_spill_options, AGX_G15_SPILL_DEFAULT)
 
 /* clang-format off */
 static const struct debug_named_value agx_g15_texops_options[] = {
@@ -320,8 +382,8 @@ static const struct debug_named_value agx_g15_texops_options[] = {
 };
 /* clang-format on */
 
-DEBUG_GET_ONCE_FLAGS_OPTION(agx_g15_texops_opt, "AGX_G15_TEXOPS",
-                            agx_g15_texops_options, AGX_G15_TEXOPS_DEFAULT)
+AGX_G15_SWITCHES(agx_g15_texops_opt, "AGX_G15_TEXOPS",
+                 agx_g15_texops_options, AGX_G15_TEXOPS_DEFAULT)
 
 uint32_t
 agx_g15_texops(void)
