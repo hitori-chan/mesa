@@ -782,7 +782,9 @@ esl_key_matches(const struct esl_key *key, uint64_t shader_base,
                 const struct agx_esl_code *code, enum agx_esl_stage stage,
                 const struct esl_tile *tile)
 {
-   static_assert(sizeof(struct esl_key) == 72, "a new field is compared too");
+   /* The pointer is shorter in a 32-bit build */
+   static_assert(sizeof(struct esl_key) == 72 || sizeof(void *) == 4,
+                 "a new field is compared too");
 
    return ((key->shader_base ^ shader_base) | (key->va ^ code->va) |
            ((uintptr_t)key->cpu ^ (uintptr_t)code->cpu) |
