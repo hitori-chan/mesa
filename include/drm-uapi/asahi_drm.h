@@ -236,13 +236,50 @@ enum drm_asahi_feature {
 	 * programs' thread-private stacks too.
 	 */
 	DRM_ASAHI_FEATURE_RAY_QUERY_STACK = (1UL) << 4,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_QUEUE_STATE: DRM_IOCTL_ASAHI_GET_PARAMS takes
+	 * DRM_ASAHI_PARAM_GROUP_QUEUE_STATE.
+	 */
+	DRM_ASAHI_FEATURE_QUEUE_STATE = (1UL) << 31,
+};
+
+/**
+ * DRM_ASAHI_PARAM_GROUP_QUEUE_STATE - The parameter group that tells what a
+ * queue has lost: struct drm_asahi_queue_state.
+ */
+#define DRM_ASAHI_PARAM_GROUP_QUEUE_STATE (1U << 31)
+
+/** DRM_ASAHI_QUEUE_LOST_OWN - A job of the queue was ended for its own fault. */
+#define DRM_ASAHI_QUEUE_LOST_OWN (1U << 0)
+
+/**
+ * DRM_ASAHI_QUEUE_LOST_OTHER - A job of the queue did not run to its end for
+ * another reason: mostly a recovery that another queue's job caused.
+ */
+#define DRM_ASAHI_QUEUE_LOST_OTHER (1U << 1)
+
+/**
+ * struct drm_asahi_queue_state - What a queue has lost
+ * (DRM_ASAHI_PARAM_GROUP_QUEUE_STATE)
+ *
+ * A fence signals whether its job ran to its end or not, and a wait on a sync
+ * object returns success either way. A bit here is set before the fence of the
+ * job signals and stays for the queue's life.
+ */
+struct drm_asahi_queue_state {
+	/** @queue_id: In: the queue, ENOENT if the file has none of it */
+	__u32 queue_id;
+
+	/** @state: In: MBZ. Out: DRM_ASAHI_QUEUE_LOST_* */
+	__u32 state;
 };
 
 /**
  * struct drm_asahi_get_params - Arguments passed to DRM_IOCTL_ASAHI_GET_PARAMS
  */
 struct drm_asahi_get_params {
-	/** @param_group: Parameter group to fetch (MBZ) */
+	/** @param_group: Parameter group to fetch: 0, the device's, or DRM_ASAHI_PARAM_GROUP_* */
 	__u32 param_group;
 
 	/** @pad: MBZ */
