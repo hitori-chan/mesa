@@ -49,7 +49,7 @@ class Pack3 : public testing::Test {
       util_dynarray_init(&emission, mem_ctx);
       util_dynarray_init(&fixups, mem_ctx);
       I->g15_nosync = true;
-      agx3_pack_instr(&emission, &fixups, I, 0);
+      agx3_pack_instr(&emission, &fixups, I, 0, NULL);
       return hex(&emission);
    }
 
@@ -345,7 +345,8 @@ TEST_F(Pack3, MovImmBits)
       struct util_dynarray emission, fixups;
       util_dynarray_init(&emission, mem_ctx);
       util_dynarray_init(&fixups, mem_ctx);
-      agx3_pack_instr(&emission, &fixups, agx_mov_imm_to(b, r32(9), imm), 0);
+      agx3_pack_instr(&emission, &fixups, agx_mov_imm_to(b, r32(9), imm), 0,
+                      NULL);
 
       uint64_t w;
       memcpy(&w, emission.data, sizeof(w));
@@ -358,5 +359,130 @@ TEST_F(Pack3, MovImmBits)
       uint32_t imm = BITFIELD_BIT(i);
       EXPECT_EQ(word(imm), zero | agx3_mov_imm_bits(imm)) << "bit " << i;
       EXPECT_EQ(zero & agx3_mov_imm_bits(imm), 0u) << "bit " << i;
+   }
+}
+
+/* AGX_G15_LAT=batch: the last load and the last texture read packed say whether
+ * another of their kind follows, within 3 instructions and within 9 */
+class ReadRuns : public Pack3 {
+ protected:
+   ReadRuns()
+   {
+      util_dynarray_init(&emission, mem_ctx);
+      util_dynarray_init(&fixups, mem_ctx);
+   }
+
+   void SetUp() override
+   {
+      if (!(agx_g15_latency() & AGX_G15_LAT_BATCH))
+         GTEST_SKIP() << "AGX_G15_LAT without batch";
+   }
+
+   void put(agx_instr *I)
+   {
+      I->g15_nosync = true;
+      agx3_pack_instr(&emission, &fixups, I, 0, &runs);
+   }
+
+   void gap(unsigned n)
+   {
+      while (n--)
+         put(agx_mov_imm_to(b, r32(30), n));
+   }
+
+   /* The offset of the read itself */
+   unsigned load()
+   {
+      put(agx_device_load_to(b, r32(1), agx_register(2 * 20, AGX_SIZE_64),
+                             agx_zero(), AGX_FORMAT_I32, 1, 0, false));
+      return runs.run[AGX3_RUN_LOAD].last;
+   }
+
+   agx_instr *sample()
+   {
+      agx_index xy = r32(0), rgba = r32(4);
+      xy.channels_m1 = 1;
+      rgba.channels_m1 = 3;
+
+      /* The two tables' addresses in u4_u5 and u6_u7 */
+      return agx_texture_sample_to(
+         b, rgba, xy, agx_zero(), agx_uniform(8, AGX_SIZE_64),
+         agx_immediate(0), agx_immediate(0), agx_null(),
+         agx_uniform(12, AGX_SIZE_64), AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf,
+         false, false, false, AGX_GATHER_NONE, false);
+   }
+
+   unsigned texture()
+   {
+      put(sample());
+      return runs.run[AGX3_RUN_TEX].last;
+   }
+
+   bool bit(unsigned at, unsigned n)
+   {
+      return ((const uint8_t *)emission.data)[at + n / 8] >> (n % 8) & 1;
+   }
+
+   bool load_more(unsigned at)
+   {
+      return bit(at, 20);
+   }
+
+   bool texture_more(unsigned at)
+   {
+      return !bit(at, 31);
+   }
+
+   struct util_dynarray emission, fixups;
+   struct agx3_runs runs = {};
+};
+
+TEST_F(ReadRuns, Loads)
+{
+   for (unsigned n = 0; n < 6; ++n) {
+      runs = {};
+      unsigned first = load();
+      EXPECT_FALSE(load_more(first));
+
+      gap(n);
+      unsigned second = load();
+      EXPECT_EQ(load_more(first), n <= 3) << n << " between";
+      EXPECT_FALSE(load_more(second));
+   }
+}
+
+/* The moves of the second's own coordinates count */
+TEST_F(ReadRuns, Textures)
+{
+   unsigned own = agx3_packed_count(sample()) - 1;
+   EXPECT_EQ(own, 2u);
+
+   for (unsigned n = 0; n < 12; ++n) {
+      runs = {};
+      unsigned first = texture();
+      EXPECT_FALSE(texture_more(first));
+
+      gap(n);
+      unsigned second = texture();
+      EXPECT_EQ(texture_more(first), n + own <= 9) << n << " between";
+      EXPECT_FALSE(texture_more(second));
+   }
+}
+
+/* Each kind has a run of its own, and the other's instructions count in it */
+TEST_F(ReadRuns, Both)
+{
+   for (unsigned n = 0; n < 2; ++n) {
+      runs = {};
+      unsigned l = load(), t = texture();
+      EXPECT_FALSE(load_more(l));
+
+      gap(n);
+      load();
+      EXPECT_EQ(load_more(l), n == 0);
+      EXPECT_FALSE(texture_more(t));
+
+      texture();
+      EXPECT_TRUE(texture_more(t));
    }
 }
