@@ -174,25 +174,66 @@ a3_hex(char c)
    return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10;
 }
 
-static void
-a3_begin(struct a3 *a, const agx_instr *I, enum agx3_instr instr,
-         const char *tmpl)
+/* A template's operands, unpacked once a process: a form tried began with some
+ * hundreds of instructions of it. The templates are string constants, so the
+ * address names one; an instruction has a few at most. */
+struct a3_template {
+   const char *tmpl;
+   struct a3_template *next;
+   unsigned length;
+   uint64_t ops[A3_MAX_OPS];
+};
+
+static struct a3_template *a3_templates[AGX3_NUM_INSTRS];
+
+static const struct a3_template *
+a3_template(enum agx3_instr instr, const char *tmpl)
 {
+   struct a3_template *first = p_atomic_read(&a3_templates[instr]);
+
+   for (struct a3_template *t = first; t; t = t->next) {
+      if (t->tmpl == tmpl)
+         return t;
+   }
+
+   const struct agx3_pack_spec *spec = agx3_spec(instr);
+   struct a3_template *t = calloc(1, sizeof(*t));
    uint8_t in[AGX3_MAX_BYTES] = {0};
    unsigned n = strlen(tmpl) / 2;
 
    assert(n <= AGX3_MAX_BYTES);
+   assert(spec->nops <= A3_MAX_OPS);
    for (unsigned i = 0; i < n; i++)
       in[i] = (a3_hex(tmpl[2 * i]) << 4) | a3_hex(tmpl[2 * i + 1]);
+
+   t->tmpl = tmpl;
+   t->length = n;
+   agx3_unpack(in, spec, n, t->ops);
+
+   /* Two threads may each add it: the same values, and one is found first */
+   for (;;) {
+      t->next = first;
+      struct a3_template *old =
+         p_atomic_cmpxchg(&a3_templates[instr], first, t);
+      if (old == first)
+         return t;
+      first = old;
+   }
+}
+
+static void
+a3_begin(struct a3 *a, const agx_instr *I, enum agx3_instr instr,
+         const char *tmpl)
+{
+   const struct a3_template *t = a3_template(instr, tmpl);
 
    a->I = I;
    a->spec = agx3_spec(instr);
    a->ovl = a3_overlaps(instr);
-   a->length = n;
+   a->length = t->length;
    a->set = 0;
-   assert(a->spec->nops <= A3_MAX_OPS);
-   agx3_unpack(in, a->spec, n, a->ops);
-   memcpy(a->tmpl, a->ops, sizeof(a->ops));
+   memcpy(a->ops, t->ops, sizeof(a->ops));
+   memcpy(a->tmpl, t->ops, sizeof(a->tmpl));
 }
 
 /* Set an operand, clearing the bits other operands (display modifiers that
