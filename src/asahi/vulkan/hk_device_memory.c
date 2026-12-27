@@ -289,6 +289,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (ret)
       return VK_ERROR_UNKNOWN;
 
+   /* An import, or a swapchain's: an export counts once it is made */
+   if (wsi_info || (fd_info && fd_info->handleType))
+      p_atomic_set(&dev->shows, 1);
+
    mem->wsi = wsi_info != NULL && !HK_PERF(dev, ALLEXT);
    mem->wsi_owned = false;
    /* The AVD's V4L2 queue syncs nothing implicitly: a decode picture is not
@@ -496,6 +500,7 @@ hk_GetMemoryFdKHR(VkDevice device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
    switch (pGetFdInfo->handleType) {
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT:
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT:
+      p_atomic_set(&dev->shows, 1);
       *pFD = agx_bo_export(&dev->dev, memory->bo);
       return *pFD >= 0 ? VK_SUCCESS
                        : vk_error(dev, VK_ERROR_TOO_MANY_OBJECTS);

@@ -159,6 +159,11 @@ enum hk_cf {
 struct hk_device {
    struct vk_device vk;
    struct agx_device dev;
+
+   /* Whether a swapchain's memory, or memory shared with another process or
+    * API, was ever made (hk_queue_check_status) */
+   uint32_t shows;
+
    struct agxdecode_ctx *decode_ctx;
 
    struct hk_descriptor_table occlusion_queries;
