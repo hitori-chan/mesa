@@ -371,6 +371,13 @@ _opcode_re = re.compile(r"(?P<inexact>~)?(?P<exact>!)?(?P<opcode>\w+)(?:@(?P<bit
                         r"$")
 
 
+# Expression conditions that read an instruction's first two sources.  A
+# condition is asked before the opcode is compared, and only at a pattern's root
+# has the automaton matched it by then: below, the instruction may have one
+# source.
+_two_source_conds = ('srcs_are_same', 'srcs_share_value')
+
+
 class Expression(Value):
     def __init__(self, expr, name_base, varset, algebraic_pass, fp_ctrl):
         Value.__init__(self, expr, name_base, "expression")
@@ -435,6 +442,13 @@ class Expression(Value):
 
         # nir_search_expression::srcs is hard-coded to 4
         assert len(self.sources) <= 4
+
+        assert self.cond not in _two_source_conds or len(self.sources) >= 2, \
+            f'{self.cond} needs an expression of two sources.'
+        for src in self.sources:
+            assert not isinstance(src, Expression) or \
+                src.cond not in _two_source_conds, \
+                f'{src.cond} is only safe at the root of a pattern.'
 
         if self.opcode in conv_opcode_types:
             assert self._bit_size is None, \
