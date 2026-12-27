@@ -114,6 +114,7 @@ if with_tests
   agx_tests = executable(
       'agx_tests',
       files(
+         'test/test-break-copies.cpp',
          'test/test-branch-selects.cpp',
          'test/test-compact-constants.cpp',
          'test/test-hoist-join-reads.cpp',

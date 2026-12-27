@@ -289,8 +289,11 @@ uint32_t agx_g15_pre(void);
  * (agx_nir_branch_selects); selchain, with selneg, also beside the result
  * of another select of floats (agx_optimizer_sel_fmov); cmpjoin, a
  * condition of n compares in n instructions, not n + 1 (agx_nir_join_compares);
- * ahead (off), the texture and image reads right behind an if, whose
- * coordinates it does not make, before it (agx_nir_hoist_join_reads)
+ * ahead, the texture and image reads right behind an if, whose coordinates it
+ * does not make, before it (agx_nir_hoist_join_reads); brkcopy, a conditional
+ * break's copies of the loop's results, into registers the lanes that stay do
+ * not read, made before its if, which is then one instruction with the break
+ * (agx_opt_break_copies)
  */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
@@ -315,6 +318,7 @@ enum agx_g15_cf {
    AGX_G15_CF_SELCHAIN = BITFIELD_BIT(19),
    AGX_G15_CF_CMPJOIN = BITFIELD_BIT(20),
    AGX_G15_CF_AHEAD = BITFIELD_BIT(22),
+   AGX_G15_CF_BRKCOPY = BITFIELD_BIT(23),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
@@ -324,7 +328,7 @@ enum agx_g15_cf {
     AGX_G15_CF_SELAFFINE | AGX_G15_CF_ADDIMM | AGX_G15_CF_UNREAD |            \
     AGX_G15_CF_NOCOPY | AGX_G15_CF_SELNEG | AGX_G15_CF_TGUNROLL |              \
     AGX_G15_CF_UNSWITCH | AGX_G15_CF_SELBRANCH | AGX_G15_CF_SELCHAIN |         \
-    AGX_G15_CF_CMPJOIN | AGX_G15_CF_AHEAD)
+    AGX_G15_CF_CMPJOIN | AGX_G15_CF_AHEAD | AGX_G15_CF_BRKCOPY)
 
 uint32_t agx_g15_cf(void);
 
