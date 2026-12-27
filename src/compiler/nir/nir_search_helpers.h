@@ -380,6 +380,54 @@ has_multiple_uses(const nir_search_state *state, const nir_alu_instr *instr,
           !list_is_singular(&instr->def.uses);
 }
 
+/** Whether an instruction's first two sources are the same value */
+static inline bool
+srcs_are_same(const nir_alu_instr *instr)
+{
+   return instr->src[0].src.ssa == instr->src[1].src.ssa;
+}
+
+/**
+ * Whether an instruction's first two sources, or the sources of those, have a
+ * value in common.
+ *
+ * A pattern with one variable on both sides of a commutative expression only
+ * matches where they do.  Most instructions do not, and this says so before
+ * each order of the sources is tried.
+ */
+static inline bool
+srcs_share_value(const nir_alu_instr *instr)
+{
+   const nir_def *def[2] = {instr->src[0].src.ssa, instr->src[1].src.ssa};
+   const nir_alu_instr *alu[2] = {NULL, NULL};
+   unsigned num[2] = {0, 0};
+
+   if (def[0] == def[1])
+      return true;
+
+   for (unsigned i = 0; i < 2; i++) {
+      if (!nir_src_is_alu(instr->src[i].src))
+         continue;
+
+      alu[i] = nir_def_as_alu(instr->src[i].src.ssa);
+      num[i] = nir_op_infos[alu[i]->op].num_inputs;
+
+      for (unsigned j = 0; j < num[i]; j++) {
+         if (alu[i]->src[j].src.ssa == def[!i])
+            return true;
+      }
+   }
+
+   for (unsigned i = 0; i < num[0]; i++) {
+      for (unsigned j = 0; j < num[1]; j++) {
+         if (alu[0]->src[i].src.ssa == alu[1]->src[j].src.ssa)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static inline bool
 is_used_once(const nir_alu_instr *instr)
 {
