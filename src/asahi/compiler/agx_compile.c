@@ -231,7 +231,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"xfence", AGX_G15_LAT_XFENCE, "G15: with xblock, a pixel fence waits for reads of other blocks only (agx_insert_waits)"},
    {"spilled", AGX_G15_LAT_SPILLED, "G15: early issue in a shader whose pressure is over the registers too (agx_pressure_schedule)"},
    {"bfly", AGX_G15_LAT_BFLY, "G15: a shuffle_xor by a constant is one instruction, not four shuffles (agx_nir_lower_subgroups)"},
-   {"batch", AGX_G15_LAT_BATCH, "G15: a load and a texture read say whether another follows at once, as Apple's (agx3_batch_reads)"},
+   {"batch", AGX_G15_LAT_BATCH, "G15: a load and a texture read say whether another follows close behind, as Apple's (agx3_mark_run)"},
    {"addr", AGX_G15_LAT_ADDR, "G15: a load's and a store's index in bytes where its shift is not the format's, not a 64-bit add before it (agx_nir_lower_address)"},
    {"shuf", AGX_G15_LAT_SHUF, "G15: a shuffle's lane from its own register, not copied to r0h first (agx_lower_divergent_shuffle)"},
    {"crshare", AGX_G15_LAT_CRSHARE, "G15: texture reads at the same coordinates in a block share their coordinate registers, written once (agx3_share_crs)"},

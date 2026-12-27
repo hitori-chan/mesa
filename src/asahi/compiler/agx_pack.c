@@ -1221,8 +1221,9 @@ agx_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       agx3_wait_spills(ctx);
       agx3_wait_fills(ctx);
       agx3_end_helpers(ctx);
-      agx3_batch_reads(ctx);
    }
+
+   struct agx3_runs runs = {0};
 
    agx_foreach_block(ctx, block) {
       /* Relative to the start of the binary, the block begins at the current
@@ -1233,7 +1234,8 @@ agx_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          block->last_offset = emission->size;
 
          if (ctx->key->dev.gpu_generation >= 15) {
-            agx3_pack_instr(emission, &fixups3, ins, ctx->scratch_size_B);
+            agx3_pack_instr(emission, &fixups3, ins, ctx->scratch_size_B,
+                            &runs);
             ctx->out->stack_size = MAX2(
                ctx->out->stack_size, agx3_stack_size(ins, ctx->scratch_size_B));
             ctx->out->cr_count = MAX2(ctx->out->cr_count, agx3_cr_count(ins));
