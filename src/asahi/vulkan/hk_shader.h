@@ -85,7 +85,7 @@ static_assert(sizeof(struct hk_mesh_hw_info) == 16, "packed");
 
 /* What root.draw.mesh_params points to in a hardware mesh draw */
 struct hk_mesh_hw_params {
-   /* {x, y, z}: the draw's workgroup count */
+   /* {x, y, z}: the draw's workgroup count, an indirect draw's own command */
    uint64_t grid;
    uint32_t draw_id;
    uint32_t _pad;
@@ -94,8 +94,11 @@ struct hk_mesh_hw_params {
 /* The mesh threadgroups an object threadgroup may launch: from one that
  * launches 2^20, none runs (meshgrid, 2026-11-13: 65535 x 16 drew, 1024 x
  * 1024 nothing), and Metal's maxTotalThreadgroupsPerMeshGrid is 2^20 by
- * default. A larger draw runs as compute. */
+ * default. A larger draw takes several (hk_nir_lower_mesh_hw.c). */
 #define HK_MESH_HW_MAX_CHILDREN ((1u << 20) - 1)
+
+/* The object threadgroups that launch any grid within Vulkan's limits */
+#define HK_MESH_HW_BOXES 5
 
 /* Metal's limits on G15 (constructRenderPipeline, mesh.md), and the
  * threadgroup memory a program may have */

@@ -2026,16 +2026,17 @@ hk_upload_mesh_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    return hk_pool_upload(cmd, &params, sizeof(params), 8);
 }
 
-/* A hardware mesh draw's parameters (hk_nir_lower_mesh_hw.c): its grid, read
- * by the passthrough object program and the mesh program's num_workgroups */
+/* A hardware mesh draw's parameters (hk_nir_lower_mesh_hw.c): its grid, which
+ * the passthrough object program and the mesh program read, an indirect draw's
+ * from the command itself, as Metal's (mesh.md) */
 static uint64_t
 hk_upload_mesh_hw_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                          struct agx_grid grid)
 {
-   assert(!agx_is_indirect(grid) && "hk_mesh_hw_usable");
-
    struct hk_mesh_hw_params params = {
-      .grid = hk_pool_upload(cmd, grid.count, sizeof(grid.count), 4),
+      .grid = agx_is_indirect(grid)
+                 ? grid.ptr
+                 : hk_pool_upload(cmd, grid.count, sizeof(grid.count), 4),
       .draw_id = draw_id,
    };
 
@@ -4731,20 +4732,27 @@ hk_rast_conservative(struct hk_cmd_buffer *cmd)
           u_reduced_prim(prim) == MESA_PRIM_TRIANGLES && !hk_rast_discard(cmd);
 }
 
+/* Whether a mesh draw's triangles are widened for conservative rasterization */
+static bool
+hk_mesh_conservative(struct hk_cmd_buffer *cmd)
+{
+   struct hk_api_shader *mesh = cmd->state.gfx.shaders[MESA_SHADER_MESH];
+
+   return hk_rast_conservative(cmd) &&
+          mesh->variants[HK_MESH_VARIANT_RAST_CONSERVATIVE].code_size;
+}
+
 /*
  * Whether a mesh draw runs in G15's mesh hardware (hk_nir_lower_mesh_hw.c):
  * its variants compiled (a mesh shader without a task shader, which the path
  * covers, unless HK_PERFTEST=swmesh), and none of what it does not cover:
  * conservative rasterization (the compute path's rasterization shader widens
  * the triangles), multiview (the view count is presumably the state's third
- * word, not verified), an indirect grid or one past what an object
- * threadgroup launches (HK_MESH_HW_MAX_CHILDREN), and the queries the compute
- * path counts after its mesh stage (hk_mesh_queries). Conditional rendering
- * makes a draw's grid indirect (hk_CmdDrawMeshTasksEXT).
+ * word, not verified) and the queries the compute path counts after its mesh
+ * stage (hk_mesh_queries).
  */
 static bool
-hk_mesh_hw_usable(struct hk_cmd_buffer *cmd, bool conservative,
-                  struct agx_grid grid)
+hk_mesh_hw_usable(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -4756,9 +4764,7 @@ hk_mesh_hw_usable(struct hk_cmd_buffer *cmd, bool conservative,
        !mesh->variants[HK_MESH_VARIANT_HW_OBJECT].code_size)
       return false;
 
-   if (conservative || gfx->render.view_mask || agx_is_indirect(grid) ||
-       (uint64_t)grid.count[0] * grid.count[1] * grid.count[2] >
-          HK_MESH_HW_MAX_CHILDREN)
+   if (hk_mesh_conservative(cmd) || gfx->render.view_mask)
       return false;
 
    const VkQueryPipelineStatisticFlags counted =
@@ -4787,15 +4793,12 @@ hk_handle_passthrough_gs(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
       if (gs && gs->is_passthrough)
          hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, NULL);
 
-      bool conservative = hk_rast_conservative(cmd);
+      bool conservative = hk_mesh_conservative(cmd);
 
-      if (conservative &&
-          !mesh->variants[HK_MESH_VARIANT_RAST_CONSERVATIVE].code_size) {
+      if (conservative != hk_rast_conservative(cmd))
          perf_debug(cmd, "Conservative rasterization not widened");
-         conservative = false;
-      }
 
-      bool hw = hk_mesh_hw_usable(cmd, conservative, draw->b);
+      bool hw = hk_mesh_hw_usable(cmd);
 
       /* The variant is per draw: relink when it changes */
       if (gfx->conservative != conservative || gfx->mesh_hw != hw) {
@@ -6520,21 +6523,30 @@ hk_mesh_queries(struct hk_cmd_buffer *cmd, uint64_t params, bool task,
  * (hk_emit_mesh_hw_state): the 7-word dispatch, as Metal's for a mesh
  * pipeline without an object function (HWGeometryPipelineContext::
  * drawMeshThreadgroups, AGXMetalG15X_M1_272 0x24c3f72dc): the object grid in
- * threads, then its threadgroup, one passthrough threadgroup of 3 threads.
+ * threads, then its threadgroup, a passthrough threadgroup of 3 threads. One
+ * launches a grid of up to HK_MESH_HW_MAX_CHILDREN; a larger one takes
+ * HK_MESH_HW_BOXES, and so does an indirect draw, whose grid the programs read.
  */
 static void
-hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+hk_draw_mesh_hw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                struct agx_grid grid)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    uint32_t *out = cs->current;
 
+   bool one = !agx_is_indirect(grid) &&
+              (uint64_t)grid.count[0] * grid.count[1] * grid.count[2] <=
+                 HK_MESH_HW_MAX_CHILDREN;
+
    *(out++) = HK_MESH_HW_DISPATCH | (gfx->topology << 8);
 
-   for (unsigned grid = 0; grid < 2; ++grid) {
-      *(out++) = HK_MESH_HW_PASSTHROUGH_THREADS;
-      *(out++) = 1;
-      *(out++) = 1;
-   }
+   *(out++) = HK_MESH_HW_PASSTHROUGH_THREADS * (one ? 1 : HK_MESH_HW_BOXES);
+   *(out++) = 1;
+   *(out++) = 1;
+
+   *(out++) = HK_MESH_HW_PASSTHROUGH_THREADS;
+   *(out++) = 1;
+   *(out++) = 1;
 
    cs->current = out;
    cs->stats.calls++;
@@ -6566,7 +6578,7 @@ hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_grid grid)
          return;
 
       if (gfx->mesh_hw) {
-         hk_draw_mesh_hw(cmd, cs);
+         hk_draw_mesh_hw(cmd, cs, grid);
          continue;
       }
 
