@@ -16,8 +16,68 @@
 #include "agx_state.h"
 
 #include "util/libsync.h"
+#include "util/log.h"
 #include "util/os_time.h"
 #include "util/u_inlines.h"
+
+struct agx_loss *
+agx_loss_create(uint32_t queue_id)
+{
+   struct agx_loss *loss = calloc(1, sizeof(*loss));
+   if (!loss)
+      return NULL;
+
+   pipe_reference_init(&loss->reference, 1);
+   simple_mtx_init(&loss->lock, mtx_plain);
+   loss->queue_id = queue_id;
+   return loss;
+}
+
+static void
+agx_loss_unreference(struct agx_loss *loss)
+{
+   if (loss && pipe_reference(&loss->reference, NULL)) {
+      simple_mtx_destroy(&loss->lock);
+      free(loss);
+   }
+}
+
+/* What the queue has lost: a wait on a job that was killed succeeds, and a
+ * program that computes takes what is in memory then for its results. Work lost
+ * to another queue's reset is as wrong for it as its own fault's. A graphics
+ * context, whose next frame is right, has none of this.
+ */
+uint32_t
+agx_loss_state(struct agx_device *dev, struct agx_loss *loss)
+{
+   simple_mtx_lock(&loss->lock);
+
+   if (!loss->gone && !loss->lost) {
+      loss->lost = agx_command_queue_state(dev, loss->queue_id);
+
+      if (loss->lost) {
+         mesa_loge("asahi: the GPU %s: an OpenCL queue's results are lost",
+                   loss->lost & DRM_ASAHI_QUEUE_LOST_OWN ? "faulted or hung"
+                                                         : "was reset");
+      }
+   }
+
+   uint32_t lost = loss->lost;
+   simple_mtx_unlock(&loss->lock);
+   return lost;
+}
+
+void
+agx_loss_finish(struct agx_device *dev, struct agx_loss *loss)
+{
+   agx_loss_state(dev, loss);
+
+   simple_mtx_lock(&loss->lock);
+   loss->gone = true;
+   simple_mtx_unlock(&loss->lock);
+
+   agx_loss_unreference(loss);
+}
 
 void
 agx_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
@@ -29,12 +89,15 @@ agx_fence_reference(struct pipe_screen *pscreen, struct pipe_fence_handle **ptr,
    if (pipe_reference(old ? &old->reference : NULL,
                       fence ? &fence->reference : NULL)) {
       drmSyncobjDestroy(dev->fd, old->syncobj);
+      agx_loss_unreference(old->loss);
       free(old);
    }
 
    *ptr = fence;
 }
 
+/* False when it is not signaled, and for a compute-only context's when the
+ * queue lost work: OpenCL's events fail on it */
 bool
 agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
                  struct pipe_fence_handle *fence, uint64_t timeout)
@@ -42,19 +105,19 @@ agx_fence_finish(struct pipe_screen *pscreen, struct pipe_context *ctx,
    struct agx_device *dev = agx_device(pscreen);
    int ret;
 
-   if (fence->signaled)
-      return true;
+   if (!fence->signaled) {
+      uint64_t abs_timeout = os_time_get_absolute_timeout(timeout);
+      if (abs_timeout == OS_TIMEOUT_INFINITE)
+         abs_timeout = INT64_MAX;
 
-   uint64_t abs_timeout = os_time_get_absolute_timeout(timeout);
-   if (abs_timeout == OS_TIMEOUT_INFINITE)
-      abs_timeout = INT64_MAX;
+      ret = drmSyncobjWait(dev->fd, &fence->syncobj, 1, abs_timeout,
+                           DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
 
-   ret = drmSyncobjWait(dev->fd, &fence->syncobj, 1, abs_timeout,
-                        DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+      assert(ret >= 0 || ret == -ETIME);
+      fence->signaled = (ret >= 0);
+   }
 
-   assert(ret >= 0 || ret == -ETIME);
-   fence->signaled = (ret >= 0);
-   return fence->signaled;
+   return fence->signaled && !(fence->loss && agx_loss_state(dev, fence->loss));
 }
 
 int
@@ -157,6 +220,11 @@ agx_fence_create(struct agx_context *ctx)
       agx_fence_from_fd(ctx, fd, PIPE_FD_TYPE_NATIVE_SYNC);
 
    close(fd);
+
+   if (f && ctx->loss) {
+      pipe_reference(NULL, &ctx->loss->reference);
+      f->loss = ctx->loss;
+   }
 
    return f;
 }
