@@ -1225,7 +1225,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .lineSubPixelPrecisionBits = 8,
 
       /* VK_KHR_maintenance5 */
-      .earlyFragmentMultisampleCoverageAfterSampleCounting = false,
+      .earlyFragmentMultisampleCoverageAfterSampleCounting = true,
       .earlyFragmentSampleMaskTestBeforeSampleCounting = true,
       .depthStencilSwizzleOneSupport = true,
       .polygonModePointSize = false,
