@@ -10,11 +10,11 @@
 #include <inttypes.h>
 #include <stdio.h>
 
+#include "bvh/hk_bvh_g15.h"
 #include "agx_abi.h"
 #include "agx_bo.h"
 #include "agx_device.h"
 #include "agx_esl.h"
-#include "bvh/hk_bvh_g15.h"
 #include "agx_linker.h"
 #include "agx_tilebuffer.h"
 #include "agx_usc.h"
@@ -25,6 +25,7 @@
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_geometry_heap.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_physical_device.h"
@@ -120,6 +121,10 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
    }
 
    util_dynarray_clear(&cmd->large_bos);
+
+   hk_geometry_heap_unref(dev, cmd->heap);
+   cmd->heap = NULL;
+
    util_dynarray_clear(&cmd->cdm_in_job);
 }
 

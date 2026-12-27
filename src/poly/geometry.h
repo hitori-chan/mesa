@@ -111,9 +111,25 @@ poly_gs_index_size(enum poly_gs_shape shape)
 struct poly_heap {
    DEVICE(uchar) base;
    uint32_t bottom, size;
+
+   /* In units of POLY_HEAP_UNIT_B, up to POLY_HEAP_WANTED_MAX: the most that
+    * was asked of the heap since it was made (its driver may then make a larger
+    * one), and what it refused since bottom was last zeroed, to be zeroed with
+    * it.
+    */
+   uint32_t wanted, refused;
+
+   /* A driver may put the memory right behind, which is aligned to 16 bytes */
+   uint32_t padding[2];
 } PACKED;
-static_assert(sizeof(struct poly_heap) == 4 * 4,
-              "struct poly_heap must be 4 words");
+static_assert(sizeof(struct poly_heap) == 8 * 4,
+              "struct poly_heap must be 8 words");
+
+#define POLY_HEAP_UNIT_B     16u
+#define POLY_HEAP_WANTED_MAX (1u << 28)
+
+/* No offset: the heap had no room (poly_heap_try_alloc_offs) */
+#define POLY_HEAP_FULL 0xffffffff
 
 #ifdef __OPENCL_VERSION__
 static inline uint
@@ -152,6 +168,70 @@ poly_heap_has_room(global struct poly_heap *heap, uint64_t size_B)
 {
    uint bottom = heap->bottom;
    return bottom < heap->size && size_B < heap->size - bottom;
+}
+
+/* Tell how large a heap would have had room, for one refused */
+static inline void
+poly_heap_refuse(global struct poly_heap *heap, uint64_t size_B)
+{
+   uint units = min((size_B + POLY_HEAP_UNIT_B - 1) / POLY_HEAP_UNIT_B,
+                    (uint64_t)POLY_HEAP_WANTED_MAX);
+   uint refused = heap->refused;
+
+   /* Past the maximum there is nothing to add */
+   if (refused < POLY_HEAP_WANTED_MAX) {
+      refused =
+         atomic_fetch_add((volatile atomic_uint *)(&heap->refused), units);
+   }
+
+   uint held = min(heap->bottom, heap->size) / POLY_HEAP_UNIT_B;
+   uint wanted = refused + units + held + 1;
+   atomic_fetch_max((volatile atomic_uint *)(&heap->wanted),
+                    min(wanted, POLY_HEAP_WANTED_MAX));
+}
+
+/* As poly_heap_alloc_offs, but POLY_HEAP_FULL without room, for a caller that
+ * then leaves out what it draws. The size may be any: bottom never passes the
+ * heap's size, which requests made together could else wrap.
+ */
+static inline uint
+poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
+                         uint align_B)
+{
+   uint64_t alloc_B = size_B + align_B;
+   uint bottom = heap->bottom;
+
+   while (bottom < heap->size && alloc_B < heap->size - bottom) {
+      if (atomic_compare_exchange_weak((volatile atomic_uint *)(&heap->bottom),
+                                       &bottom, bottom + (uint)alloc_B))
+         return align(bottom, align_B);
+   }
+
+   poly_heap_refuse(heap, alloc_B);
+   return POLY_HEAP_FULL;
+}
+
+/* The same for the small allocations of many threads at a time (a patch's), by
+ * one addition each. When others take the room between the test and it, what
+ * was added stays: taking it back would let a later allocation overlap one made
+ * in between. The heap was that close to full.
+ */
+static inline uint
+poly_heap_try_alloc_small_offs(global struct poly_heap *heap, uint size_B,
+                               uint align_B)
+{
+   uint alloc_B = size_B + align_B;
+
+   if (poly_heap_has_room(heap, alloc_B)) {
+      uint offs =
+         atomic_fetch_add((volatile atomic_uint *)(&heap->bottom), alloc_B);
+
+      if (offs < heap->size && alloc_B < heap->size - offs)
+         return align(offs, align_B);
+   }
+
+   poly_heap_refuse(heap, alloc_B);
+   return POLY_HEAP_FULL;
 }
 
 static inline global void *

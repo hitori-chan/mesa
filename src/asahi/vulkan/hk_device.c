@@ -153,18 +153,6 @@ hk_upload_rodata(struct hk_device *dev)
    agx_pack_txf_sampler((struct agx_sampler_packed *)(map + offs));
    offs += AGX_SAMPLER_LENGTH;
 
-   /* The heap descriptor isn't strictly readonly data, but we only have a
-    * single instance of it device-wide and -- after initializing at heap
-    * allocate time -- it is read-only from the CPU perspective. The GPU uses it
-    * for scratch, but is required to reset it after use to ensure resubmitting
-    * the same command buffer works.
-    *
-    * So, we allocate it here for convenience.
-    */
-   offs = align(offs, sizeof(uint64_t));
-   dev->rodata.heap = dev->rodata.bo->va->addr + offs;
-   offs += sizeof(struct poly_heap);
-
    /* A BO from the cache may hold old words: the locks start free */
    size_t size = HK_ATOMIC64_LOCKS * sizeof(uint32_t);
    dev->atomic64_locks =
@@ -550,6 +538,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    *pDevice = hk_device_to_handle(dev);
 
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
+   hk_geometry_heap_init(dev);
    hk_result_cache_init(&dev->backend_cache);
    hk_result_cache_init(&dev->lower_cache);
    agx_scratch_init(&dev->dev, &dev->scratch.vs);
@@ -654,7 +643,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    hk_descriptor_table_finish(dev, &dev->occlusion_queries);
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
    agx_bo_unreference(&dev->dev, dev->atomic64_locks);
-   agx_bo_unreference(&dev->dev, dev->heap);
+   hk_geometry_heap_finish(dev);
    agx_bo_unreference(&dev->dev, dev->g15_rob_sink);
    hk_ray_unit_finish(dev);
    agx_bg_eot_cleanup(&dev->bg_eot);
