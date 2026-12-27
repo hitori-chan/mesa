@@ -346,10 +346,11 @@ libagx_robust_index_draw(global uint32_t *vdm, global struct poly_heap *heap,
        * times. Therefore we clamp the number of zeroes we need to extend with.
        * This makes the memset constant time.
        */
-      draw.b.count[0] = min(draw.b.count[0], in_size_el + 32);
+      draw.b.count[0] =
+         min((uint64_t)draw.b.count[0], (uint64_t)in_size_el + 32);
 
       uint out_size_el = draw.b.count[0];
-      uint out_size_B = agx_indices_to_B(out_size_el, index_size);
+      uint64_t out_size_B = (uint64_t)out_size_el << index_size;
 
       /* Allocate memory for the shadow index buffer */
       global uchar *padded;

@@ -123,6 +123,9 @@ libkk_unroll_adjacency(uint64_t index_buffer, global struct poly_heap *heap,
    }
    barrier(CLK_LOCAL_MEM_FENCE);
 
+   if (!out_ptr)
+      return;
+
    uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
       index_buffer, index_buffer_size_el, in_draw[2], in_el_size_B,
       nir_load_ro_sink_address_poly()));

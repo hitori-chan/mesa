@@ -129,7 +129,8 @@ poly_work_group_first_true(bool cond, local void *scratch)
 /*
  * When unrolling the index buffer for a draw, we translate the old indirect
  * draws to new indirect draws. This routine allocates the new index buffer and
- * sets up most of the new draw descriptor.
+ * sets up most of the new draw descriptor. NULL without room for it, and the
+ * new draw is then empty.
  */
 static inline global void *
 poly_setup_unroll_for_draw(global struct poly_heap *heap,
@@ -142,8 +143,18 @@ poly_setup_unroll_for_draw(global struct poly_heap *heap,
     * is the unrolled size when the input has no restarts.
     */
    uint max_prims = u_decomposed_prims_for_vertices(mode, in_draw[0]);
-   uint max_verts = max_prims * mesa_vertices_per_prim(mode);
-   uint alloc_size = max_verts * out_index_size_B;
+   uint64_t max_verts = (uint64_t)max_prims * mesa_vertices_per_prim(mode);
+   uint64_t alloc_size = max_verts * out_index_size_B;
+
+   /* An indirect draw's count may be anything, one that is negative to
+    * u_decomposed_prims_for_vertices included.
+    */
+   if (in_draw[0] > INT_MAX || !poly_heap_has_room(heap, alloc_size + 16)) {
+      for (uint i = 0; i < 5; ++i)
+         out_draw[i] = 0;
+
+      return NULL;
+   }
 
    /* Allocate unrolled index buffer.
     *
@@ -195,6 +206,9 @@ poly_unroll_geometry(global uint32_t *out_draw,
    } else {
       out_ptr = sub_group_broadcast(out_ptr, 0);
    }
+
+   if (!out_ptr)
+      return;
 
    uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(
       index_buffer, index_buffer_range_el, in_draw[2], in_index_size_B,

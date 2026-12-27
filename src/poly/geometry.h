@@ -117,19 +117,28 @@ static_assert(sizeof(struct poly_heap) == 4 * 4,
 
 #ifdef __OPENCL_VERSION__
 static inline uint
-poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B, uint align_B)
+poly_heap_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
+                     uint align_B)
 {
-   /* We need to overallocate in order to leave room to align the allocation
-    * regardless of the alignment of the heap bottom */
-   uint offs = atomic_fetch_add((volatile atomic_uint *)(&heap->bottom),
-                                size_B + align_B);
-   offs = align(offs, align_B);
+   uint offs = 0;
+
+   /* Past the heap's size, as past 32 bits, the addition could wrap */
+   bool fits = size_B < heap->size;
+
+   if (fits) {
+      /* We need to overallocate in order to leave room to align the allocation
+       * regardless of the alignment of the heap bottom */
+      offs = atomic_fetch_add((volatile atomic_uint *)(&heap->bottom),
+                              (uint)size_B + align_B);
+      offs = align(offs, align_B);
+      fits = heap->bottom < heap->size;
+   }
 
    /* Use printf+abort because assert is stripped from release builds. */
-   if (heap->bottom >= heap->size) {
+   if (!fits) {
       printf(
          "FATAL: GPU heap overflow, allocating size %u, at offset %u, heap size %u!",
-         size_B, offs, heap->size);
+         (uint)min(size_B, (uint64_t)0xffffffff), offs, heap->size);
 
       abort();
    }
@@ -137,8 +146,16 @@ poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B, uint align_B)
    return offs;
 }
 
+/* Whether the heap has room for size_B more, alignment included */
+static inline bool
+poly_heap_has_room(global struct poly_heap *heap, uint64_t size_B)
+{
+   uint bottom = heap->bottom;
+   return bottom < heap->size && size_B < heap->size - bottom;
+}
+
 static inline global void *
-poly_heap_alloc(global struct poly_heap *heap, uint size_B, uint align_B)
+poly_heap_alloc(global struct poly_heap *heap, uint64_t size_B, uint align_B)
 {
    if (size_B == 0)
       return NULL;
@@ -747,12 +764,12 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
    }
 
    /* We need to allocate VS and GS count buffers, do so now */
-   uint vertex_buffer_size =
-      poly_tcs_in_size(vertex_count * instance_count, vs_outputs);
+   uint64_t vertex_buffer_size = (uint64_t)vertex_count * instance_count *
+                                 poly_tcs_in_size(1, vs_outputs);
 
    if (is_prefix_summing) {
       p->count_buffer = poly_heap_alloc(
-         heap, p->input_primitives * p->count_buffer_stride, 16);
+         heap, (uint64_t)p->input_primitives * p->count_buffer_stride, 16);
    }
 
    vp->output_buffer = (uintptr_t)poly_heap_alloc(heap, vertex_buffer_size, 16);
@@ -761,7 +778,7 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
 
    if (shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
       const uint32_t index_offset =
-         poly_heap_alloc_offs(heap, p->draw.index_count * 4, 16);
+         poly_heap_alloc_offs(heap, (uint64_t)p->draw.index_count * 4, 16);
       p->draw.first_index = index_offset / 4;
       p->output_index_buffer = (global uint *)(heap->base + index_offset);
    }

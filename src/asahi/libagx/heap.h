@@ -19,7 +19,7 @@
 static inline bool
 libagx_heap_fits(global struct poly_heap *heap, uint64_t size_B)
 {
-   return heap->bottom < heap->size && size_B < heap->size - heap->bottom;
+   return poly_heap_has_room(heap, size_B);
 }
 
 /* Allocate from the heap, or return 0 if it would overflow: the draw is then
