@@ -445,13 +445,14 @@ lower_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 /*
  * The sample mask operand of a tile access. G13's compiler passes all samples
- * as 0xFF and the hardware clamps it to the sample count; G15 takes the mask
- * literally (demo15 passes 1 for its one-sample target) and with 0xFF writes
- * the tile's other sample planes, past the end of a one-sample imageblock into
- * the neighbouring tiles' memory (the lab: a 64x64 clear wrote half of the
- * pixels). zs_emit's mask becomes the target of its coverage word, which
- * Apple's depth output sets to the one sample of a one-sample target
- * (draws.md, depth output).
+ * as 0xFF and the hardware clamps it to the sample count; Apple's for G15 pass
+ * the target's samples (demo15: 1 for its one-sample target), and so does this.
+ * A store at one sample is no different with 0xFF: the mask that a main shader
+ * with early tests and a discard hands its epilog in a register is that, and
+ * every pixel is right on an M3 Max (RGBA8, RGBA16F, RGB10A2 and R32F, one and
+ * four targets, 64x64 and 256x256). zs_emit's mask becomes the target of its
+ * coverage word, which Apple's depth output sets to the one sample of a
+ * one-sample target (draws.md, depth output).
  */
 static bool
 clamp_sample_mask(nir_builder *b, nir_intrinsic_instr *intr, void *data)
