@@ -355,26 +355,41 @@ lower_tes_indexing(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/*
+ * After tessellation, what later stages read as the primitive ID is the patch's
+ * index: write it for them, as the primitives do not tell.
+ */
+void
+poly_nir_tes_write_primitive_id(nir_shader *tes)
+{
+   /* GL's is a vertex shader by then */
+   assert(tes->info.stage == MESA_SHADER_TESS_EVAL ||
+          (tes->info.stage == MESA_SHADER_VERTEX && tes->info.vs.tes_poly));
+
+   if (tes->info.outputs_written & VARYING_BIT_PRIMITIVE_ID)
+      return;
+
+   nir_builder b =
+      nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(tes)));
+
+   nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+                    .src_type = nir_type_uint32,
+                    .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                    .io_semantics.num_slots = 1);
+   tes->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
+   nir_progress(true, b.impl, nir_metadata_control_flow);
+}
+
 bool
 poly_nir_lower_tes(nir_shader *tes, bool to_hw_vs)
 {
    nir_lower_tess_coord_z(
       tes, tes->info.tess._primitive_mode == TESS_PRIMITIVE_TRIANGLES);
 
-   /* After tessellation, the GS primitive ID is the patch index, which the TES
-    * writes for the GS to read. A TES compiled alone does not know what follows
-    * it.
-    */
+   /* A TES compiled alone does not know what follows it. */
    if (!to_hw_vs && (tes->info.next_stage == MESA_SHADER_GEOMETRY ||
-                     tes->info.next_stage == MESA_SHADER_NONE)) {
-      nir_builder b =
-         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(tes)));
-      nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
-                       .src_type = nir_type_uint32,
-                       .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
-                       .io_semantics.num_slots = 1);
-      tes->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
-   }
+                     tes->info.next_stage == MESA_SHADER_NONE))
+      poly_nir_tes_write_primitive_id(tes);
 
    nir_shader_intrinsics_pass(tes, lower_tes, nir_metadata_control_flow, NULL);
 

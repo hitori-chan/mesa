@@ -79,6 +79,7 @@ bool poly_nir_lower_gs(struct nir_shader *gs, struct nir_shader **gs_count,
 bool poly_nir_lower_tcs(struct nir_shader *tcs,
                         bool can_ignore_shader_out_barriers);
 
+void poly_nir_tes_write_primitive_id(struct nir_shader *tes);
 bool poly_nir_lower_tes(struct nir_shader *tes, bool to_hw_vs);
 bool poly_nir_lower_tcs_hw_factors(struct nir_shader *tcs);
 bool poly_nir_lower_tes_hw(struct nir_shader *tes);

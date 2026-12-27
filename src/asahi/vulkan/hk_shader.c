@@ -4015,14 +4015,6 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
 
       VkShaderStageFlags next_stage = info->next_stage_mask;
 
-      /* poly_nir_lower_tes writes the patch's index for a geometry shader,
-       * linked or, as the mask allows it, bound later.
-       */
-      if (sw_stage == MESA_SHADER_TESS_EVAL &&
-          nir->info.next_stage == MESA_SHADER_NONE &&
-          !(next_stage & VK_SHADER_STAGE_GEOMETRY_BIT))
-         nir->info.next_stage = MESA_SHADER_FRAGMENT;
-
       /* Transform feedback and conservative rasterization are layered on top
        * of geometry shaders. If there is not a geometry shader in the
        * pipeline, we will compile a geometry shader for the purpose. Update
@@ -4425,10 +4417,11 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
    /* With no fragment shader the last vertex stage's varyings have no
     * reader: their stores go, and what computed them only for those */
    nir_shader *last = shader_count ? shaders[shader_count - 1] : NULL;
+   bool unread = hk_drops_varyings(dev->perftest, state);
    if (last &&
        (last->info.stage == MESA_SHADER_VERTEX ||
         last->info.stage == MESA_SHADER_TESS_EVAL) &&
-       !last->xfb_info && hk_drops_varyings(dev->perftest, state) &&
+       !last->xfb_info && unread &&
        nir_shader_intrinsics_pass(last, hk_drop_varying,
                                   nir_metadata_control_flow, NULL)) {
       nir_opts(last, NULL);
@@ -4437,6 +4430,28 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
 
    nir_opt_varyings_bulk(shaders, shader_count, true, UINT32_MAX, UINT32_MAX,
                          nir_opts, NULL, NULL);
+
+   /* A fragment shader without a geometry shader before it reads the primitive
+    * ID one would have been given, after tessellation the patch's index: the
+    * hardware's own counts the tessellated primitives.
+    */
+   for (uint32_t i = 0; i < shader_count; i++) {
+      if (shaders[i]->info.stage != MESA_SHADER_TESS_EVAL)
+         continue;
+
+      nir_shader *next = i + 1 < shader_count ? shaders[i + 1] : NULL;
+      VkShaderStageFlags mask = infos[i].next_stage_mask;
+
+      if (next ? next->info.stage == MESA_SHADER_FRAGMENT &&
+                    (next->info.inputs_read & VARYING_BIT_PRIMITIVE_ID)
+               : (mask & VK_SHADER_STAGE_FRAGMENT_BIT) && !unread)
+         poly_nir_tes_write_primitive_id(shaders[i]);
+
+      /* Nor does poly_nir_lower_tes write one for a geometry shader that
+       * cannot follow */
+      if (!next && !(mask & VK_SHADER_STAGE_GEOMETRY_BIT))
+         shaders[i]->info.next_stage = MESA_SHADER_FRAGMENT;
+   }
 
    if (shader_count > 1 && !serial && !HK_PERF(dev, SERIALCOMPILE)) {
       util_call_once_data(&dev->compile.once, hk_compile_queue_init, dev);
