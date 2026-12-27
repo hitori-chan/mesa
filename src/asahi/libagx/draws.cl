@@ -266,29 +266,34 @@ libagx_memcpy_aligned_uint4(global uint *dst, constant uint *src, uint len,
    }
 }
 
+/* The source is aligned to an index, the destination to 16 bytes */
 static void
-libagx_memcpy_to_aligned(global uint *dst, constant uchar *src, uint len,
-                         uint tid, uint group_size)
+libagx_copy_indices(global uchar *dst, constant uchar *src,
+                    enum agx_index_size size, uint count, uint tid,
+                    uint group_size)
 {
-   /* Copy a few bytes at the start */
-   uint start_unaligned = ((uintptr_t)src) & 3;
-   if (start_unaligned) {
-      uint need = 4 - start_unaligned;
-      libagx_memcpy_small((global uchar *)dst, src, need, tid);
-      src += need;
-      dst = (global uint *)((global uchar *)dst + need);
-      len -= need;
+   uint len = agx_indices_to_B(count, size);
+
+   if (((uintptr_t)src) & 3) {
+      /* An index at a time: G15 has no 32-bit store to an address that is not
+       * aligned, and one of the two never is.
+       */
+      for (uint i = tid; i < count; i += group_size) {
+         if (size == AGX_INDEX_SIZE_U16)
+            ((global ushort *)dst)[i] = ((constant ushort *)src)[i];
+         else
+            dst[i] = src[i];
+      }
+
+      return;
    }
 
-   /* Copy a few bytes at the end */
-   uint end_unaligned = len & 0xf;
-   len -= end_unaligned;
-   libagx_memcpy_small(((global uchar *)dst) + len, src + len, end_unaligned,
-                       tid);
-
-   /* Now both src and dst are word-aligned, and len is 16-aligned */
-   libagx_memcpy_aligned_uint4(dst, (constant uint *)src, len / 16, tid,
-                               group_size);
+   /* A few bytes at the end, 16 at a time before them */
+   uint tail = len & 0xf;
+   len -= tail;
+   libagx_memcpy_small(dst + len, src + len, tail, tid);
+   libagx_memcpy_aligned_uint4((global uint *)dst, (constant uint *)src,
+                               len / 16, tid, group_size);
 }
 
 /* Precondition: count must be <= the group size */
@@ -389,8 +394,7 @@ libagx_robust_index_draw(global uint32_t *vdm, global struct poly_heap *heap,
       /* Clone the index buffer. The destination is aligned as a post-condition
        * of poly_heap_try_alloc_offs.
        */
-      libagx_memcpy_to_aligned((global uint *)padded, in_buf, in_size_B, tid,
-                               32);
+      libagx_copy_indices(padded, in_buf, index_size, in_size_el, tid, 32);
 
       /* Extend with up to 32 zero indices, one a thread */
       libagx_zero_indices(padded + in_size_B, index_size,
