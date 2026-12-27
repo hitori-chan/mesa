@@ -100,11 +100,14 @@ hash_src(uint32_t hash, const nir_src *src)
 static uint32_t
 hash_alu_src(uint32_t hash, const nir_alu_src *src, unsigned num_components)
 {
+   /* One call: a hash of each component's byte costs as much as one of all */
+   uint32_t v[3] = {0};
    for (unsigned i = 0; i < num_components; i++)
-      hash = HASH(hash, src->swizzle[i]);
+      v[0] = ((v[0] << 4) | (v[0] >> 28)) ^ src->swizzle[i];
 
-   hash = hash_src(hash, &src->src);
-   return hash;
+   uint64_t ssa = (uintptr_t)src->src.ssa;
+   memcpy(v + 1, &ssa, sizeof(ssa));
+   return XXH32(v, sizeof(v), hash);
 }
 
 static uint32_t
