@@ -263,11 +263,13 @@ agx_assign_uvs(struct agx_varyings_vs *varyings,
 {
    *varyings = (struct agx_varyings_vs){0};
 
-   /* Layer/viewport always flat-shaded, and a clip or cull distance may be. One
-    * that is not read may count as either: the clipper reads its own copy.
+   /* Layer, viewport and primitive ID are always flat-shaded, and a clip or cull
+    * distance may be. One that is not read may count as either: the clipper
+    * reads its own copy.
     */
    flat_mask &= BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) | AGX_DISTANCE_SLOTS;
-   flat_mask |= VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT;
+   flat_mask |=
+      VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT | VARYING_BIT_PRIMITIVE_ID;
 
    /* The internal cull distance and conservative rasterization slots are
     * always linearly-interpolated
