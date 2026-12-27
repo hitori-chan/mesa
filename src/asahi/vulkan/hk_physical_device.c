@@ -335,7 +335,7 @@ hk_get_device_features(
       .shaderStorageImageArrayDynamicIndexing = true,
       .shaderClipDistance = true,
       .shaderCullDistance = true,
-      .shaderFloat64 = false,
+      .shaderFloat64 = true,
       .shaderInt64 = true,
       .shaderInt16 = true,
       .shaderResourceResidency = true,
@@ -1057,17 +1057,17 @@ hk_get_device_properties(const struct agx_device *dev,
       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
       .shaderSignedZeroInfNanPreserveFloat16 = true,
       .shaderSignedZeroInfNanPreserveFloat32 = true,
-      .shaderSignedZeroInfNanPreserveFloat64 = false,
+      .shaderSignedZeroInfNanPreserveFloat64 = true,
       .shaderDenormPreserveFloat16 = true,
       .shaderDenormPreserveFloat32 =
          instance->drirc.misc.fake_fp32_denorm_preserve,
-      .shaderDenormPreserveFloat64 = false,
+      .shaderDenormPreserveFloat64 = true,
       .shaderDenormFlushToZeroFloat16 = false,
       .shaderDenormFlushToZeroFloat32 = true,
       .shaderDenormFlushToZeroFloat64 = false,
       .shaderRoundingModeRTEFloat16 = true,
       .shaderRoundingModeRTEFloat32 = true,
-      .shaderRoundingModeRTEFloat64 = false,
+      .shaderRoundingModeRTEFloat64 = true,
       .shaderRoundingModeRTZFloat16 = false,
       .shaderRoundingModeRTZFloat32 = false,
       .shaderRoundingModeRTZFloat64 = false,
@@ -1817,6 +1817,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       goto fail_disk_cache;
 
    simple_mtx_init(&pdev->debug_compile_lock, mtx_plain);
+   simple_mtx_init(&pdev->fp64_lock, mtx_plain);
    *pdev_out = &pdev->vk;
 
    return VK_SUCCESS;
@@ -1848,6 +1849,8 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
       close(pdev->master_fd);
 
    simple_mtx_destroy(&pdev->debug_compile_lock);
+   simple_mtx_destroy(&pdev->fp64_lock);
+   ralloc_free(pdev->fp64_library);
    hk_video_finish_pdev(pdev);
    hk_physical_device_free_disk_cache(pdev);
    agx_close_device(&pdev->dev);
