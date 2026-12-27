@@ -925,6 +925,26 @@ struct vk_pipeline_stage {
    struct vk_shader *shader;
 };
 
+/* A set without a layout is a zero hash: where a set's dynamic buffers start
+ * depends on the sets below it, and the drivers compile that in.
+ */
+static void
+vk_pipeline_hash_set_layouts(struct mesa_blake3 *blake3_ctx,
+                             uint32_t set_layout_count,
+                             struct vk_descriptor_set_layout *const *set_layouts)
+{
+   static const blake3_hash no_layout;
+
+   _mesa_blake3_update(blake3_ctx, &set_layout_count, sizeof(set_layout_count));
+
+   for (uint32_t i = 0; i < set_layout_count; i++) {
+      _mesa_blake3_update(blake3_ctx,
+                          set_layouts[i] != NULL ? set_layouts[i]->blake3
+                                                 : no_layout,
+                          sizeof(blake3_hash));
+   }
+}
+
 static void
 vk_pipeline_hash_precomp_shader_stage(struct vk_device *device,
                                       VkPipelineCreateFlags2KHR pipeline_flags,
@@ -1612,12 +1632,8 @@ vk_get_graphics_pipeline_compile_info(struct vk_graphics_pipeline_compile_info *
 
    struct mesa_blake3 blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
-   for (uint32_t i = 0; i < info->set_layout_count; i++) {
-      if (info->set_layouts[i] != NULL) {
-         _mesa_blake3_update(&blake3_ctx, info->set_layouts[i]->blake3,
-                             sizeof(info->set_layouts[i]->blake3));
-      }
-   }
+   vk_pipeline_hash_set_layouts(&blake3_ctx, info->set_layout_count,
+                                info->set_layouts);
    if (pipeline_layout != NULL) {
       _mesa_blake3_update(&blake3_ctx, &pipeline_layout->push_ranges,
                           sizeof(pipeline_layout->push_ranges[0]) *
@@ -2464,13 +2480,8 @@ vk_get_compute_pipeline_compile_info(struct vk_pipeline_stage *stage,
       _mesa_blake3_update(&blake3_ctx, features_blake3, sizeof(features_blake3));
 
       if (pipeline_layout != NULL) {
-         for (uint32_t i = 0; i < pipeline_layout->set_count; i++) {
-            if (pipeline_layout->set_layouts[i] != NULL) {
-               _mesa_blake3_update(&blake3_ctx,
-                                   pipeline_layout->set_layouts[i]->blake3,
-                                   sizeof(pipeline_layout->set_layouts[i]->blake3));
-            }
-         }
+         vk_pipeline_hash_set_layouts(&blake3_ctx, pipeline_layout->set_count,
+                                      pipeline_layout->set_layouts);
       }
       if (push_range != NULL)
          _mesa_blake3_update(&blake3_ctx, push_range, sizeof(*push_range));
@@ -2942,13 +2953,8 @@ hash_rt_parameters(struct mesa_blake3 *blake3_ctx,
    _mesa_blake3_update(blake3_ctx, &rt_flags, sizeof(rt_flags));
 
    if (pipeline_layout != NULL) {
-      for (uint32_t i = 0; i < pipeline_layout->set_count; i++) {
-         if (pipeline_layout->set_layouts[i] != NULL) {
-            _mesa_blake3_update(blake3_ctx,
-                                pipeline_layout->set_layouts[i]->blake3,
-                                sizeof(pipeline_layout->set_layouts[i]->blake3));
-         }
-      }
+      vk_pipeline_hash_set_layouts(blake3_ctx, pipeline_layout->set_count,
+                                   pipeline_layout->set_layouts);
    }
    if (push_range != NULL)
       _mesa_blake3_update(blake3_ctx, push_range, sizeof(*push_range));
