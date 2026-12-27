@@ -62,6 +62,10 @@ struct hk_physical_device {
 
    simple_mtx_t debug_compile_lock;
 
+   /* shaderFloat64's library, built at its first use (hk_nir_lower_doubles) */
+   simple_mtx_t fp64_lock;
+   struct nir_shader *fp64_library;
+
    /* G15: sampled plain views and reads as arrays of one (driconf
     * hk_sampled_views_as_arrays); part of the shader cache's key */
    bool sampled_views_as_arrays;

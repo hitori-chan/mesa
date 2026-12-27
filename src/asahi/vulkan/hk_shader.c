@@ -268,6 +268,11 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
     */
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+   struct hk_physical_device *pdev =
+      container_of(vk_pdev, struct hk_physical_device, vk);
+   if (hk_nir_uses_doubles(nir))
+      hk_nir_lower_doubles(pdev, nir);
+
    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
             nir_shader_get_entrypoint(nir), nir_var_shader_out);
 
@@ -278,8 +283,6 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    /* Into a walk whose state and stack are local variables, which
     * agx_preprocess_nir puts in registers or scratch.
     */
-   const struct hk_physical_device *pdev =
-      container_of(vk_pdev, struct hk_physical_device, vk);
    enum hk_rq_mode rq = HK_RQ_SOFTWARE;
    if (pdev->dev.params.gpu_generation >= 15 &&
        (pdev->dev.debug & AGX_DBG_HWRT)) {

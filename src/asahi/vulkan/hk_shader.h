@@ -610,6 +610,10 @@ void hk_result_cache_finish(struct hk_result_cache *cache);
 void hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev,
                                 nir_shader *nir);
 
+/* hk_nir_lower_doubles.c */
+bool hk_nir_uses_doubles(const nir_shader *nir);
+void hk_nir_lower_doubles(struct hk_physical_device *pdev, nir_shader *nir);
+
 /* A ray-tracing pipeline's user-slot program (hk_rt_pipeline.c), lowered as
  * its kernel is
  */
