@@ -195,6 +195,12 @@ struct hk_buffer_address {
    uint32_t zero; /* Must be zero! */
 };
 
+struct hk_descriptor_set_chunk {
+   struct hk_descriptor_set_chunk *next;
+   uint64_t size;
+   uint8_t data[];
+};
+
 struct hk_descriptor_pool {
    struct vk_object_base base;
 
@@ -209,6 +215,20 @@ struct hk_descriptor_pool {
     */
    uint64_t base_addr, size;
    struct util_vma_heap heap;
+
+   /* Without FREE_DESCRIPTOR_SET_BIT sets only go all at once, with a reset:
+    * their structs (chunks) and their memory (used) are taken in order,
+    * neither malloc nor the heap asked for each. What an application frees all
+    * the same is in the heap and in freed, for when what is in order is taken.
+    * NULL and 0 with the bit.
+    *
+    * The first chunk has room for maxSets, and others follow: DXVK announces
+    * 1,024 sets a pool and goes on while there is memory for their
+    * descriptors, up to 5,900 in Grim Dawn. Kept until the pool goes.
+    */
+   struct hk_descriptor_set_chunk *chunks, *chunk;
+   struct list_head freed;
+   uint64_t chunk_used, used;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_descriptor_pool, base, VkDescriptorPool,
