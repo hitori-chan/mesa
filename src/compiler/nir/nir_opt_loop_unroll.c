@@ -46,10 +46,16 @@
  * to deal with it later.
  */
 static void
-loop_prepare_for_unroll(nir_loop *loop)
+loop_prepare_for_unroll(nir_loop *loop, bool *derefs_in_use_blocks)
 {
-   nir_rematerialize_derefs_in_use_blocks_impl(
-      nir_cf_node_get_function(&loop->cf_node));
+   /* This walks the whole function, so once a pass: unrolling clones and moves
+    * whole blocks, which leaves each deref in the block of its uses.
+    */
+   if (!*derefs_in_use_blocks) {
+      nir_rematerialize_derefs_in_use_blocks_impl(
+         nir_cf_node_get_function(&loop->cf_node));
+      *derefs_in_use_blocks = true;
+   }
 
    nir_convert_loop_to_lcssa(loop);
 
@@ -102,13 +108,13 @@ get_first_blocks_in_terminator(nir_loop_terminator *term,
  *     ...instrs... ...instrs... ...instrs...
  */
 static void
-simple_unroll(nir_loop *loop)
+simple_unroll(nir_loop *loop, bool *derefs_in_use_blocks)
 {
    nir_loop_terminator *limiting_term = loop->info->limiting_terminator;
    assert(nir_is_trivial_loop_if(limiting_term->nif,
                                  limiting_term->break_block));
 
-   loop_prepare_for_unroll(loop);
+   loop_prepare_for_unroll(loop, derefs_in_use_blocks);
 
    /* Skip over loop terminator and get the loop body. */
    list_for_each_entry(nir_loop_terminator, terminator,
@@ -336,7 +342,7 @@ complex_unroll_loop_body(nir_loop *loop, nir_loop_terminator *unlimit_term,
  */
 static void
 complex_unroll(nir_loop *loop, nir_loop_terminator *unlimit_term,
-               bool limiting_term_second)
+               bool limiting_term_second, bool *derefs_in_use_blocks)
 {
    assert(nir_is_trivial_loop_if(unlimit_term->nif,
                                  unlimit_term->break_block));
@@ -345,7 +351,7 @@ complex_unroll(nir_loop *loop, nir_loop_terminator *unlimit_term,
    assert(nir_is_trivial_loop_if(limiting_term->nif,
                                  limiting_term->break_block));
 
-   loop_prepare_for_unroll(loop);
+   loop_prepare_for_unroll(loop, derefs_in_use_blocks);
 
    nir_block *header_blk = nir_loop_first_block(loop);
 
@@ -463,7 +469,7 @@ complex_unroll(nir_loop *loop, nir_loop_terminator *unlimit_term,
  *       ...
  */
 static void
-complex_unroll_single_terminator(nir_loop *loop)
+complex_unroll_single_terminator(nir_loop *loop, bool *derefs_in_use_blocks)
 {
    assert(list_is_singular(&loop->info->loop_terminator_list));
    assert(loop->info->limiting_terminator);
@@ -472,7 +478,7 @@ complex_unroll_single_terminator(nir_loop *loop)
 
    nir_loop_terminator *terminator = loop->info->limiting_terminator;
 
-   loop_prepare_for_unroll(loop);
+   loop_prepare_for_unroll(loop, derefs_in_use_blocks);
 
    /* Pluck out the loop header */
    nir_cf_list lp_header;
@@ -544,7 +550,7 @@ complex_unroll_single_terminator(nir_loop *loop)
  *    } while (false)
  */
 static bool
-wrapper_unroll(nir_loop *loop)
+wrapper_unroll(nir_loop *loop, bool *derefs_in_use_blocks)
 {
    if (!list_is_empty(&loop->info->loop_terminator_list)) {
 
@@ -565,7 +571,7 @@ wrapper_unroll(nir_loop *loop)
       if (list_length(&loop->info->loop_terminator_list) > 3)
          return false;
 
-      loop_prepare_for_unroll(loop);
+      loop_prepare_for_unroll(loop, derefs_in_use_blocks);
 
       nir_cursor loop_end = nir_after_block(nir_loop_last_block(loop));
       list_for_each_entry(nir_loop_terminator, terminator,
@@ -590,7 +596,7 @@ wrapper_unroll(nir_loop *loop)
          loop_end = terminator->continue_from_then ? nir_after_block(nir_if_last_then_block(terminator->nif)) : nir_after_block(nir_if_last_else_block(terminator->nif));
       }
    } else {
-      loop_prepare_for_unroll(loop);
+      loop_prepare_for_unroll(loop, derefs_in_use_blocks);
    }
 
    /* Pluck out the loop body. */
@@ -752,7 +758,8 @@ remove_out_of_bounds_induction_use(nir_shader *shader, nir_loop *loop,
 /* Partially unrolls loops that don't have a known trip count.
  */
 static void
-partial_unroll(nir_function_impl *impl, nir_loop *loop, unsigned trip_count)
+partial_unroll(nir_function_impl *impl, nir_loop *loop, unsigned trip_count,
+               bool *derefs_in_use_blocks)
 {
    assert(list_is_singular(&loop->info->loop_terminator_list));
 
@@ -762,7 +769,7 @@ partial_unroll(nir_function_impl *impl, nir_loop *loop, unsigned trip_count)
 
    assert(nir_is_trivial_loop_if(terminator->nif, terminator->break_block));
 
-   loop_prepare_for_unroll(loop);
+   loop_prepare_for_unroll(loop, derefs_in_use_blocks);
 
    /* Pluck out the loop header */
    nir_cf_list lp_header;
@@ -932,12 +939,13 @@ check_unrolling_restrictions(nir_shader *shader, nir_loop *loop)
 
 static bool
 process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_loop_out,
-              bool *unrolled_this_block);
+              bool *unrolled_this_block, bool *derefs_in_use_blocks);
 
 static bool
 process_loops_in_block(nir_function_impl *impl,
                        struct exec_list *block,
-                       bool *has_nested_loop_out)
+                       bool *has_nested_loop_out,
+                       bool *derefs_in_use_blocks)
 {
    /* We try to unroll as many loops in one pass as possible.
     * E.g. we can safely unroll both loops in this block:
@@ -969,7 +977,8 @@ process_loops_in_block(nir_function_impl *impl,
 
    foreach_list_typed(nir_cf_node, nested_node, node, block) {
       if (process_loops(impl, nested_node,
-                        has_nested_loop_out, &unrolled_this_block)) {
+                        has_nested_loop_out, &unrolled_this_block,
+                        derefs_in_use_blocks)) {
          progress = true;
 
          /* If current node is unrolled we could not safely continue
@@ -988,7 +997,7 @@ process_loops_in_block(nir_function_impl *impl,
 
 static bool
 process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_loop_out,
-              bool *unrolled_this_block)
+              bool *unrolled_this_block, bool *derefs_in_use_blocks)
 {
    bool progress = false;
    bool has_nested_loop = false;
@@ -1000,15 +1009,18 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
    case nir_cf_node_if: {
       nir_if *if_stmt = nir_cf_node_as_if(cf_node);
       progress |= process_loops_in_block(impl, &if_stmt->then_list,
-                                         has_nested_loop_out);
+                                         has_nested_loop_out,
+                                         derefs_in_use_blocks);
       progress |= process_loops_in_block(impl, &if_stmt->else_list,
-                                         has_nested_loop_out);
+                                         has_nested_loop_out,
+                                         derefs_in_use_blocks);
       return progress;
    }
    case nir_cf_node_loop: {
       loop = nir_cf_node_as_loop(cf_node);
       assert(!nir_loop_has_continue_construct(loop));
-      progress |= process_loops_in_block(impl, &loop->body, &has_nested_loop);
+      progress |= process_loops_in_block(impl, &loop->body, &has_nested_loop,
+                                         derefs_in_use_blocks);
 
       break;
    }
@@ -1072,7 +1084,7 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
 
          nir_block *last_loop_blk = nir_loop_last_block(loop);
          if (nir_block_ends_in_break(last_loop_blk)) {
-            progress = wrapper_unroll(loop);
+            progress = wrapper_unroll(loop, derefs_in_use_blocks);
             goto exit;
          }
 
@@ -1083,7 +1095,8 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
          if (!has_nested_loop && one_lt && !loop->partially_unrolled &&
              loop->info->guessed_trip_count &&
              check_unrolling_restrictions(impl->function->shader, loop)) {
-            partial_unroll(impl, loop, loop->info->guessed_trip_count);
+            partial_unroll(impl, loop, loop->info->guessed_trip_count,
+                           derefs_in_use_blocks);
             progress = true;
          }
       }
@@ -1117,7 +1130,7 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
          goto exit;
 
       if (loop->info->exact_trip_count_known) {
-         simple_unroll(loop);
+         simple_unroll(loop, derefs_in_use_blocks);
          progress = true;
       } else {
          /* Attempt to unroll loops with two terminators. */
@@ -1141,16 +1154,17 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
              * terminator can never be reached.
              */
             if (loop->info->max_trip_count == 0 && !limiting_term_second) {
-               simple_unroll(loop);
+               simple_unroll(loop, derefs_in_use_blocks);
             } else {
-               complex_unroll(loop, terminator, limiting_term_second);
+               complex_unroll(loop, terminator, limiting_term_second,
+                              derefs_in_use_blocks);
             }
             progress = true;
          }
 
          if (num_lt == 1) {
             assert(loop->info->limiting_terminator->exact_trip_count_unknown);
-            complex_unroll_single_terminator(loop);
+            complex_unroll_single_terminator(loop, derefs_in_use_blocks);
             progress = true;
          }
       }
@@ -1175,8 +1189,10 @@ nir_opt_loop_unroll_impl(nir_function_impl *impl,
    nir_metadata_require(impl, nir_metadata_block_index);
 
    bool has_nested_loop = false;
+   bool derefs_in_use_blocks = false;
    progress |= process_loops_in_block(impl, &impl->body,
-                                      &has_nested_loop);
+                                      &has_nested_loop,
+                                      &derefs_in_use_blocks);
 
    if (progress) {
       nir_progress(true, impl, nir_metadata_none);
