@@ -17,17 +17,24 @@
  * unit_test_divergent_input (own), its results unit_test_output. What the
  * preamble keeps (load_preamble) is as a shared input. A
  * load_constant_agx and a txf read, and a store_agx writes, eight words. A
- * texture's handle and a derivative are some function of what they read. */
+ * texture's handle and a derivative are some function of what they read. Of
+ * another invocation, each read in turn has this one's own value where the
+ * next bit of turns is set, else a different one. More passes than most_passes,
+ * all loops together, are endless; without a limit that fails the test. */
 class NirRun {
  public:
    struct result {
       std::vector<uint32_t> outputs;
       unsigned passes = 0, alu = 0, reads = 0;
+      bool endless = false;
    };
 
-   static result run(nir_function_impl *impl, uint32_t shared, uint32_t own)
+   static result run(nir_function_impl *impl, uint32_t shared, uint32_t own,
+                     uint32_t turns = ~0, unsigned most_passes = 0)
    {
       run_state s;
+      s.most_passes = most_passes;
+      s.turns = turns;
       s.shared = shared;
       s.own = own;
       run_list(&impl->body, s);
@@ -40,7 +47,8 @@ class NirRun {
    struct run_state {
       std::map<nir_def *, value> v;
       nir_block *prev = NULL;
-      uint32_t shared, own;
+      uint32_t shared, own, turns;
+      unsigned nr_turns = 0, most_passes;
       uint32_t memory[8] = {3, 1, 4, 1, 5, 9, 2, 6};
       result r;
    };
@@ -61,11 +69,15 @@ class NirRun {
             nir_loop *l = nir_cf_node_as_loop(node);
 
             do {
-               if (++s.r.passes > 20000) {
+               s.r.endless =
+                  ++s.r.passes > (s.most_passes ? s.most_passes : 20000);
+            } while (!s.r.endless && run_list(&l->body, s));
+
+            if (s.r.endless) {
+               if (!s.most_passes)
                   ADD_FAILURE() << "the loop does not end";
-                  return true;
-               }
-            } while (run_list(&l->body, s));
+               return false;
+            }
          }
       }
 
@@ -171,6 +183,14 @@ class NirRun {
             } else if (intr->intrinsic == nir_intrinsic_store_agx) {
                uint32_t x = s.v.at(intr->src[2].ssa)[0].u32;
                s.memory[x % 8] = s.v.at(intr->src[0].ssa)[0].u32;
+            } else if (intr->intrinsic == nir_intrinsic_read_invocation ||
+                       intr->intrinsic ==
+                          nir_intrinsic_read_first_invocation) {
+               s.v[&intr->def] = s.v.at(intr->src[0].ssa);
+               if (!(s.turns >> (s.nr_turns++ % 32) & 1))
+                  s.v[&intr->def][0].u32 ^= 0x155;
+            } else if (intr->intrinsic == nir_intrinsic_first_invocation) {
+               s.v[&intr->def] = value(1, nir_const_value_for_uint(0, 32));
             } else if (intr->intrinsic != nir_intrinsic_barrier) {
                ADD_FAILURE() << "an intrinsic the test does not run";
             }
