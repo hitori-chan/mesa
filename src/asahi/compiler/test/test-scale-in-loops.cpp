@@ -56,6 +56,30 @@ class ScaleInLoops : public testing::Test {
       nir_unit_test_output(b, &tex->def);
    }
 
+   /* A texel's place along one axis as agx_nir_read_texels makes it, of a
+    * sampler that repeats or clamps */
+   struct place {
+      nir_def *floor, *fract, *texels;
+   };
+
+   struct place place(nir_def *p, bool repeats,
+                      double texel_0 = AGX_TEXEL_PLACE,
+                      unsigned exact = nir_fp_exact)
+   {
+      struct place at = {};
+      unsigned fp_math_ctrl = b->fp_math_ctrl;
+      b->fp_math_ctrl = exact;
+      if (repeats) {
+         at.floor = nir_ffloor(b, p);
+         p = at.fract = nir_fadd(b, p, nir_fneg(b, at.floor));
+      }
+      nir_def *size = nir_unit_test_uniform_input(b, 1, 32, .base = 9);
+      at.texels = nir_fmul(b, p, size);
+      nir_unit_test_output(b, nir_fadd_imm(b, at.texels, texel_0));
+      b->fp_math_ctrl = fp_math_ctrl;
+      return at;
+   }
+
    /* body gets what steps by 1 in each pass, x */
    template <typename F> void loop(F body)
    {
@@ -230,5 +254,59 @@ TEST_F(ScaleInLoops, ExactStays)
       b->fp_math_ctrl = nir_fp_fast_math;
       sample(p);
    });
+   EXPECT_FALSE(run());
+}
+
+/* The loads of texels by address that took a sample's place */
+TEST_F(ScaleInLoops, TexelByAddress)
+{
+   for (bool repeats : {false, true}) {
+      nir_def *p = NULL;
+
+      loop([&](nir_def *x) {
+         p = nir_fmul(b, nir_fadd(b, x, before), scale);
+         place(p, repeats);
+      });
+   }
+   ASSERT_TRUE(run());
+   EXPECT_EQ(ops(nir_op_ffma).size(), 2u);
+
+   /* What makes the place of it is as it was */
+   EXPECT_EQ(ops(nir_op_ffloor).size(), 1u);
+}
+
+/* Another exact product, or one that something else reads too */
+TEST_F(ScaleInLoops, OtherExactProducts)
+{
+   loop([&](nir_def *x) {
+      place(nir_fmul(b, nir_fadd(b, x, before), scale), false, 0.5);
+   });
+   loop([&](nir_def *x) {
+      nir_def *p = nir_fmul(b, nir_fadd(b, x, before), scale);
+      place(p, true);
+      nir_unit_test_output(b, p);
+   });
+   loop([&](nir_def *x) {
+      place(nir_fmul(b, nir_fadd(b, x, before), scale), true, AGX_TEXEL_PLACE,
+            nir_fp_fast_math);
+   });
+   EXPECT_FALSE(run());
+}
+
+/* The program's own floor or fraction of the position, one op with the place's
+ * once common values are, or the position in texels
+ */
+TEST_F(ScaleInLoops, PartsThatSomethingElseReads)
+{
+   for (unsigned part = 0; part < 3; ++part) {
+      loop([&](nir_def *x) {
+         struct place at =
+            place(nir_fmul(b, nir_fadd(b, x, before), scale), true);
+
+         nir_unit_test_output(b, part == 0   ? at.floor
+                                 : part == 1 ? at.fract
+                                             : at.texels);
+      });
+   }
    EXPECT_FALSE(run());
 }
