@@ -152,6 +152,7 @@ enum agx_g15_texops {
    AGX_G15_TEXOPS_TABPAIR   = BITFIELD_BIT(17),
    AGX_G15_TEXOPS_FILLGAP   = BITFIELD_BIT(18),
    AGX_G15_TEXOPS_WORDGAP   = BITFIELD_BIT(19),
+   AGX_G15_TEXOPS_BYADDR    = BITFIELD_BIT(20),
 };
 
 #define AGX_G15_TEXOPS_DEFAULT                                                 \
@@ -162,7 +163,8 @@ enum agx_g15_texops {
     AGX_G15_TEXOPS_F42HI | AGX_G15_TEXOPS_GATHER0 | AGX_G15_TEXOPS_IMGW |      \
     AGX_G15_TEXOPS_HIDX | AGX_G15_TEXOPS_IDIRECT | AGX_G15_TEXOPS_SDIRECT |    \
     AGX_G15_TEXOPS_VDIRECT | AGX_G15_TEXOPS_TABPAIR |                          \
-    AGX_G15_TEXOPS_FILLGAP | AGX_G15_TEXOPS_WORDGAP)
+    AGX_G15_TEXOPS_FILLGAP | AGX_G15_TEXOPS_WORDGAP |                          \
+    AGX_G15_TEXOPS_BYADDR)
 
 /* AGX_G15_MINLOD, the hardware's minimum LOD in the LOD word, not computed
  * (lower_tex_min_lod_g15; default all; hw names word,imm):

@@ -380,6 +380,7 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"uidx",      AGX_G15_TEXOPS_UIDX,      "G15: a uniform texture or sampler index that gets no lowpairs pair in a 64-bit preamble slot below u64 the instruction reads (ts/ss bit 0 with bit 8), on its descriptor set's pushed table; a wide index whole (agx_nir_opt_preamble)"},
    {"fillgap",   AGX_G15_TEXOPS_FILLGAP,   "G15, with direct: an ALU instruction after a texture moves between the texture and the float ALU op that ends a coordinate right before it, which then writes the cr itself (agx3_assign_crs)"},
    {"wordgap",   AGX_G15_TEXOPS_WORDGAP,   "G15, with direct: the float ALU op that ends a coordinate writes its cr itself also where only the read's own level, bias, offset, minimum or reference word stands between the two, as Apple's (ffma cr1 then pack_smpir2 cr3)"},
+   {"byaddr",    AGX_G15_TEXOPS_BYADDR,    "G15: a compute loop's nearest samples of one channel load an uncompressed r16 image's texels by their address where the descriptors allow it, the loop split by that (agx_nir_read_texels)"},
    {"tabpair",   AGX_G15_TEXOPS_TABPAIR,   "G15, with lowpairs: the textures and samplers at constant offsets from one draw-constant index past 16 bits (a descriptor table's) share the address of that index, one pair, and name their offsets as immediates (lower_wide_handle_g15, agx_nir_opt_preamble)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -6710,6 +6711,16 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       }
    }
 
+   /* The texels of agx_nir_read_texels, once their loop has no ifs between */
+   if (g15 && (agx_g15_texops() & AGX_G15_TEXOPS_BYADDR) &&
+       !nir->options->lower_unpack_unorm_2x16) {
+      bool paired = false;
+      NIR_PASS(paired, nir, agx_nir_pair_unpacks);
+
+      if (paired)
+         agx_optimize_loop_nir(nir);
+   }
+
    /* Before the vectorizer, which makes one load of the copies' */
    if (g15 && (agx_g15_cf() & AGX_G15_CF_TGUNROLL)) {
       bool unrolled = false;
@@ -8530,6 +8541,12 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    NIR_PASS(_, nir, nir_opt_idiv_const, 16);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
+
+   /* Its texels are exact where the hardware's unpack stays one */
+   if (key->dev.gpu_generation >= 15 &&
+       (agx_g15_texops() & AGX_G15_TEXOPS_BYADDR) &&
+       !nir->options->lower_unpack_unorm_2x16)
+      NIR_PASS(_, nir, agx_nir_read_texels, key->dev.soft_fault);
 
    /* heap32 asks whether a handle is uniform */
    if (key->dev.gpu_generation >= 15 && (agx_g15_pre() & AGX_G15_PRE_HEAP32))
