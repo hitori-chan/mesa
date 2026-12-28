@@ -236,6 +236,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"groupid", AGX_G15_CF_GROUPID, "G15: a compute shader that reads textures and asks of its workgroup only where it is takes the workgroup's and the local position from the invocation's in the grid, so that its launch may group the invocations otherwise (agx_nir_lower_group_ids)"},
    {"lodfold", AGX_G15_CF_LODFOLD, "G15: an explicit LOD's sampler bias, view minimum and Direct3D step are one add and one max, their sums made ahead, not a conversion, two adds and a max (hk_nir_fold_lod_g15)"},
    {"loopscale", AGX_G15_CF_LOOPSCALE, "G15: in a loop, a sample's position that is a sum with an offset times a scale, both the same in every pass, is one ffma with the scaled offset, which moves out of the loop where registers allow (agx_nir_scale_in_loops)"},
+   {"phimod", AGX_G15_CF_PHIMOD, "G15: a phi of absolute values or of negations is one of the values, the modifier behind it, where a float op reads it for free (agx_nir_opt_phi_mods)"},
    {"selchain", AGX_G15_CF_SELCHAIN, "G15: with selneg, the other value may be another select of float ALU results: min(min(|a|, |b|), |c|) as two selects, no third instruction for |c| (agx_optimizer_sel_fmov)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
@@ -6870,6 +6871,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
 
    if (g15 && (agx_g15_cf() & AGX_G15_CF_LOOPSCALE))
       NIR_PASS(_, nir, agx_nir_scale_in_loops);
+
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_PHIMOD))
+      NIR_PASS(_, nir, agx_nir_opt_phi_mods);
 
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
     * expressions. Do it after nir_opt_reassociate because nir_opt_reassociate

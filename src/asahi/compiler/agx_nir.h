@@ -43,6 +43,7 @@ void agx_nir_mark_unread_phis(struct nir_shader *s);
 bool agx_nir_unroll_shared_loops(struct nir_shader *s);
 bool agx_nir_read_texels(struct nir_shader *s, bool soft_fault);
 bool agx_nir_pair_unpacks(struct nir_shader *s);
+bool agx_nir_opt_phi_mods(struct nir_shader *s);
 bool agx_nir_scale_in_loops(struct nir_shader *s);
 bool agx_nir_unswitch_loops(struct nir_shader *s);
 bool agx_nir_lower_group_ids(struct nir_shader *s);
