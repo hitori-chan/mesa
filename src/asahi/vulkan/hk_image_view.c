@@ -316,8 +316,9 @@ pack_texture_g15(struct hk_image_view *view, unsigned view_plane,
       if (layout->compressed) {
          cfg.compressed = true;
          cfg.extended = true;
-         cfg.acceleration_buffer = base_addr + layout->metadata_offset_B +
-                                   (layer * layout->compression_layer_stride_B);
+         cfg.acceleration_buffer =
+            hk_image_metadata_address(image, image_plane) +
+            (layer * layout->compression_layer_stride_B);
       }
    }
 }
@@ -467,8 +468,9 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
       }
 
       if (layout->compressed) {
-         cfg.acceleration_buffer = base_addr + layout->metadata_offset_B +
-                                   (layer * layout->compression_layer_stride_B);
+         cfg.acceleration_buffer =
+            hk_image_metadata_address(image, image_plane) +
+            (layer * layout->compression_layer_stride_B);
       }
 
       if (layout->tiling == AIL_TILING_LINEAR &&
@@ -608,7 +610,8 @@ pack_pbe_g15(struct hk_device *dev, struct hk_image_view *view,
             cfg.level = 0;
             cfg.levels = 1;
             cfg.compressed = true;
-            cfg.acceleration_buffer = base_addr + layout->metadata_offset_B;
+            cfg.acceleration_buffer =
+               hk_image_metadata_address(image, image_plane);
          }
       } else {
          cfg.layers = layers;
@@ -626,7 +629,7 @@ pack_pbe_g15(struct hk_device *dev, struct hk_image_view *view,
          if (compressed) {
             cfg.compressed = true;
             cfg.acceleration_buffer =
-               base_addr + layout->metadata_offset_B +
+               hk_image_metadata_address(image, image_plane) +
                (layer * layout->compression_layer_stride_B);
          }
       }
@@ -766,8 +769,9 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          cfg.compressed = true;
          cfg.extended = true;
 
-         cfg.acceleration_buffer = base_addr + layout->metadata_offset_B +
-                                   (layer * layout->compression_layer_stride_B);
+         cfg.acceleration_buffer =
+            hk_image_metadata_address(image, image_plane) +
+            (layer * layout->compression_layer_stride_B);
       }
 
       /* When the descriptor isn't extended architecturally, we use

@@ -6115,9 +6115,9 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
       agx_pack_view_pbe_g15_software((uint8_t *)img->uncompressed_sw, &view);
       agx_pack_txf_sampler(&img->txf);
 
-      libagx_decompress_g15(batch, grid, AGX_BARRIER_ALL, layout,
-                            surf->first_layer, level, agx_map_gpu(rsrc),
-                            images.gpu);
+      libagx_decompress_g15(
+         batch, grid, AGX_BARRIER_ALL, layout, surf->first_layer, level,
+         agx_map_gpu(rsrc) + layout->metadata_offset_B, images.gpu);
       return;
    }
 
@@ -6130,7 +6130,8 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
                         true);
 
    libagx_decompress(batch, grid, AGX_BARRIER_ALL, layout, surf->first_layer,
-                     level, agx_map_gpu(rsrc), images.gpu);
+                     level, agx_map_gpu(rsrc) + layout->metadata_offset_B,
+                     images.gpu);
 }
 
 void
