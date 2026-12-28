@@ -4518,7 +4518,8 @@ nir_opts(nir_shader *nir, void *data)
  * pipeline's stages but the last, which the calling thread compiles meanwhile;
  * a stage that finds them all busy is compiled on the calling thread, so
  * applications that compile on many threads themselves do not queue behind
- * them.
+ * them. So is one that no thread took: exit() ends the queue's threads, and a
+ * thread of the application's may still create pipelines.
  */
 #define HK_COMPILE_THREADS 4
 
@@ -4530,7 +4531,7 @@ struct hk_compile_job {
    const VkAllocationCallbacks *pAllocator;
    struct hk_api_shader **out;
    struct util_queue_fence fence;
-   bool queued;
+   bool queued, done;
    VkResult result;
 };
 
@@ -4580,13 +4581,20 @@ hk_worker_memory_order(struct hk_device *dev)
 }
 
 static void
+hk_compile_job_run(struct hk_compile_job *job)
+{
+   job->result = hk_compile_shader(job->dev, job->info, job->state,
+                                   job->features, job->pAllocator, job->out);
+   job->done = true;
+}
+
+static void
 hk_compile_job_execute(void *data, UNUSED void *gdata, UNUSED int thread_index)
 {
    struct hk_compile_job *job = data;
 
    hk_worker_memory_order(job->dev);
-   job->result = hk_compile_shader(job->dev, job->info, job->state,
-                                   job->features, job->pAllocator, job->out);
+   hk_compile_job_run(job);
    p_atomic_dec(&job->dev->compile.busy);
 }
 
@@ -4740,17 +4748,17 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
          }
 
          for (uint32_t i = 0; i < shader_count; i++) {
-            if (!jobs[i].queued) {
-               jobs[i].result =
-                  hk_compile_shader(dev, jobs[i].info, state, features,
-                                    pAllocator, jobs[i].out);
-            }
+            if (!jobs[i].queued)
+               hk_compile_job_run(&jobs[i]);
          }
 
          for (uint32_t i = 0; i < shader_count; i++) {
             if (jobs[i].queued) {
                util_queue_fence_wait(&jobs[i].fence);
                util_queue_fence_destroy(&jobs[i].fence);
+
+               if (!jobs[i].done)
+                  hk_compile_job_run(&jobs[i]);
             }
 
             if (jobs[i].result != VK_SUCCESS && result == VK_SUCCESS)
@@ -4803,9 +4811,13 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
  * queries, destroying), and the runtime's disk cache takes a shader once it is
  * compiled (put_when_compiled). The queue holds as many jobs waiting as it has
  * threads: a full queue makes the creating thread wait, which bounds the
- * memory the jobs hold and the wait of a bind. The inputs that outlive the
- * call only as the pipeline's (its state, robustness, set layouts, samplers)
- * are copied or referenced.
+ * memory the jobs hold. The inputs that outlive the call only as the pipeline's
+ * (its state, robustness, set layouts, samplers) are copied or referenced.
+ *
+ * A reader compiles a job that no worker has begun itself: it does not wait for
+ * the jobs before it, nor for a worker that never comes (exit() ends the
+ * queue's threads and drops its jobs, and a destructor of the application's
+ * that runs after may still destroy a pipeline).
  */
 static bool hk_api_shader_serialize_compiled(struct vk_device *vk_dev,
                                              struct hk_api_shader *obj,
@@ -4813,6 +4825,15 @@ static bool hk_api_shader_serialize_compiled(struct vk_device *vk_dev,
 
 struct hk_later_job {
    struct hk_device *dev;
+
+   /* The queue's, and that of each reader that may compile it. A shader's
+    * pointer (hk_api_shader::later_job) needs none: the thread that compiles,
+    * which holds one, clears it. */
+   uint32_t refs;
+
+   /* A thread has it: only the first compiles */
+   uint32_t begun;
+
    uint32_t count;
    struct vk_shader_compile_info infos[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
    struct vk_pipeline_robustness_state rs[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
@@ -4866,7 +4887,7 @@ static void
 hk_api_shader_compiled(struct hk_device *dev, struct hk_api_shader *obj)
 {
    simple_mtx_lock(&obj->later_lock);
-   obj->compiling = false;
+   obj->later_job = NULL;
    struct disk_cache *disk_cache = obj->disk_cache;
    obj->disk_cache = NULL;
    simple_mtx_unlock(&obj->later_lock);
@@ -4885,14 +4906,17 @@ hk_api_shader_compiled(struct hk_device *dev, struct hk_api_shader *obj)
    util_queue_fence_signal(&obj->ready);
 }
 
-static void
-hk_later_job_execute(void *data, UNUSED void *gdata, UNUSED int thread_index)
+/* Compile the job's shaders, unless another thread has it: then false. Each is
+ * its readers' as soon as it is compiled: they may destroy it.
+ */
+static bool
+hk_later_job_run(struct hk_later_job *job)
 {
-   struct hk_later_job *job = data;
    struct hk_device *dev = job->dev;
    struct vk_shader *built[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
 
-   hk_worker_memory_order(dev);
+   if (p_atomic_xchg(&job->begun, 1))
+      return false;
 
    VkResult result =
       hk_compile_shaders_now(dev, job->count, job->infos, &job->state,
@@ -4913,13 +4937,17 @@ hk_later_job_execute(void *data, UNUSED void *gdata, UNUSED int thread_index)
       obj->result = result;
       hk_api_shader_compiled(dev, obj);
    }
+
+   return true;
 }
 
 static void
-hk_later_job_cleanup(void *data, UNUSED void *gdata, UNUSED int thread_index)
+hk_later_job_unref(struct hk_later_job *job)
 {
-   struct hk_later_job *job = data;
    struct hk_device *dev = job->dev;
+
+   if (!p_atomic_dec_zero(&job->refs))
+      return;
 
    for (uint32_t i = 0; i < job->set_layout_count; i++) {
       if (job->set_layouts[i])
@@ -4931,6 +4959,43 @@ hk_later_job_cleanup(void *data, UNUSED void *gdata, UNUSED int thread_index)
 
    vk_free(&dev->vk.alloc, job->state_mem);
    free(job);
+}
+
+static void
+hk_later_job_execute(void *data, UNUSED void *gdata, UNUSED int thread_index)
+{
+   struct hk_later_job *job = data;
+
+   hk_worker_memory_order(job->dev);
+   hk_later_job_run(job);
+   hk_later_job_unref(job);
+}
+
+/* A reader's wait for a shader that is not compiled yet (hk_api_shader_wait) */
+void
+hk_api_shader_wait_later(struct hk_api_shader *obj)
+{
+   simple_mtx_lock(&obj->later_lock);
+   struct hk_later_job *job = obj->later_job;
+   if (job != NULL)
+      p_atomic_inc(&job->refs);
+   simple_mtx_unlock(&obj->later_lock);
+
+   if (job != NULL) {
+      struct hk_device *dev = job->dev;
+      int64_t start = os_time_get_nano();
+      bool ran = hk_later_job_run(job);
+
+      hk_later_job_unref(job);
+      util_queue_fence_wait(&obj->ready);
+
+      perf_debug_dev(&dev->dev, "A pipeline's reader waited %" PRIi64 " us, %s",
+                     (os_time_get_nano() - start) / 1000,
+                     ran ? "compiling it" : "another thread compiling it");
+      return;
+   }
+
+   util_queue_fence_wait(&obj->ready);
 }
 
 static bool
@@ -4974,6 +5039,7 @@ hk_compile_shaders_later(struct hk_device *dev, uint32_t shader_count,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    job->dev = dev;
+   job->refs = 1;
    job->count = shader_count;
 
    if (vk_graphics_pipeline_state_copy(&dev->vk, &job->state, state, NULL,
@@ -5003,7 +5069,7 @@ hk_compile_shaders_later(struct hk_device *dev, uint32_t shader_count,
          }
 
          job->count = i + 1;
-         hk_later_job_cleanup(job, NULL, 0);
+         hk_later_job_unref(job);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
    }
@@ -5029,13 +5095,13 @@ hk_compile_shaders_later(struct hk_device *dev, uint32_t shader_count,
          job->infos[i].push_constant_ranges = &job->push[i];
       }
 
-      obj->compiling = true;
+      obj->later_job = job;
       util_queue_fence_reset(&obj->ready);
       shaders_out[i] = &obj->vk;
    }
 
-   util_queue_add_job(&dev->later.queue, job, NULL, hk_later_job_execute,
-                      hk_later_job_cleanup, 0);
+   util_queue_add_job(&dev->later.queue, job, NULL, hk_later_job_execute, NULL,
+                      0);
    return VK_SUCCESS;
 }
 
@@ -5278,7 +5344,7 @@ hk_api_shader_put_when_compiled(UNUSED struct vk_device *vk_dev,
       container_of(vk_shader, struct hk_api_shader, vk);
 
    simple_mtx_lock(&obj->later_lock);
-   bool compiling = obj->compiling;
+   bool compiling = obj->later_job != NULL;
    if (compiling) {
       obj->disk_cache = disk_cache;
       memcpy(obj->disk_key, cache_key, sizeof(obj->disk_key));

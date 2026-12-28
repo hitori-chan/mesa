@@ -376,6 +376,8 @@ hk_num_variants(mesa_shader_stage stage)
    }
 }
 
+struct hk_later_job;
+
 /*
  * An hk_api shader maps 1:1 to a VkShader object. An hk_api_shader may contain
  * multiple hardware hk_shader's, built at shader compile time. This complexity
@@ -397,10 +399,10 @@ struct hk_api_shader {
     * read, bound or not (hk_descriptor_state::dynamic_end) */
    uint8_t dynamic_end;
 
-   /* While compiling, the disk cache the shader puts itself in once compiled
-    * and its key (put_when_compiled) */
+   /* Until it is compiled, the job that compiles it, the disk cache the shader
+    * puts itself in then and its key (put_when_compiled) */
    simple_mtx_t later_lock;
-   bool compiling;
+   struct hk_later_job *later_job;
    struct disk_cache *disk_cache;
    cache_key disk_key;
 
@@ -423,10 +425,13 @@ struct hk_api_shader {
    struct hk_shader variants[];
 };
 
+void hk_api_shader_wait_later(struct hk_api_shader *obj);
+
 static inline void
 hk_api_shader_wait(struct hk_api_shader *obj)
 {
-   util_queue_fence_wait(&obj->ready);
+   if (!util_queue_fence_is_signalled(&obj->ready))
+      hk_api_shader_wait_later(obj);
 }
 
 #define hk_foreach_variant(api_shader, var)                                    \
