@@ -863,6 +863,42 @@ lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr, bool g15)
    return true;
 }
 
+/*
+ * G15 drops a store past the last layer of an image in tiles. A linear image's
+ * descriptor has its stride where another has its layers, and the hardware
+ * takes any layer and stores into other memory. So a store to a layer that is
+ * not there gets an x that no image has. A multisampled store goes by the
+ * sample's address, which its own lowering makes of these coordinates.
+ */
+static void
+lower_image_store_robustness_g15(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+
+   /* A cube's images are never linear */
+   if ((nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) ||
+       !nir_intrinsic_image_array(intr) || dim == GLSL_SAMPLER_DIM_CUBE ||
+       dim == GLSL_SAMPLER_DIM_MS)
+      return;
+
+   nir_def *coord = intr->src[1].ssa;
+   unsigned lidx = glsl_get_sampler_dim_coordinate_components(dim);
+   nir_scalar layer = nir_scalar_resolved(coord, lidx);
+
+   /* Every image has a layer 0 */
+   if (nir_scalar_is_const(layer) && nir_scalar_as_uint(layer) == 0)
+      return;
+
+   /* A store's handle names the PBE, not the texture */
+   nir_def *valid = libagx_store_to_layer_g15(
+      b, nir_load_from_texture_handle_agx(b, intr->src[0].ssa),
+      nir_channel(b, coord, lidx));
+
+   nir_def *x = nir_bcsel(b, valid, nir_channel(b, coord, 0),
+                          nir_imm_intN_t(b, -1, coord->bit_size));
+   nir_src_rewrite(&intr->src[1], nir_vector_insert_imm(b, coord, x, 0));
+}
+
 static bool
 lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -883,6 +919,9 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
           intr->intrinsic == nir_intrinsic_bindless_image_load ||
           intr->intrinsic == nir_intrinsic_bindless_image_sparse_load) {
          lower_image_load_robustness(b, intr, *g15);
+      } else if (*g15 &&
+                 intr->intrinsic == nir_intrinsic_bindless_image_store) {
+         lower_image_store_robustness_g15(b, intr);
       }
 
       if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_1D) {
