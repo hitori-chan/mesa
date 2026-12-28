@@ -124,9 +124,9 @@ agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
 }
 
 static nir_def *
-build_background_op(nir_builder *b, enum agx_bg_eot_op op, unsigned rt,
-                    unsigned entry, unsigned nr, bool msaa, bool layered,
-                    bool g15, bool f16)
+build_background_op(nir_builder *b, enum agx_bg_eot_op op,
+                    unsigned clear_uniform, unsigned entry, unsigned nr,
+                    bool msaa, bool layered, bool g15, bool f16)
 {
    if (op == AGX_BG_LOAD) {
       nir_def *coord = nir_load_pixel_coord(b);
@@ -165,7 +165,7 @@ build_background_op(nir_builder *b, enum agx_bg_eot_op op, unsigned rt,
    } else {
       assert(op == AGX_BG_CLEAR);
 
-      return nir_load_preamble(b, nr, 32, 4 + (rt * 8));
+      return nir_load_preamble(b, nr, 32, clear_uniform);
    }
 }
 
@@ -207,8 +207,8 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
 
       nir_store_output(
          &b,
-         build_background_op(&b, key->op[rt], rt, rt * 2, nr, msaa, layered,
-                             g15, f16),
+         build_background_op(&b, key->op[rt], agx_bg_eot_clear_uniform(key, rt),
+                             rt * 2, nr, msaa, layered, g15, f16),
          nir_imm_int(&b, 0), .write_mask = BITFIELD_MASK(nr),
          .src_type = f16 ? nir_type_float16 : nir_type_uint32,
          .io_semantics.location = FRAG_RESULT_DATA0 + rt,
