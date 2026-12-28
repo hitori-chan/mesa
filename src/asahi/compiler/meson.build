@@ -129,6 +129,7 @@ if with_tests
          'test/test-optimizer.cpp',
          'test/test-lower-pseudo.cpp',
          'test/test-kill-cse.cpp',
+         'test/test-lower-uniform-sources.cpp',
          'test/test-late-tests.cpp',
          'test/test-lower-parallel-copy.cpp',
          'test/test-lower-spill.cpp',
