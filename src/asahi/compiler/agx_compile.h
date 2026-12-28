@@ -157,6 +157,10 @@ struct agx_shader_info {
    /* Size in bytes of the main sahder */
    unsigned main_size;
 
+   /* AGX_G15_LAT=raylat: the blocks of a ray-unit program put in the order of
+    * the latencies, for the driver to tell */
+   unsigned latency_blocks;
+
    /* G15: the pixel fences (wait_pix masks) the shader waits on. A fragment
     * program signals them at its end, and its entry program releases all the
     * others (demo15's fragment shader waits 0x20C and signals it, its entry

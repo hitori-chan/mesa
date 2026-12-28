@@ -1652,6 +1652,11 @@ rp_compile(struct hk_device *dev, nir_shader *nir, struct agx_shader_part *bin)
    agx_compile_shader_nir(nir, &key, bin);
    if (lock)
       simple_mtx_unlock(lock);
+
+   if (bin->info.latency_blocks) {
+      perf_debug_dev(&dev->dev, "Ray unit: %u blocks of %s ordered by latency",
+                     bin->info.latency_blocks, nir->info.name);
+   }
 }
 
 /* Compiles program p into bin (bin->binary malloc'ed). Its stub gives it no

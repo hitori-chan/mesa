@@ -146,6 +146,7 @@ if with_tests
          'test/test-unread-phis.cpp',
          'test/test-unroll-shared.cpp',
          'test/test-group-ids.cpp',
+         'test/test-ray-order.cpp',
          'test/test-read-texels.cpp',
          'test/test-scale-in-loops.cpp',
          'test/test-share-differences.cpp',
@@ -170,6 +171,16 @@ if with_tests
     agx_tests,
     args : ['--gtest_filter=*SpillEdge*'],
     env : ['AGX_G15_SPILL=st,swap,phi,want,pack,immphi,far,top,join,split,war,nearphi,edge'],
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+
+  # The ray unit's memory orders with a barrier whether or not the others do
+  test(
+    'agx_tests_ray_order',
+    agx_tests,
+    args : ['--gtest_filter=RayOrder*'],
+    env : ['AGX_G15_LAT=-spaces'],
     suite : ['asahi'],
     protocol : 'gtest',
   )

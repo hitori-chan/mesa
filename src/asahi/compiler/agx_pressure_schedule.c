@@ -47,6 +47,10 @@ struct sched_ctx {
    /* AGX_G15_LAT=spaces (mem_space) */
    bool spaces;
 
+   /* AGX_G15_LAT=raylat in this schedule: every result has its latency, not
+    * the reads' alone (edge_wait) */
+   bool latencies;
+
    /* G15: issue the textures early (agx_pressure_schedule), while the live
     * registers (pressure, in 16-bit halves) stay within budget; the device
     * loads too with AGX_G15_LAT=load */
@@ -127,7 +131,7 @@ serialize(struct sched_node *a, struct sched_node **b)
 /*
  * AGX_G15_LAT=spaces: the memory a plain read or write orders in, 0 for device
  * memory, images and textures and 1 for threadgroup memory, which none of them
- * can alias; NUM_SPACES for an access that orders in both: an atomic, a
+ * can alias; NUM_SPACES for an access that orders in all: an atomic, a
  * barrier, a coherent access and the rest (block_image_store reads threadgroup
  * memory into an image, ld_tile and st_tile the tile memory that threadgroup
  * memory shares in a fragment shader). The other memory's stores no longer
@@ -136,12 +140,26 @@ serialize(struct sched_node *a, struct sched_node **b)
  * loads a branch, and each load waited for the one before it, its result's
  * store between them. An acquire or release is a barrier or an atomic, so
  * message passing between the two keeps its order.
+ *
+ * AGX_G15_LAT=raylat, with spaces or without: the ray unit's SCS memory is a
+ * third, 2. It has no address (ray-tracing-job.md), so no other access can
+ * alias it. A barrier, which hands the ray to the unit or takes it back, and
+ * the release of a part of it order in all.
  */
-#define NUM_SPACES 2
+#define NUM_SPACES 3
 
 static unsigned
 mem_space(const struct sched_ctx *s, const agx_instr *I)
 {
+   if (s->latencies) {
+      if (I->op == AGX_OPCODE_SCS_LOAD || I->op == AGX_OPCODE_SCS_STORE)
+         return 2;
+
+      if (I->op == AGX_OPCODE_SCS_RELEASE ||
+          agx_opcodes_info[I->op].schedule_class == AGX_SCHEDULE_CLASS_BARRIER)
+         return NUM_SPACES;
+   }
+
    if (!s->spaces)
       return 0;
 
@@ -646,6 +664,113 @@ live_out_size(agx_block *block, const BITSET_WORD *thru, const uint8_t *size)
 /* The allocator does not spill here, and its vectors leave holes */
 #define PREAMBLE_HALFREGS 152
 
+/* AGX_G15_LAT=raylat: the programs that the ray unit starts, by the latencies
+ * of Apple's scheduling model (spec agx-g15c sched-model.md), less the cycle
+ * an instruction issues in and a plain source's read advance of 1:
+ *
+ *    WriteF32, WriteF16, WriteINT, WriteSEL     3 -> 1 more cycle
+ *    WriteADD (a move), WriteIMM                2 -> 0
+ *    WriteF32Math, WriteConvert, WriteRINT,
+ *    WriteBIT, WriteMADINT (the IC pipe)        6 -> 4
+ *    ReadTECAGEN, the operand of a memory
+ *    access or a sample                         8 more, and no advance of 1
+ *
+ * A core holds two or three of their SIMD groups beside the kernel's (its
+ * groups resident, Cyberpunk 2077's RT Ultra), so that other groups may not
+ * fill these waits as they do from eight on (r166). A read's latency is not
+ * measured for SCS memory: an estimate. */
+#define RAY_READ_WAIT 60
+#define RAY_ADDRESS_WAIT 9
+
+/* The registers such an order may take, in halves, the table base pairs'
+ * among them: the unit's programs have 128, and vectors leave holes. One that
+ * the allocator spills all the same is compiled again without the order
+ * (early_past_own): it has no stack, and the driver would refuse it. */
+#define RAY_HALFREGS 104
+
+static bool
+is_memory(const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+   case AGX_OPCODE_DEVICE_STORE:
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_LOCAL_STORE:
+   case AGX_OPCODE_ATOMIC:
+   case AGX_OPCODE_LOCAL_ATOMIC:
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_IMAGE_WRITE:
+   case AGX_OPCODE_SCS_LOAD:
+   case AGX_OPCODE_SCS_STORE:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* The cycles after its own until a plain source can read I's result */
+static unsigned
+result_wait(const agx_instr *I)
+{
+   if (is_memory(I))
+      return RAY_READ_WAIT;
+
+   switch (I->op) {
+   case AGX_OPCODE_MOV:
+   case AGX_OPCODE_MOV_IMM:
+   case AGX_OPCODE_COLLECT:
+   case AGX_OPCODE_SPLIT:
+      return 0;
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_RCP:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_SRSQRT:
+   case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_EXP2:
+   case AGX_OPCODE_SIN_PT_1:
+   case AGX_OPCODE_SIN_PT_2:
+   case AGX_OPCODE_CONVERT:
+   case AGX_OPCODE_BITREV:
+   case AGX_OPCODE_POPCOUNT:
+   case AGX_OPCODE_FFS:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_EXTR:
+   case AGX_OPCODE_ASR:
+      return 4;
+   default:
+      return 1;
+   }
+}
+
+/* The cycles after from's own that to waits for it */
+static unsigned
+edge_wait(const struct sched_ctx *s, const agx_instr *from, const agx_instr *to)
+{
+   if (!s->latencies)
+      return is_texture(s, from) ? PREAMBLE_LATENCY : 0;
+
+   agx_foreach_ssa_dest(from, d) {
+      agx_foreach_ssa_src(to, src) {
+         if (to->src[src].value != from->dest[d].value)
+            continue;
+
+         return !is_memory(to)     ? result_wait(from)
+                : is_memory(from) ? RAY_READ_WAIT
+                                  : result_wait(from) + RAY_ADDRESS_WAIT;
+      }
+   }
+
+   /* An order between two accesses: the hardware's to keep */
+   return 0;
+}
+
 /* A node of the block that schedule_by_level orders, by its place in it */
 struct level_node {
    /* The longest path of reads from it to the block's end, and the nodes it
@@ -789,16 +914,25 @@ level_init(struct sched_ctx *s, struct level *l, agx_block *block,
       struct level_node *node = &l->start[i];
       uint32_t path = node->path + (node->read ? PREAMBLE_LATENCY : 1);
 
-      node->leads |= node->read;
-      if (node->tail && node->read)
+      node->leads |= node->read || s->latencies;
+      if (node->tail && node->read && !s->latencies)
          node->tail += PREAMBLE_LATENCY;
       least = MAX2(least, node->tail + 1);
 
       util_dynarray_foreach(&nodes[i]->dag.edges, struct dag_edge, e) {
          unsigned c = container_of(e->child, struct sched_node, dag)->index;
 
-         l->start[c].path = MAX2(l->start[c].path, path);
-         l->start[c].tail = MAX2(l->start[c].tail, node->tail + 1);
+         if (s->latencies) {
+            /* Every node leads: the longest path first */
+            uint32_t from_c = node->tail + 1 +
+                              edge_wait(s, nodes[c]->instr, nodes[i]->instr);
+
+            l->start[c].path = l->start[c].tail =
+               MAX2(l->start[c].tail, from_c);
+         } else {
+            l->start[c].path = MAX2(l->start[c].path, path);
+            l->start[c].tail = MAX2(l->start[c].tail, node->tail + 1);
+         }
          l->start[c].leads |= node->leads;
          waiters[l->order[c]++] = i;
       }
@@ -922,12 +1056,12 @@ level_try(struct sched_ctx *s, struct level *l, const uint8_t *size, signed max,
       }
 
       /* What waited for it alone */
-      uint32_t ready = t + (best->read ? PREAMBLE_LATENCY : 0);
       for (unsigned i = l->first_waiter[index]; i < l->first_waiter[index + 1];
            ++i) {
          struct level_node *waiter = &node[waiters[i]];
 
-         waiter->ready = MAX2(waiter->ready, ready);
+         waiter->ready =
+            MAX2(waiter->ready, t + edge_wait(s, I, nodes[waiters[i]]->instr));
          if (--waiter->deps == 0)
             BITSET_SET(l->heads, waiters[i]);
       }
@@ -947,16 +1081,29 @@ block_time(agx_block *block, struct sched_ctx *s, const uint8_t *size,
       if (instr_after_logical_end(I))
          break;
 
+      /* With latencies, a second time by value: for a memory access */
+      unsigned at = s->latencies && is_memory(I) ? s->alloc : 0;
       agx_foreach_ssa_src(I, src)
-         t = MAX2(t, ready[I->src[src].value]);
+         t = MAX2(t, ready[at + I->src[src].value]);
       ++t;
-      agx_foreach_ssa_dest(I, d)
-         ready[I->dest[d].value] = t + (is_texture(s, I) ? PREAMBLE_LATENCY : 0);
+      agx_foreach_ssa_dest(I, d) {
+         unsigned v = I->dest[d].value;
+
+         if (s->latencies) {
+            ready[v] = t + result_wait(I);
+            ready[s->alloc + v] = ready[v] + (is_memory(I) ? 0 : RAY_ADDRESS_WAIT);
+         } else {
+            ready[v] = t + (is_texture(s, I) ? PREAMBLE_LATENCY : 0);
+         }
+      }
    }
 
    agx_foreach_instr_in_block(block, I) {
-      agx_foreach_ssa_dest(I, d)
+      agx_foreach_ssa_dest(I, d) {
          ready[I->dest[d].value] = 0;
+         if (s->latencies)
+            ready[s->alloc + I->dest[d].value] = 0;
+      }
    }
 
    live_init_block(s, s->live, block);
@@ -1549,11 +1696,16 @@ agx_pressure_schedule(agx_context *ctx)
                  (agx_g15_latency() & AGX_G15_LAT_PLEVEL);
    bool mlevel = early_tex && !ctx->is_preamble &&
                  (agx_g15_latency() & AGX_G15_LAT_MLEVEL);
-   if (plevel || mlevel)
+   bool raylat = early_tex && ctx->key->ray_program && !ctx->early_own_tier &&
+                 (agx_g15_latency() & AGX_G15_LAT_RAYLAT);
+   signed ray_halfregs =
+      RAY_HALFREGS - (ctx->g15_tex_base ? AGX_G15_TEX_BASE_REG + 8 : 0);
+   if (plevel || mlevel || raylat)
       sctx.level = level_create(ctx, memctx);
 
    uint32_t *ready = early_tex && !ctx->is_preamble
-                        ? rzalloc_array(memctx, uint32_t, ctx->alloc)
+                        ? rzalloc_array(memctx, uint32_t,
+                                        (raylat ? 2 : 1) * ctx->alloc)
                         : NULL;
 
    bool ldfree = early_tex && (agx_g15_latency() & AGX_G15_LAT_LDFREE);
@@ -1677,6 +1829,25 @@ agx_pressure_schedule(agx_context *ctx)
 
                sctx.nodes = NULL;
             }
+         }
+
+         /* AGX_G15_LAT=raylat: last, the order that waits least by the
+          * latencies, if it takes less time than this one */
+         if (raylat && !xb) {
+            signed peak;
+            sctx.latencies = true;
+            sctx.nodes = &nodes;
+            sctx.ldfree = true;
+            uint32_t time = block_time(block, &sctx, size, ready, &peak);
+            if (time > 1 &&
+                schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
+                                  ray_halfregs, time)) {
+               ctx->early_past_own = true;
+               if (ctx->out)
+                  ctx->out->latency_blocks++;
+            }
+            sctx.nodes = NULL;
+            sctx.latencies = false;
          }
 
          if (xb) {

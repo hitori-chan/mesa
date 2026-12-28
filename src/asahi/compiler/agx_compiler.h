@@ -575,7 +575,8 @@ typedef struct {
    /* G15, AGX_G15_LAT=fitspill: early_own_tier keeps the early issue within
     * the program's own occupancy tier (agx_pressure_schedule), which sets
     * early_past_own when its budget went past that tier in a program whose
-    * pressure fits the registers.
+    * pressure fits the registers. A ray-unit program that AGX_G15_LAT=raylat
+    * ordered sets it too, and early_own_tier leaves that order out.
     */
    bool early_own_tier;
    bool early_past_own;
