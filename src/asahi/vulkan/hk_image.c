@@ -1694,6 +1694,7 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       UNREACHABLE("todo");
    } else {
       plane->addr = mem->bo->va->addr + *offset_B;
+      plane->metadata_addr = plane->addr + plane->layout.metadata_offset_B;
       plane->map = agx_bo_map(mem->bo) + *offset_B;
       plane->rem = mem->bo->size - (*offset_B);
    }

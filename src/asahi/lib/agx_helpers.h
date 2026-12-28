@@ -606,13 +606,12 @@ agx_calculate_vbo_clamp(uint64_t vbuf, uint32_t elsize_B, uint32_t size_B,
 
 static struct libagx_decompress_args
 agx_fill_decompress_args(struct ail_layout *layout, unsigned layer,
-                         unsigned level, uint64_t ptr, uint64_t images)
+                         unsigned level, uint64_t metadata, uint64_t images)
 {
    return (struct libagx_decompress_args){
       .images = images,
       .tile_uncompressed = ail_tile_mode_uncompressed(layout->format),
-      .metadata = ptr + layout->metadata_offset_B +
-                  layout->level_offsets_compressed_B[level] +
+      .metadata = metadata + layout->level_offsets_compressed_B[level] +
                   (layer * layout->compression_layer_stride_B),
       .metadata_layer_stride_tl = layout->compression_layer_stride_B / 8,
       .metadata_width_tl = ail_metadata_width_tl(layout, level),
@@ -621,21 +620,21 @@ agx_fill_decompress_args(struct ail_layout *layout, unsigned layer,
 }
 
 #undef libagx_decompress
-#define libagx_decompress(context, grid, barrier, layout, layer, level, ptr,   \
-                          images)                                              \
+#define libagx_decompress(context, grid, barrier, layout, layer, level,        \
+                          metadata, images)                                    \
    libagx_decompress_struct(                                                   \
       context, grid, barrier,                                                  \
-      agx_fill_decompress_args(layout, layer, level, ptr, images),             \
+      agx_fill_decompress_args(layout, layer, level, metadata, images),        \
       util_logbase2(layout->sample_count_sa))
 
 /* G15's kernel takes the same arguments, and the pixel size a multisampled
  * image's store needs */
 static struct libagx_decompress_g15_args
 agx_fill_decompress_args_g15(struct ail_layout *layout, unsigned layer,
-                             unsigned level, uint64_t ptr, uint64_t images)
+                             unsigned level, uint64_t metadata, uint64_t images)
 {
    struct libagx_decompress_args a =
-      agx_fill_decompress_args(layout, layer, level, ptr, images);
+      agx_fill_decompress_args(layout, layer, level, metadata, images);
 
    return (struct libagx_decompress_g15_args){
       .images = a.images,
@@ -650,10 +649,10 @@ agx_fill_decompress_args_g15(struct ail_layout *layout, unsigned layer,
 
 #undef libagx_decompress_g15
 #define libagx_decompress_g15(context, grid, barrier, layout, layer, level,    \
-                              ptr, images)                                     \
+                              metadata, images)                                \
    libagx_decompress_g15_struct(                                               \
       context, grid, barrier,                                                  \
-      agx_fill_decompress_args_g15(layout, layer, level, ptr, images),         \
+      agx_fill_decompress_args_g15(layout, layer, level, metadata, images),    \
       util_logbase2(layout->sample_count_sa))
 
 struct agx_border_packed;
