@@ -496,6 +496,11 @@ a3_reg(struct a3 *a, unsigned op, agx_index idx, uint32_t mods, uint32_t prefer,
    if (!c)
       a3_fail(a, "no case for an operand");
 
+   /* A uniform base's field counts 64-bit words (agx3_reg_dense): it would cut
+    * half 66 to 64 and name another address */
+   if (c->shift == 2 && (idx.value & 3))
+      a3_fail(a, "a uniform base does not start on a 64-bit word");
+
    struct agx3_reg r = {
       .index = idx.value >> 1,
       .half = idx.value & 1,

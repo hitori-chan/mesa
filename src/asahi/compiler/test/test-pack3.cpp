@@ -360,6 +360,22 @@ TEST_F(Pack3, SpecialFunctionUniforms)
    EXPECT_EQ(pack(agx_exp2_to(b, r32(0), agx_neg(u))), "af0254000240b0000100");
 }
 
+#ifndef NDEBUG
+/* A uniform base's field counts 64-bit words: a pair that starts in the middle
+ * of one has no encoding, and is not cut to its neighbour's */
+TEST_F(Pack3, BaseOnA64BitWord)
+{
+   auto load = [&](agx_index base) {
+      return agx_device_load_to(b, r32(0), base, agx_zero(), AGX_FORMAT_I32, 1,
+                                0, 0);
+   };
+
+   EXPECT_NE(pack(load(agx_uniform(64, AGX_SIZE_64))),
+             pack(load(agx_uniform(68, AGX_SIZE_64))));
+   EXPECT_DEATH(pack(load(agx_uniform(66, AGX_SIZE_64))), "64-bit word");
+}
+#endif
+
 /* agx3_mov_imm_bits, which the entry programs' templates write a draw's
  * addresses with, against the packer */
 TEST_F(Pack3, MovImmBits)
