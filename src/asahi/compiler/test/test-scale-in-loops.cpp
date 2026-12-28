@@ -1,0 +1,234 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#include <vector>
+
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+#include "agx_compile.h"
+
+extern "C" {
+#include "agx_nir.h"
+}
+
+#include <gtest/gtest.h>
+
+/* agx_nir_scale_in_loops: which (x + k) * s become x * s + k * s, of which
+ * operands, and which stay. */
+class ScaleInLoops : public testing::Test {
+ protected:
+   ScaleInLoops()
+   {
+      glsl_type_singleton_init_or_ref();
+      _b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                          "scale");
+      b = &_b;
+      before = own(0);
+      scale = nir_unit_test_uniform_input(b, 1, 32, .base = 0);
+   }
+
+   ~ScaleInLoops()
+   {
+      ralloc_free(b->shader);
+      glsl_type_singleton_decref();
+   }
+
+   /* A value of the invocation's own, by its number */
+   nir_def *own(int n)
+   {
+      return nir_unit_test_divergent_input(b, 1, 32, .base = n);
+   }
+
+   void sample(nir_def *x, nir_texop op = nir_texop_txl,
+               nir_tex_src_type type = nir_tex_src_backend1)
+   {
+      nir_tex_instr *tex = nir_tex_instr_create(b->shader, 2);
+      tex->op = op;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] =
+         nir_tex_src_for_ssa(type, nir_vec2(b, x, nir_imm_float(b, 0)));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(b, &tex->instr);
+      nir_unit_test_output(b, &tex->def);
+   }
+
+   /* body gets what steps by 1 in each pass, x */
+   template <typename F> void loop(F body)
+   {
+      nir_variable *x =
+         nir_local_variable_create(b->impl, glsl_float_type(), "x");
+      nir_store_var(b, x, own(1), 1);
+      nir_push_loop(b);
+      {
+         nir_def *now = nir_load_var(b, x);
+         nir_break_if(b, nir_flt_imm(b, now, 0.0));
+         body(now);
+         nir_store_var(b, x, nir_fadd_imm(b, now, 1.0), 1);
+      }
+      nir_pop_loop(b, NULL);
+   }
+
+   bool run()
+   {
+      nir_lower_vars_to_ssa(b->shader);
+      nir_validate_shader(b->shader, "before");
+      bool progress = agx_nir_scale_in_loops(b->shader);
+      nir_validate_shader(b->shader, "after");
+      nir_opt_dce(b->shader);
+      return progress;
+   }
+
+   std::vector<nir_alu_instr *> ops(nir_op op)
+   {
+      std::vector<nir_alu_instr *> all;
+      nir_foreach_block(block, b->impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == op)
+               all.push_back(nir_instr_as_alu(instr));
+         }
+      }
+      return all;
+   }
+
+   /* One ffma x * scale + k * scale, and no sum left but the step's */
+   void check(nir_def *k)
+   {
+      std::vector<nir_alu_instr *> fma = ops(nir_op_ffma);
+      ASSERT_EQ(fma.size(), 1u);
+      EXPECT_EQ(nir_def_instr(fma[0]->src[0].src.ssa)->type,
+                nir_instr_type_phi);
+      EXPECT_EQ(fma[0]->src[1].src.ssa, scale);
+
+      nir_alu_instr *ks = nir_def_as_alu(fma[0]->src[2].src.ssa);
+      EXPECT_EQ(ks->op, nir_op_fmul);
+      EXPECT_EQ(ks->src[0].src.ssa, k);
+      EXPECT_EQ(ks->src[1].src.ssa, scale);
+      EXPECT_EQ(ops(nir_op_fadd).size(), 1u);
+   }
+
+   nir_builder _b, *b;
+   nir_def *before, *scale;
+};
+
+TEST_F(ScaleInLoops, OffsetMadeBeforeTheLoop)
+{
+   loop(
+      [&](nir_def *x) { sample(nir_fmul(b, nir_fadd(b, x, before), scale)); });
+   ASSERT_TRUE(run());
+   check(before);
+}
+
+TEST_F(ScaleInLoops, OperandsTheOtherWayRound)
+{
+   loop(
+      [&](nir_def *x) { sample(nir_fmul(b, scale, nir_fadd(b, before, x))); });
+   ASSERT_TRUE(run());
+   check(before);
+}
+
+TEST_F(ScaleInLoops, OffsetMadeInTheLoop)
+{
+   nir_def *k = NULL;
+
+   loop([&](nir_def *x) {
+      k = nir_fsqrt(b, before);
+      sample(nir_fmul(b, nir_fadd(b, x, k), scale));
+   });
+   ASSERT_TRUE(run());
+   check(k);
+}
+
+TEST_F(ScaleInLoops, OffsetOfAnOuterLoop)
+{
+   loop([&](nir_def *k) {
+      loop([&](nir_def *x) { sample(nir_fmul(b, nir_fadd(b, x, k), scale)); });
+   });
+   ASSERT_TRUE(run());
+   EXPECT_EQ(ops(nir_op_ffma).size(), 1u);
+}
+
+/* What the draw shares of k and the scale are one product, the preamble's */
+TEST_F(ScaleInLoops, SharedFactorGoesToTheScale)
+{
+   nir_def *c = nir_unit_test_uniform_input(b, 1, 32, .base = 1);
+
+   loop([&](nir_def *x) {
+      sample(nir_fmul(b, nir_fadd(b, x, nir_fmul(b, before, c)), scale));
+   });
+   ASSERT_TRUE(run());
+
+   std::vector<nir_alu_instr *> fma = ops(nir_op_ffma);
+   ASSERT_EQ(fma.size(), 1u);
+   nir_alu_instr *ks = nir_def_as_alu(fma[0]->src[2].src.ssa);
+   EXPECT_EQ(ks->src[0].src.ssa, before);
+   nir_alu_instr *cs = nir_def_as_alu(ks->src[1].src.ssa);
+   EXPECT_EQ(cs->src[0].src.ssa, c);
+   EXPECT_EQ(cs->src[1].src.ssa, scale);
+}
+
+TEST_F(ScaleInLoops, NoLoop)
+{
+   sample(nir_fmul(b, nir_fadd(b, own(1), before), scale));
+   EXPECT_FALSE(run());
+}
+
+TEST_F(ScaleInLoops, OffsetThatChanges)
+{
+   loop([&](nir_def *x) {
+      sample(nir_fmul(b, nir_fadd(b, x, nir_fsqrt(b, x)), scale));
+   });
+   EXPECT_FALSE(run());
+}
+
+TEST_F(ScaleInLoops, ScaleThatChanges)
+{
+   loop([&](nir_def *x) {
+      sample(nir_fmul(b, nir_fadd(b, x, before), nir_fsqrt(b, x)));
+   });
+   EXPECT_FALSE(run());
+}
+
+/* All of it is made once: nothing to gain */
+TEST_F(ScaleInLoops, NothingThatSteps)
+{
+   nir_def *y = own(2);
+
+   loop(
+      [&](nir_def *x) { sample(nir_fmul(b, nir_fadd(b, y, before), scale)); });
+   EXPECT_FALSE(run());
+}
+
+TEST_F(ScaleInLoops, GatherStays)
+{
+   loop([&](nir_def *x) {
+      sample(nir_fmul(b, nir_fadd(b, x, before), scale), nir_texop_tg4);
+   });
+   EXPECT_FALSE(run());
+}
+
+/* A LOD is no position, nor what a compare reads beside the sample */
+TEST_F(ScaleInLoops, OnlyPositions)
+{
+   loop([&](nir_def *x) {
+      nir_def *p = nir_fmul(b, nir_fadd(b, x, before), scale);
+      sample(p);
+      nir_unit_test_output(b, p);
+   });
+   EXPECT_FALSE(run());
+}
+
+TEST_F(ScaleInLoops, ExactStays)
+{
+   loop([&](nir_def *x) {
+      b->fp_math_ctrl = nir_fp_exact;
+      nir_def *p = nir_fmul(b, nir_fadd(b, x, before), scale);
+      b->fp_math_ctrl = nir_fp_fast_math;
+      sample(p);
+   });
+   EXPECT_FALSE(run());
+}

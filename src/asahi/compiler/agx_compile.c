@@ -235,6 +235,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"brkcopy", AGX_G15_CF_BRKCOPY, "G15: a conditional break's copies of the loop's results are made before its if, which becomes one instruction with the break, as Apple's (agx_opt_break_copies)"},
    {"groupid", AGX_G15_CF_GROUPID, "G15: a compute shader that reads textures and asks of its workgroup only where it is takes the workgroup's and the local position from the invocation's in the grid, so that its launch may group the invocations otherwise (agx_nir_lower_group_ids)"},
    {"lodfold", AGX_G15_CF_LODFOLD, "G15: an explicit LOD's sampler bias, view minimum and Direct3D step are one add and one max, their sums made ahead, not a conversion, two adds and a max (hk_nir_fold_lod_g15)"},
+   {"loopscale", AGX_G15_CF_LOOPSCALE, "G15: in a loop, a sample's position that is a sum with an offset times a scale, both the same in every pass, is one ffma with the scaled offset, which moves out of the loop where registers allow (agx_nir_scale_in_loops)"},
    {"selchain", AGX_G15_CF_SELCHAIN, "G15: with selneg, the other value may be another select of float ALU results: min(min(|a|, |b|), |c|) as two selects, no third instruction for |c| (agx_optimizer_sel_fmov)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
@@ -6855,6 +6856,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     */
    nir_opt_reassociate_loop(
       nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic);
+
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_LOOPSCALE))
+      NIR_PASS(_, nir, agx_nir_scale_in_loops);
 
    /* Lower fmin/fmax before optimizing preambles so we can see across uniform
     * expressions. Do it after nir_opt_reassociate because nir_opt_reassociate

@@ -41,6 +41,7 @@ bool agx_nir_opt_one_trip_loops(struct nir_shader *s, bool unroll_outer,
 bool agx_nir_opt_unread_phis(struct nir_shader *s);
 void agx_nir_mark_unread_phis(struct nir_shader *s);
 bool agx_nir_unroll_shared_loops(struct nir_shader *s);
+bool agx_nir_scale_in_loops(struct nir_shader *s);
 bool agx_nir_unswitch_loops(struct nir_shader *s);
 bool agx_nir_lower_group_ids(struct nir_shader *s);
 bool agx_nir_branch_selects(struct nir_shader *s);
