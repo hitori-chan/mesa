@@ -323,3 +323,70 @@ TEST_F(ScaleInLoops, PartsThatSomethingElseReads)
    }
    EXPECT_FALSE(run());
 }
+
+/* What steps off the same x takes its product once: a march's four samples a
+ * pass, the first at x itself
+ */
+TEST_F(ScaleInLoops, StepsShareTheProduct)
+{
+   nir_def *c[] = {nir_unit_test_uniform_input(b, 1, 32, .base = 1),
+                   nir_unit_test_uniform_input(b, 1, 32, .base = 2)};
+
+   loop([&](nir_def *x) {
+      sample(nir_fmul(b, x, scale));
+      sample(nir_fmul(b, nir_fadd(b, x, before), scale));
+      for (nir_def *k : c)
+         sample(nir_fmul(b, nir_fadd(b, x, nir_fmul(b, before, k)), scale));
+   });
+   ASSERT_TRUE(run());
+   nir_opt_copy_prop(b->shader);
+   nir_opt_cse(b->shader);
+   nir_opt_dce(b->shader);
+
+   std::vector<nir_alu_instr *> fma = ops(nir_op_ffma);
+   ASSERT_EQ(fma.size(), 3u);
+   nir_def *product = fma[0]->src[2].src.ssa;
+   for (nir_alu_instr *step : fma) {
+      EXPECT_EQ(step->src[0].src.ssa, before);
+      EXPECT_EQ(step->src[2].src.ssa, product);
+   }
+   EXPECT_EQ(nir_def_as_alu(product)->op, nir_op_fmul);
+
+   /* x * scale, and each c * scale */
+   EXPECT_EQ(ops(nir_op_fmul).size(), 3u);
+}
+
+/* Without a sample at x itself, the product is made for the two */
+TEST_F(ScaleInLoops, TwoStepsShareAProduct)
+{
+   nir_def *c = nir_unit_test_uniform_input(b, 1, 32, .base = 1);
+
+   loop([&](nir_def *x) {
+      sample(nir_fmul(b, nir_fadd(b, x, before), scale));
+      sample(nir_fmul(b, nir_fadd(b, x, nir_fmul(b, before, c)), scale));
+   });
+   ASSERT_TRUE(run());
+   nir_opt_copy_prop(b->shader);
+   nir_opt_cse(b->shader);
+   nir_opt_dce(b->shader);
+
+   std::vector<nir_alu_instr *> fma = ops(nir_op_ffma);
+   ASSERT_EQ(fma.size(), 2u);
+   EXPECT_EQ(fma[0]->src[2].src.ssa, fma[1]->src[2].src.ssa);
+}
+
+/* Offsets the whole draw knows are its preamble's, and need no product */
+TEST_F(ScaleInLoops, UniformOffsetsShareNothing)
+{
+   nir_def *k[] = {nir_unit_test_uniform_input(b, 1, 32, .base = 1),
+                   nir_unit_test_uniform_input(b, 1, 32, .base = 2)};
+
+   loop([&](nir_def *x) {
+      for (nir_def *offset : k)
+         sample(nir_fmul(b, nir_fadd(b, x, offset), scale));
+   });
+   ASSERT_TRUE(run());
+
+   for (nir_alu_instr *sum : ops(nir_op_ffma))
+      EXPECT_EQ(nir_def_instr(sum->src[0].src.ssa)->type, nir_instr_type_phi);
+}
