@@ -241,6 +241,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"selchain", AGX_G15_CF_SELCHAIN, "G15: with selneg, the other value may be another select of float ALU results: min(min(|a|, |b|), |c|) as two selects, no third instruction for |c| (agx_optimizer_sel_fmov)"},
    {"scalelin", AGX_G15_CF_SCALELIN, "G15: (x * v + c) * u, v and u the draw's constants and c a power of two, is x * (u * v) + u * c, one instruction, its factors the preamble's: a position rebuilt from a pixel's place and a depth (agx_nir_scale_linear)"},
    {"sqrtadd", AGX_G15_CF_SQRTADD, "G15: sqrt(x) + c is one ffma of x's reciprocal root, x and c, as Apple's, not a multiply and an add, in compute shaders"},
+   {"diffs", AGX_G15_CF_DIFFS, "G15: t - (z + d) in a block that has t - z is that less d, one instruction, as the samples of a march's step against the ray's depth (agx_nir_share_differences)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -6945,6 +6946,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
          NIR_PASS(_, nir, nir_opt_cse);
       }
    }
+
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_DIFFS) && !agrees)
+      NIR_PASS(_, nir, agx_nir_share_differences);
 
    if (g15 && (agx_g15_cf() & AGX_G15_CF_LOOPSCALE) && !agrees)
       NIR_PASS(_, nir, agx_nir_scale_in_loops);
