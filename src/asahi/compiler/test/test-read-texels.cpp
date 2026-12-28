@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-2.0-only
  */
 
+#include <array>
 #include <functional>
 #include <random>
 #include <vector>
@@ -105,12 +106,21 @@ class ReadTexels : public testing::Test {
    }
 
    struct texture {
-      unsigned w = 640, h = 400;
+      unsigned w = 640, h = 400, beyond = 0;
       uint64_t address = 0x2f26550000;
       struct agx_texture_g15_packed tex;
       struct agx_sampler_packed smp;
 
-      texture(unsigned w_ = 640, unsigned h_ = 400) : w(w_), h(h_)
+      /* Texels from one row to the next: a multiple of 16 bytes, and what the
+       * driver leaves beyond the width
+       */
+      unsigned row() const
+      {
+         return align(w, 8) + beyond;
+      }
+
+      texture(unsigned w_ = 640, unsigned h_ = 400, unsigned beyond_ = 0)
+          : w(w_), h(h_), beyond(beyond_)
       {
          plain(
             [](struct AGX_TEXTURE_G15 &) {}, [](struct AGX_SAMPLER &) {});
@@ -120,7 +130,7 @@ class ReadTexels : public testing::Test {
       {
          struct AGX_TEXTURE_G15 c = {AGX_TEXTURE_G15_header};
          c.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
-         c.layout = AGX_LAYOUT_GPU;
+         c.layout = AGX_LAYOUT_LINEAR;
          c.channels = AGX_CHANNELS_R16;
          c.type = AGX_TEXTURE_TYPE_UNORM;
          c.swizzle_r = AGX_CHANNEL_R;
@@ -129,8 +139,7 @@ class ReadTexels : public testing::Test {
          c.swizzle_a = AGX_CHANNEL_1;
          c.width = w;
          c.height = h;
-         c.depth = 1;
-         c.page_aligned_layers = true;
+         c.stride = row() * 2 - 16;
          c.address = address;
          t(c);
          AGX_TEXTURE_G15_pack(tex.opaque, &c);
@@ -237,16 +246,9 @@ class ReadTexels : public testing::Test {
       return at;
    }
 
-   /* The order's definition: tiles of 128 x 64 row by row, x's bits first */
    static int64_t order(const texture &t, unsigned x, unsigned y)
    {
-      unsigned in = 0;
-      for (unsigned i = 0; i < 7; ++i) {
-         in |= ((x >> i) & 1) << (2 * i);
-         if (i < 6)
-            in |= ((y >> i) & 1) << (2 * i + 1);
-      }
-      return ((y / 64) * DIV_ROUND_UP(t.w, 128) + x / 128) * 8192 + in;
+      return (int64_t)y * t.row() + x;
    }
 
    nir_shader_compiler_options options;
@@ -260,15 +262,21 @@ TEST_F(ReadTexels, EveryBitOfThePlace)
    ASSERT_TRUE(pass());
 
    std::minstd_rand rng(1);
-   for (auto [w, h] : {std::pair<unsigned, unsigned>{640, 400},
-                       {128, 64},
-                       {756, 473},
-                       {129, 65},
-                       {2048, 2048},
-                       {16384, 256},
-                       {256, 16384},
-                       {2560, 1600}}) {
-      texture t(w, h);
+   for (auto [w, h, beyond] : {std::array<unsigned, 3>{640, 400, 0},
+                               {1, 1, 0},
+                               {1, 1, 56},
+                               {7, 3, 24},
+                               {9, 5, 0},
+                               {128, 64, 0},
+                               {756, 473, 8},
+                               {1000, 300, 24},
+                               {129, 65, 1000},
+                               {2048, 2048, 0},
+                               {16384, 256, 0},
+                               {8, 256, 16376},
+                               {256, 16384, 0},
+                               {2560, 1600, 0}}) {
+      texture t(w, h, beyond);
 
       for (unsigned i = 0; i < 24; ++i) {
          unsigned x = i < 14 ? MIN2((1u << i), w - 1) : rng() % w;
@@ -447,7 +455,8 @@ TEST_F(ReadTexels, OtherDescriptorsGoToTheTextureUnit)
    EXPECT_GE(tex([](T &c) { c.dimension = AGX_TEXTURE_DIMENSION_2D; }), 0);
    EXPECT_GE(tex([](T &c) { c.swizzle_g = AGX_CHANNEL_1; }), 0);
    EXPECT_EQ(tex([](T &c) { c.dimension = AGX_TEXTURE_DIMENSION_CUBE; }), -1);
-   EXPECT_EQ(tex([](T &c) { c.layout = AGX_LAYOUT_LINEAR; }), -1);
+   EXPECT_EQ(tex([](T &c) { c.layout = AGX_LAYOUT_TWIDDLED; }), -1);
+   EXPECT_EQ(tex([](T &c) { c.layout = AGX_LAYOUT_GPU; }), -1);
    EXPECT_EQ(tex([](T &c) { c.layout = AGX_LAYOUT_INTERCHANGE; }), -1);
    EXPECT_EQ(tex([](T &c) { c.channels = AGX_CHANNELS_R32; }), -1);
    EXPECT_EQ(tex([](T &c) { c.type = AGX_TEXTURE_TYPE_FLOAT; }), -1);
@@ -457,8 +466,31 @@ TEST_F(ReadTexels, OtherDescriptorsGoToTheTextureUnit)
    EXPECT_EQ(tex([](T &c) { c.compressed = true; }), -1);
    EXPECT_EQ(tex([](T &c) { c.mode = AGX_IMAGE_MODE_SPARSE; }), -1);
    EXPECT_EQ(tex([](T &c) { c.samples = 1; }), -1);
-   EXPECT_EQ(tex([](T &c) { c.width = 127; }), -1);
-   EXPECT_EQ(tex([](T &c) { c.height = 63; }), -1);
+   EXPECT_GE(tex([](T &c) {
+                c.stride = 32768 - 16;
+                c.height = 256;
+             }),
+             0);
+   EXPECT_EQ(tex([](T &c) {
+                c.stride = 32768 - 16;
+                c.height = 257;
+             }),
+             -1);
+   EXPECT_EQ(tex([](T &c) {
+                c.stride = 32768;
+                c.height = 1;
+             }),
+             -1);
+   for (unsigned stride : {0x40000, 0x80000, 0xFFFF0}) {
+      for (unsigned height : {1, 8192}) {
+         EXPECT_EQ(tex([=](T &c) {
+                      c.stride = stride;
+                      c.height = height;
+                   }),
+                   -1)
+            << stride << ", " << height;
+      }
+   }
 
    EXPECT_GE(smp([](S &c) { c.mip_filter = AGX_MIP_FILTER_LINEAR; }), 0);
    EXPECT_EQ(smp([](S &c) { c.magnify = AGX_FILTER_LINEAR; }), -1);
