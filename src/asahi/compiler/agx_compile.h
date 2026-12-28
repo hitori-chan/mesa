@@ -547,6 +547,17 @@ struct agx_shader_key {
     */
    bool vs_prolog;
 
+   /* Set for a compute-form program of a stage that places vertices (a vertex
+    * shader before a geometry or tessellation stage, a mesh shader). Two
+    * shaders that share a position's arithmetic must agree on it (an equal
+    * depth test), so what changes its last bits stays out, as it does by the
+    * stage of the others.
+    */
+   bool places_vertices;
+
+   /* Set for a ray-tracing pipeline's kernel, large and spilled as it is */
+   bool rt_kernel;
+
    union {
       struct agx_fs_shader_key fs;
    };

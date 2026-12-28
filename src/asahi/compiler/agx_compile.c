@@ -238,6 +238,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"loopscale", AGX_G15_CF_LOOPSCALE, "G15: in a loop, a sample's position that is a sum with an offset times a scale, both the same in every pass, is one ffma with the scaled offset, which moves out of the loop where registers allow (agx_nir_scale_in_loops)"},
    {"phimod", AGX_G15_CF_PHIMOD, "G15: a phi of absolute values or of negations is one of the values, the modifier behind it, where a float op reads it for free (agx_nir_opt_phi_mods)"},
    {"selchain", AGX_G15_CF_SELCHAIN, "G15: with selneg, the other value may be another select of float ALU results: min(min(|a|, |b|), |c|) as two selects, no third instruction for |c| (agx_optimizer_sel_fmov)"},
+   {"scalelin", AGX_G15_CF_SCALELIN, "G15: (x * v + c) * u, v and u the draw's constants and c a power of two, is x * (u * v) + u * c, one instruction, its factors the preamble's: a position rebuilt from a pixel's place and a depth (agx_nir_scale_linear)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -6691,9 +6692,25 @@ agx_nir_share_add_imms(nir_shader *nir)
    return progress;
 }
 
+/*
+ * Whether another shader may have to come to the same position or depth, bit
+ * for bit, for an equal depth test: what rounds the arithmetic otherwise in
+ * the one and not the other stays out.
+ */
+static bool
+agx_agrees_on_position(const nir_shader *nir, const struct agx_shader_key *key)
+{
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      return nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+
+   return key->places_vertices ||
+          !mesa_shader_stage_is_compute(nir->info.stage);
+}
+
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
-                 uint8_t *ts_count, uint8_t *ss_count, bool g15, bool *ahead)
+                 uint8_t *ts_count, uint8_t *ss_count, bool g15, bool agrees,
+                 bool rt_kernel, bool *ahead)
 {
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -6869,7 +6886,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
    nir_opt_reassociate_loop(
       nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic);
 
-   if (g15 && (agx_g15_cf() & AGX_G15_CF_LOOPSCALE))
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_SCALELIN) && !agrees && !rt_kernel) {
+      progress = false;
+      NIR_PASS(progress, nir, agx_nir_scale_linear);
+
+      if (progress) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_cse);
+      }
+   }
+
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_LOOPSCALE) && !agrees)
       NIR_PASS(_, nir, agx_nir_scale_in_loops);
 
    if (g15 && (agx_g15_cf() & AGX_G15_CF_PHIMOD))
@@ -8578,7 +8607,8 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,
       (!preamble || !key->promote_textures) ? NULL : &info->texture_state_count,
       (!preamble || !key->promote_textures) ? NULL : &info->sampler_state_count,
-      key->dev.gpu_generation >= 15, ahead);
+      key->dev.gpu_generation >= 15, agx_agrees_on_position(nir, key),
+      key->rt_kernel, ahead);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->dev.gpu_generation >= 15 && agx_one_sample_g15(key)) {
