@@ -4088,6 +4088,19 @@ a3_tex_fill_gap(agx_block *block, agx_instr *I)
    return false;
 }
 
+/* wordgap: whether I packs a word of its own behind its coordinates (a level,
+ * a bias, an offset, a minimum, a compare's reference), which then stands
+ * between the last coordinate's writer and the read. Apple's do so: ffma cr0,
+ * ffma cr1, pack_smpir2 cr3, texture_sample in Cyberpunk 2077's compute
+ * shaders. */
+static bool
+a3_tex_packs_word(const agx_instr *I)
+{
+   return (agx_g15_texops() & AGX_G15_TEXOPS_WORDGAP) &&
+          (a3_tex_lod_word(I) || a3_tex_offset_in_word(I) ||
+           a3_tex_minlod(I) || I->shadow);
+}
+
 /* direct: the last writer of register R, slot's word, writes the cr. Not
  * across a pixel fence: a fragment's crs are written after its wait for 0x200
  * (agx_emit_tex; before it, neighbouring primitives read each other's
@@ -4111,6 +4124,7 @@ a3_tex_direct(agx_context *ctx, agx_block *block, agx_instr *I, unsigned slot,
          if (a3_cr_producer(J, direct) && J->dest[0].value == R &&
              a3_takes_cr(J, cr, ctx->scratch_size_B) &&
              (between > 0 || a3_cr_iproducer(J) || a3_cr_snext(J) ||
+              a3_tex_packs_word(I) ||
               ((agx_g15_texops() & AGX_G15_TEXOPS_FILLGAP) &&
                a3_tex_fill_gap(block, I)))) {
             J->g15_cr_dst = cr + 1;
