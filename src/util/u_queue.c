@@ -320,8 +320,9 @@ util_queue_thread_func(void *input)
    /* signal remaining jobs if all threads are being terminated */
    mtx_lock(&queue->lock);
    if (queue->num_threads == 0) {
-      for (unsigned i = queue->read_idx; i != queue->write_idx;
-           i = (i + 1) % queue->max_jobs) {
+      /* By their count: both indices are the same where the queue is full */
+      for (unsigned n = queue->num_queued, i = queue->read_idx; n;
+           n--, i = (i + 1) % queue->max_jobs) {
          if (queue->jobs[i].job) {
             if (queue->jobs[i].fence)
                util_queue_fence_signal(queue->jobs[i].fence);
@@ -330,6 +331,9 @@ util_queue_thread_func(void *input)
       }
       queue->read_idx = queue->write_idx;
       queue->num_queued = 0;
+
+      /* Nobody else makes room for those who wait to add a job */
+      cnd_broadcast(&queue->has_space_cond);
    }
    mtx_unlock(&queue->lock);
    return 0;
@@ -609,6 +613,13 @@ util_queue_add_job_locked(struct util_queue *queue,
             util_perfetto_thread_flush();
             cnd_wait(&queue->has_space_cond, &queue->lock);
          }
+
+         /* The threads ended meanwhile: as above */
+         if (queue->num_threads == 0) {
+            if (fence)
+               util_queue_fence_signal(fence);
+            return;
+         }
       }
    }
 
@@ -660,8 +671,8 @@ util_queue_drop_job(struct util_queue *queue, struct util_queue_fence *fence)
       return;
 
    mtx_lock(&queue->lock);
-   for (unsigned i = queue->read_idx; i != queue->write_idx;
-        i = (i + 1) % queue->max_jobs) {
+   for (unsigned n = queue->num_queued, i = queue->read_idx; n;
+        n--, i = (i + 1) % queue->max_jobs) {
       if (queue->jobs[i].fence == fence) {
          if (queue->jobs[i].cleanup)
             queue->jobs[i].cleanup(queue->jobs[i].job, queue->global_data, -1);
