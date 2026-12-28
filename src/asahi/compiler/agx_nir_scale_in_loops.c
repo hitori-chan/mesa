@@ -92,7 +92,78 @@ is_coordinate(nir_src *use)
    return false;
 }
 
-/* Whether samples alone read it, for a coordinate */
+static bool
+is_exact(const nir_alu_instr *alu, nir_op op)
+{
+   return alu->op == op && (alu->fp_math_ctrl & nir_fp_exact) == nir_fp_exact;
+}
+
+/* The one op that reads a value, or NULL */
+static nir_alu_instr *
+sole_reader(nir_def *def)
+{
+   if (!list_is_singular(&def->uses))
+      return NULL;
+
+   nir_src *use = list_first_entry(&def->uses, nir_src, use_link);
+   if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_alu)
+      return NULL;
+
+   return nir_instr_as_alu(nir_src_use_instr(use));
+}
+
+/* A position in texels, which agx_nir_read_texels adds its constant to */
+static bool
+is_in_texels(const nir_alu_instr *mul)
+{
+   nir_alu_instr *add =
+      is_exact(mul, nir_op_fmul) ? sole_reader((nir_def *)&mul->def) : NULL;
+
+   if (!add || !is_exact(add, nir_op_fadd))
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      if (nir_src_is_const(add->src[i].src) &&
+          nir_src_comp_as_float(add->src[i].src, add->src[i].swizzle[0]) ==
+             AGX_TEXEL_PLACE)
+         return true;
+   }
+
+   return false;
+}
+
+/* A position less its floor, which goes nowhere but into texels */
+static bool
+is_repeated(const nir_alu_instr *sub)
+{
+   nir_alu_instr *mul =
+      is_exact(sub, nir_op_fadd) ? sole_reader((nir_def *)&sub->def) : NULL;
+
+   return mul && is_in_texels(mul);
+}
+
+/* Whether the op begins a texel's place as agx_nir_read_texels makes it where a
+ * sample was: the position in texels, or for a sampler that repeats the
+ * position less its floor first. A program's own floor of the position may be
+ * the same op by now, so each value on the way has one reader.
+ */
+static bool
+is_texel_place(const nir_alu_instr *alu)
+{
+   if (is_exact(alu, nir_op_ffloor)) {
+      nir_alu_instr *neg = sole_reader((nir_def *)&alu->def);
+      nir_alu_instr *sub =
+         neg && neg->op == nir_op_fneg ? sole_reader(&neg->def) : NULL;
+
+      return sub && is_repeated(sub);
+   }
+
+   return is_repeated(alu) || is_in_texels(alu);
+}
+
+/* Whether samples alone read it, for a coordinate, or the loads of their texels
+ * by address
+ */
 static bool
 is_position(nir_def *def)
 {
@@ -103,6 +174,9 @@ is_position(nir_def *def)
       nir_instr *instr = nir_src_use_instr(use);
       if (instr->type == nir_instr_type_alu) {
          nir_alu_instr *alu = nir_instr_as_alu(instr);
+
+         if (is_texel_place(alu))
+            continue;
 
          if (!nir_op_is_vec_or_mov(alu->op) || !is_position(&alu->def))
             return false;
