@@ -220,6 +220,17 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
    };
 }
 
+/* Before the buffers are lowered and after: most loops that take turns by a
+ * value from a buffer show only then that no store can change it */
+static void
+preprocess_nir(const struct agx_device *dev, nir_shader *nir)
+{
+   if (agx_preprocess_nir_for(nir, dev->params.gpu_generation)) {
+      perf_debug_dev(dev, "No turns: a loop of a %s shader",
+                     _mesa_shader_stage_to_string(nir->info.stage));
+   }
+}
+
 void
 hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 {
@@ -299,7 +310,7 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    NIR_PASS(_, nir, hk_nir_lower_ray_queries, rq);
 
    /* Optimize but allow copies because we haven't lowered them yet */
-   agx_preprocess_nir(nir);
+   preprocess_nir(&pdev->dev, nir);
 
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, nir, nir_lower_var_copies);
@@ -2511,7 +2522,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
             dev->dev.params.gpu_generation >= 15);
 
    hk_vectorize_constant_loads(nir, g15);
-   agx_preprocess_nir(nir);
+   preprocess_nir(&dev->dev, nir);
 
    nir_opt_peephole_select_options peephole_select_options = {
       .limit = 0,

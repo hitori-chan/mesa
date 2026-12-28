@@ -329,6 +329,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"pretry", AGX_G15_LAT_PRETRY, "G15: a preamble the allocator cannot fit is scheduled again with less of the file (120, then 88 halves) before it is dropped"},
    {"shrink", AGX_G15_LAT_SHRINK, "a vector load reads only the words its readers use, from the first of them, as Apple's (nir_opt_shrink_vectors in agx_optimize_loop_nir)"},
    {"licm",   AGX_G15_LAT_LICM, "G15: arithmetic a loop does the same in every pass done once before it, while the loop's registers stay within the program's peak or its occupancy tier (agx_opt_loop_motion)"},
+   {"turns",  AGX_G15_LAT_TURNS, "G15: a loop whose subgroup takes turns by a value (x == readFirstInvocation(x)) runs every invocation's own in each pass (agx_nir_opt_turns)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -8108,11 +8109,13 @@ lower_short_array_loads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
-void
-agx_preprocess_nir(nir_shader *nir)
+bool
+agx_preprocess_nir_for(nir_shader *nir, unsigned gpu_generation)
 {
    if (!nir)
-      return;
+      return false;
+
+   bool turns = false;
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
@@ -8153,6 +8156,14 @@ agx_preprocess_nir(nir_shader *nir)
     */
    agx_optimize_loop_nir(nir);
 
+   /* Before anything asks whether a handle or an index is the subgroup's */
+   if (gpu_generation >= 15 && (agx_g15_latency() & AGX_G15_LAT_TURNS)) {
+      NIR_PASS(turns, nir, agx_nir_opt_turns);
+
+      if (turns)
+         agx_optimize_loop_nir(nir);
+   }
+
    /* Lower idiv after an optimization loop so we can constant fold more before
     * nir_opt_idiv_const.
     */
@@ -8180,6 +8191,14 @@ agx_preprocess_nir(nir_shader *nir)
    NIR_PASS(_, nir, nir_opt_sink, move_all);
    NIR_PASS(_, nir, nir_opt_move, move_all);
    NIR_PASS(_, nir, agx_nir_lower_shared_bitsize);
+
+   return turns;
+}
+
+void
+agx_preprocess_nir(nir_shader *nir)
+{
+   agx_preprocess_nir_for(nir, 0);
 }
 
 /* AGX_G15_LAT=tgidx: a threadgroup address u2u16(c << k) (k 1-4: an ishl,

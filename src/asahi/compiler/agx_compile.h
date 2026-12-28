@@ -566,6 +566,10 @@ struct agx_shader_key {
 uint64_t agx_gather_texcoords(nir_shader *nir);
 
 void agx_preprocess_nir(nir_shader *nir);
+
+/* As that, with what a generation gains by alone. Returns whether a loop's
+ * turns were taken off it (agx_nir_opt_turns). */
+bool agx_preprocess_nir_for(nir_shader *nir, unsigned gpu_generation);
 bool agx_nir_lower_discard_zs_emit(nir_shader *s);
 bool agx_nir_lower_stencil_only_g15(nir_shader *s);
 bool agx_nir_lower_late_tests_g15(nir_shader *s);
