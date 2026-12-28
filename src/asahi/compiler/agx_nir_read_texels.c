@@ -290,7 +290,7 @@ read_axis(nir_builder *b, nir_def *p, nir_def *repeat, nir_def *size,
    nir_def *fract = nir_fadd(b, p, nir_fneg(b, nir_ffloor(b, p)));
    p = nir_bcsel(b, repeat, fract, p);
 
-   nir_def *at = nir_fadd_imm(b, nir_fmul(b, p, size), WHOLE_F - 0.25);
+   nir_def *at = nir_fadd_imm(b, nir_fmul(b, p, size), AGX_TEXEL_PLACE);
    return nir_umin(b, nir_imax_imm(b, at, WHOLE), last);
 }
 

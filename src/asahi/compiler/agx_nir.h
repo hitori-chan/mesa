@@ -19,6 +19,11 @@ struct nir_tex_instr;
  * (G15's, 0 to 4), without it in elements */
 #define AGX_MEM_BYTE_SHIFT 8
 
+/* What agx_nir_read_texels adds to a position in texels: 2^22 - 1/4, so that
+ * twice the texel is in the sum's low bits
+ */
+#define AGX_TEXEL_PLACE 4194303.75
+
 bool agx_nir_lower_address(struct nir_shader *shader, bool byte_index);
 bool agx_nir_lower_algebraic_late(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
