@@ -130,6 +130,29 @@ libagx_increment_cs_invocations(global uint *grid, global uint32_t *statistic,
    *statistic += local_size_threads * grid[0] * grid[1] * grid[2];
 }
 
+/* An indirect dispatch's grid as an indirect-local launch reads it: threads,
+ * then the workgroup, the tile where the grid is one slice of at least
+ * min_threads and the application's otherwise. In a grid of at most half the
+ * tile's rows, two tiles side by side are one (hk_launch_tile). */
+KERNEL(1)
+libagx_regroup_indirect(global uint32_t *out, constant uint32_t *groups,
+                        uint32_t size_x, uint32_t size_y, uint32_t size_z,
+                        uint32_t tile_x, uint32_t tile_y, uint32_t min_threads)
+{
+   uint3 threads = (uint3)(groups[0] * size_x, groups[1] * size_y,
+                           groups[2] * size_z);
+   bool tile = threads.z == 1 && threads.y > 1 &&
+               (ulong)threads.x * threads.y >= min_threads;
+   bool wide = threads.y <= tile_y / 2;
+
+   out[0] = threads.x;
+   out[1] = threads.y;
+   out[2] = threads.z;
+   out[3] = tile ? (wide ? tile_x * 2 : tile_x) : size_x;
+   out[4] = tile ? (wide ? tile_y / 2 : tile_y) : size_y;
+   out[5] = tile ? 1 : size_z;
+}
+
 KERNEL(32)
 libagx_write_u32s(constant struct libagx_imm_write *p)
 {

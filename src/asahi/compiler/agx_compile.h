@@ -273,6 +273,9 @@ struct agx_shader_info {
     * (255 at most) */
    uint8_t loop_gathers;
 
+   /* A compute shader reads textures in a loop */
+   bool loop_reads;
+
    /* There may be constants in the binary. The driver must map these to uniform
     * registers as specified hre.
     */

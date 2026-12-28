@@ -202,6 +202,14 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size, ordered);
 }
 
+/* 512 threads: 8x64, 16x32 where the grid has no more rows than that, so that
+ * no workgroup is a partial one */
+static struct agx_workgroup
+hk_launch_tile(unsigned rows)
+{
+   return rows <= 32 ? agx_workgroup(16, 32, 1) : agx_workgroup(8, 64, 1);
+}
+
 /*
  * G15: the workgroup a launch takes, 8x64 where the shader cannot tell it from
  * its own (any_workgroup_size). The hardware deals a workgroup's invocations to
@@ -212,8 +220,9 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
  *
  * The application's shape stays for a grid of slices, for one too small to keep
  * the cores level to its end, for an indirect one, whose counts the hardware
- * multiplies by the launch's own shape, and for the ray unit's kernels, whose
- * threads a core are capped by memory a workgroup (hk_residency_pad). A kernel
+ * multiplies by the launch's own shape (hk_regroup_indirect), and for the ray
+ * unit's kernels, whose threads a core are capped by memory a workgroup
+ * (hk_residency_pad). A kernel
  * capped for its gathers (hk_gather_cap) keeps its workgroup's threads, which
  * that memory was sized by, and takes the 8 columns.
  * HK_PERFTEST=noregroup keeps it always.
@@ -222,14 +231,14 @@ static struct agx_workgroup
 hk_launch_workgroup(struct hk_device *dev, const struct agx_shader_info *info,
                     struct agx_grid grid, struct agx_workgroup wg)
 {
-   struct agx_workgroup tile = agx_workgroup(8, 64, 1);
-   unsigned threads = agx_workgroup_threads(tile);
-   const unsigned min_groups_per_core = 32;
-
    if (dev->dev.params.gpu_generation < 15 || HK_PERF(dev, NOREGROUP) ||
        !info->any_workgroup_size || info->uses_ray_unit ||
        agx_is_indirect(grid))
       return wg;
+
+   struct agx_workgroup tile = hk_launch_tile(grid.count[1]);
+   unsigned threads = agx_workgroup_threads(tile);
+   const unsigned min_groups_per_core = 32;
 
    if (wg.y == 1 || wg.z != 1 || agx_workgroup_threads(wg) >= threads ||
        grid.count[1] == 1 || grid.count[2] != 1 ||
@@ -250,6 +259,42 @@ hk_launch_workgroup(struct hk_device *dev, const struct agx_shader_info *info,
       return wg;
 
    return tile;
+}
+
+/*
+ * G15: the same for an indirect dispatch, whose counts only the GPU knows: a
+ * kernel ahead of it writes the invocations and the workgroup an indirect-local
+ * launch reads, as Metal's driver-tg-opt (AGXMetalG15X_M1_273:
+ * insertIndirectTGOptKernel 0x24dc35c58). The launch then waits for that kernel,
+ * so only where a shader's texture reads in a loop are worth the wait.
+ */
+static struct agx_grid
+hk_regroup_indirect(struct hk_cmd_buffer *cmd,
+                    const struct agx_shader_info *info, struct agx_grid grid,
+                    struct agx_workgroup wg)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct agx_workgroup tile = hk_launch_tile(64);
+   const unsigned min_groups_per_core = 32;
+
+   if (dev->dev.params.gpu_generation < 15 || HK_PERF(dev, NOREGROUP) ||
+       grid.mode != AGX_CDM_MODE_INDIRECT_GLOBAL || !info->any_workgroup_size || info->uses_ray_unit || !info->loop_reads ||
+       hk_gather_cap(dev, info) || wg.y == 1 || wg.z != 1 ||
+       agx_workgroup_threads(wg) >= agx_workgroup_threads(tile) ||
+       agx_occupancy_for_register_count(info->nr_gprs).max_threads <
+          agx_workgroup_threads(tile))
+      return grid;
+
+   uint64_t addr = hk_pool_alloc(cmd, 6 * sizeof(uint32_t), 16).gpu;
+   if (!addr)
+      return grid;
+
+   libagx_regroup_indirect(cmd, agx_1d(1), AGX_BARRIER_ALL, addr, grid.ptr,
+                           wg.x, wg.y, wg.z, tile.x, tile.y,
+                           agx_workgroup_threads(tile) * min_groups_per_core *
+                              agx_get_num_cores(&dev->dev));
+
+   return agx_grid_indirect_local(addr);
 }
 
 /* A direct grid counts workgroups, unless in_threads: invocations, the last
@@ -290,6 +335,7 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
    if (!in_threads && !cmd->in_meta) {
       local_size = hk_launch_workgroup(hk_cmd_buffer_device(cmd), &s->b.info,
                                        grid, local_size);
+      grid = hk_regroup_indirect(cmd, &s->b.info, grid, local_size);
    }
 
    /* vk_meta's dispatches keep their order: its operations are hk's own. A
