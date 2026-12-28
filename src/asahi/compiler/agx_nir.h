@@ -50,6 +50,7 @@ bool agx_nir_lower_group_ids(struct nir_shader *s);
 bool agx_nir_branch_selects(struct nir_shader *s);
 bool agx_nir_join_compares(struct nir_shader *s);
 bool agx_nir_hoist_join_reads(struct nir_shader *s);
+bool agx_nir_scale_linear(struct nir_shader *s);
 bool agx_nir_lower_fminmax(struct nir_shader *s);
 bool agx_nir_lower_tile_raw(struct nir_shader *s, unsigned nr_samples);
 struct nir_def *agx_nir_unpack_isa_format(struct nir_builder *b,

@@ -14,7 +14,8 @@
 
 /* A shader run for one invocation: ALU, ifs, loops and phis, its inputs
  * unit_test_uniform_input (shared, shifted right by the base) and
- * unit_test_divergent_input (own), its results unit_test_output. A
+ * unit_test_divergent_input (own), its results unit_test_output. What the
+ * preamble keeps (load_preamble) is as a shared input. A
  * load_constant_agx and a txf read, and a store_agx writes, eight words. A
  * texture's handle and a derivative are some function of what they read. */
 class NirRun {
@@ -129,7 +130,8 @@ class NirRun {
             if (intr->intrinsic == nir_intrinsic_unit_test_output) {
                s.r.outputs.push_back(s.v.at(intr->src[0].ssa)[0].u32);
             } else if (intr->intrinsic ==
-                       nir_intrinsic_unit_test_uniform_input) {
+                          nir_intrinsic_unit_test_uniform_input ||
+                       intr->intrinsic == nir_intrinsic_load_preamble) {
                s.v[&intr->def] =
                   value(1, nir_const_value_for_uint(
                               s.shared >> nir_intrinsic_base(intr), 32));
