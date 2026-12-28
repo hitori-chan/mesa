@@ -673,7 +673,9 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 }
 
 /* Whether a colour attachment's memory is laid out as a buffer over it sees it
- * (depth and stencil always tile) */
+ * (depth and stencil always tile). No buffer may read an optimal image's, though
+ * hk_lies_in_rows puts some in rows.
+ */
 static bool
 hk_linear_attachment(const struct hk_image_view *iview)
 {
@@ -683,8 +685,9 @@ hk_linear_attachment(const struct hk_image_view *iview)
    const struct hk_image *image =
       container_of(iview->vk.image, struct hk_image, vk);
 
-   return image->planes[iview->planes[0].image_plane].layout.tiling ==
-          AIL_TILING_LINEAR;
+   return image->vk.tiling != VK_IMAGE_TILING_OPTIMAL &&
+          image->planes[iview->planes[0].image_plane].layout.tiling ==
+             AIL_TILING_LINEAR;
 }
 
 static void
