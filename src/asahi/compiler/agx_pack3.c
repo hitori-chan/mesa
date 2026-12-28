@@ -5741,7 +5741,8 @@ a3_fmul_cf(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
  * (RayCorePairs) in a register; a query's ray stored and read back through
  * offsets 0x8000-0x8018 read back 0 (#732). Bit 72 is set as Metal's
  * kernels set it, when B or C is not an immediate (its meaning is not known).
- * ldscs delivers in A3_SYNC_G and is waited for at once, as ldtg. ldscs's mask
+ * ldscs delivers in A3_SYNC_G and is waited for at once, or at its first reader
+ * (AGX_G15_LAT=scswait, agx3_wait_tile_loads). ldscs's mask
  * has its own code (AGX3.xml scs_load_mask), stscs's is device memory's. */
 static const uint8_t a3_scs_load_mask[16] = {
    [1] = 0,   [2] = 1,   [4] = 2,   [8] = 3,  [10] = 4,
@@ -6749,7 +6750,19 @@ a3_touches(const agx_instr *I, const BITSET_WORD *regs)
  * memory against the loads. A fence on threadgroup memory alone has no
  * instruction: the IR's tg_fence stands for it (agx_compile.c), a barrier to
  * the scheduler, waited for here when loads are pending, then removed.
+ *
+ * AGX_G15_LAT=scswait: a load of the ray unit's SCS memory (ldscs) as well, as
+ * D3DMetal's any-hit program for Cyberpunk 2077 (9180bd2c, 27.2.1) issues its
+ * own back to back. What writes SCS memory or hands the ray to the unit waits
+ * for the loads before it.
  */
+static bool
+a3_scs_order(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_SCS_STORE || I->op == AGX_OPCODE_SCS_RELEASE ||
+          agx_opcodes_info[I->op].schedule_class == AGX_SCHEDULE_CLASS_BARRIER;
+}
+
 static bool
 a3_tg_order(const agx_instr *I)
 {
@@ -6763,13 +6776,15 @@ agx3_wait_tile_loads(agx_context *ctx)
    bool frag = ctx->stage == MESA_SHADER_FRAGMENT;
    bool tg = agx_g15_latency() & AGX_G15_LAT_TG;
 
-   if ((!frag && !tg) || (agx_compiler_debug & AGX_DBG_WAIT))
+   bool scswait = agx_g15_latency() & AGX_G15_LAT_SCSWAIT;
+
+   if ((!frag && !tg && !scswait) || (agx_compiler_debug & AGX_DBG_WAIT))
       return;
 
    BITSET_DECLARE(pending, AGX_NUM_REGS);
 
    agx_foreach_block(ctx, block) {
-      bool any = false, any_tg = false;
+      bool any = false, any_tg = false, any_scs = false;
       BITSET_ZERO(pending);
 
       agx_foreach_instr_in_block_safe(block, I) {
@@ -6778,11 +6793,12 @@ agx3_wait_tile_loads(agx_context *ctx)
 
          if (any &&
              (I->op == AGX_OPCODE_ST_TILE || I->op == AGX_OPCODE_SIGNAL_PIX ||
-              (any_tg && a3_tg_order(I)) || a3_touches(I, pending))) {
+              (any_tg && a3_tg_order(I)) ||
+              (any_scs && a3_scs_order(I)) || a3_touches(I, pending))) {
             agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
             agx_wait(&b, A3_SYNC_G);
             BITSET_ZERO(pending);
-            any = any_tg = false;
+            any = any_tg = any_scs = false;
          }
 
          if (I->op == AGX_OPCODE_TG_FENCE) {
@@ -6792,14 +6808,16 @@ agx3_wait_tile_loads(agx_context *ctx)
 
          bool tile = frag && I->op == AGX_OPCODE_LD_TILE;
          bool local = tg && I->op == AGX_OPCODE_LOCAL_LOAD;
+         bool scs = scswait && I->op == AGX_OPCODE_SCS_LOAD;
 
-         if ((tile || local) && !agx_is_null(I->dest[0])) {
+         if ((tile || local || scs) && !agx_is_null(I->dest[0])) {
             assert(I->dest[0].type == AGX_INDEX_REGISTER);
             I->g15_nosync = true;
             BITSET_SET_COUNT(pending, I->dest[0].value,
                              agx_index_size_16(I->dest[0]));
             any = true;
             any_tg |= local;
+            any_scs |= scs;
          }
       }
 
