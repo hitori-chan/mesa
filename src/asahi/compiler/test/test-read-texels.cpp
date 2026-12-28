@@ -233,9 +233,9 @@ class ReadTexels : public testing::Test {
                EXPECT_EQ(at, -2);
                EXPECT_TRUE(nir_src_is_const(load->src[0]));
                EXPECT_TRUE(nir_src_is_const(load->src[1]));
-               EXPECT_EQ(nir_intrinsic_base(load), AGX_MEM_BYTE_SHIFT);
+               EXPECT_EQ(nir_intrinsic_base(load), AGX_MEM_BYTE_SHIFT | 1);
                at = nir_src_as_uint(load->src[0]) +
-                    nir_src_as_uint(load->src[1]) - t.address;
+                    nir_src_as_uint(load->src[1]) * 2 - t.address;
                EXPECT_EQ(at & 1, 0);
                at /= 2;
             }
@@ -287,9 +287,22 @@ TEST_F(ReadTexels, EveryBitOfThePlace)
    }
 }
 
-/* The floor of the product as a float has it, at the texels' edges and the
- * floats beside them
+/* Whether it is a texel along an axis of so many for a position from 0 to 1:
+ * the floor of the product, or right under a texel's edge that texel, by up to
+ * one and a half steps of a float past the size's power of two
  */
+static bool
+is_column(int64_t x, float at, unsigned size)
+{
+   double product = (double)at * size;
+   unsigned floor = product, last = size - 1;
+   double step = 0x1p-23 * util_next_power_of_two(size);
+
+   return x == MIN2(floor, last) ||
+          (x == floor + 1 && x <= last && x - product <= 1.5 * step);
+}
+
+/* At the texels' edges and the floats beside them */
 TEST_F(ReadTexels, FloorAtTheEdges)
 {
    nir_def *e = entry();
@@ -302,8 +315,7 @@ TEST_F(ReadTexels, FloorAtTheEdges)
       for (unsigned x = 1; x < w; x += 1 + w / 24) {
          for (int away = -3; away <= 3; ++away) {
             float at = uif(fui((float)x / w) + away);
-            float product = at * (float)w;
-            EXPECT_EQ(texel(t, at, 0), order(t, (unsigned)product, 0))
+            EXPECT_PRED3(is_column, texel(t, at, 0), at, w)
                << x << " of " << w << ", " << away << " floats away";
          }
       }
@@ -393,6 +405,7 @@ TEST_F(ReadTexels, ClampsToTheEdge)
    EXPECT_EQ(texel(t, 0.0f, -0.0f), order(t, 0, 0));
    EXPECT_EQ(texel(t, -1e-9f, -3.0f), order(t, 0, 0));
    EXPECT_EQ(texel(t, INFINITY, -INFINITY), order(t, 639, 0));
+   EXPECT_EQ(texel(t, NAN, 0.0f), order(t, 639, 0));
 }
 
 TEST_F(ReadTexels, Repeats)
@@ -410,14 +423,13 @@ TEST_F(ReadTexels, Repeats)
       t.plain([](struct AGX_TEXTURE_G15 &) {}, wrap);
 
       for (unsigned x = 0; x < w; x += 1 + w / 12) {
-         /* From 0 on as the unit has it, about the texels' edges too */
+         /* About the texels' edges too */
          for (int away = -3; away <= 3; ++away) {
             for (unsigned turn : {0u, 1u, 5u}) {
                float at = (float)turn + (float)x / w;
                if (at > 0)
                   at = uif(fui(at) + away);
-               float product = (at - floorf(at)) * (float)w;
-               EXPECT_EQ(texel(t, at, 0), order(t, (unsigned)product, 0))
+               EXPECT_PRED3(is_column, texel(t, at, 0), at - floorf(at), w)
                   << at << " of " << w;
             }
          }
@@ -433,6 +445,11 @@ TEST_F(ReadTexels, Repeats)
    EXPECT_EQ(texel(t, 0.1f, 2.5f), order(t, 64, 200));
    EXPECT_EQ(texel(t, 0.1f, -0.25f), order(t, 64, 300));
    EXPECT_EQ(texel(t, 1e20f, 0.0f), order(t, 0, 0));
+
+   /* A fraction that rounds to 1, and what has none, stay in the image */
+   EXPECT_EQ(texel(t, -1e-9f, 0.99999994f), order(t, 639, 399));
+   EXPECT_EQ(texel(t, INFINITY, -INFINITY), order(t, 639, 399));
+   EXPECT_EQ(texel(t, NAN, -NAN), order(t, 639, 399));
 }
 
 TEST_F(ReadTexels, OtherDescriptorsGoToTheTextureUnit)

@@ -59,19 +59,31 @@
 /* Its wraps along x and y, 0 each to clamp to the edge, 1 to repeat */
 #define WRAPS_REPEAT 011
 
-/* 2^22 as a float's bits. A float between it and 2^23 counts in halves: twice
- * its number is in its low 23 bits, for r16 the bytes of so many texels. One
- * float op that ends there converts, and an integer op on the bits works on the
- * number. The unit's converts cost four times an ffma or an iadd.
+/* 2^23 and one as a float and its bits. A float from there to 2^24 is a whole
+ * number, and its low 23 bits that number less 2^23. So one float op that ends
+ * there rounds and converts, and the bits index texels. The unit's converts
+ * cost four times an ffma or an iadd.
  */
-#define WHOLE   0x4A800000
-#define WHOLE_F 0x1p22f
+#define TEXEL_0   0x4B000001
+#define TEXEL_0_F 0x1.000002p23f
+
+/* What turns a position along one axis into its texel's number, more than zero,
+ * a power of two not under the size: a float with the texel's fraction in the
+ * bits that whole drops
+ */
+struct axis {
+   nir_def *size, *zero, *whole;
+
+   /* What the first texel's edge comes to, and the most that is the last one's */
+   nir_def *first, *last;
+};
 
 struct image {
    nir_def *texture, *sampler;
 
    nir_def *plain, *repeat, *base;
-   nir_def *width, *height, *last_x, *last_y, *row, *row_0;
+   struct axis x, y;
+   nir_def *row, *row_0;
 };
 
 static nir_loop *
@@ -203,6 +215,36 @@ is_handle(nir_def *def)
                    intr->intrinsic == nir_intrinsic_bindless_sampler_agx);
 }
 
+/* last: the size less one, under 2^14. The fraction's step is 2^-13 of a texel
+ * for a size over 512 and up to 1,024, and 2^-9 at the most. Where a sum of
+ * whole numbers will round the texel's number, it starts half a texel lower,
+ * less a step so that the edge itself goes up.
+ */
+static struct axis
+make_axis(nir_builder *b, nir_def *last, bool rounded)
+{
+   nir_def *log2 = nir_iadd_imm(b, nir_ufind_msb(b, last), 1);
+   nir_def *zero = nir_ishl_imm(b, nir_iadd_imm(b, log2, 127), 23);
+
+   struct axis a = {
+      .size = nir_u2f32(b, nir_iadd_imm(b, last, 1)),
+      .zero = zero,
+      .whole = nir_ishl(b, nir_imm_int(b, -1), nir_isub_imm(b, 23, log2)),
+      .first = zero,
+      .last = nir_fadd(b, zero, nir_u2f32(b, last)),
+   };
+
+   if (rounded) {
+      nir_def *step = nir_iadd_imm(b, zero, -(23 << 23));
+      nir_def *half = nir_fadd_imm(b, nir_fneg(b, step), 0.5);
+
+      a.first = nir_fadd(b, a.first, nir_fneg(b, half));
+      a.last = nir_fadd(b, a.last, half);
+   }
+
+   return a;
+}
+
 /* What the samples of the image in the loop share, made before it */
 static void
 read_descriptors(nir_builder *b, struct image *im, nir_loop *loop)
@@ -220,9 +262,9 @@ read_descriptors(nir_builder *b, struct image *im, nir_loop *loop)
    nir_def *t0 = nir_channel(b, t, 0), *t1 = nir_channel(b, t, 1);
    nir_def *t2 = nir_channel(b, t, 2), *t3 = nir_channel(b, t, 3);
 
-   im->last_x = nir_ior(b, nir_ushr_imm(b, t0, 28),
-                        nir_ishl_imm(b, nir_iand_imm(b, t1, 0x3FF), 4));
-   im->last_y = nir_ubitfield_extract_imm(b, t1, 10, 14);
+   nir_def *last_x = nir_ior(b, nir_ushr_imm(b, t0, 28),
+                             nir_ishl_imm(b, nir_iand_imm(b, t1, 0x3FF), 4));
+   nir_def *last_y = nir_ubitfield_extract_imm(b, t1, 10, 14);
 
    nir_def *odd = nir_iand_imm(b, t1, TEX1_MASK);
    odd = nir_ior(b, odd, nir_iand_imm(b, t3, TEX3_EXTENDED));
@@ -244,7 +286,7 @@ read_descriptors(nir_builder *b, struct image *im, nir_loop *loop)
       b, nir_iadd_imm(b, nir_ubitfield_extract_imm(b, t3, 14, 16), 1), 3);
 
    /* What the texel's bytes are made of: under 2^23 of them, by a stride whose
-    * product with the height is under 2^32, and an address that WHOLE's bits
+    * product with the height is under 2^32, and an address that TEXEL_0's bits
     * can be taken off
     */
    im->plain = nir_iand(
@@ -253,7 +295,7 @@ read_descriptors(nir_builder *b, struct image *im, nir_loop *loop)
                   nir_ior(b, nir_iand_imm(b, t3, 0xFFF),
                           nir_ushr_imm(b, t2, 28)),
                   0));
-   nir_def *texels = nir_imul(b, im->row, nir_iadd_imm(b, im->last_y, 1));
+   nir_def *texels = nir_imul(b, im->row, nir_iadd_imm(b, last_y, 1));
    im->plain = nir_iand(b, im->plain, nir_ule_imm(b, im->row, 1u << 14));
    im->plain = nir_iand(b, im->plain, nir_ule_imm(b, texels, 1u << 22));
 
@@ -261,37 +303,46 @@ read_descriptors(nir_builder *b, struct image *im, nir_loop *loop)
       b,
       nir_ishl_imm(b, nir_pack_64_2x32_split(b, t2, nir_iand_imm(b, t3, 0xFFF)),
                    4),
-      -(int64_t)WHOLE);
+      -2 * (int64_t)TEXEL_0);
 
-   im->width = nir_u2f32(b, nir_iadd_imm(b, im->last_x, 1));
-   im->height = nir_u2f32(b, nir_iadd_imm(b, im->last_y, 1));
-   im->last_x = nir_ior_imm(b, nir_ishl_imm(b, im->last_x, 1), WHOLE);
-   im->last_y = nir_ior_imm(b, nir_ishl_imm(b, im->last_y, 1), WHOLE);
+   /* Exact: whole numbers under 2^24, but for the x axis' halves */
+   unsigned fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   im->x = make_axis(b, last_x, true);
+   im->y = make_axis(b, last_y, false);
 
-   /* And what takes WHOLE out of the row's product */
+   /* What takes both zeros out of the texel's number and puts TEXEL_0 in: y's
+    * zero is under twice the height
+    */
    im->row = nir_u2f32(b, im->row);
-   im->row_0 = nir_fmul_imm(b, im->row, -WHOLE_F);
+   im->row_0 =
+      nir_fadd(b, nir_imm_float(b, TEXEL_0_F),
+               nir_fneg(b, nir_ffma(b, im->y.zero, im->row, im->x.zero)));
+   b->fp_math_ctrl = fp_math_ctrl;
 }
 
-/* The texel a position names along one axis, twice in WHOLE's low bits: the
- * floor of p * size as a float has it, which is the unit's. In halves, x - 1/4
- * rounds to x's floor or to a half more, and where x is a number itself to
- * that, the even one of the two as near. Below 0 the bits are under WHOLE's or
- * negative.
+/* The texel a position names along one axis and the part of it, more than the
+ * axis' first. One rounding makes it of the position: from a texel's edge on it
+ * is that texel, as the unit has it, and right under the edge that one or the
+ * one before, where the unit has the one before: up to half a step under it,
+ * and one and a half where the sum rounds it too. That is 2^-12.4 of a texel at
+ * a size of 1,024, about what a position there is rounded to itself, and 2^-8.4
+ * at the most, for the 2^-8 that Direct3D asks of a sampler and Vulkan's 2^-4.
  *
- * A sampler that repeats takes the fraction of p first, exact from 0 on. Below
- * 0 the unit rounds it up and this to the nearest: a position within 2^-23 of a
- * texel's edge may be the next one's.
+ * Clamped, positions below 0 are under the first or negative. A sampler that
+ * repeats takes the fraction of p, exact from 0 on, which is none of these;
+ * below 0 it may be 1, or as near to it as rounds to the size: the last texel,
+ * as what is no number is.
  */
 static nir_def *
-read_axis(nir_builder *b, nir_def *p, nir_def *repeat, nir_def *size,
-          nir_def *last)
+read_axis(nir_builder *b, nir_def *p, nir_def *repeat, const struct axis *a)
 {
    nir_def *fract = nir_fadd(b, p, nir_fneg(b, nir_ffloor(b, p)));
    p = nir_bcsel(b, repeat, fract, p);
 
-   nir_def *at = nir_fadd_imm(b, nir_fmul(b, p, size), AGX_TEXEL_PLACE);
-   return nir_umin(b, nir_imax_imm(b, at, WHOLE), last);
+   nir_def *at = nir_ffma(b, p, a->size, a->first);
+   at = nir_bcsel(b, repeat, at, nir_imax(b, at, a->first));
+   return nir_umin(b, at, a->last);
 }
 
 static nir_def *
@@ -300,20 +351,18 @@ read_texel(nir_builder *b, const struct image *im, nir_def *coord)
    unsigned fp_math_ctrl = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_fp_exact;
 
-   nir_def *x =
-      read_axis(b, nir_channel(b, coord, 0), im->repeat, im->width, im->last_x);
-   nir_def *y = read_axis(b, nir_channel(b, coord, 1), im->repeat, im->height,
-                          im->last_y);
+   nir_def *x = read_axis(b, nir_channel(b, coord, 0), im->repeat, &im->x);
+   nir_def *y = read_axis(b, nir_channel(b, coord, 1), im->repeat, &im->y);
 
-   /* Both without their halves, exact throughout: under 2^23 */
-   nir_def *at = nir_ffma(b, nir_iand_imm(b, y, ~1), im->row, im->row_0);
-   at = nir_fadd(b, at, nir_iand_imm(b, x, ~1));
+   /* The row is exact, and the sum rounds x to a whole texel */
+   y = nir_iand(b, y, im->y.whole);
+   nir_def *at = nir_fadd(b, nir_ffma(b, y, im->row, im->row_0), x);
 
    /* Not a constant's load, which passes may move over a store to the image or
     * into the preamble, ahead of the dispatch's own
     */
    nir_def *texel =
-      nir_load_agx(b, 1, 16, im->base, at, .base = AGX_MEM_BYTE_SHIFT,
+      nir_load_agx(b, 1, 16, im->base, at, .base = AGX_MEM_BYTE_SHIFT | 1,
                    .format = PIPE_FORMAT_R16_UINT);
 
    /* The hardware's unpack rounds as the texture unit does, n / 65535 to the
