@@ -195,6 +195,7 @@ static const struct debug_named_value agx_g15_pre_options[] = {
    {"udst", AGX_G15_PRE_UDST, "G15: in the preamble, an ALU result only a uniform store reads is written to the uniform by its own instruction, as Apple's constant programs (agx_opt_uniform_dest_g15)"},
    {"loopw", AGX_G15_PRE_LOOPW, "G15: an ALU instruction in a loop is priced at four times its cost a loop level in the choice of the preamble's values (instr_cost_g15)"},
    {"loopc", AGX_G15_PRE_LOOPC, "G15: a constant's use in a loop counts 16 times a loop level in the choice of the constants promoted to uniforms (agx_opt_promote_constants)"},
+   {"usfu", AGX_G15_PRE_USFU, "G15: rcp, rsqrt, log2 and exp2 read a uniform in place, not a register's copy"},
    {"regs", AGX_G15_PRE_REGS, "G15: the preamble is allocated in the whole register file, not the demand's occupancy step, and its constants are not rematerialized to save a wave"},
    DEBUG_NAMED_VALUE_END
 };
