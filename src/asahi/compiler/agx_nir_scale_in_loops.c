@@ -15,7 +15,12 @@
  *
  * k * s stays in the loop here: the preamble takes it where the whole draw
  * knows it, agx_opt_loop_motion where the registers have room for it, and
- * where neither does the loop is as long as before.
+ * where neither does the loop is as long as before. But several samples a pass
+ * that step off the same x share its product, where k is a lane's own:
+ *
+ *    loop { xs = x * s; sample(xs); sample(k * s + xs); ...; x += step; }
+ *
+ * No register holds an offset then, and each sample but one costs one ffma.
  *
  * Where x and k nearly cancel, what is left has the rounding of k * s, not of
  * the sum: about x's own last bit, scaled. A sample's position bears that; a
@@ -37,9 +42,9 @@ is_free_f32(const nir_alu_instr *alu, nir_op op)
 }
 
 static nir_loop *
-innermost_loop(nir_instr *instr)
+innermost_loop(nir_block *block)
 {
-   nir_cf_node *node = instr->block->cf_node.parent;
+   nir_cf_node *node = block->cf_node.parent;
 
    while (node && node->type != nir_cf_node_loop)
       node = node->parent;
@@ -204,7 +209,7 @@ scale_offset(nir_builder *b, nir_scalar k, nir_scalar s)
 static bool
 scale(nir_builder *b, nir_alu_instr *mul, UNUSED void *data)
 {
-   nir_loop *loop = innermost_loop(&mul->instr);
+   nir_loop *loop = innermost_loop(mul->instr.block);
 
    if (!loop || !is_free_f32(mul, nir_op_fmul) || !is_position(&mul->def))
       return false;
@@ -239,6 +244,92 @@ scale(nir_builder *b, nir_alu_instr *mul, UNUSED void *data)
    return false;
 }
 
+/* A position x * s + d * c that scale made, d * c read by it alone */
+struct step {
+   nir_alu_instr *sum;
+   nir_scalar x, s, d, c;
+};
+
+static bool
+is_step(nir_alu_instr *sum, struct step *out)
+{
+   if (!is_free_f32(sum, nir_op_ffma) || !is_position(&sum->def))
+      return false;
+
+   nir_scalar res = nir_get_scalar(&sum->def, 0);
+   nir_scalar offset = nir_scalar_chase_alu_src(res, 2);
+   if (!sole_op(offset, nir_op_fmul) || !offset.def->divergent)
+      return false;
+
+   *out = (struct step){
+      .sum = sum,
+      .x = nir_scalar_chase_alu_src(res, 0),
+      .s = nir_scalar_chase_alu_src(res, 1),
+      .d = nir_scalar_chase_alu_src(offset, 0),
+      .c = nir_scalar_chase_alu_src(offset, 1),
+   };
+
+   return true;
+}
+
+/* Whether the op is the product itself, a position too or not */
+static bool
+is_product(nir_alu_instr *mul, nir_scalar x, nir_scalar s)
+{
+   if (!is_free_f32(mul, nir_op_fmul))
+      return false;
+
+   nir_scalar res = nir_get_scalar(&mul->def, 0);
+   nir_scalar a = nir_scalar_chase_alu_src(res, 0);
+   nir_scalar b = nir_scalar_chase_alu_src(res, 1);
+
+   return (nir_scalar_equal(a, x) && nir_scalar_equal(b, s)) ||
+          (nir_scalar_equal(a, s) && nir_scalar_equal(b, x));
+}
+
+/* The positions of one block that step off the same x take its product once.
+ * The first of them makes it, and common values are made one again after this.
+ */
+static bool
+share_products(nir_builder *b, nir_block *block)
+{
+   bool progress = false;
+
+   nir_foreach_instr_safe(instr, block) {
+      struct step first, other;
+      if (instr->type != nir_instr_type_alu ||
+          !is_step(nir_instr_as_alu(instr), &first))
+         continue;
+
+      /* This one is ahead of the others: those before have been rewritten */
+      bool shared = false;
+      nir_foreach_instr(it, block) {
+         if (it == instr || it->type != nir_instr_type_alu)
+            continue;
+
+         nir_alu_instr *alu = nir_instr_as_alu(it);
+         shared |=
+            is_product(alu, first.x, first.s) ||
+            (is_step(alu, &other) && nir_scalar_equal(other.x, first.x) &&
+             nir_scalar_equal(other.s, first.s));
+      }
+
+      if (!shared)
+         continue;
+
+      b->cursor = nir_before_instr(instr);
+      b->fp_math_ctrl = first.sum->fp_math_ctrl;
+      nir_def *product =
+         nir_fmul(b, nir_mov_scalar(b, first.x), nir_mov_scalar(b, first.s));
+      nir_def_replace(&first.sum->def,
+                      nir_ffma(b, nir_mov_scalar(b, first.d),
+                               nir_mov_scalar(b, first.c), product));
+      progress = true;
+   }
+
+   return progress;
+}
+
 bool
 agx_nir_scale_in_loops(nir_shader *s)
 {
@@ -246,5 +337,21 @@ agx_nir_scale_in_loops(nir_shader *s)
       nir_metadata_require(impl, nir_metadata_divergence);
    }
 
-   return nir_shader_alu_pass(s, scale, nir_metadata_control_flow, NULL);
+   if (!nir_shader_alu_pass(s, scale, nir_metadata_control_flow, NULL))
+      return false;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_builder b = nir_builder_create(impl);
+      bool progress = false;
+
+      nir_metadata_require(impl, nir_metadata_divergence);
+      nir_foreach_block(block, impl) {
+         if (innermost_loop(block))
+            progress |= share_products(&b, block);
+      }
+
+      nir_progress(progress, impl, nir_metadata_control_flow);
+   }
+
+   return true;
 }
