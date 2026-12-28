@@ -239,6 +239,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"phimod", AGX_G15_CF_PHIMOD, "G15: a phi of absolute values or of negations is one of the values, the modifier behind it, where a float op reads it for free (agx_nir_opt_phi_mods)"},
    {"selchain", AGX_G15_CF_SELCHAIN, "G15: with selneg, the other value may be another select of float ALU results: min(min(|a|, |b|), |c|) as two selects, no third instruction for |c| (agx_optimizer_sel_fmov)"},
    {"scalelin", AGX_G15_CF_SCALELIN, "G15: (x * v + c) * u, v and u the draw's constants and c a power of two, is x * (u * v) + u * c, one instruction, its factors the preamble's: a position rebuilt from a pixel's place and a depth (agx_nir_scale_linear)"},
+   {"sqrtadd", AGX_G15_CF_SQRTADD, "G15: sqrt(x) + c is one ffma of x's reciprocal root, x and c, as Apple's, not a multiply and an add, in compute shaders"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -4809,6 +4810,46 @@ agx_ishl_of_low_bits(agx_builder *b, nir_alu_instr *shl, nir_alu_src **x,
    return false;
 }
 
+/*
+ * AGX_G15_CF=sqrtadd: sqrt(x) + c, the root read by the add alone. A root is x
+ * times its reciprocal root (0 at 0), so the add takes that multiply. x lives
+ * as long as the root then, one register more, which cost fragment shaders at
+ * their last register a step of threads, so in compute shaders alone.
+ */
+static agx_instr *
+agx_try_sqrt_add(agx_builder *b, nir_alu_instr *add, agx_index dst)
+{
+   const unsigned fixed = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
+
+   if (b->shader->key->dev.gpu_generation < 15 ||
+       !(agx_g15_cf() & AGX_G15_CF_SQRTADD) || add->def.bit_size != 32 ||
+       (add->fp_math_ctrl & fixed) || b->shader->key->places_vertices ||
+       !mesa_shader_stage_is_compute(b->shader->stage))
+      return NULL;
+
+   for (unsigned i = 0; i < 2; i++) {
+      nir_alu_instr *root = nir_src_as_alu(add->src[i].src);
+      nir_alu_instr *neg = NULL;
+
+      if (root && root->op == nir_op_fneg &&
+          list_is_singular(&root->def.uses)) {
+         neg = root;
+         root = nir_src_as_alu(neg->src[0].src);
+      }
+
+      if (!root || root->op != nir_op_fsqrt ||
+          !list_is_singular(&root->def.uses) || (root->fp_math_ctrl & fixed))
+         continue;
+
+      agx_index x = agx_alu_src_index(b, root->src[0]);
+      agx_index c = agx_alu_src_index(b, add->src[1 - i]);
+      agx_index r = agx_srsqrt(b, x);
+      return agx_ffma_to(b, dst, neg ? agx_neg(r) : r, x, c);
+   }
+
+   return NULL;
+}
+
 static agx_instr *
 agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
 {
@@ -4868,11 +4909,16 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       BINOP(ixor, xor);
       BINOP(interleave, intl);
 
-   case nir_op_fadd:
+   case nir_op_fadd: {
+      agx_instr *I = agx_try_sqrt_add(b, instr, dst);
+      if (I)
+         return I;
+
       if (instr->def.bit_size == 16)
          return agx_hadd_to(b, dst, s0, s1);
       else
          return agx_fadd_to(b, dst, s0, s1);
+   }
 
    case nir_op_fmul:
       if (instr->def.bit_size == 16)
