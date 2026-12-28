@@ -113,6 +113,7 @@ enum agx_g15_lat {
    AGX_G15_LAT_TGIDX = BITFIELD64_BIT(39),
    AGX_G15_LAT_LICM = BITFIELD64_BIT(40),
    AGX_G15_LAT_TURNS = BITFIELD64_BIT(42),
+   AGX_G15_LAT_SCSWAIT = BITFIELD64_BIT(44),
 };
 
 #define AGX_G15_LAT_DEFAULT                                                    \

@@ -331,6 +331,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"shrink", AGX_G15_LAT_SHRINK, "a vector load reads only the words its readers use, from the first of them, as Apple's (nir_opt_shrink_vectors in agx_optimize_loop_nir)"},
    {"licm",   AGX_G15_LAT_LICM, "G15: arithmetic a loop does the same in every pass done once before it, while the loop's registers stay within the program's peak or its occupancy tier (agx_opt_loop_motion)"},
    {"turns",  AGX_G15_LAT_TURNS, "G15: a loop whose subgroup takes turns by a value (x == readFirstInvocation(x)) runs every invocation's own in each pass (agx_nir_opt_turns)"},
+   {"scswait", AGX_G15_LAT_SCSWAIT, "G15: a load of the ray unit's SCS memory waited for at its first reader (agx3_wait_tile_loads), not on by default"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
