@@ -448,7 +448,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    /* G15 has no texture or sampler state registers (agx_bg_eot.h): a
     * loading program reads its render targets' descriptors through a table
     * at u0 (the texture of render target rt at entry 2 * rt) and its sampler
-    * through a second pair, past the clear colours, as Gallium's */
+    * through a second pair, ahead of the clear colours, as Gallium's */
    bool g15 = dev->dev.params.gpu_generation >= 15;
    struct agx_ptr g15_tex = {0};
 
@@ -552,8 +552,10 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          uint64_t colour =
             hk_pool_upload(cmd, &att_info->clearValue.color, 16, 16);
 
-         agx_usc_uniform(&b, 4 + (8 * rt), 8, colour);
-         uniforms = MAX2(uniforms, 4 + (8 * rt) + 8);
+         unsigned at = agx_bg_eot_clear_uniform(&key, rt);
+
+         agx_usc_uniform(&b, at, 8, colour);
+         uniforms = MAX2(uniforms, at + 8);
       } else if (key.op[rt] == AGX_EOT_STORE) {
          const struct agx_pbe_packed *desc = key.tib.layered
                                                 ? &iview->planes[0].layered_eot
