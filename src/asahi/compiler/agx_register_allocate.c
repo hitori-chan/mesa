@@ -2641,6 +2641,7 @@ agx_ra(agx_context *ctx)
    unsigned effective_demand = agx_calc_register_demand(ctx, false, 0);
    bool spilling = (effective_demand > max_possible_regs);
    bool remat = false;
+   unsigned file_regs = max_possible_regs;
 
    /* AGX_G15_SPILL=edge: no register held back for the spiller. The program may
     * then fit. */
@@ -2760,6 +2761,14 @@ agx_ra(agx_context *ctx)
          ctx->ra_failed = true;
          return;
       }
+
+      /* Constants rematerialized to save a wave are 6 halves by the estimate
+       * above, and take more where one instruction, or the phis of one edge,
+       * read several. No wave is saved then, and the file has the registers
+       * (Elden Ring's a766b905, whose loads' indices are selected).
+       */
+      if (remat && !spilling && effective_demand > max_possible_regs)
+         max_possible_regs = file_regs;
 
       /* The resulting program can now be assigned registers */
       assert(effective_demand <= max_possible_regs && "spiller post-condition");
