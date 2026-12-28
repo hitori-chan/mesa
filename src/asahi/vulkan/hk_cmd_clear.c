@@ -105,7 +105,7 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                layout->compression_layer_stride_B / 8;
 
             uint64_t meta_addr =
-               image->planes[plane].addr + layout->metadata_offset_B +
+               hk_image_metadata_address(image, plane) +
                (base_array_layer * layout->compression_layer_stride_B) +
                layout->level_offsets_compressed_B[level];
 
@@ -218,7 +218,7 @@ hk_zero_initialized_metadata(struct hk_cmd_buffer *cmd,
             last ? stride_B : layout->level_offsets_compressed_B[l + 1];
          uint32_t size_B = end_B - layout->level_offsets_compressed_B[l];
 
-         uint64_t addr = image->planes[p].addr + layout->metadata_offset_B +
+         uint64_t addr = hk_image_metadata_address(image, p) +
                          (uint64_t)base_layer * stride_B +
                          layout->level_offsets_compressed_B[l];
 

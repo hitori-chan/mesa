@@ -53,6 +53,7 @@ hk_get_image_format_features(struct hk_physical_device *pdevice,
 struct hk_image_plane {
    struct ail_layout layout;
    uint64_t addr;
+   uint64_t metadata_addr;
    struct agx_va *va;
 
    /* An imported plane's place in its memory binding, as its exporter laid it
@@ -104,6 +105,14 @@ static inline uint64_t
 hk_image_base_address(const struct hk_image *image, uint8_t plane)
 {
    return hk_image_plane_base_address(&image->planes[plane]);
+}
+
+/* The compression metadata of a compressed plane's first layer */
+static inline uint64_t
+hk_image_metadata_address(const struct hk_image *image, uint8_t plane)
+{
+   assert(image->planes[plane].layout.compressed);
+   return image->planes[plane].metadata_addr;
 }
 
 static inline enum pipe_format

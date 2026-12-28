@@ -838,7 +838,7 @@ hk_decompress_spilled(struct hk_cmd_buffer *cmd)
 
             unsigned level = view->vk.base_mip_level;
             unsigned layer = view->vk.base_array_layer;
-            uint64_t base = hk_image_base_address(image, image_plane);
+            uint64_t metadata = hk_image_metadata_address(image, image_plane);
 
             struct agx_grid grid =
                agx_3d(ail_metadata_width_tl(layout, level) * 32,
@@ -860,8 +860,8 @@ hk_decompress_spilled(struct hk_cmd_buffer *cmd)
                agx_pack_txf_sampler(&imgs.txf);
 
                libagx_decompress_g15(
-                  cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX, layout, layer,
-                  level, base, hk_pool_upload(cmd, &imgs, sizeof(imgs), 64));
+                  cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX, layout, layer, level,
+                  metadata, hk_pool_upload(cmd, &imgs, sizeof(imgs), 64));
                continue;
             }
 
@@ -870,8 +870,8 @@ hk_decompress_spilled(struct hk_cmd_buffer *cmd)
                .uncompressed = view->planes[plane].emrt_pbe,
             };
 
-            libagx_decompress(cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX,
-                              layout, layer, level, base,
+            libagx_decompress(cmd, grid, AGX_BARRIER_ALL | AGX_PREGFX, layout,
+                              layer, level, metadata,
                               hk_pool_upload(cmd, &imgs, sizeof(imgs), 64));
          }
       }
@@ -1051,7 +1051,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
       if (z_layout->compressed) {
          render->cr.depth.meta =
-            hk_image_base_address(image, 0) + z_layout->metadata_offset_B +
+            hk_image_metadata_address(image, 0) +
             (first_layer * z_layout->compression_layer_stride_B) +
             z_layout->level_offsets_compressed_B[level];
 
@@ -1100,7 +1100,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
       if (s_layout->compressed) {
          render->cr.stencil.meta =
-            hk_image_base_address(image, plane) + s_layout->metadata_offset_B +
+            hk_image_metadata_address(image, plane) +
             (first_layer * s_layout->compression_layer_stride_B) +
             s_layout->level_offsets_compressed_B[level];
 
