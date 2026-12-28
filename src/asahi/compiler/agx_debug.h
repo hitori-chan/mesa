@@ -326,6 +326,7 @@ enum agx_g15_cf {
    AGX_G15_CF_AHEAD = BITFIELD_BIT(22),
    AGX_G15_CF_BRKCOPY = BITFIELD_BIT(23),
    AGX_G15_CF_GROUPID = BITFIELD_BIT(24),
+   AGX_G15_CF_LODFOLD = BITFIELD_BIT(25),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
@@ -336,7 +337,7 @@ enum agx_g15_cf {
     AGX_G15_CF_NOCOPY | AGX_G15_CF_SELNEG | AGX_G15_CF_TGUNROLL |              \
     AGX_G15_CF_UNSWITCH | AGX_G15_CF_SELBRANCH | AGX_G15_CF_SELCHAIN |         \
     AGX_G15_CF_CMPJOIN | AGX_G15_CF_TAILIF | AGX_G15_CF_AHEAD |               \
-    AGX_G15_CF_BRKCOPY | AGX_G15_CF_GROUPID)
+    AGX_G15_CF_BRKCOPY | AGX_G15_CF_GROUPID | AGX_G15_CF_LODFOLD)
 
 uint32_t agx_g15_cf(void);
 

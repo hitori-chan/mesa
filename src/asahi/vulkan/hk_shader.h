@@ -600,6 +600,9 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          bool sampler_by_view, bool buffer_w_zero,
                          bool ubo_w_zero, bool no_variable_count_clamp);
 
+/* After either: an explicit LOD's bias, minimum and step in two operations */
+bool hk_nir_fold_lod_g15(nir_shader *nir);
+
 /* The same for a shader of descriptor heaps, G15 (hk_descriptor_heap.h) */
 bool hk_nir_lower_descriptor_heap(nir_shader *nir,
                                   const struct vk_shader_compile_info *info,

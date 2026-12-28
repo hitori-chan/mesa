@@ -1496,3 +1496,85 @@ hk_nir_lower_sparse_texel_buffers_g15(nir_shader *nir, bool heap)
    return nir_shader_instructions_pass(nir, lower_sparse_texel_buffer,
                                        nir_metadata_none, &heap);
 }
+
+static bool
+is_lod_op(nir_scalar s, nir_op op)
+{
+   return s.def->bit_size == 16 && nir_scalar_is_alu(s) &&
+          nir_scalar_alu_op(s) == op;
+}
+
+/* An explicit LOD takes the sampler's bias (lower_sampler_lod_bias), the view's
+ * minimum (lower_min_lod) and Direct3D's step (lower_tex), each its own add or
+ * max after the conversion to fp16:
+ *
+ *    max(f2f16(x) + bias, min) + step
+ *
+ * All three come from descriptors, so what they add to each other is known
+ * ahead, and G15's fadd takes a 32-bit x with an fp16 uniform and rounds to
+ * fp16 once:
+ *
+ *    max(f2f16(x + (bias + step)), min + step)
+ *
+ * Two operations a sample for four. A constant LOD stays: all of it is known
+ * ahead.
+ */
+static bool
+fold_lod(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   int li = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   if (tex->op != nir_texop_txl || li < 0)
+      return false;
+
+   nir_scalar lod = nir_get_scalar(tex->src[li].src.ssa, 0);
+   nir_scalar step = {NULL}, min = {NULL};
+
+   if (is_lod_op(lod, nir_op_fadd)) {
+      nir_scalar x = nir_scalar_chase_alu_src(lod, 0);
+
+      if (is_lod_op(x, nir_op_fmax) || is_lod_op(x, nir_op_fadd)) {
+         step = nir_scalar_chase_alu_src(lod, 1);
+         lod = x;
+      }
+   }
+
+   if (is_lod_op(lod, nir_op_fmax)) {
+      min = nir_scalar_chase_alu_src(lod, 1);
+      lod = nir_scalar_chase_alu_src(lod, 0);
+   }
+
+   if (!is_lod_op(lod, nir_op_fadd))
+      return false;
+
+   nir_scalar bias = nir_scalar_chase_alu_src(lod, 0);
+   nir_scalar x = nir_scalar_chase_alu_src(lod, 1);
+   if (!is_lod_op(x, nir_op_f2f16))
+      return false;
+
+   x = nir_scalar_chase_alu_src(x, 0);
+   if (x.def->bit_size != 32 || nir_scalar_is_const(x))
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *add = nir_mov_scalar(b, bias);
+   nir_def *least = min.def ? nir_mov_scalar(b, min) : NULL;
+   if (step.def) {
+      add = nir_fadd(b, add, nir_mov_scalar(b, step));
+      least = least ? nir_fadd(b, least, nir_mov_scalar(b, step)) : NULL;
+   }
+
+   nir_def *res =
+      nir_f2f16(b, nir_fadd(b, nir_mov_scalar(b, x), nir_f2f32(b, add)));
+   if (least)
+      res = nir_fmax(b, res, least);
+
+   nir_src_rewrite(&tex->src[li].src, res);
+   return true;
+}
+
+bool
+hk_nir_fold_lod_g15(nir_shader *nir)
+{
+   return nir_shader_tex_pass(nir, fold_lod, nir_metadata_control_flow, NULL);
+}

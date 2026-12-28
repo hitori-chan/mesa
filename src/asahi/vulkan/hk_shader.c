@@ -2286,6 +2286,9 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                instance->drirc.misc.disable_aniso_single_level,
             rob & HK_G15_ROB_VEC,
             rob & HK_G15_ROB_UBOW, !HK_PERF(dev, VARCLAMP));
+   if (g15 && (agx_g15_cf() & AGX_G15_CF_LODFOLD))
+      NIR_PASS(_, nir, hk_nir_fold_lod_g15);
+
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
 
