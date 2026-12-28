@@ -301,7 +301,9 @@ uint32_t agx_g15_pre(void);
  * does not make, before it (agx_nir_hoist_join_reads); brkcopy, a conditional
  * break's copies of the loop's results, into registers the lanes that stay do
  * not read, made before its if, which is then one instruction with the break
- * (agx_opt_break_copies)
+ * (agx_opt_break_copies); scalelin, a linear function of a pixel's place
+ * times what the whole draw knows as one linear function, its factors the
+ * preamble's (agx_nir_scale_linear)
  */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
@@ -332,6 +334,7 @@ enum agx_g15_cf {
    AGX_G15_CF_LODFOLD = BITFIELD_BIT(25),
    AGX_G15_CF_LOOPSCALE = BITFIELD_BIT(26),
    AGX_G15_CF_PHIMOD = BITFIELD_BIT(27),
+   AGX_G15_CF_SCALELIN = BITFIELD_BIT(28),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
@@ -343,7 +346,7 @@ enum agx_g15_cf {
     AGX_G15_CF_UNSWITCH | AGX_G15_CF_SELBRANCH | AGX_G15_CF_SELCHAIN |         \
     AGX_G15_CF_CMPJOIN | AGX_G15_CF_TAILIF | AGX_G15_CF_AHEAD |                \
     AGX_G15_CF_BRKCOPY | AGX_G15_CF_GROUPID | AGX_G15_CF_LODFOLD |             \
-    AGX_G15_CF_LOOPSCALE | AGX_G15_CF_PHIMOD)
+    AGX_G15_CF_LOOPSCALE | AGX_G15_CF_PHIMOD | AGX_G15_CF_SCALELIN)
 
 uint32_t agx_g15_cf(void);
 

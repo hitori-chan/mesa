@@ -3145,6 +3145,8 @@ hk_backend_hash(nir_shader *nir, const struct agx_shader_key *key,
       key->secondary,
       key->ray_program,
       key->vs_prolog,
+      key->places_vertices,
+      key->rt_kernel,
       key->fs.ignore_tib_dependencies,
       key->fs.inside_sample_loop,
       key->fs.cf_base,
@@ -3563,7 +3565,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                nir_shader *nir, const struct vk_shader_compile_info *info,
                const union hk_key *key, enum hk_feature_key features,
                struct hk_shader *shader, mesa_shader_stage sw_stage, bool hw,
-               bool hw_tess, nir_xfb_info *xfb_info)
+               bool hw_tess, bool rt_kernel, nir_xfb_info *xfb_info)
 {
    const VkShaderCreateFlagsMESA internal_flags = info->internal_flags;
    const unsigned set_count =
@@ -3726,6 +3728,9 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       .dev = agx_gather_device_key(&dev->dev),
       .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT,
       .vs_prolog = sw_stage == MESA_SHADER_VERTEX && hw,
+      .places_vertices = sw_stage != MESA_SHADER_COMPUTE &&
+                         sw_stage != MESA_SHADER_FRAGMENT,
+      .rt_kernel = rt_kernel,
       .has_scratch = !nir->info.internal,
       .promote_constants = true,
       .promote_textures = true,
@@ -3927,7 +3932,7 @@ hk_compile_mesh_hw_variant(struct hk_device *dev,
    agx_preprocess_nir(nir);
 
    VkResult result = hk_compile_nir(dev, pAllocator, nir, info, NULL, features,
-                                    shader, sw_stage, true, false, NULL);
+                                    shader, sw_stage, true, false, false, NULL);
 
    ralloc_free(nir);
    return result;
@@ -4131,7 +4136,7 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
          if (variants[v].in) {
             result = hk_compile_nir(dev, pAllocator, variants[v].in, info, NULL,
                                     features, variants[v].out, sw_stage, true,
-                                    false, NULL);
+                                    false, false, NULL);
 
             if (result != VK_SUCCESS) {
                /* Each variant before v was freed once it compiled */
@@ -4226,7 +4231,7 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
 
          result = hk_compile_nir(dev, pAllocator, variants[v].in, info, NULL,
                                  features, variants[v].out, sw_stage, true,
-                                 false, NULL);
+                                 false, false, NULL);
 
          if (result != VK_SUCCESS) {
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -4369,7 +4374,8 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
 
          /* hk_compile_nir does not free the NIR, even on failure */
          result = hk_compile_nir(dev, pAllocator, clone, info, key, features,
-                                 shader, sw_stage, hw, hw_tess, nir->xfb_info);
+                                 shader, sw_stage, hw, hw_tess, false,
+                                 nir->xfb_info);
          if (result != VK_SUCCESS) {
             ralloc_free(clone);
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -4393,7 +4399,7 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
 
       /* hk_compile_nir does not free the NIR, even on failure */
       result = hk_compile_nir(dev, pAllocator, nir, info, key, features, shader,
-                              sw_stage, true, false, NULL);
+                              sw_stage, true, false, rt_kernel, NULL);
       if (result != VK_SUCCESS) {
          ralloc_free(nir);
          hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
