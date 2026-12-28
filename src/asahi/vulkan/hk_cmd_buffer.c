@@ -2861,13 +2861,26 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->chunk = T;
 }
 
+/* A depth/stencil attachment is both of its image's aspects: the view's own
+ * aspects are ignored for one (Vulkan, VkImageSubresourceRange), and a view of
+ * the depth alone may be the stencil attachment, its clear with it. */
+static VkImageAspectFlags
+hk_attachment_aspects(const struct hk_image_view *view,
+                      VkImageAspectFlags aspect)
+{
+   const VkImageAspectFlags zs =
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+
+   return (aspect & ~zs) ? view->vk.aspects : view->vk.image->aspects & aspect;
+}
+
 static void
 clear_attachment_as_image(struct hk_cmd_buffer *cmd,
                           struct hk_rendering_state *render,
                           struct hk_attachment *att, unsigned aspect)
 {
    struct hk_image_view *view = att->iview;
-   if (!att->clear || !view || !(view->vk.aspects & aspect))
+   if (!att->clear || !view || !hk_attachment_aspects(view, aspect))
       return;
 
    const uint32_t layer_count = render->view_mask
@@ -2879,7 +2892,7 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
       .levelCount = 1,
       .baseArrayLayer = view->vk.base_array_layer,
       .baseMipLevel = view->vk.base_mip_level,
-      .aspectMask = view->vk.aspects & aspect,
+      .aspectMask = hk_attachment_aspects(view, aspect),
    };
 
    assert(util_bitcount(range.aspectMask) == 1);
@@ -2950,7 +2963,7 @@ hk_clear_fast_kind(const struct hk_attachment *att, VkImageAspectFlags aspect,
    /* Nothing to clear: not cleared, or not kept, nor needed by the rest of
     * the pass */
    if (!att->clear || (!att->store && !goes_on) || !view ||
-       !(view->vk.aspects & aspect))
+       !hk_attachment_aspects(view, aspect))
       return HK_CF_COUNT;
 
    const struct hk_image *image =
