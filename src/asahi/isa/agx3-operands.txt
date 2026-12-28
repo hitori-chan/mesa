@@ -146,8 +146,8 @@ rint fdst_inv vt fsrc group wait unk
 floor fdst_inv vt fsrc group wait unk
 ceil fdst_inv vt fsrc group wait unk
 trunc fdst_inv vt fsrc group wait unk
-rcp fdst_inv vt fsrc group wait unk
-rcp_cf fdst_inv vt fsrc group wait unk cfimm
+rcp fdst_inv vt fsrc_rcp group wait unk
+rcp_cf fdst_inv vt fsrc_rcp group wait unk cfimm
 rsqrt fdst_inv vt fsrc group wait unk
 rsqrt_special fdst_inv vt fsrc group wait unk
 dfdx fdst_inv vt fsrc group wait unk end_helpers
