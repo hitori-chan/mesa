@@ -127,13 +127,10 @@ agx_g15_stale_uniform_base(agx_context *ctx, agx_instr *I, unsigned s)
 /*
  * G15's shuffles read their value from a register only, and its reductions
  * are given one (AGX_G15_LAT=sred: the trees take a uniform, which Apple's
- * code never gives them and no run has tried). Its rcp, rsqrt, log2,
- * exp2 and sin read a uniform the preamble wrote as it was before: a main
- * program's rcp of the preamble's uniforms got the values a previous program
- * left there, while the ALU operations reading them got the new ones (KHR-GL46
- * shader_subroutine.four_subroutines_with_two_uniforms). Uniforms the entry
- * program loaded are not known to be safe either, so they move too. dfdx and
- * dfdy share those ops' form, and Apple's code gives them registers only.
+ * code never gives them and no run has tried). rcp, rsqrt, log2 and exp2 read
+ * a uniform in the main program; an entry program cannot read back what it
+ * wrote, so the preamble's take a register. Apple's code gives sin, the
+ * reciprocal root's step, dfdx and dfdy registers only.
  */
 static bool
 agx_g15_register_only(agx_context *ctx, agx_instr *I, unsigned s)
@@ -157,9 +154,10 @@ agx_g15_register_only(agx_context *ctx, agx_instr *I, unsigned s)
       return s == 0;
    case AGX_OPCODE_RCP:
    case AGX_OPCODE_RSQRT:
-   case AGX_OPCODE_SRSQRT:
    case AGX_OPCODE_LOG2:
    case AGX_OPCODE_EXP2:
+      return ctx->is_preamble || !(agx_g15_pre() & AGX_G15_PRE_USFU);
+   case AGX_OPCODE_SRSQRT:
    case AGX_OPCODE_SIN_PT_2:
    case AGX_OPCODE_DFDX:
    case AGX_OPCODE_DFDY:
