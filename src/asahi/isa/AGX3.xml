@@ -1556,6 +1556,141 @@
     </case>
   </encoding>
 
+  <!--
+   rcp's source: fsrc, but a uniform's flag is a bit of its own, 17 (the
+   instruction's bit 60), and bit 10 (52) a register's discard alone, as in
+   Apple's f32rcp tree and programs. With 52 for the flag, as the other special
+   functions have it, the operand is an 8-bit immediate.
+  -->
+  <encoding name="fsrc_rcp">
+    <case>
+      <exact bit="9:10 16 17">0100</exact>
+      <immediate name="fimm" bit="0:7"/>
+      <carry bit="8 11 13 14 15"/>
+    </case>
+    <case>
+      <exact bit="9:10 16 17">0000</exact>
+      <immediate name="imm" bit="0:7"/>
+      <carry bit="8 11 12 13"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 16 17">10000</exact>
+      <immediate name="uniform" bit="0:8"/>
+      <modifier name="sx" bit="13"/>
+      <modifier name="abs" bit="14"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 16 17">10010</exact>
+      <immediate name="uniform" bit="1:8" shift="1"/>
+      <modifier name="sx" bit="13"/>
+      <modifier name="abs" bit="14"/>
+      <property name="size32"/>
+      <carry bit="0"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 16 17">10100</exact>
+      <immediate name="uniform" bit="1:8" shift="1"/>
+      <modifier name="sx" bit="13"/>
+      <modifier name="abs" bit="14"/>
+      <property name="size64"/>
+      <carry bit="0"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 15:16 17">110000</exact>
+      <immediate name="uniform" bit="0:8"/>
+      <modifier name="abs" bit="14"/>
+      <modifier name="neg" bit="13"/>
+      <property name="bfloat"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 16 17">11000</exact>
+      <immediate name="uniform" bit="0:8"/>
+      <modifier name="abs" bit="14"/>
+      <modifier name="neg" bit="13"/>
+      <carry bit="15"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 15:16 17">110010</exact>
+      <immediate name="uniform" bit="1:8" shift="1"/>
+      <modifier name="abs" bit="14"/>
+      <modifier name="neg" bit="13"/>
+      <property name="size32"/>
+      <carry bit="0"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 15:16 17">110100</exact>
+      <immediate name="uniform" bit="1:8" shift="1"/>
+      <modifier name="abs" bit="14"/>
+      <modifier name="neg" bit="13"/>
+      <property name="size64"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 16 17">00001</exact>
+      <immediate name="reg" bit="0:7"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
+      <modifier name="sx" bit="13"/>
+      <modifier name="abs" bit="14"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 16 17">00011</exact>
+      <immediate name="reg" bit="1:7" shift="1"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
+      <modifier name="sx" bit="13"/>
+      <modifier name="abs" bit="14"/>
+      <property name="size32"/>
+      <carry bit="0"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 16 17">00101</exact>
+      <immediate name="reg" bit="1:7" shift="1"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
+      <modifier name="sx" bit="13"/>
+      <modifier name="abs" bit="14"/>
+      <property name="size64"/>
+      <carry bit="0"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 15:16 17">010001</exact>
+      <immediate name="reg" bit="0:7"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
+      <modifier name="abs" bit="14"/>
+      <modifier name="neg" bit="13"/>
+      <property name="bfloat"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 16 17">01001</exact>
+      <immediate name="reg" bit="0:7"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
+      <modifier name="abs" bit="14"/>
+      <modifier name="neg" bit="13"/>
+      <carry bit="15"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 15:16 17">010011</exact>
+      <immediate name="reg" bit="1:7" shift="1"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
+      <modifier name="abs" bit="14"/>
+      <modifier name="neg" bit="13"/>
+      <property name="size32"/>
+      <carry bit="0"/>
+    </case>
+    <case>
+      <exact bit="9 11:12 15:16 17">010101</exact>
+      <immediate name="reg" bit="1:7" shift="1"/>
+      <modifier name="cache" bit="8"/>
+      <modifier name="lu" bit="10"/>
+      <modifier name="abs" bit="14"/>
+      <modifier name="neg" bit="13"/>
+      <property name="size64"/>
+    </case>
+  </encoding>
+
   <!-- fsrc + 17 u: the second pack source, not printed if 0.0 when neither r nor u -->
   <encoding name="fsrc_pack_b">
     <case>
@@ -4452,7 +4587,7 @@
     <exact bit="0:11 72">0000010101111</exact>
     <dest kind="fdst_inv" bit="24 25:31 32 33 62 68 =0 57 =1"/>
     <modifier name="vt" bit="66 62" kind="dst_vt"/>
-    <src kind="fsrc" bit="41 42:48 49 69 52 59 =0 71 70 58 =1"/>
+    <src kind="fsrc_rcp" bit="41 42:48 49 69 52 59 =0 71 70 58 =1 60"/>
     <modifier name="group" bit="61 63:64 62" kind="fgroup"/>
     <modifier name="wait" bit="12:17" kind="wait"/>
     <modifier name="unk" bit="18 20 22" kind="expect3"/>
@@ -4468,7 +4603,7 @@
     <exact bit="0:11 72">1000010101111</exact>
     <dest kind="fdst_inv" bit="24 25:31 32 33 62 68 =0 57 =1"/>
     <modifier name="vt" bit="66 62" kind="dst_vt"/>
-    <src kind="fsrc" bit="41 42:48 49 69 =0 59 =0 71 70 58 =1"/>
+    <src kind="fsrc_rcp" bit="41 42:48 49 69 =0 59 =0 71 70 58 =1 60"/>
     <modifier name="group" bit="61 63:64 62" kind="fgroup"/>
     <modifier name="wait" bit="12:17" kind="wait"/>
     <modifier name="unk" bit="18 20 22" kind="expect3"/>

@@ -337,6 +337,29 @@ TEST_F(FillGap, NotAnAluInstruction)
    EXPECT_FALSE(moved([&] { return agx_wait(b, 0); }));
 }
 
+/* rcp names a uniform by bit 60, where the other special functions have the
+ * bit that is a register's last use (53, rcp's 52): without it, the operand is
+ * an 8-bit immediate */
+TEST_F(Pack3, SpecialFunctionUniforms)
+{
+   EXPECT_EQ(pack(agx_rcp_to(b, r32(0), u32(16))), "af005400024000580000");
+   EXPECT_EQ(pack(agx_rcp_to(b, r32(0), u32(200))), "af005400022003580000");
+   EXPECT_EQ(pack(agx_rcp_to(b, r32(0), r32(4))), "af005400021000482000");
+   EXPECT_EQ(pack(agx_rsqrt_to(b, r32(0), u32(16))), "af0154000240b0000000");
+   EXPECT_EQ(pack(agx_log2_to(b, r32(0), u32(16))), "2f0254000240b0000000");
+   EXPECT_EQ(pack(agx_exp2_to(b, r32(0), u32(16))), "af0254000240b0000000");
+
+   /* The modifiers, and a 16-bit operand */
+   agx_index u = u32(16), h = agx_uniform(33, AGX_SIZE_16);
+   EXPECT_EQ(pack(agx_rcp_to(b, r32(0), agx_neg(u))), "af005400024000588000");
+   EXPECT_EQ(pack(agx_rcp_to(b, r32(0), agx_neg(agx_abs(u)))), "af00540002400058c000");
+   EXPECT_EQ(pack(agx_rcp_to(b, r16(0), h)), "af005400024200561000");
+   EXPECT_EQ(pack(agx_rcp_to(b, r16(0), agx_abs(h))), "af005400024200565000");
+   EXPECT_EQ(pack(agx_rsqrt_to(b, r32(0), agx_abs(u))), "af0154000240b0800000");
+   EXPECT_EQ(pack(agx_log2_to(b, r16(0), agx_abs(h))), "2f0254000242aca00000");
+   EXPECT_EQ(pack(agx_exp2_to(b, r32(0), agx_neg(u))), "af0254000240b0000100");
+}
+
 /* agx3_mov_imm_bits, which the entry programs' templates write a draw's
  * addresses with, against the packer */
 TEST_F(Pack3, MovImmBits)

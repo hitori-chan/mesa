@@ -810,13 +810,13 @@ a072340681d53840     hadd     $r1866l, u185l, ^r67l, wait 124
 2fa0553a02fe83200700 trunc    r29l.bfloat, -31.0, wait 134
 af5054a4001a00884400 rcp      cr82, 0.203125, group 2, wait 02
 af40541f00ba02ec4000 rcp      u15, 7.25, group 3, wait 2
-af0054cb029c12845500 rcp      cr101.bfloat, u167l.abs, group 6
+af0054cb029c02945500 rcp      cr101.bfloat, u167l.abs, group 6
 af005790016a03e0f000 rcp      u200l.bfloat, $r90h.bfloat.abs.neg, group 3, wait 45
 af805580011000421000 rcp      u192l, 0.125, wait 34
 afa05400002000c42000 rcp      u0, r8l, group 2, wait 13
-afb0549f011e1000d400 rcp      cr79.bfloat, u7h.bfloat.abs.neg, group 0, wait 013
-af7056f0021612649100 rcp      r120l.bfloat, u133h.neg, group 5, wait 0125
-aff05574035e11ead000 rcp      $r58l, u87.abs.neg, group 3, wait 01234
+afb0549f011e0010d400 rcp      cr79.bfloat, u7h.bfloat.abs.neg, group 0, wait 013
+af7056f0021602749100 rcp      r120l.bfloat, u133h.neg, group 5, wait 0125
+aff05574035e01fad000 rcp      $r58l, u87.abs.neg, group 3, wait 01234
 af015528000000080000 rsqrt    cr20, 0.0, group 0, wait 4
 af015540020000480100 rsqrt    cr32, r0l.bfloat.neg, group 0, wait 4
 afc1571e00ce80610000 rsqrt    u15l.bfloat, r51h.bfloat, group 2, wait 2345
