@@ -233,6 +233,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"tailif", AGX_G15_CF_TAILIF, "G15: an if without an else, or a loop, that ends another if keeps no level of its own: its lanes wait for the outer pop_exec, and its own is gone (agx_opt_tail_ifs)"},
    {"ahead", AGX_G15_CF_AHEAD, "G15: the texture and image reads right behind an if, whose coordinates the if does not make, are issued before it, beside the reads the if waits for: a filter's next tap (agx_nir_hoist_join_reads). Dropped where it makes the program spill more"},
    {"brkcopy", AGX_G15_CF_BRKCOPY, "G15: a conditional break's copies of the loop's results are made before its if, which becomes one instruction with the break, as Apple's (agx_opt_break_copies)"},
+   {"groupid", AGX_G15_CF_GROUPID, "G15: a compute shader that reads textures and asks of its workgroup only where it is takes the workgroup's and the local position from the invocation's in the grid, so that its launch may group the invocations otherwise (agx_nir_lower_group_ids)"},
    {"selchain", AGX_G15_CF_SELCHAIN, "G15: with selneg, the other value may be another select of float ALU results: min(min(|a|, |b|), |c|) as two selects, no third instruction for |c| (agx_optimizer_sel_fmov)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
@@ -8231,9 +8232,12 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
  * lowering folded by the application's workgroup size stays right, since the
  * application still sees that size, and what it added (a lock's index by the
  * workgroup) is seen. The order of its invocations' writes and atomics is
- * unspecified with either grouping. */
+ * unspecified with either grouping.
+ *
+ * With positions, it may read the workgroup's and the local position, which
+ * agx_nir_lower_group_ids makes from the invocation's in the grid. */
 static bool
-agx_cs_any_workgroup_size(nir_shader *nir)
+agx_cs_any_workgroup_size(nir_shader *nir, bool positions)
 {
    if (nir->info.shared_size || nir->info.workgroup_size_variable ||
        nir->info.uses_control_barrier || nir->info.uses_memory_barrier ||
@@ -8259,9 +8263,12 @@ agx_cs_any_workgroup_size(nir_shader *nir)
 
             switch (intr->intrinsic) {
             case nir_intrinsic_load_workgroup_id:
-            case nir_intrinsic_load_workgroup_size:
             case nir_intrinsic_load_local_invocation_id:
             case nir_intrinsic_load_local_invocation_index:
+               if (!positions)
+                  return false;
+               break;
+            case nir_intrinsic_load_workgroup_size:
             case nir_intrinsic_load_num_subgroups:
             case nir_intrinsic_load_subgroup_id:
             case nir_intrinsic_load_subgroup_invocation:
@@ -8288,10 +8295,81 @@ agx_cs_any_workgroup_size(nir_shader *nir)
    return true;
 }
 
+static bool
+lower_group_ids(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   const uint16_t *size = b->shader->info.workgroup_size;
+
+   if (intr->intrinsic != nir_intrinsic_load_workgroup_id &&
+       intr->intrinsic != nir_intrinsic_load_local_invocation_id &&
+       intr->intrinsic != nir_intrinsic_load_local_invocation_index)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *id = nir_load_global_invocation_id(b, 32);
+   nir_def *group[3], *local[3];
+
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *chan = nir_channel(b, id, i);
+      group[i] = nir_ushr_imm(b, chan, util_logbase2(size[i]));
+      local[i] = nir_iand_imm(b, chan, size[i] - 1);
+   }
+
+   nir_def *repl;
+   if (intr->intrinsic == nir_intrinsic_load_workgroup_id) {
+      repl = nir_vec(b, group, 3);
+   } else if (intr->intrinsic == nir_intrinsic_load_local_invocation_id) {
+      repl = nir_vec(b, local, 3);
+   } else {
+      repl = nir_iadd(b, nir_imul_imm(b, local[2], size[0] * size[1]),
+                      nir_iadd(b, nir_imul_imm(b, local[1], size[0]),
+                               local[0]));
+   }
+
+   nir_def_replace(&intr->def, nir_u2uN(b, repl, intr->def.bit_size));
+   return true;
+}
+
+/*
+ * A shader that works through a list of screen tiles reads the tile's index
+ * from its workgroup's position, which alone would keep the application's
+ * grouping. The launch's grid counts invocations whatever their grouping, so
+ * the position in it gives the workgroup's and the local one, a shift and a
+ * mask where the application's size is a power of two. Only for a shader that
+ * reads textures: what another grouping gains is their cache's
+ * (hk_launch_workgroup).
+ *
+ * No load of a position follows that is not of the grid's, so the final NIR
+ * passes agx_cs_any_workgroup_size.
+ */
+bool
+agx_nir_lower_group_ids(nir_shader *nir)
+{
+   const uint16_t *size = nir->info.workgroup_size;
+   bool tex = false;
+
+   if (nir->info.internal || !util_is_power_of_two_nonzero(size[0]) ||
+       !util_is_power_of_two_nonzero(size[1]) ||
+       !util_is_power_of_two_nonzero(size[2]) ||
+       !agx_cs_any_workgroup_size(nir, true))
+      return false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            tex |= instr->type == nir_instr_type_tex;
+      }
+   }
+
+   return tex && nir_shader_intrinsics_pass(nir, lower_group_ids,
+                                            nir_metadata_control_flow, NULL);
+}
+
 static unsigned
-agx_loop_gathers(nir_shader *nir)
+agx_loop_gathers(nir_shader *nir, bool *reads)
 {
    unsigned gathers = 0;
+   *reads = false;
 
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -8303,6 +8381,7 @@ agx_loop_gathers(nir_shader *nir)
             continue;
 
          nir_foreach_instr(instr, block) {
+            *reads |= instr->type == nir_instr_type_tex;
             gathers += instr->type == nir_instr_type_tex &&
                        nir_instr_as_tex(instr)->op == nir_texop_tg4;
          }
@@ -8338,6 +8417,10 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
             nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, nir, nir_lower_frag_coord_to_pixel_coord);
+
+   if (key->dev.gpu_generation >= 15 && (agx_g15_cf() & AGX_G15_CF_GROUPID) &&
+       nir->info.stage == MESA_SHADER_COMPUTE && !key->ray_program)
+      NIR_PASS(_, nir, agx_nir_lower_group_ids);
 
    /* G15: a compute loop spinning on memory yields, as Apple's do */
    if (key->dev.gpu_generation >= 15 &&
@@ -8631,8 +8714,8 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
          info->workgroup_size[i] = nir->info.workgroup_size[i];
       }
 
-      info->any_workgroup_size = agx_cs_any_workgroup_size(nir);
-      info->loop_gathers = MIN2(agx_loop_gathers(nir), UINT8_MAX);
+      info->any_workgroup_size = agx_cs_any_workgroup_size(nir, false);
+      info->loop_gathers = MIN2(agx_loop_gathers(nir, &info->loop_reads), UINT8_MAX);
    }
 
    /* The dynarray grows geometrically, so the capacity can be nearly twice the

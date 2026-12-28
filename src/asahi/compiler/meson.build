@@ -135,6 +135,7 @@ if with_tests
          'test/test-switches.cpp',
          'test/test-unread-phis.cpp',
          'test/test-unroll-shared.cpp',
+         'test/test-group-ids.cpp',
          'test/test-unswitch-loops.cpp',
          'test/test-repair-ssa.cpp',
          'test/test-register-allocate.cpp',
