@@ -1167,13 +1167,15 @@ hk_get_device_properties(const struct agx_device *dev,
       /* VK_EXT_conservative_rasterization: triangles widened in a geometry
        * shader, then an exact test of the pixel square in the fragment
        * shader, up to its slack of 1/512 pixel. Both take any extra size,
-       * read at each draw: 4 is the CTS's largest. A triangle with no area
-       * once snapped is drawn as its segment or point, facing back, and
-       * FullyCoveredEXT tests the square against the unwidened edges
+       * read at each draw: 0.75 is what others have, and the most for which
+       * the CTS's picture of FullyCoveredEXT is one (a whole pixel's margin
+       * along a diagonal). A triangle with no area once snapped is drawn as
+       * its segment or point, facing back, and FullyCoveredEXT tests the
+       * square against the edges moved in by the extra size
        * (poly_conservative_corner, hk_nir_lower_fully_covered).
        */
       .primitiveOverestimationSize = 1.0f / 256.0f,
-      .maxExtraPrimitiveOverestimationSize = 4.0f,
+      .maxExtraPrimitiveOverestimationSize = 0.75f,
       .extraPrimitiveOverestimationSizeGranularity = 0.0f,
       .primitiveUnderestimation = false,
       .conservativePointAndLineRasterization = false,

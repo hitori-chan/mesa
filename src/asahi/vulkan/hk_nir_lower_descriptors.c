@@ -684,11 +684,14 @@ hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage, unsigned nr_vbos,
  * triangle's edge functions for the fragment test (poly_conservative_corner),
  * each n.(v - q) / |n|_1 + extra |n|_2 / |n|_1 + 1/512 at v: the square lies
  * inside the edge's half-plane iff n.(c - q) / |n|_1 >= 0.5 at its centre c.
- * An edge's coefficients are n / |n|_1, so the extra size's term comes off
- * exactly. A draw writes the edges only when it is widened with the edge test,
- * so otherwise the input reads false: rasterization not conservative, or the
- * widening not tested (the UVS full, hk_lower_conservative_budget). A pixel on
- * the boundary, within float error, reads not covered (a slack of 1/512).
+ * The extra size that moves the edges out for the coverage moves them in for
+ * this, as the CTS has it (SampleMaskWithConservativeTest's extra
+ * overestimation: a pixel within it of an edge is not covered), so its term
+ * comes off twice; an edge's coefficients are n / |n|_1. A draw writes the
+ * edges only when it is widened with the edge test, so otherwise the input
+ * reads false: rasterization not conservative, or the widening not tested (the
+ * UVS full, hk_lower_conservative_budget). A pixel on the boundary, within
+ * float error, reads not covered (a slack of 1/512).
  */
 static bool
 lower_fully_covered(nir_builder *b, nir_intrinsic_instr *intr,
@@ -727,7 +730,8 @@ lower_fully_covered(nir_builder *b, nir_intrinsic_instr *intr,
          b, nir_ffma(b, nir_channel(b, cf, 0), nir_channel(b, cf, 0),
                      nir_fmul(b, nir_channel(b, cf, 1), nir_channel(b, cf, 1))));
 
-      nir_def *widening = nir_ffma(b, extra, norm, nir_imm_float(b, 1.0 / 512));
+      nir_def *widening = nir_ffma(b, nir_fmul_imm(b, extra, 2.0), norm,
+                                   nir_imm_float(b, 1.0 / 512));
       nir_def *e = nir_fsub(b, nir_channel(b, edges, k), widening);
 
       inside = nir_iand(b, inside, nir_fge_imm(b, e, 0.5 + 1.0 / 512));
