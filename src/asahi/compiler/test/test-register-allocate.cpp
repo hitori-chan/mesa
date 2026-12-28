@@ -105,3 +105,70 @@ TEST(RegisterAllocate, ChainedPhiEviction)
 
    ralloc_free(mem_ctx);
 }
+
+/* 106 halves live through a compare that reads four constants of 32 bits, and
+ * eight constants: at 112 halves, a tier more, the constants are to be read
+ * anew where they are used, but the compare's four take 8 halves, not the 6 the
+ * estimate has. The program then takes the registers it needs of the file.
+ */
+TEST(RegisterAllocate, ConstantsPastTheirEstimate)
+{
+   void *mem_ctx = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   struct agx_shader_key key = {};
+   nir_shader nir = {};
+
+   nir.info.stage = MESA_SHADER_COMPUTE;
+   nir.info.workgroup_size[0] = 1;
+   nir.info.workgroup_size[1] = 1;
+   nir.info.workgroup_size[2] = 1;
+   ctx->nir = &nir;
+   ctx->key = &key;
+   ctx->stage = MESA_SHADER_COMPUTE;
+
+   const unsigned NR_LIVE = 53, NR_CONST = 8;
+   agx_index live[NR_LIVE], consts[NR_CONST];
+
+   for (unsigned i = 0; i < NR_LIVE; ++i)
+      live[i] = agx_preload(b, agx_register(2 * i, AGX_SIZE_32));
+
+   for (unsigned i = 0; i < NR_CONST; ++i)
+      consts[i] = agx_mov_imm(b, AGX_SIZE_32, 0x12345600 + i);
+
+   agx_index sel = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *cmp = agx_icmpsel_to(b, sel, consts[0], consts[1], consts[2],
+                                   consts[3], AGX_ICOND_UEQ);
+
+   for (unsigned i = 0; i < NR_LIVE; ++i)
+      agx_unit_test(b, live[i]);
+
+   agx_unit_test(b, sel);
+   for (unsigned i = 0; i < NR_CONST; ++i)
+      agx_unit_test(b, consts[i]);
+
+   agx_ra(ctx);
+
+   /* Every constant in the registers the compare reads, none of them holding a
+    * live value */
+   uint32_t regs[AGX_NUM_REGS] = {};
+   bool seen = false;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].type == AGX_INDEX_REGISTER)
+         regs[I->dest[0].value] = I->imm;
+
+      if (I != cmp)
+         continue;
+
+      seen = true;
+      for (unsigned s = 0; s < 4; ++s) {
+         ASSERT_EQ(I->src[s].type, AGX_INDEX_REGISTER);
+         EXPECT_GE(I->src[s].value, 2 * NR_LIVE);
+         EXPECT_EQ(regs[I->src[s].value], 0x12345600 + s);
+      }
+   }
+
+   EXPECT_TRUE(seen);
+   ralloc_free(mem_ctx);
+}
