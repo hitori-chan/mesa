@@ -62,8 +62,7 @@ class ScaleInLoops : public testing::Test {
       nir_def *floor, *fract, *texels;
    };
 
-   struct place place(nir_def *p, bool repeats,
-                      double texel_0 = AGX_TEXEL_PLACE,
+   struct place place(nir_def *p, bool repeats, bool bounded = true,
                       unsigned exact = nir_fp_exact)
    {
       struct place at = {};
@@ -74,8 +73,13 @@ class ScaleInLoops : public testing::Test {
          p = at.fract = nir_fadd(b, p, nir_fneg(b, at.floor));
       }
       nir_def *size = nir_unit_test_uniform_input(b, 1, 32, .base = 9);
-      at.texels = nir_fmul(b, p, size);
-      nir_unit_test_output(b, nir_fadd_imm(b, at.texels, texel_0));
+      at.texels = nir_ffma(b, p, size, nir_imm_float(b, 1024));
+      nir_def *texel = at.texels;
+      if (bounded && !repeats)
+         texel = nir_imax_imm(b, texel, 0x44800000);
+      if (bounded)
+         texel = nir_umin(b, texel, own(9));
+      nir_unit_test_output(b, texel);
       b->fp_math_ctrl = fp_math_ctrl;
       return at;
    }
@@ -269,17 +273,26 @@ TEST_F(ScaleInLoops, TexelByAddress)
       });
    }
    ASSERT_TRUE(run());
-   EXPECT_EQ(ops(nir_op_ffma).size(), 2u);
 
-   /* What makes the place of it is as it was */
+   /* The two positions and what makes the places of them as it was */
+   EXPECT_EQ(ops(nir_op_ffma).size(), 4u);
    EXPECT_EQ(ops(nir_op_ffloor).size(), 1u);
 }
 
-/* Another exact product, or one that something else reads too */
-TEST_F(ScaleInLoops, OtherExactProducts)
+/* Another exact ffma, one that adds the position, or a position that something
+ * else reads too
+ */
+TEST_F(ScaleInLoops, OtherExactSums)
 {
    loop([&](nir_def *x) {
-      place(nir_fmul(b, nir_fadd(b, x, before), scale), false, 0.5);
+      place(nir_fmul(b, nir_fadd(b, x, before), scale), false, false);
+   });
+   loop([&](nir_def *x) {
+      nir_def *p = nir_fmul(b, nir_fadd(b, x, before), scale);
+      b->fp_math_ctrl = nir_fp_exact;
+      nir_unit_test_output(b,
+                           nir_umin(b, nir_ffma(b, own(8), own(7), p), own(9)));
+      b->fp_math_ctrl = nir_fp_fast_math;
    });
    loop([&](nir_def *x) {
       nir_def *p = nir_fmul(b, nir_fadd(b, x, before), scale);
@@ -287,7 +300,7 @@ TEST_F(ScaleInLoops, OtherExactProducts)
       nir_unit_test_output(b, p);
    });
    loop([&](nir_def *x) {
-      place(nir_fmul(b, nir_fadd(b, x, before), scale), true, AGX_TEXEL_PLACE,
+      place(nir_fmul(b, nir_fadd(b, x, before), scale), true, true,
             nir_fp_fast_math);
    });
    EXPECT_FALSE(run());
