@@ -292,6 +292,10 @@ struct agx_shader_info {
     * from before the loop on (agx_lower_g15_tex_base; 255 at most) */
    uint8_t loop_bases;
 
+   /* G15: the loads, stores and atomics that read their base in the uniform
+    * the preamble wrote (agx_lower_uniform_sources; 255 at most) */
+   uint8_t bases_in_place;
+
    /* There may be constants in the binary. The driver must map these to uniform
     * registers as specified hre.
     */

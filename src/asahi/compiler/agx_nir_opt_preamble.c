@@ -791,12 +791,11 @@ agx_nir_g15_bias_q56(nir_shader *nir, unsigned *size)
  * textures, with a constant index (lower_table_handle_g15), has the base alone
  * for its key: the pair is the base, the index stays the immediate.
  *
- * The texture unit reads these pairs as the preamble left them, though the
- * memory unit's address read of such a uniform is stale
- * (agx_lower_uniform_sources): Apple's D3DMetal code for this game reads its
- * textures' indices from uniforms its constant program wrote (macprof), and
- * dEQP-VK's texture, image, descriptor and robustness groups pass with the
- * pairs (a stale pair would read another descriptor).
+ * The texture unit reads these pairs as the preamble left them: Apple's
+ * D3DMetal code for this game reads its textures' indices from uniforms its
+ * constant program wrote (macprof), and dEQP-VK's texture, image, descriptor
+ * and robustness groups pass with the pairs (a stale pair would read another
+ * descriptor).
  */
 struct g15_pair_key {
    bool wide;

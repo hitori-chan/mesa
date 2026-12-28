@@ -195,6 +195,7 @@ static const struct debug_named_value agx_g15_pre_options[] = {
    {"udst", AGX_G15_PRE_UDST, "G15: in the preamble, an ALU result only a uniform store reads is written to the uniform by its own instruction, as Apple's constant programs (agx_opt_uniform_dest_g15)"},
    {"loopw", AGX_G15_PRE_LOOPW, "G15: an ALU instruction in a loop is priced at four times its cost a loop level in the choice of the preamble's values (instr_cost_g15)"},
    {"loopc", AGX_G15_PRE_LOOPC, "G15: a constant's use in a loop counts 16 times a loop level in the choice of the constants promoted to uniforms (agx_opt_promote_constants)"},
+   {"ubase", AGX_G15_PRE_UBASE, "G15: a load's, store's or atomic's base the preamble wrote is read from its uniform, not a register pair's copy (agx_lower_uniform_sources)"},
    {"usfu", AGX_G15_PRE_USFU, "G15: rcp, rsqrt, log2 and exp2 read a uniform in place, not a register's copy"},
    {"regs", AGX_G15_PRE_REGS, "G15: the preamble is allocated in the whole register file, not the demand's occupancy step, and its constants are not rematerialized to save a wave"},
    DEBUG_NAMED_VALUE_END
@@ -9082,6 +9083,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    info->push_count = key->reserved_preamble;
    info->record_loops = 0;
    info->loop_bases = 0;
+   info->bases_in_place = 0;
    bool preamble = !key->secondary && !no_preamble;
    agx_optimize_nir(
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,

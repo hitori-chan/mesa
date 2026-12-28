@@ -248,8 +248,9 @@ enum agx_g15_spill {
  * times its cost a loop level in the choice of the preamble's values
  * (instr_cost_g15); loopc, a constant's use in a loop counted 16 times a
  * loop level in the choice of the constants promoted to uniforms
- * (agx_opt_promote_constants); usfu, rcp, rsqrt, log2 and exp2 read an operand
- * the preamble wrote from its uniform (agx_lower_uniform_sources).
+ * (agx_opt_promote_constants); ubase, a memory instruction reads a base the
+ * preamble wrote from its uniform; usfu, rcp, rsqrt, log2 and exp2 likewise
+ * their operand (agx_lower_uniform_sources).
  * It reaches the programs compiled at run time only: libagx's kernels, which
  * asahi_clc compiled with Mesa, keep the defaults of that build, so an A/B of
  * the switch says nothing of them. */
@@ -260,13 +261,14 @@ enum agx_g15_pre {
    AGX_G15_PRE_REGS = BITFIELD_BIT(3),
    AGX_G15_PRE_LOOPW = BITFIELD_BIT(4),
    AGX_G15_PRE_LOOPC = BITFIELD_BIT(5),
+   AGX_G15_PRE_UBASE = BITFIELD_BIT(6),
    AGX_G15_PRE_USFU = BITFIELD_BIT(7),
 };
 
 #define AGX_G15_PRE_DEFAULT                                                    \
    (AGX_G15_PRE_SCAL | AGX_G15_PRE_UDST | AGX_G15_PRE_HEAP32 |                 \
     AGX_G15_PRE_REGS | AGX_G15_PRE_LOOPW | AGX_G15_PRE_LOOPC |                 \
-    AGX_G15_PRE_USFU)
+    AGX_G15_PRE_UBASE | AGX_G15_PRE_USFU)
 
 uint32_t agx_g15_pre(void);
 

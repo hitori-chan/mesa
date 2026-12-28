@@ -93,35 +93,84 @@ agx_instr_accepts_uniform(enum agx_opcode op, unsigned src_index,
    }
 }
 
-/*
- * G15: a memory instruction whose base is a uniform the preamble wrote reads a
- * stale address: the preamble ends the entry program (copied in or branched
- * to), right before the shader, and the entry program cannot read back the
- * uniforms it writes
- * (agx_esl.c). The geometry shader's dispatches stored to wrong addresses with
- * such bases and right ones with the base moved to registers first. Pushed
- * uniforms (below reserved_preamble) are written early and work as bases.
- */
+/* The base of a load, a store or an atomic */
 static bool
-agx_g15_stale_uniform_base(agx_context *ctx, agx_instr *I, unsigned s)
+agx_memory_base(const agx_instr *I, unsigned s)
 {
-   if (ctx->key->dev.gpu_generation < 15 || ctx->is_preamble)
-      return false;
-
-   unsigned base_src;
    switch (I->op) {
    case AGX_OPCODE_DEVICE_LOAD:
-      base_src = 0;
-      break;
+      return s == 0;
    case AGX_OPCODE_DEVICE_STORE:
    case AGX_OPCODE_ATOMIC:
-      base_src = 1;
-      break;
+      return s == 1;
    default:
       return false;
    }
+}
 
-   return s == base_src && I->src[s].value >= ctx->key->reserved_preamble;
+/* G15: the base of a memory instruction in a main program */
+static bool
+agx_g15_memory_base(agx_context *ctx, agx_instr *I, unsigned s)
+{
+   return ctx->key->dev.gpu_generation >= 15 && !ctx->is_preamble &&
+          agx_memory_base(I, s);
+}
+
+/*
+ * G15: the main program reads a uniform that its preamble wrote from its first
+ * instruction on, as a base too. Without AGX_G15_PRE=ubase such a base goes
+ * through a register; a pushed one (below reserved_preamble) never did.
+ *
+ * The field for a uniform base counts 64-bit words, so a base that begins in
+ * the middle of one cannot be named and goes through a register wherever it
+ * comes from: two 32-bit moves read any half. A vertex shader's prolog had its
+ * index buffer's parameters at such a uniform with an odd number of vertex
+ * buffers (AGX_ABI_VUNI_VERTEX_PARAMS, since on a word); named in place, the
+ * packer once cut it to the word before, and the geometry shader's dispatches
+ * behind it stored to wrong addresses. A preamble's base too: it has a pushed
+ * address as a uniform where the entry program hands it none in a register
+ * (past AGX_G15_PUSH_WORDS). So no uniform base off a word comes to the
+ * packer, whose refusal is an assert.
+ */
+static bool
+agx_g15_copied_base(agx_context *ctx, agx_instr *I, unsigned s)
+{
+   if (ctx->key->dev.gpu_generation < 15 || !agx_memory_base(I, s) ||
+       I->src[s].type != AGX_INDEX_UNIFORM)
+      return false;
+
+   if (I->src[s].value & 3)
+      return true;
+
+   return !ctx->is_preamble && !(agx_g15_pre() & AGX_G15_PRE_UBASE) &&
+          I->src[s].value >= ctx->key->reserved_preamble;
+}
+
+/*
+ * G15: the block write's and the image write's base are the same field of
+ * 64-bit words. The driver has theirs on a word (a root table's or a set's
+ * address); one that is not goes through a register as a load's does, so that
+ * no layout to come meets the packer's refusal.
+ */
+static bool
+agx_g15_image_base_off_word(agx_context *ctx, agx_instr *I, unsigned s)
+{
+   if (ctx->key->dev.gpu_generation < 15 ||
+       I->src[s].type != AGX_INDEX_UNIFORM ||
+       I->src[s].size != AGX_SIZE_64 || !(I->src[s].value & 3))
+      return false;
+
+   return (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE && s == 0) ||
+          (I->op == AGX_OPCODE_IMAGE_WRITE && s == 3);
+}
+
+/* G15: a main program's base that went to a register serves its block */
+static bool
+agx_g15_shared_base(agx_context *ctx, agx_instr *I, unsigned s)
+{
+   return agx_g15_memory_base(ctx, I, s) &&
+          ((agx_g15_pre() & AGX_G15_PRE_UBASE) ||
+           I->src[s].value >= ctx->key->reserved_preamble);
 }
 
 /*
@@ -171,10 +220,10 @@ agx_g15_register_only(agx_context *ctx, agx_instr *I, unsigned s)
  * G15: a texture's or a sampler's index from a uniform goes to a register,
  * which its field needs, once a block: each sample of a parallax loop moved it
  * again (30 moves a pixel in Grim Dawn's G-buffer shaders), where one half
- * kept for the block holds it. Memory bases and special-function operands
- * moved off preamble uniforms share a block's copy the same way: Grim Dawn's
- * skinned vertex shader moved its three bone-matrix bases 96 times a vertex
- * (gbuf-vs-1120, e4cap 2026-11-20).
+ * kept for the block holds it. Memory bases out of a base's reach and
+ * special-function operands that move share a block's copy the same way: Grim
+ * Dawn's skinned vertex shader moved its three bone-matrix bases 96 times a
+ * vertex (gbuf-vs-1120, e4cap 2026-11-20).
  */
 static bool
 agx_g15_tex_index(agx_context *ctx, agx_instr *I, unsigned s)
@@ -201,6 +250,8 @@ agx_g15_pack_source(agx_context *ctx, agx_instr *I)
 void
 agx_lower_uniform_sources(agx_context *ctx)
 {
+   unsigned in_place = 0;
+
    agx_foreach_block(ctx, block) {
       agx_index moved[8], from[8];
       unsigned nr_moved = 0;
@@ -248,22 +299,26 @@ agx_lower_uniform_sources(agx_context *ctx)
             if (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE && s == 0 &&
                 ctx->key->dev.gpu_generation >= 15 &&
                 I->src[s].type == AGX_INDEX_UNIFORM &&
-                I->src[s].size == AGX_SIZE_64 && I->src[s].value < 256)
+                I->src[s].size == AGX_SIZE_64 && I->src[s].value < 256 &&
+                !(I->src[s].value & 3))
                continue;
 
             if (I->src[s].type == AGX_INDEX_UNIFORM &&
                 (!agx_instr_accepts_uniform(I->op, s, I->src[s].value,
                                             I->src[s].size) ||
-                 agx_g15_stale_uniform_base(ctx, I, s) ||
+                 agx_g15_copied_base(ctx, I, s) ||
+                 agx_g15_image_base_off_word(ctx, I, s) ||
                  agx_g15_register_only(ctx, I, s))) {
 
                agx_index idx = I->src[s];
                idx.abs = idx.neg = false;
 
                /* One copy a block serves every later read of the same
-                * uniform: a uniform holds one value through the program */
+                * uniform: a uniform holds one value through the program.
+                * Without AGX_G15_PRE=ubase a preamble's base alone, as
+                * before the switch. */
                bool keep = agx_g15_tex_index(ctx, I, s) ||
-                           agx_g15_stale_uniform_base(ctx, I, s) ||
+                           agx_g15_shared_base(ctx, I, s) ||
                            agx_g15_register_only(ctx, I, s) ||
                            agx_g15_pack_source(ctx, I);
                agx_index reg = agx_null();
@@ -283,8 +338,16 @@ agx_lower_uniform_sources(agx_context *ctx)
                }
 
                agx_replace_src(I, s, reg);
+            } else if (agx_g15_memory_base(ctx, I, s) &&
+                       I->src[s].type == AGX_INDEX_UNIFORM &&
+                       I->src[s].value >= ctx->key->reserved_preamble) {
+               in_place++;
             }
          }
       }
    }
+
+   /* What the driver says of the program (hk_shader.c) */
+   if (ctx->out && in_place)
+      ctx->out->bases_in_place = MIN2(ctx->out->bases_in_place + in_place, 255);
 }
