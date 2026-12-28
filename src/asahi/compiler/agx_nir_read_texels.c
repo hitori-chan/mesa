@@ -17,21 +17,14 @@
  *
  * once agx_nir_unswitch_loops has split the loop. plain is what the whole
  * dispatch knows of the descriptors: a single level of an uncompressed r16
- * unorm image in 128 x 64 tiles, and a sampler that takes the nearest texel
- * and clamps to the edge or repeats. Which of the two splits the first loop
- * again.
+ * unorm image in rows, and a sampler that takes the nearest texel and clamps to
+ * the edge or repeats. Which of the two splits the first loop again.
  */
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
-
-/* A texel's place in memory: tiles of 128 x 64, row by row, in each the bits
- * of x and y in turn, x's first
- */
-#define TILE_W 128
-#define TILE_H 64
 
 /* How much of a loop its handles may be: a Direct3D 12 sampler that the image's
  * own descriptor chooses takes about 30 */
@@ -44,10 +37,12 @@
 #define MAX_A_READ 256
 
 /* The descriptor ("Texture G15" in cmdbuf.xml), its first word: 2D or an array
- * of them, laid out in tiles, R16, unorm, red from red
+ * of them, laid out in rows, R16, unorm, red from red. hk_image_init puts such
+ * images in rows for these reads: in the GPU's tiles a texel's place takes 16
+ * operations, the bits of x and y in turn, and here 4.
  */
 #define TEX0_MASK  0x0007FFFE
-#define TEX0_PLAIN ((2 << 0) | (2 << 4) | (0x09 << 6))
+#define TEX0_PLAIN ((2 << 0) | (0x09 << 6))
 
 /* Its second above the height: samples, levels, compression, sparse */
 #define TEX1_MASK 0xFF000000
@@ -241,20 +236,16 @@ read_descriptors(nir_builder *b, struct image *im, nir_loop *loop)
               nir_ishl_imm(b, nir_iand_imm(b, nir_channel(b, s, 1), 7), 3));
    im->repeat = nir_ieq_imm(b, wraps, WRAPS_REPEAT);
 
-   /* Under a tile either way the levels' own order begins */
    im->plain = nir_iand(b, nir_ieq_imm(b, odd, 0),
-                        nir_iand(b, nir_uge_imm(b, im->last_x, TILE_W - 1),
-                                 nir_uge_imm(b, im->last_y, TILE_H - 1)));
-   im->plain =
-      nir_iand(b, im->plain, nir_ior(b, nir_ieq_imm(b, wraps, 0), im->repeat));
+                        nir_ior(b, nir_ieq_imm(b, wraps, 0), im->repeat));
 
-   im->row =
-      nir_iadd_imm(b, nir_iand_imm(b, im->last_x, ~(TILE_W - 1)), TILE_W);
-   nir_def *rows =
-      nir_iadd_imm(b, nir_iand_imm(b, im->last_y, ~(TILE_H - 1)), TILE_H);
+   /* Texels from one row to the next: the stride is in 16 bytes, less one */
+   im->row = nir_ishl_imm(
+      b, nir_iadd_imm(b, nir_ubitfield_extract_imm(b, t3, 14, 16), 1), 3);
 
-   /* What the texel's bytes are made of: under 2^23 of them, and an address
-    * that WHOLE's bits can be taken off
+   /* What the texel's bytes are made of: under 2^23 of them, by a stride whose
+    * product with the height is under 2^32, and an address that WHOLE's bits
+    * can be taken off
     */
    im->plain = nir_iand(
       b, im->plain,
@@ -262,8 +253,9 @@ read_descriptors(nir_builder *b, struct image *im, nir_loop *loop)
                   nir_ior(b, nir_iand_imm(b, t3, 0xFFF),
                           nir_ushr_imm(b, t2, 28)),
                   0));
-   im->plain = nir_iand(b, im->plain,
-                        nir_ule_imm(b, nir_imul(b, im->row, rows), 1u << 22));
+   nir_def *texels = nir_imul(b, im->row, nir_iadd_imm(b, im->last_y, 1));
+   im->plain = nir_iand(b, im->plain, nir_ule_imm(b, im->row, 1u << 14));
+   im->plain = nir_iand(b, im->plain, nir_ule_imm(b, texels, 1u << 22));
 
    im->base = nir_iadd_imm(
       b,
@@ -276,12 +268,9 @@ read_descriptors(nir_builder *b, struct image *im, nir_loop *loop)
    im->last_x = nir_ior_imm(b, nir_ishl_imm(b, im->last_x, 1), WHOLE);
    im->last_y = nir_ior_imm(b, nir_ishl_imm(b, im->last_y, 1), WHOLE);
 
-   /* Texels in a row of tiles for each of its rows of texels, and what takes
-    * WHOLE out of the row's and the column's product and puts one back
-    */
+   /* And what takes WHOLE out of the row's product */
    im->row = nir_u2f32(b, im->row);
-   im->row_0 = nir_ffma(b, im->row, nir_imm_float(b, -WHOLE_F),
-                        nir_imm_float(b, -WHOLE_F * (TILE_H - 1)));
+   im->row_0 = nir_fmul_imm(b, im->row, -WHOLE_F);
 }
 
 /* The texel a position names along one axis, twice in WHOLE's low bits: the
@@ -316,28 +305,9 @@ read_texel(nir_builder *b, const struct image *im, nir_def *coord)
    nir_def *y = read_axis(b, nir_channel(b, coord, 1), im->repeat, im->height,
                           im->last_y);
 
-   /* The place in the tile: from bit 1 on, x's 7 and y's 6 bits in the halves
-    * of one word, each bit its own next to a 0
-    */
-   nir_def *in =
-      nir_pack_32_2x16_split(b, nir_unpack_32_2x16_split_x(b, x),
-                             nir_unpack_32_2x16_split_x(b, y));
-   in = nir_iadd(b, nir_iand_imm(b, in, 0x001E001E),
-                 nir_ishl_imm(b, nir_iand_imm(b, in, 0x006000E0), 4));
-   in = nir_iadd(b, nir_iand_imm(b, in, 0x06060606),
-                 nir_ishl_imm(b, nir_iand_imm(b, in, 0x18181818), 2));
-   in = nir_iadd(b, in, nir_iand_imm(b, in, 0x44444444));
-
-   /* The tile's first texel, exact: a multiple of 2^13 throughout */
-   nir_def *at =
-      nir_ffma(b, nir_iand_imm(b, y, ~(2 * TILE_H - 1)), im->row, im->row_0);
-   at = nir_ffma(b, nir_iand_imm(b, x, ~(2 * TILE_W - 1)),
-                 nir_imm_float(b, TILE_H), at);
-
-   at = nir_iadd(b, at, nir_u2u32(b, nir_unpack_32_2x16_split_x(b, in)));
-   at = nir_iadd(
-      b, at,
-      nir_ishl_imm(b, nir_u2u32(b, nir_unpack_32_2x16_split_y(b, in)), 1));
+   /* Both without their halves, exact throughout: under 2^23 */
+   nir_def *at = nir_ffma(b, nir_iand_imm(b, y, ~1), im->row, im->row_0);
+   at = nir_fadd(b, at, nir_iand_imm(b, x, ~1));
 
    /* Not a constant's load, which passes may move over a store to the image or
     * into the preamble, ahead of the dispatch's own

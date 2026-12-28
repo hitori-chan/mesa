@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_image.h"
+#include "asahi/compiler/agx_debug.h"
 #include "asahi/layout/layout.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "util/bitscan.h"
@@ -946,6 +947,45 @@ hk_can_compress_create_info(struct hk_device *dev, unsigned plane,
                           info->usage, info->pNext, drawn_copies);
 }
 
+/* Rows cost the texture unit nothing in an image of 512 KB, but for a filter of
+ * 256 texels in width (17 %); in one of 2 MB a filter of 64 costs 6 to 25 %. A
+ * quarter of a 3024 x 1964 frame each way, 756 x 491, is to be under the limit:
+ * Cyberpunk 2077 gains with its depth of that size in rows.
+ */
+#define HK_ROWS_MAX_TEXELS (768 * 512)
+
+/* The depth a screen-space march walks over, a part of the frame's as r16 that
+ * a compute shader wrote: agx_nir_read_texels reads it from memory, which takes
+ * a texel's place in rows in 4 operations and in the GPU's tiles in 16. The
+ * usage may name a colour attachment, as Direct3D 12 games' does: a render draws
+ * to rows too. Not an image OpenGL may import, which would take it for tiled,
+ * nor one that may alias a plane of a multi-planar image (both are created
+ * disjoint), nor one the host copies: it copies between images of one layout,
+ * and what it saves of one is good for every image of the format (the layouts'
+ * UUID).
+ */
+static bool
+hk_lies_in_rows(const struct hk_device *dev, const VkImageCreateInfo *info)
+{
+   const VkExternalMemoryImageCreateInfo *shared =
+      vk_find_struct_const(info->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+
+   return dev->dev.params.gpu_generation >= 15 &&
+          (agx_g15_texops() & AGX_G15_TEXOPS_BYADDR) &&
+          info->format == VK_FORMAT_R16_UNORM &&
+          info->imageType == VK_IMAGE_TYPE_2D && info->mipLevels == 1 &&
+          info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
+          info->extent.width * info->extent.height <= HK_ROWS_MAX_TEXELS &&
+          (info->usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+          (info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+          !(info->usage & (VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                           VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) &&
+          !(info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                           VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                           VK_IMAGE_CREATE_DISJOINT_BIT)) &&
+          !(shared && shared->handleTypes);
+}
+
 static enum ail_tiling
 hk_map_tiling(struct hk_device *dev, const VkImageCreateInfo *info,
               uint64_t modifier)
@@ -955,7 +995,12 @@ hk_map_tiling(struct hk_device *dev, const VkImageCreateInfo *info,
       return AIL_TILING_LINEAR;
 
    case VK_IMAGE_TILING_OPTIMAL:
-      return AIL_TILING_GPU;
+      if (!hk_lies_in_rows(dev, info))
+         return AIL_TILING_GPU;
+
+      perf_debug_dev(&dev->dev, "In rows: an r16 image of %u x %u, usage 0x%x",
+                     info->extent.width, info->extent.height, info->usage);
+      return AIL_TILING_LINEAR;
 
    case VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT:
       return ail_drm_modifier_to_tiling(modifier);
@@ -974,7 +1019,8 @@ hk_map_compression(struct hk_device *dev, const VkImageCreateInfo *info,
       return false;
 
    case VK_IMAGE_TILING_OPTIMAL:
-      return hk_can_compress_create_info(dev, plane, info, true);
+      return !hk_lies_in_rows(dev, info) &&
+             hk_can_compress_create_info(dev, plane, info, true);
 
    case VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT:
       return ail_is_drm_modifier_compressed(modifier);
