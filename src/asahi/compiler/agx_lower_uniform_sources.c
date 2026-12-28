@@ -8,8 +8,8 @@
 
 /*
  * Not all instructions can take uniforms. Memory instructions can take
- * uniforms, but only for their base (first) source and only in the
- * low-half of the uniform file.
+ * uniforms, but only for their base (first) source and, before G15, only in
+ * the low half of the uniform file (G15: agx_g15_base_reach).
  *
  * This pass lowers invalid uniforms.
  */
@@ -174,6 +174,34 @@ agx_g15_shared_base(agx_context *ctx, agx_instr *I, unsigned s)
 }
 
 /*
+ * G15: the half that a base's uniform must begin below to be named in place.
+ * The field has seven bits of 64-bit words, half 508 the last, in Apple's
+ * encoder and in ours: it can name no base off a word, whatever the bytes.
+ * The pass goes as far as Apple's main programs are seen to: in D3DMetal's
+ * cache of Cyberpunk 2077 (macOS 27.2.1; 3,023 programs, each _agc.main up to
+ * its first stop) 2,101 loads name a uniform base, 459 of them from half 256
+ * on and the highest at half 504; 450 stores, 4 from half 256 on, the highest
+ * at 276; 31 atomics, none past half 72. Below half 256 all three are named
+ * as before G15. With AGX_G15_PRE=-ubase that older limit stands, for a
+ * pushed base too.
+ */
+static unsigned
+agx_g15_base_reach(enum agx_opcode op)
+{
+   if (!(agx_g15_pre() & AGX_G15_PRE_UBASE))
+      return 256;
+
+   switch (op) {
+   case AGX_OPCODE_DEVICE_LOAD:
+      return 504 + 4;
+   case AGX_OPCODE_DEVICE_STORE:
+      return 276 + 4;
+   default:
+      return 256;
+   }
+}
+
+/*
  * G15's shuffles read their value from a register only, and its reductions
  * are given one (AGX_G15_LAT=sred: the trees take a uniform, which Apple's
  * code never gives them and no run has tried). rcp, rsqrt, log2 and exp2 read
@@ -295,13 +323,24 @@ agx_lower_uniform_sources(agx_context *ctx)
                continue;
 
             /* G15's block write takes its descriptor's address in a uniform
-             * pair (its 7-bit field reaches the low half only) */
+             * pair (a memory base's field, which reaches the whole file:
+             * Apple's programs have it at u0:u1 alone, the driver below 256) */
             if (I->op == AGX_OPCODE_BLOCK_IMAGE_STORE && s == 0 &&
                 ctx->key->dev.gpu_generation >= 15 &&
                 I->src[s].type == AGX_INDEX_UNIFORM &&
                 I->src[s].size == AGX_SIZE_64 && I->src[s].value < 256 &&
                 !(I->src[s].value & 3))
                continue;
+
+            /* G15: a memory base's field has the whole uniform file in 64-bit
+             * words, past the 256 other operands take */
+            if (agx_g15_memory_base(ctx, I, s) &&
+                I->src[s].type == AGX_INDEX_UNIFORM &&
+                !agx_g15_copied_base(ctx, I, s) &&
+                I->src[s].value < agx_g15_base_reach(I->op)) {
+               in_place += I->src[s].value >= ctx->key->reserved_preamble;
+               continue;
+            }
 
             if (I->src[s].type == AGX_INDEX_UNIFORM &&
                 (!agx_instr_accepts_uniform(I->op, s, I->src[s].value,
@@ -338,10 +377,6 @@ agx_lower_uniform_sources(agx_context *ctx)
                }
 
                agx_replace_src(I, s, reg);
-            } else if (agx_g15_memory_base(ctx, I, s) &&
-                       I->src[s].type == AGX_INDEX_UNIFORM &&
-                       I->src[s].value >= ctx->key->reserved_preamble) {
-               in_place++;
             }
          }
       }

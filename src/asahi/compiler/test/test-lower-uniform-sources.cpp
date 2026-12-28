@@ -111,17 +111,31 @@ TEST_F(LowerUniformSources, BaseOffAWordCopied)
    atomic(74);
    load(10);
    load(22);
-   EXPECT_EQ(copies(), 5u);
+   load(402);
+   EXPECT_EQ(copies(), 6u);
 }
 
-/* From half 256 on a base is copied, G13's limit (the field reaches half 508):
- * one copy serves the block's loads */
-TEST_F(LowerUniformSources, HighBaseOnceABlock)
+/* A base's field has the whole file, which the pass left at half 255 for the
+ * other operands' sake: a load's up to half 504 and a store's up to 276, as
+ * far as Apple's programs have them */
+TEST_F(LowerUniformSources, HighBaseInPlace)
 {
    load(256);
-   load(256);
-   load(260);
-   EXPECT_EQ(copies(), 2u);
+   load(504);
+   store(256);
+   store(276);
+   EXPECT_EQ(copies(), 0u);
+   EXPECT_EQ(info.bases_in_place, 4u);
+}
+
+/* Past those, and an atomic's from half 256 on, through a register */
+TEST_F(LowerUniformSources, HighBasePastApplesCopied)
+{
+   load(508);
+   store(280);
+   atomic(256);
+   EXPECT_EQ(copies(), 3u);
+   EXPECT_EQ(info.bases_in_place, 0u);
 }
 
 TEST_F(LowerUniformSources, SpecialFunctions)
@@ -209,9 +223,38 @@ TEST_F(LowerUniformSources, BaseSwitch)
    EXPECT_COPIES("-ubase", 3);
 }
 
+/* One copy serves the block's loads */
+TEST_F(LowerUniformSources, BaseSwitchOnceABlock)
+{
+   load(256);
+   load(256);
+   load(260);
+   EXPECT_COPIES("-ubase", 2);
+}
+
 /* What the entry program loaded was read in place before */
 TEST_F(LowerUniformSources, BaseSwitchKeepsPushed)
 {
    load(8);
    EXPECT_COPIES("-ubase", 0);
+}
+
+/* From half 256 on a pushed base was copied before, each time, and is named
+ * now */
+TEST_F(LowerUniformSources, BaseSwitchCopiesHighPushed)
+{
+   key.reserved_preamble = 264;
+   load(256);
+   load(256);
+   store(260);
+   EXPECT_COPIES("-ubase", 3);
+}
+
+TEST_F(LowerUniformSources, HighPushedBaseInPlace)
+{
+   key.reserved_preamble = 264;
+   load(256);
+   store(260);
+   EXPECT_EQ(copies(), 0u);
+   EXPECT_EQ(info.bases_in_place, 0u);
 }

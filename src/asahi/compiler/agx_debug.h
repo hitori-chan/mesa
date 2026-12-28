@@ -249,7 +249,8 @@ enum agx_g15_spill {
  * (instr_cost_g15); loopc, a constant's use in a loop counted 16 times a
  * loop level in the choice of the constants promoted to uniforms
  * (agx_opt_promote_constants); ubase, a memory instruction reads a base the
- * preamble wrote from its uniform; usfu, rcp, rsqrt, log2 and exp2 likewise
+ * preamble wrote from its uniform, and a load or a store names a base from
+ * half 256 on, a pushed one too; usfu, rcp, rsqrt, log2 and exp2 likewise
  * their operand (agx_lower_uniform_sources).
  * It reaches the programs compiled at run time only: libagx's kernels, which
  * asahi_clc compiled with Mesa, keep the defaults of that build, so an A/B of

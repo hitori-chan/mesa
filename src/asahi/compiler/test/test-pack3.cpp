@@ -376,6 +376,33 @@ TEST_F(Pack3, BaseOnA64BitWord)
 }
 #endif
 
+/* A load's, a store's and an atomic's base up to the file's last pair, half
+ * 508: what the field holds. The compiler names less (agx_g15_base_reach). */
+TEST_F(Pack3, BasesToTheLastPair)
+{
+   auto bytes = [&](unsigned u) {
+      agx_index base = agx_uniform(u, AGX_SIZE_64);
+      return pack(agx_device_load_to(b, r32(0), base, agx_zero(),
+                                     AGX_FORMAT_I32, 1, 0, 0)) +
+             " " +
+             pack(agx_device_store(b, r32(0), base, agx_zero(), AGX_FORMAT_I32,
+                                   1, 0, 0)) +
+             " " +
+             pack(agx_atomic_to(b, agx_null(), r32(0), base, agx_zero(),
+                                AGX_ATOMIC_OPC_ADD));
+   };
+
+   EXPECT_EQ(bytes(252), "670044003f000000110000400600 "
+                         "e70054003f000000110000900100 "
+                         "67015400003f0000000000006000");
+   EXPECT_EQ(bytes(256), "6700440040000000110000400600 "
+                         "e700540040000000110000900100 "
+                         "6701540000400000000000006000");
+   EXPECT_EQ(bytes(508), "670044007f000000110000400600 "
+                         "e70054007f000000110000900100 "
+                         "67015400007f0000000000006000");
+}
+
 /* agx3_mov_imm_bits, which the entry programs' templates write a draw's
  * addresses with, against the packer */
 TEST_F(Pack3, MovImmBits)
