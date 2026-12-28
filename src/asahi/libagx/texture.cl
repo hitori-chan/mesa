@@ -22,6 +22,17 @@ struct texture_query {
    uint samples;
 };
 
+/* A linear or interchange texture of G15 has its stride where the others count
+ * their layers: Vulkan has one layer of either
+ */
+static uint
+g15_layers(struct AGX_TEXTURE_G15 d)
+{
+   return d.layout == AGX_LAYOUT_LINEAR || d.layout == AGX_LAYOUT_INTERCHANGE
+             ? 1
+             : d.depth;
+}
+
 static struct texture_query
 unpack_texture_query(constant struct agx_texture_packed *ptr, bool g15)
 {
@@ -30,8 +41,8 @@ unpack_texture_query(constant struct agx_texture_packed *ptr, bool g15)
    if (g15) {
       agx_unpack(NULL, ptr, TEXTURE_G15, d);
       q.address = d.address;
-      q.size = (uint3)(d.width, d.height, d.depth);
-      q.depth_2d_array = d.depth;
+      q.size = (uint3)(d.width, d.height, g15_layers(d));
+      q.depth_2d_array = q.size.z;
       q.first_level = d.extended ? d.first_level : 0;
       q.last_level = d.extended ? d.last_level : 0;
       q.samples = d.samples;
@@ -191,10 +202,10 @@ libagx_txf_in_bounds_g15(constant struct agx_texture_packed *ptr,
    if (check_min_lod)
       valid &= lod >= min_lod;
 
-   if (check_layer && d.layout != AGX_LAYOUT_LINEAR) {
+   if (check_layer) {
       bool cube = d.dimension == AGX_TEXTURE_DIMENSION_CUBE ||
                   d.dimension == AGX_TEXTURE_DIMENSION_CUBE_ARRAY;
-      valid &= layer < (cube ? d.depth * 6 : d.depth);
+      valid &= layer < (cube ? d.depth * 6 : g15_layers(d));
    }
 
    return valid;
