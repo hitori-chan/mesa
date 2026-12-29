@@ -89,6 +89,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"nogathercap", HK_PERF_NOGATHERCAP, "G15: no cap on the threads a core keeps of a compute shader that gathers in a loop"},
    {"nostcomp",  HK_PERF_NOSTCOMP, "G15: a colour target that shaders write stays uncompressed whatever hk_compress_storage_targets says"},
    {"stcompall", HK_PERF_STCOMPALL, "G15: such a target compresses in every application, whatever its size, from its first render"},
+   {"clearwait", HK_PERF_CLEARWAIT, "G15: a render's vertex stage waits for the driver's own fast clears before it, as its fragment stage does"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

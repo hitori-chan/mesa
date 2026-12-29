@@ -97,6 +97,10 @@ struct hk_queue {
     * render not counted */
    bool compute_pending;
 
+   /* G15: some of it is no fast clear of an empty pass, so the next render's
+    * vertex stage waits for it (hk_clears_only) */
+   bool vertex_compute_pending;
+
    /* The BOs the submissions in flight hold (struct hk_held_bo, hk_queue.c) */
    struct util_dynarray held_bos;
 

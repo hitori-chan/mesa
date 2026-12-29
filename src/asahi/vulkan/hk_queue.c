@@ -239,6 +239,20 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
    }
 }
 
+/*
+ * Whether a compute stream only clears passes with no draw (hk_clear_fast). It
+ * writes compressed levels of attachments and reads nothing of the
+ * application's.
+ */
+static bool
+hk_clears_only(const struct hk_cs *cs)
+{
+   assert(cs->type == HK_CS_CDM);
+
+   return cs->stats.cmds && cs->clear_cmds == cs->stats.cmds &&
+          !cs->timestamp.start.handle && !cs->timestamp.end.handle;
+}
+
 static void
 asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
                        struct hk_cs *cs, struct drm_asahi_cmd_render *c)
@@ -396,7 +410,24 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
 
    if (overlap)
       c->flags |= DRM_ASAHI_RENDER_OVERLAP_VERTEX;
-   queue->vertex_dep_pending = overlap && pending;
+
+   /* Behind the driver's own clears of empty passes alone (hk_clears_only) the
+    * fragment stage waits and an overlapping vertex stage does not. To the
+    * application they are renders that wrote attachments: a barrier that makes
+    * them the vertex stage's counts above as any render's does, and holds the
+    * stage behind the previous render's fragment stage, which waited for them.
+    */
+   bool clears = queue->compute_pending && !queue->vertex_compute_pending &&
+                 overlap && !HK_PERF(dev, CLEARWAIT);
+   if (clears) {
+      c->flags |= DRM_ASAHI_RENDER_COMPUTE_FRAGMENT;
+      perf_debug_dev(&dev->dev, "Vertex stage ahead of the clears before it");
+   }
+
+   /* A vertex stage that waits for compute work follows every render before
+    * that work, which are all before this one (hk_submit_cs) */
+   bool follows = queue->compute_pending && !clears;
+   queue->vertex_dep_pending = overlap && pending && !follows;
    queue->dep_stores = (overlap && queue->dep_stores) || cs->fs_stores ||
                        cs->cr.vertex_stores || cs->cr.linear_attachment;
 
@@ -2005,7 +2036,10 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
          cmd.flags |= DRM_ASAHI_COMPUTE_RAY_QUERY;
 
       queue->vertex_stores = false;
-      queue->compute_pending |= !cs->post_gfx || cs->marker;
+      if (!cs->post_gfx || cs->marker) {
+         queue->compute_pending = true;
+         queue->vertex_compute_pending |= !hk_clears_only(cs);
+      }
       util_dynarray_append(payload, cmd);
       if (ray_unit) {
          struct drm_asahi_cmd_compute_ray_query rq =
@@ -2030,7 +2064,7 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
 
       queue->vertex_stores |= cs->cr.vertex_stores;
       queue->shader_stores |= cs->fs_stores || cs->cr.vertex_stores;
-      queue->compute_pending = false;
+      queue->compute_pending = queue->vertex_compute_pending = false;
       if (dev->dev.params.gpu_generation >= 15 && cs->timestamp.end.handle)
          hk_ts_owed_add(dev, queue, cs->timestamp.end.addr, true);
       util_dynarray_append(payload, cmd);
