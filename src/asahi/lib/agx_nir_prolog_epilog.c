@@ -581,6 +581,23 @@ is_fmul_uses(nir_src *src, bool once)
           list_is_singular(&alu->def.uses) == once;
 }
 
+/* Whether a product has a colour target's value for a factor */
+static bool
+multiplies_target(nir_src *src)
+{
+   nir_alu_instr *mul = nir_def_as_alu(src->ssa);
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_intrinsic_instr *intr =
+         nir_src_as_intrinsic(mul->src[i].src);
+
+      if (intr && intr->intrinsic == nir_intrinsic_load_output)
+         return true;
+   }
+
+   return false;
+}
+
 /*
  * The fma fusion takes the first product of a sum that only sums use: for a
  * blend's s * a + d * (1 - a) that is s * a, multiplied again in every channel
@@ -591,9 +608,15 @@ is_fmul_uses(nir_src *src, bool once)
 static bool
 shared_product_last(nir_builder *b, nir_alu_instr *alu, void *data)
 {
+   const bool *in_main = data;
+
    if (alu->op != nir_op_fadd || alu->def.num_components != 1 ||
        !is_fmul_uses(&alu->src[0].src, false) ||
        !is_fmul_uses(&alu->src[1].src, true))
+      return false;
+
+   /* In a main shader only the blends' sums, not its own */
+   if (*in_main && !multiplies_target(&alu->src[1].src))
       return false;
 
    nir_def *s0 = alu->src[0].src.ssa, *s1 = alu->src[1].src.ssa;
@@ -882,73 +905,20 @@ epilog_marks_suffice(const struct agx_fs_epilog_key *key,
           !split;
 }
 
-void
-agx_nir_fs_epilog(nir_builder *b, const void *key_)
+/*
+ * The colour outputs of a program to the tile buffer: blending, the colour
+ * masks, the tile loads and stores. In the epilog, and in a main shader that
+ * has its epilog's work in it (in_main). covered: the samples the alpha of
+ * location 0 covers, where agx_nir_fs_epilog has run alpha to coverage already.
+ *
+ * Returns whether the program needs a translucent pass type for what it leaves
+ * of the targets. What it reads of them makes it translucent by itself
+ * (nir_lower_blend).
+ */
+static bool
+lower_colours(nir_builder *b, const struct agx_fs_epilog_key *key,
+              nir_def *write_samples, nir_def *covered, bool in_main)
 {
-   const struct agx_fs_epilog_key *key = key_;
-   b->shader->info.stage = MESA_SHADER_FRAGMENT;
-   b->shader->info.name = "FS epilog";
-
-   /* First, construct a passthrough shader reading each colour and outputting
-    * the value.
-    */
-   nir_def *channels[32] = {NULL};
-
-   /* Alpha to coverage takes the alpha of location 0 (Vulkan, "Multisample
-    * Coverage"), the passes that of attachment 0. Where another location goes
-    * there, or none, location 0's colour stands in for it until they have run.
-    */
-   bool coverage_apart = key->blend.alpha_to_coverage && key->remap[0] != 0;
-   nir_def *covered = NULL;
-
-   if (coverage_apart) {
-      assert(agx_fs_epilog_covers_alpha(&key->link));
-      copy_colour(b, key, 0, 0, false, channels);
-
-      nir_instr *store = nir_block_last_instr(nir_impl_last_block(b->impl));
-      covered = lower_alpha_to_coverage(b, key);
-      nir_instr_remove(store);
-      b->cursor = nir_after_impl(b->impl);
-   }
-
-   for (unsigned rt = 0; rt < ARRAY_SIZE(key->remap); ++rt) {
-      int location = key->remap[rt];
-
-      /* Negative remaps indicate the attachment isn't written. */
-      if (location >= 0 && key->link.loc_written & BITFIELD_BIT(location)) {
-         copy_colour(b, key, rt, location, false, channels);
-
-         /* If this render target uses dual source blending, also copy the dual
-          * source colour. While the copy_colour above is needed even for
-          * missing attachments to handle alpha-to-coverage, this copy is only
-          * for blending so should be suppressed for missing attachments to keep
-          * the assert from blowing up on OpenGL. One the shader does not write
-          * is 0 to nir_lower_blend.
-          */
-         if ((key->link.loc_written & BITFIELD_BIT(1)) &&
-             !key->blend.rt[rt].advanced_blend &&
-             blend_uses_2src(key->blend.rt[rt]) &&
-             key->rt_formats[rt] != PIPE_FORMAT_NONE) {
-
-            assert(location == 0);
-            copy_colour(b, key, rt, 1, true, channels);
-         }
-      }
-   }
-
-   /* Grab registers early, this has to happen in the first block. */
-   nir_def *sample_id = NULL, *write_samples = NULL;
-   if (key->link.sample_shading) {
-      sample_id =
-         nir_load_exported_agx(b, 1, 16, .base = AGX_ABI_FOUT_SAMPLE_MASK);
-   }
-
-   if (key->link.sample_mask_after_force_early) {
-      write_samples =
-         nir_load_exported_agx(b, 1, 16, .base = AGX_ABI_FOUT_WRITE_SAMPLES);
-   }
-
-   /* Now lower the resulting program using the key */
    struct agx_tilebuffer_layout tib = epilog_tilebuffer(key);
 
    if (key->force_small_tile)
@@ -1026,7 +996,7 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
    }
 
    /* Alpha-to-coverage must be lowered before alpha-to-one */
-   if (key->blend.alpha_to_coverage && !coverage_apart)
+   if (key->blend.alpha_to_coverage && key->remap[0] == 0)
       covered = lower_alpha_to_coverage(b, key);
 
    if (covered && write_samples)
@@ -1079,13 +1049,85 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
       NIR_PASS(_, b->shader, nir_opt_copy_prop);
       NIR_PASS(_, b->shader, nir_opt_cse);
       nir_shader_alu_pass(b->shader, shared_product_last, nir_metadata_all,
-                          NULL);
+                          &in_main);
    }
 
    unsigned rt_spill = key->link.rt_spill_base;
    NIR_PASS(_, b->shader, agx_nir_lower_tilebuffer, &tib, colormasks, &rt_spill,
             write_samples, &force_translucent);
    nir_shader_alu_pass(b->shader, keep_clamped_nan, nir_metadata_all, NULL);
+
+   return force_translucent && !epilog_marks_suffice(key, &tib);
+}
+
+void
+agx_nir_fs_epilog(nir_builder *b, const void *key_)
+{
+   const struct agx_fs_epilog_key *key = key_;
+   b->shader->info.stage = MESA_SHADER_FRAGMENT;
+   b->shader->info.name = "FS epilog";
+
+   /* First, construct a passthrough shader reading each colour and outputting
+    * the value.
+    */
+   nir_def *channels[32] = {NULL};
+
+   /* Alpha to coverage takes the alpha of location 0 (Vulkan, "Multisample
+    * Coverage"), the passes that of attachment 0. Where another location goes
+    * there, or none, location 0's colour stands in for it until they have run.
+    */
+   bool coverage_apart = key->blend.alpha_to_coverage && key->remap[0] != 0;
+   nir_def *covered = NULL;
+
+   if (coverage_apart) {
+      assert(agx_fs_epilog_covers_alpha(&key->link));
+      copy_colour(b, key, 0, 0, false, channels);
+
+      nir_instr *store = nir_block_last_instr(nir_impl_last_block(b->impl));
+      covered = lower_alpha_to_coverage(b, key);
+      nir_instr_remove(store);
+      b->cursor = nir_after_impl(b->impl);
+   }
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->remap); ++rt) {
+      int location = key->remap[rt];
+
+      /* Negative remaps indicate the attachment isn't written. */
+      if (location >= 0 && key->link.loc_written & BITFIELD_BIT(location)) {
+         copy_colour(b, key, rt, location, false, channels);
+
+         /* If this render target uses dual source blending, also copy the dual
+          * source colour. While the copy_colour above is needed even for
+          * missing attachments to handle alpha-to-coverage, this copy is only
+          * for blending so should be suppressed for missing attachments to keep
+          * the assert from blowing up on OpenGL. One the shader does not write
+          * is 0 to nir_lower_blend.
+          */
+         if ((key->link.loc_written & BITFIELD_BIT(1)) &&
+             !key->blend.rt[rt].advanced_blend &&
+             blend_uses_2src(key->blend.rt[rt]) &&
+             key->rt_formats[rt] != PIPE_FORMAT_NONE) {
+
+            assert(location == 0);
+            copy_colour(b, key, rt, 1, true, channels);
+         }
+      }
+   }
+
+   /* Grab registers early, this has to happen in the first block. */
+   nir_def *sample_id = NULL, *write_samples = NULL;
+   if (key->link.sample_shading) {
+      sample_id =
+         nir_load_exported_agx(b, 1, 16, .base = AGX_ABI_FOUT_SAMPLE_MASK);
+   }
+
+   if (key->link.sample_mask_after_force_early) {
+      write_samples =
+         nir_load_exported_agx(b, 1, 16, .base = AGX_ABI_FOUT_WRITE_SAMPLES);
+   }
+
+   /* Now lower the resulting program using the key */
+   bool translucent = lower_colours(b, key, write_samples, covered, false);
    NIR_PASS(_, b->shader, agx_nir_lower_texture_gen, key->g15);
    NIR_PASS(_, b->shader, agx_nir_lower_multisampled_image_store, key->g15);
 
@@ -1130,9 +1172,217 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
    NIR_PASS(_, b->shader, lower_tests_zs, !key->link.already_ran_zs);
 
    b->shader->info.io_lowered = true;
-   b->shader->info.fs.uses_fbfetch_output |=
-      force_translucent && !epilog_marks_suffice(key, &tib);
+   b->shader->info.fs.uses_fbfetch_output |= translucent;
    b->shader->info.fs.uses_sample_shading = key->link.sample_shading;
+}
+
+/* What a target's blend and mask need of the tile buffer */
+bool
+agx_fs_epilog_reads_target(const struct agx_fs_epilog_key *key, unsigned rt)
+{
+   const unsigned replace = agx_pack_blend_standard(
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+   const struct agx_blend_rt_key *blend = &key->blend.rt[rt];
+
+   return key->rt_formats[rt] != PIPE_FORMAT_NONE && key->remap[rt] >= 0 &&
+          blend->colormask != 0 &&
+          (blend->advanced_blend || blend->mode != replace);
+}
+
+struct main_colours {
+   nir_block *last;
+
+   /* The channels written, 4 * location + component, and their values; then
+    * the second colour of dual-source blending
+    */
+   uint32_t written, written2;
+   nir_scalar value[32], value2[4];
+
+   /* The locations as the epilog has them (loc_written): the second colour is
+    * location 1
+    */
+   uint8_t locations;
+
+   /* A colour output of another shape, or a read of one */
+   bool other;
+};
+
+static bool
+gather_main_colour(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct main_colours *c = data;
+
+   if (intr->intrinsic == nir_intrinsic_load_output) {
+      c->other = true;
+      return false;
+   }
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location < FRAG_RESULT_DATA0 && sem.location != FRAG_RESULT_COLOR)
+      return false;
+
+   if (sem.location == FRAG_RESULT_COLOR || intr->instr.block != c->last ||
+       !nir_src_is_const(intr->src[1])) {
+      c->other = true;
+      return false;
+   }
+
+   unsigned loc =
+      sem.location - FRAG_RESULT_DATA0 + nir_src_as_uint(intr->src[1]);
+   bool second = sem.dual_source_blend_index;
+   uint32_t *written = second ? &c->written2 : &c->written;
+   nir_scalar *value = second ? c->value2 : c->value;
+
+   if (loc >= (second ? 1 : 8)) {
+      c->other = true;
+      return false;
+   }
+
+   c->locations |= BITFIELD_BIT(second ? 1 : loc);
+
+   u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
+      unsigned ch = 4 * loc + nir_intrinsic_component(intr) + i;
+      uint32_t others = *written & (0xfu << (4 * loc));
+
+      /* A location's channels are stored as one vector: of one size */
+      if ((*written & BITFIELD_BIT(ch)) ||
+          (others && value[ffs(others) - 1].def->bit_size !=
+                        nir_src_bit_size(intr->src[0]))) {
+         c->other = true;
+         return false;
+      }
+
+      *written |= BITFIELD_BIT(ch);
+      value[ch] = nir_get_scalar(intr->src[0].ssa, i);
+   }
+
+   return false;
+}
+
+static bool
+remove_main_colour(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location < FRAG_RESULT_DATA0)
+      return false;
+
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static void
+store_main_colour(nir_builder *b, unsigned rt, unsigned chans,
+                  const nir_scalar *value, bool second)
+{
+   unsigned size = value[ffs(chans) - 1].def->bit_size;
+   nir_def *comps[4];
+
+   /* A channel the shader leaves out is undefined to the API. It must not be
+    * NIR's undefined value, which its optimizer makes a NaN: a target's memory
+    * is read as something else once a game lays another image over it.
+    */
+   for (unsigned i = 0; i < 4; ++i) {
+      comps[i] = (chans & BITFIELD_BIT(i)) ? nir_mov_scalar(b, value[i])
+                                           : nir_imm_intN_t(b, 0, size);
+   }
+
+   nir_store_output(b, nir_vec(b, comps, 4), nir_imm_int(b, 0),
+                    .io_semantics.location = FRAG_RESULT_DATA0 + rt,
+                    .io_semantics.dual_source_blend_index = second,
+                    .src_type = nir_type_float | size);
+}
+
+/*
+ * A fragment shader compiled for its pipeline's colour state does its epilog's
+ * work itself, as Apple's programs do: it blends and stores its colours at its
+ * end and is linked with no epilog. The tile load is then an instruction of
+ * the main shader's last block, issued before what the block has left to
+ * compute (agx_nir_hoist_tile_loads_g15) under the pixel fence the epilog
+ * waits on.
+ *
+ * Only a shader the epilog does nothing else for: one sample, its colours
+ * written once in its last block, no depth, stencil or alpha to coverage left
+ * to the epilog. Returns false, the shader as it was, for another. Of what else
+ * an epilog's key can ask:
+ *
+ * - A location's attachment (remap) is part of the colour state, and is done
+ *   here. So is alpha to coverage's use of location 0 whatever receives it: with
+ *   coverage there are no colours in the main.
+ * - The depth bounds' slot, its store and its test, and the depth test of NEVER
+ *   (depth_slot, store_depth, bounds_test, depth_never) are a draw's, set over a
+ *   key that has none here: the draw's key differs from the shader's, and it
+ *   takes the main with the epilog (hk_fs_colours_match).
+ *
+ * What the program leaves of its targets decides its pass type by the same rule
+ * as an epilog's (epilog_marks_suffice), and its marks come from the draw's key,
+ * as with an epilog (agx_fs_link_marks): the program must store what that key
+ * says an epilog would. With a second colour the epilog stores it to a target
+ * at location 1 as well, which Vulkan leaves undefined: such a shader is left to
+ * it.
+ */
+bool
+agx_nir_lower_fs_colours_in_main(nir_shader *s,
+                                 const struct agx_fs_epilog_key *state)
+{
+   struct agx_fs_epilog_key with_link = *state, *key = &with_link;
+
+   assert(key->nr_samples == 1 && !key->blend.alpha_to_coverage &&
+          !key->blend.alpha_to_one && !key->link.write_z &&
+          !key->link.write_s);
+   assert(!key->depth_slot && !key->store_depth && !key->bounds_test &&
+          !key->depth_never);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   struct main_colours c = {.last = nir_impl_last_block(impl)};
+   nir_shader_intrinsics_pass(s, gather_main_colour, nir_metadata_all, &c);
+
+   if (c.other || !c.written)
+      return false;
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->remap); ++rt) {
+      if (c.written2 && key->remap[rt] == 1 && key->blend.rt[rt].colormask &&
+          key->rt_formats[rt] != PIPE_FORMAT_NONE)
+         return false;
+   }
+
+   key->link.loc_written = c.locations;
+
+   bool sample_shading = s->info.fs.uses_sample_shading;
+   nir_shader_intrinsics_pass(s, remove_main_colour, nir_metadata_control_flow,
+                              NULL);
+
+   nir_builder b_ = nir_builder_at(nir_after_impl(impl)), *b = &b_;
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->remap); ++rt) {
+      int loc = key->remap[rt];
+      unsigned chans = loc >= 0 ? (c.written >> (4 * loc)) & 0xf : 0;
+
+      if (!chans || key->rt_formats[rt] == PIPE_FORMAT_NONE)
+         continue;
+
+      store_main_colour(b, rt, chans, &c.value[4 * loc], false);
+
+      if (c.written2 && !key->blend.rt[rt].advanced_blend &&
+          blend_uses_2src(key->blend.rt[rt])) {
+         assert(loc == 0);
+         store_main_colour(b, rt, c.written2, c.value2, true);
+      }
+   }
+
+   bool translucent = lower_colours(b, key, NULL, NULL, true);
+
+   /* The colours, not the shader, are the sample's: one a pixel */
+   s->info.fs.uses_sample_shading = sample_shading;
+   s->info.fs.uses_fbfetch_output |= translucent;
+
+   bool g15 = key->g15;
+   nir_shader_intrinsics_pass(s, lower_non_monolithic_uniforms,
+                              nir_metadata_control_flow, &g15);
+   return true;
 }
 
 /*

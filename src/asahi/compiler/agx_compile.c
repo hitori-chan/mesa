@@ -6862,7 +6862,7 @@ agx_agrees_on_position(const nir_shader *nir, const struct agx_shader_key *key)
           !mesa_shader_stage_is_compute(nir->info.stage);
 }
 
-static void
+void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                  uint8_t *ts_count, uint8_t *ss_count, bool g15, bool agrees,
                  bool rt_kernel, bool *ahead, unsigned *records)

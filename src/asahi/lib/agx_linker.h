@@ -71,6 +71,22 @@ struct agx_linked_shader {
    struct agx_fragment_control_packed fragment_control;
 };
 
+/* A linked fragment program's, from whether a part reads the tile buffer or
+ * leaves some of it, and whether one kills samples or writes their depth
+ */
+static inline enum agx_pass_type
+agx_link_pass_type(bool reads_tib, bool writes_sample_mask)
+{
+   if (reads_tib && writes_sample_mask)
+      return AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
+   else if (reads_tib)
+      return AGX_PASS_TYPE_TRANSLUCENT;
+   else if (writes_sample_mask)
+      return AGX_PASS_TYPE_PUNCH_THROUGH;
+   else
+      return AGX_PASS_TYPE_OPAQUE;
+}
+
 void agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
                    bool fragment, struct agx_shader_part *main,
                    struct agx_shader_part *prolog,
@@ -477,6 +493,10 @@ agx_fs_epilog_reads_z(const struct agx_fs_epilog_key *key)
 
 void agx_nir_vs_prolog(struct nir_builder *b, const void *key_);
 void agx_nir_fs_epilog(struct nir_builder *b, const void *key_);
+bool agx_fs_epilog_reads_target(const struct agx_fs_epilog_key *key,
+                                unsigned rt);
+bool agx_nir_lower_fs_colours_in_main(nir_shader *s,
+                                      const struct agx_fs_epilog_key *state);
 bool agx_fs_link_marks(struct agx_linked_shader *linked,
                        const struct agx_fs_epilog_key *key);
 void agx_nir_fs_prolog(struct nir_builder *b, const void *key_);

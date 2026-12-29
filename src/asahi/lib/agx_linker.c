@@ -318,14 +318,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
          cfg.tag_write_disable = tag_write_disable;
          cfg.disable_tri_merging = disable_tri_merging;
 
-         if (reads_tib && writes_sample_mask)
-            cfg.pass_type = AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH;
-         else if (reads_tib)
-            cfg.pass_type = AGX_PASS_TYPE_TRANSLUCENT;
-         else if (writes_sample_mask)
-            cfg.pass_type = AGX_PASS_TYPE_PUNCH_THROUGH;
-         else
-            cfg.pass_type = AGX_PASS_TYPE_OPAQUE;
+         cfg.pass_type = agx_link_pass_type(reads_tib, writes_sample_mask);
       }
 
       /* Merge the CF binding lists from the prolog, to handle cull distance,
