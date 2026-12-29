@@ -10,6 +10,7 @@
 #include "asahi/lib/agx_device.h"
 #include <sys/types.h>
 #include "hk_private.h"
+#include "hk_sync.h"
 #include "hk_video.h"
 #include "vk_physical_device.h"
 #include "vk_sync.h"
@@ -57,7 +58,7 @@ struct hk_physical_device {
    /* The video decoder (hk_video.c) */
    struct hk_video_node video;
 
-   struct vk_sync_type syncobj_sync_type;
+   struct hk_sync_type syncobj_sync_type;
    const struct vk_sync_type *sync_types[2];
 
    simple_mtx_t debug_compile_lock;

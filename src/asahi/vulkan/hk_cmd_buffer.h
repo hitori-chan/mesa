@@ -1547,6 +1547,12 @@ struct hk_robust_batch *hk_robust_batch_begin(struct hk_cmd_buffer *cmd);
 void hk_robust_batch_end(struct hk_cmd_buffer *cmd, struct hk_robust_batch *b);
 void hk_dgc_vdm(struct hk_cmd_buffer *cmd, uint64_t params, uint64_t table,
                 unsigned n, bool restart);
+/* A second scope: its stages and those logically later */
+VkPipelineStageFlags2 hk_second_scope(VkPipelineStageFlags2 dst);
+
+/* Whether a dependency into those stages reaches a render's vertex stage */
+bool hk_reaches_vertex_stage(VkPipelineStageFlags2 dst);
+
 bool hk_ia_update_multi(struct hk_cmd_buffer *cmd, uint64_t draws,
                         uint32_t stride_B, uint64_t count, uint32_t n,
                         bool indexed, bool predicated);
