@@ -29,6 +29,9 @@ enum hk_desc_usage {
    HK_DESC_USAGE_EMRT,
 };
 
+/* pack_pbe_g15 alone: an end-of-tile store as into an uncompressed image */
+#define HK_DESC_USAGE_PLAIN 0x100
+
 static bool
 hk_image_view_type_is_array(VkImageViewType view_type)
 {
@@ -519,9 +522,10 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
  */
 static void
 pack_pbe_g15(struct hk_device *dev, struct hk_image_view *view,
-             unsigned view_plane, enum hk_desc_usage usage,
+             unsigned view_plane, unsigned usage_flags,
              struct agx_pbe_packed *out, struct agx_pbe_g15_software_packed *sw)
 {
+   const enum hk_desc_usage usage = usage_flags & ~HK_DESC_USAGE_PLAIN;
    struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
    const uint8_t image_plane = view->planes[view_plane].image_plane;
    struct ail_layout *layout = &image->planes[image_plane].layout;
@@ -551,7 +555,8 @@ pack_pbe_g15(struct hk_device *dev, struct hk_image_view *view,
     * compressed, or its marks all say so while shaders write it (hk_marks.h),
     * as a spilled target's do */
    bool compressed = layout->compressed && usage != HK_DESC_USAGE_EMRT &&
-                     usage != HK_DESC_USAGE_STORAGE;
+                     usage != HK_DESC_USAGE_STORAGE &&
+                     !(usage_flags & HK_DESC_USAGE_PLAIN);
    struct hk_3d denom = view_denominator(view);
 
    assert(!(compressed && msaa_view) && "no compressed multisampled view");
@@ -876,6 +881,7 @@ VkResult
 hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                    const VkImageViewCreateInfo *pCreateInfo)
 {
+   VK_FROM_HANDLE(hk_image, image, pCreateInfo->image);
    hk_image_view_init_planes(dev, view, pCreateInfo);
 
    /* Fill in each view plane separately */
@@ -898,6 +904,14 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                &view->planes[p].emrt_g15_sw);
       pack_pbe(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
                &view->planes[p].layered_eot, &eot_sw);
+
+      if (image->storage_compressed) {
+         pack_pbe_g15(dev, view, p, HK_DESC_USAGE_BG_EOT | HK_DESC_USAGE_PLAIN,
+                      &view->planes[p].eot_plain, &eot_sw);
+         pack_pbe_g15(dev, view, p,
+                      HK_DESC_USAGE_LAYERED_BG_EOT | HK_DESC_USAGE_PLAIN,
+                      &view->planes[p].layered_eot_plain, &eot_sw);
+      }
    }
 
    if (dev->dev.params.gpu_generation >= 15 && view->plane_count == 1)

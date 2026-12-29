@@ -1044,6 +1044,10 @@ struct hk_chain_span {
 
    /* A chain's arrays, the concatenation of its streams' */
    uint64_t scissor, zbias;
+
+   /* The end-of-tile programs written for this submission alone (0: those
+    * recorded): of the last stream's, and of the first's partial renders */
+   uint64_t eot, partial_eot;
 };
 
 /* The held BOs of the submissions the GPU has finished */
@@ -1785,6 +1789,100 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
    }
 }
 
+/* Append one of a chain's programs, 64 B aligned; its offset from 1 */
+static bool
+hk_append_marked_eot(struct hk_device *dev, struct util_dynarray *code,
+                     const struct hk_marked_eot *eot,
+                     const struct hk_marks_taken *marks, unsigned base,
+                     uint64_t *offset)
+{
+   if (!eot)
+      return true;
+
+   while (code->size % 64)
+      util_dynarray_append(code, (uint8_t)0);
+
+   *offset = code->size + 1;
+   return hk_write_marked_eot(dev, code, eot, marks, base);
+}
+
+/* The end-of-tile programs of the renders that store images with marks, in
+ * memory of this submission: how each target is stored was chosen just now
+ * (marks), and what the GPU has read before stays as it is. bases: the steps
+ * before each stream's command buffer. */
+static bool
+hk_write_marked_eots(struct hk_device *dev, struct hk_queue *queue,
+                     struct hk_cs **all, const unsigned *bases,
+                     const struct hk_marks_taken *marks,
+                     struct hk_chain_span *spans, unsigned nr_spans)
+{
+   if (likely(!marks->count))
+      return true;
+
+   struct util_dynarray code = UTIL_DYNARRAY_INIT;
+   bool ok = true;
+
+   for (unsigned s = 0; s < nr_spans && ok; ++s) {
+      struct hk_chain_span *span = &spans[s];
+      const struct hk_cs *first = all[span->first], *last = all[span->last];
+
+      if (first->type != HK_CS_VDM)
+         continue;
+
+      const struct hk_marked_eot *eot = last->cr.eot.main.marked;
+      const struct hk_marked_eot *partial = first->cr.eot.partial.marked;
+
+      ok = hk_append_marked_eot(dev, &code, eot, marks, bases[span->last],
+                                &span->eot);
+
+      if (ok && partial == eot && first == last)
+         span->partial_eot = span->eot;
+      else if (ok)
+         ok = hk_append_marked_eot(dev, &code, partial, marks,
+                                   bases[span->first], &span->partial_eot);
+
+      /* A partial render's compressed store under the last one's plain texels:
+       * only work between the two could ask for that, and it ends a chain */
+      for (unsigned i = 0; eot && partial && i < eot->count; ++i) {
+         for (unsigned j = 0; j < partial->count; ++j) {
+            assert(eot->stores[i].start != partial->stores[j].start ||
+                   !hk_marks_plain_store(marks, bases[span->last],
+                                         &eot->stores[i]) ||
+                   hk_marks_plain_store(marks, bases[span->first],
+                                        &partial->stores[j]));
+         }
+      }
+   }
+
+   if (ok && code.size) {
+      struct agx_bo *bo = agx_bo_create(&dev->dev, code.size, 0, AGX_BO_LOW_VA,
+                                        "End-of-tile programs");
+      ok = bo && agx_bo_map(bo);
+
+      if (bo) {
+         struct hk_held_bo record = {.bo = bo,
+                                      .point = queue->drm.timeline_value};
+         util_dynarray_append(&queue->held_bos, record);
+      }
+
+      if (ok) {
+         memcpy(agx_bo_map(bo), code.data, code.size);
+         perf_debug_dev(&dev->dev, "End-of-tile programs at %" PRIx64,
+                        bo->va->addr);
+
+         for (unsigned s = 0; s < nr_spans; ++s) {
+            if (spans[s].eot)
+               spans[s].eot += bo->va->addr - 1;
+            if (spans[s].partial_eot)
+               spans[s].partial_eot += bo->va->addr - 1;
+         }
+      }
+   }
+
+   util_dynarray_fini(&code);
+   return ok;
+}
+
 /* One control stream's command (and a render's attachments before it) */
 static void
 hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
@@ -1961,6 +2059,15 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
    }
 }
 
+static void
+hk_set_marked_eots(struct hk_cs *cs, const struct hk_chain_span *span)
+{
+   if (span->eot)
+      cs->cr.eot.main.usc = span->eot;
+   if (span->partial_eot)
+      cs->cr.eot.partial.usc = span->partial_eot;
+}
+
 static unsigned
 hk_marks_steps(const struct hk_cmd_buffer *cmd)
 {
@@ -2101,8 +2208,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   /* Each stream's command buffer, for xrpm's joins across them */
-   unsigned *cbi = malloc(sizeof(*cbi) * MAX2(command_count, 1));
+   /* Each stream's command buffer, for xrpm's joins across them, and the
+    * marks' steps before it */
+   unsigned *cbi = malloc(sizeof(*cbi) * 2 * command_count);
    if (!cbi) {
       free(marks.steps);
       free(all);
@@ -2110,6 +2218,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       free(heads);
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
+
+   unsigned *bases = cbi + command_count;
 
    /* G15: each command buffer's first render takes what the ones before it
     * left (hk_queue_head) */
@@ -2129,6 +2239,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          if (cs->type == HK_CS_VDM && cs->cr.vertex_dep_head)
             heads[n] = head;
          cbi[n] = i;
+         bases[n] = marks_base;
          all[n++] = cs;
       }
 
@@ -2138,10 +2249,14 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
    unsigned nr_spans =
       hk_plan_chains(dev, all, n, submit->command_buffers, cbi, spans);
+
+   bool ok = hk_patch_chains(dev, queue, all, n, spans, nr_spans) &&
+             hk_write_marked_eots(dev, queue, all, bases, &marks, spans,
+                                  nr_spans);
    free(cbi);
    free(marks.steps);
 
-   if (!hk_patch_chains(dev, queue, all, n, spans, nr_spans)) {
+   if (!ok) {
       free(all);
       free(spans);
       free(heads);
@@ -2153,7 +2268,16 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
       if (span->first == span->last) {
          queue->head_carry = heads[span->first];
-         hk_submit_cs(dev, queue, &payload, all[span->first], &nr_vdm, &nr_cdm);
+
+         if (span->eot || span->partial_eot) {
+            struct hk_cs marked = *all[span->first];
+            hk_set_marked_eots(&marked, span);
+            hk_submit_cs(dev, queue, &payload, &marked, &nr_vdm, &nr_cdm);
+         } else {
+            hk_submit_cs(dev, queue, &payload, all[span->first], &nr_vdm,
+                         &nr_cdm);
+         }
+
          queue->head_carry = 0;
          continue;
       }
@@ -2162,6 +2286,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
        * takes what its streams' command buffers took */
       struct hk_cs merged;
       hk_merge_chain(all, span, &merged);
+      hk_set_marked_eots(&merged, span);
       perf_debug_dev(&dev->dev, "Render chain: %u streams as one render%s",
                      merged.stats.merged + 1,
                      span->joins ? ", joining passes (rpmerge)" : "");

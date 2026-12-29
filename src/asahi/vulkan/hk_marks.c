@@ -12,6 +12,7 @@
 #include "util/u_atomic.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "agx_usc.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
@@ -402,4 +403,25 @@ hk_marks_submit(struct hk_device *dev, struct vk_command_buffer *const *cmds,
    assert(taken->count == n);
 
    return true;
+}
+
+bool
+hk_write_marked_eot(struct hk_device *dev, struct util_dynarray *out,
+                    const struct hk_marked_eot *eot,
+                    const struct hk_marks_taken *taken, unsigned base)
+{
+   alignas(16) uint8_t usc[sizeof(eot->usc)];
+   memcpy(usc, eot->usc, sizeof(usc));
+
+   for (unsigned i = 0; i < eot->count; ++i) {
+      const struct hk_marked_store *s = &eot->stores[i];
+      struct agx_usc_builder b =
+         agx_usc_builder(usc + s->usc_offset, AGX_USC_UNIFORM_LENGTH);
+
+      agx_usc_uniform(&b, s->start, 4,
+                      s->slots[taken->steps[base + s->step - 1]]);
+   }
+
+   return agx_esl_from_usc(out, usc, dev->dev.shader_base, &eot->code,
+                           AGX_ESL_END_OF_TILE);
 }

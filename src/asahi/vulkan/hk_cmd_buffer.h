@@ -342,6 +342,10 @@ hk_ts_ranges_overlap(const struct hk_ts_ranges *s, uint64_t lo, uint64_t hi)
 struct hk_bg_eot {
    uint64_t usc;
    struct agx_counts_packed counts;
+
+   /* An end-of-tile program that stores images with marks: each submission
+    * writes its own (hk_write_marked_eot), as usc has none */
+   const struct hk_marked_eot *marked;
 };
 
 /* G15: one of a render pass's attachments, as its 3D job's SLC range */
@@ -1248,6 +1252,9 @@ struct hk_cmd_buffer {
 
    /* struct hk_marks_step: what it does to images with marks (hk_marks.h) */
    struct util_dynarray marks_steps;
+
+   /* struct hk_marked_eot *, those of its renders */
+   struct util_dynarray marked_eots;
 
    /* G15: the compute barriers without the write-back (uint32_t *), rewritten
     * with it when a submission finds the device's va_alias set
