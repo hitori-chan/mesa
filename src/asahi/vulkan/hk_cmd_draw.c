@@ -4452,46 +4452,8 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          key.epilog.rt_formats[i] =
             hk_format_to_pipe_format(render->color_att[i].vk_format);
 
-         const struct vk_color_blend_attachment_state *cb =
-            &dyn->cb.attachments[i];
-
-         bool write_enable = dyn->cb.color_write_enables & BITFIELD_BIT(i);
-         unsigned write_mask = write_enable ? cb->write_mask : 0;
-
-         /* nir_lower_blend always blends, so use a default blend state when
-          * blending is disabled at an API level.
-          */
-         if (!dyn->cb.attachments[i].blend_enable) {
-            key.epilog.blend.rt[i] = (struct agx_blend_rt_key){
-               .colormask = write_mask,
-               .mode = agx_pack_blend_standard(
-                  PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
-                  PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
-            };
-         } else if (cb->color_blend_op >= VK_BLEND_OP_ZERO_EXT) {
-            key.epilog.blend.rt[i] = (struct agx_blend_rt_key){
-               .colormask = write_mask,
-               .advanced_blend = 1,
-               .mode = agx_pack_blend_advanced(
-                  vk_advanced_blend_op_to_pipe(cb->color_blend_op),
-                  vk_blend_overlap_to_pipe(cb->blend_overlap),
-                  cb->src_premultiplied, cb->dst_premultiplied,
-                  cb->clamp_results),
-            };
-
-            assert(cb->clamp_results == false);
-         } else {
-            key.epilog.blend.rt[i] = (struct agx_blend_rt_key){
-               .colormask = write_mask,
-               .mode = agx_pack_blend_standard(
-                  vk_blend_op_to_pipe(cb->color_blend_op),
-                  vk_blend_factor_to_pipe(cb->src_color_blend_factor),
-                  vk_blend_factor_to_pipe(cb->dst_color_blend_factor),
-                  vk_blend_op_to_pipe(cb->alpha_blend_op),
-                  vk_blend_factor_to_pipe(cb->src_alpha_blend_factor),
-                  vk_blend_factor_to_pipe(cb->dst_alpha_blend_factor)),
-            };
-         }
+         hk_blend_rt_key(&key.epilog.blend.rt[i], &dyn->cb.attachments[i],
+                         dyn->cb.color_write_enables & BITFIELD_BIT(i));
       }
 
       assert(hk_fs_key_dirty(gfx, dyn, vgt_dirty, fs_dirty, statistics) ||

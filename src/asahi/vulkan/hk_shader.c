@@ -41,6 +41,7 @@
 #include "nir_intrinsics_indices.h"
 #include "nir_xfb_info.h"
 #include "shader_enums.h"
+#include "vk_blend.h"
 #include "vk_graphics_state.h"
 #include "vk_nir_convert_ycbcr.h"
 #include "vk_physical_device_features.h"
@@ -435,6 +436,49 @@ hk_populate_vs_key(struct hk_vs_key *key,
             key->attribs[i].stride = 0;
          }
       }
+   }
+}
+
+/* An attachment's blend state as the epilog's key has it */
+void
+hk_blend_rt_key(struct agx_blend_rt_key *key,
+                const struct vk_color_blend_attachment_state *cb,
+                bool write_enable)
+{
+   unsigned write_mask = write_enable ? cb->write_mask : 0;
+
+   /* nir_lower_blend always blends, so use a default blend state when
+    * blending is disabled at an API level.
+    */
+   if (!cb->blend_enable) {
+      *key = (struct agx_blend_rt_key){
+         .colormask = write_mask,
+         .mode = agx_pack_blend_standard(
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+            PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
+      };
+   } else if (cb->color_blend_op >= VK_BLEND_OP_ZERO_EXT) {
+      *key = (struct agx_blend_rt_key){
+         .colormask = write_mask,
+         .advanced_blend = 1,
+         .mode = agx_pack_blend_advanced(
+            vk_advanced_blend_op_to_pipe(cb->color_blend_op),
+            vk_blend_overlap_to_pipe(cb->blend_overlap), cb->src_premultiplied,
+            cb->dst_premultiplied, cb->clamp_results),
+      };
+
+      assert(cb->clamp_results == false);
+   } else {
+      *key = (struct agx_blend_rt_key){
+         .colormask = write_mask,
+         .mode = agx_pack_blend_standard(
+            vk_blend_op_to_pipe(cb->color_blend_op),
+            vk_blend_factor_to_pipe(cb->src_color_blend_factor),
+            vk_blend_factor_to_pipe(cb->dst_color_blend_factor),
+            vk_blend_op_to_pipe(cb->alpha_blend_op),
+            vk_blend_factor_to_pipe(cb->src_alpha_blend_factor),
+            vk_blend_factor_to_pipe(cb->dst_alpha_blend_factor)),
+      };
    }
 }
 

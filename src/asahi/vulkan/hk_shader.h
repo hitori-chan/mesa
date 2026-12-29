@@ -26,6 +26,7 @@
 
 #include "nir_defines.h"
 
+#include "vk_graphics_state.h"
 #include "vk_shader.h"
 
 struct hk_physical_device;
@@ -540,6 +541,10 @@ struct hk_linked_shader *
 hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
              struct agx_shader_part *prolog, struct agx_shader_part *epilog,
              unsigned nr_samples_shaded, unsigned nr_samples);
+
+void hk_blend_rt_key(struct agx_blend_rt_key *key,
+                     const struct vk_color_blend_attachment_state *cb,
+                     bool write_enable);
 
 extern const struct vk_device_shader_ops hk_device_shader_ops;
 
