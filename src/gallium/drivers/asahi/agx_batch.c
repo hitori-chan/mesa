@@ -640,6 +640,32 @@ asahi_add_attachment(struct attachments *att, struct agx_resource *rsrc)
    };
 }
 
+static bool
+is_listed(struct agx_bo **bos, unsigned count, const struct agx_bo *bo)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      if (bos[i] == bo)
+         return true;
+   }
+
+   return false;
+}
+
+/* The submitted batch's fence into a shared BO */
+static void
+agx_batch_signal_bo(struct agx_device *dev, struct agx_batch *batch,
+                    struct agx_bo *bo)
+{
+   int fd = -1;
+   ASSERTED int ret = drmSyncobjExportSyncFile(dev->fd, batch->syncobj, &fd);
+   assert(ret >= 0);
+   assert(fd >= 0);
+
+   ret = agx_import_sync_file(dev, bo, fd);
+   assert(ret >= 0);
+   close(fd);
+}
+
 void
 agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                  struct drm_asahi_cmd_compute *compute,
@@ -951,7 +977,13 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
 
    /* Record the syncobj on each BO we write, so it can be added post-facto as a
     * fence if the BO is exported later...
+    *
+    * Another thread may be exporting one for the first time. It reads the
+    * writer and marks the BO shared under this lock: either it finds us, or we
+    * find the mark, which was not there when we collected the shared BOs.
     */
+   pthread_mutex_lock(&dev->bo_map_lock);
+
    AGX_BATCH_FOREACH_BO_HANDLE(batch, handle) {
       struct agx_bo *bo = agx_lookup_bo(dev, handle);
       struct agx_batch *writer = agx_writer_get(ctx, handle);
@@ -967,7 +999,16 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       assert(writer == batch && "exclusive writer");
       p_atomic_set(&bo->writer, agx_bo_writer(ctx->queue_id, batch->syncobj));
       batch_debug(batch, "Writes to BO @ 0x%" PRIx64, bo->va->addr);
+
+      if ((bo->flags & AGX_BO_SHARED) &&
+          !is_listed(shared_bos, shared_bo_count, bo)) {
+         batch_debug(batch, "Signals BO @ 0x%" PRIx64 ", shared meanwhile",
+                     bo->va->addr);
+         agx_batch_signal_bo(dev, batch, bo);
+      }
    }
+
+   pthread_mutex_unlock(&dev->bo_map_lock);
 
    free(syncs);
    free(shared_bos);
