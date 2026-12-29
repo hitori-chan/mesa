@@ -49,9 +49,9 @@ libagx_tess_setup_indirect(
    if (!fits || (alloc && !blob))
       count = instance_count = in_patches = patches = 0;
 
-   /* TCS invocation counter increments once per-patch */
+   /* TCS invocation counter increments once per-patch of each instance */
    if (tcs_statistic) {
-      *tcs_statistic += in_patches;
+      *tcs_statistic += patches;
    }
 
    size_t draw_stride = 5 * sizeof(uint32_t);

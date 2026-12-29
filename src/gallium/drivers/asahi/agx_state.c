@@ -5189,10 +5189,10 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       if (in_patches == 0)
          return;
 
-      /* TCS invocation counter increments once per-patch */
+      /* TCS invocation counter increments once per-patch of each instance */
       agx_query_increment_cpu(
          ctx, ctx->pipeline_statistics[PIPE_STAT_QUERY_HS_INVOCATIONS],
-         in_patches);
+         (uint64_t)in_patches * info->instance_count);
 
       unsigned unrolled_patches = in_patches * info->instance_count;
 
