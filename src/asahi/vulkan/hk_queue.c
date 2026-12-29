@@ -1989,8 +1989,16 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                   "Submitting %u control streams (%u command buffers)",
                   command_count, submit->command_buffer_count);
 
-   if (command_count == 0)
+   if (command_count == 0) {
+      /* A command buffer with barriers alone has no stream, and the next render
+       * waits for what it left all the same */
+      for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+         hk_queue_head(queue, container_of(submit->command_buffers[i],
+                                           struct hk_cmd_buffer, vk));
+      }
+
       return queue_submit_empty(dev, queue, submit);
+   }
 
    unsigned wait_count = 0;
    struct drm_asahi_sync *syncs =
