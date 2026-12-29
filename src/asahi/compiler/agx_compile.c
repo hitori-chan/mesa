@@ -267,6 +267,7 @@ static const struct debug_named_value agx_g15_unpack_options[] = {
 
 static const struct debug_named_value agx_g15_fs_options[] = {
    {"centre", AGX_G15_FS_CENTRE, "G15: a Honeykrisp main shader built for its pipeline's one sample iterates its centroid and interpolateAtSample inputs at the pixel centre, the one sample's place, projected as Apple's, not from loaded coefficients (agx_nir_lower_interpolation)"},
+   {"marks", AGX_G15_FS_MARKS, "G15: a draw that leaves colour targets or components out and reads none is opaque, and every draw marks the components it writes, as Metal's, so that the hardware drops the work behind it, not translucent with nothing marked (agx_fs_link_marks)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

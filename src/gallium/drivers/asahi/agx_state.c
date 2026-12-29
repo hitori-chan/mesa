@@ -2387,7 +2387,7 @@ asahi_fast_link(struct agx_context *ctx, struct agx_uncompiled_shader *so,
       so->type == MESA_SHADER_FRAGMENT ? key->epilog.fs.nr_samples : 1);
 
    if (so->type == MESA_SHADER_FRAGMENT)
-      linked->tib_written = agx_fs_epilog_tib_written(&key->epilog.fs, linked);
+      agx_fs_link_marks(linked, &key->epilog.fs);
 
    /* Cache the fast linked program */
    union asahi_shader_key *cloned_key =
@@ -2576,6 +2576,7 @@ agx_update_fs(struct agx_batch *batch)
       .epilog.fs.link = ctx->fs->epilog_key,
       .epilog.fs.force_small_tile = dev->debug & AGX_DBG_SMALLTILE,
       .epilog.fs.g15 = dev->params.gpu_generation >= 15,
+      .epilog.fs.marks = agx_fs_marks(dev->params.gpu_generation >= 15),
 
       .main = ctx->fs,
       .nr_samples_shaded = ctx->fs->epilog_key.sample_shading ? nr_samples : 0,

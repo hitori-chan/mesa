@@ -261,3 +261,90 @@ agx_tilebuffer_pack_usc(struct agx_tilebuffer_layout *tib)
       }
    }
 }
+
+/* The colour units a draw's occlusion query 2 word has room for */
+#define NR_COLOUR_UNITS (17)
+
+/* The unit of a target of `comps` components that holds component c */
+static unsigned
+colour_unit(unsigned comps, unsigned level, unsigned c)
+{
+   if (level == 4)
+      return 0;
+   else if (level == 3)
+      return c == 3;
+   else if ((comps == 4 && level >= 1) || (comps == 3 && level == 2))
+      return c - (c >= 2);
+   else
+      return c;
+}
+
+/*
+ * G15: the word (occlusion query 2) that tells the hardware which colours a
+ * draw writes, from the components it writes, a nibble a render target. Metal's
+ * (agxsGetShaderPassInfo, AGXMetalG15X_M1_273 0x24dd4b158): one bit a component
+ * of the bound targets, in their order, R first. Where those are over 17 they
+ * merge into units, a level at a time until they fit:
+ *
+ *    1: a 4-component target's are R, GB and A
+ *    2: a 3-component target's R and GB as well
+ *    3: RGB and A, and one of a target of 2 or 3
+ *    4: one a target
+ *
+ * A unit is marked where the draw writes any of it, and the last one's bit is
+ * repeated up to bit 16. *split says that a unit is written in part: under an
+ * opaque draw the hardware drops the earlier work of a marked unit whole.
+ */
+uint32_t
+agx_tilebuffer_mark_units(const struct agx_tilebuffer_layout *tib,
+                          uint32_t written, bool *split)
+{
+   unsigned comps[AGX_MAX_RENDER_TARGETS] = {0};
+   unsigned units[AGX_MAX_RENDER_TARGETS] = {0};
+   unsigned level = 0, total;
+
+   for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+      if (tib->logical_format[rt] != PIPE_FORMAT_NONE)
+         comps[rt] = util_format_get_nr_components(tib->logical_format[rt]);
+   }
+
+   for (;; ++level) {
+      total = 0;
+
+      for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+         units[rt] =
+            comps[rt] ? colour_unit(comps[rt], level, comps[rt] - 1) + 1 : 0;
+         total += units[rt];
+      }
+
+      if (total <= NR_COLOUR_UNITS)
+         break;
+   }
+
+   assert(level <= 4);
+   uint32_t word = 0;
+   unsigned first = 0;
+   *split = false;
+
+   for (unsigned rt = 0; rt < AGX_MAX_RENDER_TARGETS; ++rt) {
+      uint32_t left = 0, marked = 0;
+
+      for (unsigned c = 0; c < comps[rt]; ++c) {
+         uint32_t unit = BITFIELD_BIT(first + colour_unit(comps[rt], level, c));
+
+         if (written & BITFIELD_BIT(4 * rt + c))
+            marked |= unit;
+         else
+            left |= unit;
+      }
+
+      *split |= (marked & left) != 0;
+      word |= marked;
+      first += units[rt];
+   }
+
+   if (total && (word & BITFIELD_BIT(total - 1)))
+      word |= BITFIELD_RANGE(total, NR_COLOUR_UNITS - total);
+
+   return word;
+}

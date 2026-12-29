@@ -817,6 +817,71 @@ keep_clamped_nan(nir_builder *b, nir_alu_instr *alu, void *data)
    return false;
 }
 
+bool
+agx_fs_marks(bool g15)
+{
+   return g15 && (agx_g15_fs() & AGX_G15_FS_MARKS);
+}
+
+/* The colour components the epilog stores, a nibble a render target */
+static uint32_t
+epilog_written(const struct agx_fs_epilog_key *key,
+               struct agx_tilebuffer_layout *tib)
+{
+   uint32_t written = 0;
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->rt_formats); ++rt) {
+      int loc = key->remap[rt];
+
+      if (key->rt_formats[rt] == PIPE_FORMAT_NONE || loc < 0 ||
+          !(key->link.loc_written & BITFIELD_BIT(loc)))
+         continue;
+
+      unsigned all =
+         BITFIELD_MASK(util_format_get_nr_components(key->rt_formats[rt]));
+      unsigned mask = key->blend.rt[rt].colormask;
+
+      /* Without masked stores the blend reads what it leaves and stores it all
+       */
+      if (!agx_tilebuffer_supports_mask(tib, rt))
+         mask = mask ? all : 0;
+
+      written |= (mask & all) << (4 * rt);
+   }
+
+   return written;
+}
+
+/* Whether the hardware can be told what the program writes: a spilled target
+ * and the stored depth's copy are no components of the draw's
+ */
+static bool
+epilog_has_marks(const struct agx_fs_epilog_key *key,
+                 struct agx_tilebuffer_layout *tib)
+{
+   return key->marks && !tib->depth_slot && !agx_tilebuffer_spills(tib);
+}
+
+/*
+ * Whether an epilog that leaves colours out but reads none may be opaque or
+ * punch-through, its marks telling the hardware what it leaves. Not where it
+ * writes part of a unit the hardware marks, or some samples only by a mask of
+ * its stores; nor where it writes nothing, as an opaque draw with no mark loses
+ * what it leaves.
+ */
+static bool
+epilog_marks_suffice(const struct agx_fs_epilog_key *key,
+                     struct agx_tilebuffer_layout *tib)
+{
+   if (!epilog_has_marks(key, tib) || key->blend.logicop_enable ||
+       key->blend.alpha_to_coverage || key->link.sample_mask_after_force_early)
+      return false;
+
+   bool split;
+   return agx_tilebuffer_mark_units(tib, epilog_written(key, tib), &split) &&
+          !split;
+}
+
 void
 agx_nir_fs_epilog(nir_builder *b, const void *key_)
 {
@@ -1065,7 +1130,8 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
    NIR_PASS(_, b->shader, lower_tests_zs, !key->link.already_ran_zs);
 
    b->shader->info.io_lowered = true;
-   b->shader->info.fs.uses_fbfetch_output |= force_translucent;
+   b->shader->info.fs.uses_fbfetch_output |=
+      force_translucent && !epilog_marks_suffice(key, &tib);
    b->shader->info.fs.uses_sample_shading = key->link.sample_shading;
 }
 
@@ -1089,9 +1155,9 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
  * background program stores only the samples its coverage names
  * (agx_nir_lower_tile_raw), as Metal's, which marks at any sample count.
  */
-uint32_t
-agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
-                          const struct agx_linked_shader *linked)
+static uint32_t
+epilog_tib_written(const struct agx_fs_epilog_key *key,
+                   const struct agx_linked_shader *linked)
 {
    if (linked->no_op || linked->writes_memory || key->blend.logicop_enable ||
        key->blend.alpha_to_coverage)
@@ -1153,6 +1219,67 @@ agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
       out |= BITFIELD_MASK(17) & ~BITFIELD_MASK(words);
 
    return out;
+}
+
+/*
+ * What a linked fragment program tells the hardware of its colours: Metal's
+ * word (agx_tilebuffer_mark_units) for every program, whatever its pass type,
+ * as updateFragmentShaderISPState writes it (AGXMetalG15X_M1_273 0x24e18100c):
+ * earlier work goes where a later opaque or punch-through draw marks all that
+ * it marks itself, so a blended draw that marked nothing would go behind one
+ * that leaves its target. Either all of a pass's draws have such marks or none:
+ * its targets decide (epilog_has_marks).
+ *
+ * A colour that is read and not written is in neither word, ours or Metal's
+ * (agxsGetShaderPassInfo, 0x24dd4b158). It need not be: a draw that reads one
+ * colour and writes another is translucent here, and gets what an earlier draw
+ * wrote even where a later opaque draw marks all that that one marks.
+ *
+ * A program that writes memory and leaves colours out stays translucent, and so
+ * does a punch-through one. Metal's stays punch-through, but layers of those do
+ * not hide each other whatever they write.
+ *
+ * Returns whether the program leaves colours out and is opaque all the same.
+ */
+bool
+agx_fs_link_marks(struct agx_linked_shader *linked,
+                  const struct agx_fs_epilog_key *key)
+{
+   struct agx_tilebuffer_layout tib = epilog_tilebuffer(key);
+
+   if (!epilog_has_marks(key, &tib)) {
+      linked->tib_written = epilog_tib_written(key, linked);
+      return false;
+   }
+
+   linked->tib_written = 0;
+   if (linked->no_op)
+      return false;
+
+   bool split;
+   uint32_t written = epilog_written(key, &tib);
+   linked->tib_written = agx_tilebuffer_mark_units(&tib, written, &split);
+
+   agx_unpack(NULL, &linked->fragment_control, FRAGMENT_CONTROL, fc);
+
+   uint32_t all = 0;
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->rt_formats); ++rt) {
+      if (key->rt_formats[rt] != PIPE_FORMAT_NONE) {
+         all |= BITFIELD_RANGE(
+            4 * rt, util_format_get_nr_components(key->rt_formats[rt]));
+      }
+   }
+
+   if (written == all || !epilog_marks_suffice(key, &tib))
+      return false;
+
+   if (linked->writes_memory || fc.pass_type == AGX_PASS_TYPE_PUNCH_THROUGH) {
+      fc.pass_type |= AGX_PASS_TYPE_TRANSLUCENT;
+      AGX_FRAGMENT_CONTROL_pack((uint32_t *)&linked->fragment_control, &fc);
+   }
+
+   return fc.pass_type == AGX_PASS_TYPE_OPAQUE;
 }
 
 struct lower_epilog_ctx {
