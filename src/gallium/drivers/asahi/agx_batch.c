@@ -910,6 +910,19 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    if (ret == ENODEV)
       abort();
 
+   /* What the batch was to signal, nothing will. A syncobj without a fence
+    * fails every wait and export, the slot's own for as long as it is the
+    * recorded writer of a BO, and a point missing on the timeline has the
+    * kernel refuse the next context's batch that waits for it, and so on.
+    */
+   if (ret) {
+      ASSERTED int err = drmSyncobjSignal(dev->fd, &batch->syncobj, 1);
+      assert(!err);
+
+      err = drmSyncobjTimelineSignal(dev->fd, &screen->flush_syncobj, &seqid, 1);
+      assert(!err);
+   }
+
    /* Now stash our batch fence into any shared BOs. */
    if (shared_bo_count) {
       /* Convert our handle to a sync file */
@@ -993,8 +1006,8 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    /* Record the last syncobj for fence creation */
    ctx->syncobj = batch->syncobj;
 
-   /* Update the last seqid in the context (must only happen if the submit
-    * succeeded, otherwise the timeline point would not be valid).
+   /* Update the last seqid in the context: a point that exists by now, the
+    * submission's or the one signalled for it above.
     */
    ctx->flush_last_seqid = seqid;
 
