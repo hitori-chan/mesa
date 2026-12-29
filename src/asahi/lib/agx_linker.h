@@ -45,8 +45,9 @@ struct agx_linked_shader {
    /* Whether the program writes memory (side effects) */
    bool writes_memory;
 
-   /* G15: the tile buffer words the program overwrites in full, its occlusion
-    * query 2 word (agx_fs_epilog_tib_written)
+   /* G15: the colour components the program writes, or without
+    * AGX_G15_FS=marks the tile buffer words it overwrites in full: its
+    * occlusion query 2 word (agx_fs_link_marks)
     */
    uint32_t tib_written;
 
@@ -396,6 +397,11 @@ struct agx_fs_epilog_link_info {
 };
 static_assert(sizeof(struct agx_fs_epilog_link_info) == 112, "packed");
 
+/* G15: whether programs mark the colour components they write, and those that
+ * leave some out may be opaque (AGX_G15_FS=marks)
+ */
+bool agx_fs_marks(bool g15);
+
 struct agx_fs_epilog_key {
    struct agx_fs_epilog_link_info link;
 
@@ -439,6 +445,9 @@ struct agx_fs_epilog_key {
     */
    bool bounds_test;
 
+   /* G15: agx_fs_marks. No code of the epilog's depends on it. */
+   bool marks;
+
    /* In the root table: the two bounds, and the two floats the written depth is
     * clamped to
     */
@@ -468,8 +477,8 @@ agx_fs_epilog_reads_z(const struct agx_fs_epilog_key *key)
 
 void agx_nir_vs_prolog(struct nir_builder *b, const void *key_);
 void agx_nir_fs_epilog(struct nir_builder *b, const void *key_);
-uint32_t agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
-                                   const struct agx_linked_shader *linked);
+bool agx_fs_link_marks(struct agx_linked_shader *linked,
+                       const struct agx_fs_epilog_key *key);
 void agx_nir_fs_prolog(struct nir_builder *b, const void *key_);
 
 bool agx_nir_gather_vs_inputs(nir_shader *s,

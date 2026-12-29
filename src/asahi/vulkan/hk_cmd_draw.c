@@ -2676,7 +2676,10 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    struct hk_linked_shader *linked =
       hk_fast_link(dev, true, shader, prolog, epilog, key->nr_samples_shaded,
                    key->epilog.nr_samples);
-   linked->b.tib_written = agx_fs_epilog_tib_written(&key->epilog, &linked->b);
+   if (agx_fs_link_marks(&linked->b, &key->epilog)) {
+      perf_debug_dev(&dev->dev, "Opaque with colours left out: marks 0x%x",
+                     linked->b.tib_written);
+   }
 
    struct hk_fast_link_key *key_clone =
       ralloc_memdup(shader->linked.ht, key, sizeof(*key));
@@ -4285,6 +4288,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       key.epilog.link.already_ran_zs |=
          nontrivial_force_early || early_before_a2c;
       key.epilog.g15 = dev->dev.params.gpu_generation >= 15;
+      key.epilog.marks = agx_fs_marks(key.epilog.g15);
       key.epilog.depth_never = desc->root.draw.force_never_in_shader;
 
       if (gfx->depth_bounds) {

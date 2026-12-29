@@ -413,19 +413,23 @@ enum agx_g15_unpack {
 
 uint32_t agx_g15_unpack(void);
 
-/* AGX_G15_FS, a fragment shader's inputs (default centre): centre, a
+/* AGX_G15_FS, a fragment shader's inputs and pass type (default all): centre, a
  * Honeykrisp main shader built for its pipeline's one sample
  * (hk_fs_key::one_sample) iterates its centroid and interpolateAtSample
  * inputs at the pixel centre, which is the one sample's place, and projects
  * them with W's flagged iteration and the multiplies naming the coefficient
  * registers (agx_emit_load_vary), not by loading each input's coefficients,
  * testing its plane and selecting (agx_nir_lower_interpolation), as GL's
- * one-sample programs already do (agx_nir_lower_monolithic_msaa) */
+ * one-sample programs already do (agx_nir_lower_monolithic_msaa); marks, a
+ * draw that leaves colour targets out keeps an opaque pass type and every draw
+ * marks the colour components it writes, as Metal's (agx_fs_link_marks), in
+ * both drivers, and no program's code depends on it */
 enum agx_g15_fs {
    AGX_G15_FS_CENTRE = BITFIELD_BIT(0),
+   AGX_G15_FS_MARKS = BITFIELD_BIT(1),
 };
 
-#define AGX_G15_FS_DEFAULT AGX_G15_FS_CENTRE
+#define AGX_G15_FS_DEFAULT (AGX_G15_FS_CENTRE | AGX_G15_FS_MARKS)
 
 uint32_t agx_g15_fs(void);
 
