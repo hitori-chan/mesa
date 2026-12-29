@@ -7,13 +7,16 @@
 #include "util/format/u_formats.h"
 #include "util/list.h"
 #include "vulkan/vulkan_core.h"
+#include "agx_esl.h"
 #include "agx_marks.h"
+#include "agx_tilebuffer.h"
 
 struct agx_bo;
 struct hk_cmd_buffer;
 struct hk_device;
 struct hk_image;
 struct hk_image_view;
+struct util_dynarray;
 struct vk_command_buffer;
 
 /*
@@ -102,3 +105,39 @@ void hk_marks_transition(struct hk_cmd_buffer *cmd,
 bool hk_marks_submit(struct hk_device *dev,
                      struct vk_command_buffer *const *cmds, unsigned count,
                      struct hk_marks_taken *taken);
+
+/* An end-of-tile program's store of an image with marks */
+struct hk_marked_store {
+   uint32_t step;
+
+   /* Its uniform word: where in the USC words, and the first uniform */
+   uint16_t usc_offset, start;
+
+   /* Where the program finds its descriptor's address, by whether the render
+    * stores plain texels */
+   uint64_t slots[2];
+};
+
+/* An end-of-tile program with such stores, but for which of them are plain */
+struct hk_marked_eot {
+   alignas(16) uint8_t usc[AGX_ESL_USC_MAX];
+   struct agx_esl_code code;
+   struct agx_tilebuffer_layout tib;
+
+   unsigned count;
+   struct hk_marked_store stores[16];
+};
+
+/* Whether a store is one of plain texels, by the steps taken */
+static inline bool
+hk_marks_plain_store(const struct hk_marks_taken *taken, unsigned base,
+                     const struct hk_marked_store *store)
+{
+   return taken->steps[base + store->step - 1];
+}
+
+/* Append the program to out for the steps taken, those of its command buffer
+ * from base on. False if G15 cannot build it. */
+bool hk_write_marked_eot(struct hk_device *dev, struct util_dynarray *out,
+                         const struct hk_marked_eot *eot,
+                         const struct hk_marks_taken *taken, unsigned base);

@@ -124,6 +124,11 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->large_bos);
    util_dynarray_clear(&cmd->marks_steps);
 
+   util_dynarray_foreach(&cmd->marked_eots, struct hk_marked_eot *, eot)
+      free(*eot);
+
+   util_dynarray_clear(&cmd->marked_eots);
+
    hk_geometry_heap_unref(dev, cmd->heap);
    cmd->heap = NULL;
 
@@ -140,6 +145,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    hk_free_resettable_cmd_buffer(cmd);
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->marks_steps);
+   util_dynarray_fini(&cmd->marked_eots);
    util_dynarray_fini(&cmd->xrpm.bars);
    util_dynarray_fini(&cmd->cdm_in_job);
    vk_command_buffer_finish(&cmd->vk);
@@ -175,6 +181,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
    cmd->marks_steps = UTIL_DYNARRAY_INIT;
+   cmd->marked_eots = UTIL_DYNARRAY_INIT;
    cmd->cdm_in_job = UTIL_DYNARRAY_INIT;
    cmd->xrpm.bars = UTIL_DYNARRAY_INIT;
 
