@@ -1010,6 +1010,7 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
       _mesa_hash_table_clear(&candidate_store_map, NULL);
    }
 
+   bool full = false;
    for (unsigned i = 0; i < num_candidates; i++) {
       def_state *state = candidates[i];
       nir_preamble_class c = state->class;
@@ -1024,20 +1025,21 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
 
          /* The store may have fallen back on the general class */
          state->class = nir_intrinsic_preamble_class(state->store);
-      } else {
+      } else if (!full) {
 
          size[c] = ALIGN_POT(size[c], state->align);
 
          assert(c < ARRAY_SIZE(options->preamble_storage_size));
 
          if (size[c] + state->size > options->preamble_storage_size[c]) {
-            /* If there's only a single class and it's full, early-exit. If we have
-             * multiple classes, we do not early-exit as one class filling up does
-             * not necessarily mean the others are. This could be optimized but
-             * it doesn't really matter.
+            /* If there's only a single class and it's full, the rest only gets
+             * what is stored already. If we have multiple classes, one class
+             * filling up does not necessarily mean the others are.
              */
-            if (!multiple_classes)
-               break;
+            if (!multiple_classes) {
+               full = true;
+               continue;
+            }
 
             /* Try falling back on on the default class */
             state->class = nir_preamble_class_general;
