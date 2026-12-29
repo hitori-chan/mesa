@@ -262,6 +262,21 @@ move_loop(struct motion *m, agx_block *header)
    if (!before || (last == header->index && agx_num_predecessors(header) < 2))
       return false;
 
+   /* What agx_nir_remake_past_rays makes again in the loop, a move would hold
+    * over the loop's rays */
+   if (ctx->out && ctx->out->ray_held) {
+      agx_foreach_block_from(ctx, header, block) {
+         if (block->index > last)
+            break;
+
+         agx_foreach_instr_in_block(block, I) {
+            if (I->op == AGX_OPCODE_INTERSECT_RAY ||
+                I->op == AGX_OPCODE_CONTINUE_RAY)
+               return false;
+         }
+      }
+   }
+
    /* The blocks of every full pass: those that dominate each back edge */
    unsigned nr = last - header->index + 1;
    uint8_t *full = calloc(nr, 1);

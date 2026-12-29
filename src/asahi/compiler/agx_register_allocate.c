@@ -2666,6 +2666,8 @@ agx_ra(agx_context *ctx)
       spilling = (effective_demand > max_possible_regs);
    }
 
+   ctx->over_file = spilling ? effective_demand - max_possible_regs : 0;
+
    /* AGX_G15_PRE=regs: a G15 preamble takes the whole register file. No
     * launch field declares a G15 program's registers (compute-program.md, The
     * GPR count) and Apple's fragment constant programs reach r93, where a
