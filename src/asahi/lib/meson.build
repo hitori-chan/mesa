@@ -75,13 +75,15 @@ if with_tests
     executable(
       'libasahi_tests',
       files(
+        'tests/test-left-out.cpp',
         'tests/test-packing.cpp',
         'tests/test-tilebuffer.cpp',
       ),
+      include_directories : [inc_asahi],
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
-      dependencies: [idep_gtest, idep_agx_pack, idep_mesautil],
-      link_with : [libasahi_lib, libasahi_layout],
+      dependencies: [idep_gtest, idep_nir, idep_agx_pack, idep_mesautil],
+      link_with : [libasahi_lib, libasahi_layout, libasahi_compiler],
     ),
     suite : ['asahi'],
     protocol : 'gtest',

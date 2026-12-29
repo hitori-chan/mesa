@@ -94,7 +94,7 @@ agx_esl_code_for_shader(uint64_t va, const uint8_t *cpu,
       .main_size = l ? linked->main_size : info->main_size,
       .stack_size = info->stack_size,
       .cr_count = l ? MAX2(linked->cr_count, info->cr_count) : info->cr_count,
-      .pix_wait_mask = linked ? linked->pix_wait_mask : 0,
+      .pix_wait_mask = linked ? linked->pix_wait_mask : (uint16_t)0,
       .cache = linked ? (struct agx_esl_cache *)&linked->esl : NULL,
    };
 }
@@ -105,7 +105,8 @@ static inline struct agx_esl_code
 agx_esl_code_for_precomp(uint64_t va, const uint32_t *bin,
                          struct agx_esl_cache *cache)
 {
-   const struct agx_precompiled_kernel_info *info = (const void *)bin;
+   const struct agx_precompiled_kernel_info *info =
+      (const struct agx_precompiled_kernel_info *)bin;
 
    return (struct agx_esl_code){
       .va = va,
@@ -365,6 +366,10 @@ struct agx_fs_epilog_link_info {
     */
    bool interpolated_z : 1;
 
+   /* The main shader writes location 0's alpha, on one path at least */
+   unsigned loc0_alpha : 1;
+   unsigned padding : 31;
+
    /* Bit 4 * location + component set if that channel holds the value of an
     * earlier channel, alias_of[channel]: the main shader exports the value
     * once and the epilog reads one copy, so the blends' clamps and products of
@@ -373,8 +378,9 @@ struct agx_fs_epilog_link_info {
     */
    uint32_t alias_channels;
 
-   /* Bit 4 * location + component set if that channel is written as zero: the
-    * main shader does not export it and the epilog folds it.
+   /* Bit 4 * location + component set if that channel is written as zero, or
+    * left out of a location that is written: the main shader does not export it
+    * and the epilog folds it.
     */
    uint32_t zero_channels;
 
@@ -388,7 +394,7 @@ struct agx_fs_epilog_link_info {
     */
    uint16_t colour_src[32];
 };
-static_assert(sizeof(struct agx_fs_epilog_link_info) == 108, "packed");
+static_assert(sizeof(struct agx_fs_epilog_link_info) == 112, "packed");
 
 struct agx_fs_epilog_key {
    struct agx_fs_epilog_link_info link;
@@ -441,12 +447,13 @@ struct agx_fs_epilog_key {
 
 /* Whether an epilog with alpha to coverage takes it from a colour, and so runs
  * the tests: the alpha is that of the output at location 0, whichever attachment
- * receives it, and without that output there is nothing to do.
+ * receives it. One the shader does not write is undefined, and is taken as 1 as
+ * nir_lower_alpha_to_coverage does: there is nothing to do.
  */
 static inline bool
 agx_fs_epilog_covers_alpha(const struct agx_fs_epilog_link_info *link)
 {
-   return link->loc_written & BITFIELD_BIT(0);
+   return link->loc0_alpha;
 }
 
 /* A shader that runs once per pixel exports one depth. Where that stands for

@@ -158,8 +158,6 @@ struct hk_shader_info {
           * in the main (alpha_to_coverage) */
          bool one_sample;
          bool alpha_to_coverage;
-
-         uint8_t _pad[4];
       } fs;
 
       struct {
