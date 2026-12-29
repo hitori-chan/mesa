@@ -5,16 +5,19 @@
  * SPDX-License-Identifier: MIT
  */
 #include "asahi/compiler/agx_nir_texture.h"
+#include "asahi/libagx/compression.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
+#include "agx_helpers.h"
 #include "agx_pack.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_physical_device.h"
 
 #include "layout.h"
@@ -1573,6 +1576,60 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
                                             region->dstOffset, region->size);
       hk_cmd_copy(cmd, dst, src, region->size, hk_transfer_barrier(cmd));
    }
+}
+
+/*
+ * Decompress an image with marks (hk_marks.h) in place: each block of 16x16
+ * not marked as plain texels is read, written as such and marked. One that is
+ * costs the read of its mark. Exact: through the integer format of the image's
+ * compression class (B10G11R11 through its own, a NaN's payload aside, as its
+ * copies).
+ */
+void
+hk_decompress_image(struct hk_cmd_buffer *cmd, struct hk_image *image)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct ail_layout *layout = &image->planes[0].layout;
+
+   assert(image->storage_compressed);
+   perf_debug(cmd, "Decompressing a storage target in place");
+
+   const VkImageViewCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+      .image = hk_image_to_handle(image),
+      .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+      .format = canonical_format(image->vk.format, false),
+      .subresourceRange =
+         {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = 1,
+            .layerCount = 1,
+         },
+   };
+
+   struct hk_image_view view;
+   hk_image_view_init(dev, &view, &info);
+
+   struct libagx_decompress_images_g15 images = {
+      .compressed = view.planes[0].emrt_texture,
+      .uncompressed = view.planes[0].emrt_pbe,
+   };
+
+   static_assert(sizeof(images.uncompressed_sw) ==
+                 sizeof(view.planes[0].emrt_g15_sw));
+   memcpy(images.uncompressed_sw, &view.planes[0].emrt_g15_sw,
+          sizeof(images.uncompressed_sw));
+   agx_pack_txf_sampler(&images.txf);
+
+   struct agx_grid grid = agx_3d(ail_metadata_width_tl(layout, 0) * 32,
+                                 ail_metadata_height_tl(layout, 0), 1);
+
+   libagx_decompress_g15(cmd, grid, AGX_BARRIER_ALL, layout, 0, 0,
+                         hk_image_metadata_address(image, 0),
+                         hk_pool_upload(cmd, &images, sizeof(images), 64));
+
+   vk_image_view_finish(&view.vk);
 }
 
 /* A compressed image is written by drawing: a multisampled one on every

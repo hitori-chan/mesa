@@ -547,8 +547,9 @@ pack_pbe_g15(struct hk_device *dev, struct hk_image_view *view,
 
    bool msaa = view->vk.image->samples > 1;
    bool msaa_view = msaa && !eot;
-   /* Every view packs a storage PBE, but no storage image is compressed
-    * (hk_can_compress): that one, like a spilled target's, is uncompressed */
+   /* An image write goes to the texels as if uncompressed: no storage image is
+    * compressed, or its marks all say so while shaders write it (hk_marks.h),
+    * as a spilled target's do */
    bool compressed = layout->compressed && usage != HK_DESC_USAGE_EMRT &&
                      usage != HK_DESC_USAGE_STORAGE;
    struct hk_3d denom = view_denominator(view);
@@ -871,7 +872,7 @@ hk_image_view_init_heap(struct hk_device *dev, struct hk_image_view *view,
    }
 }
 
-static VkResult
+VkResult
 hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
                    const VkImageViewCreateInfo *pCreateInfo)
 {

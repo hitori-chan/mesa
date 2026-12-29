@@ -268,6 +268,11 @@ struct hk_attachment {
 
    VkAttachmentLoadOp load_op;
    VkAttachmentStoreOp store_op;
+   VkImageLayout layout, resolve_layout;
+
+   /* The steps from 1 (hk_cmd_buffer::marks_steps) of the target and of what it
+    * resolves into, 0 without marks */
+   uint32_t marks_step, resolve_marks_step;
 
    bool clear;
    uint32_t clear_colour[4];
@@ -847,6 +852,11 @@ struct hk_cs {
     */
    bool post_gfx;
 
+   /* CDM: the step from 1 (hk_cmd_buffer::marks_steps) whose work this is, if
+    * the submission finds that it asks for marks_work (enum agx_marks_work) */
+   uint32_t marks_step;
+   uint8_t marks_work;
+
    /* A post_gfx stream with a buffer marker's write
     * (hk_CmdWriteMarkerToMemoryAMD): a barrier may order it before a later
     * render's writes, so the next render waits for it.
@@ -1235,6 +1245,9 @@ struct hk_cmd_buffer {
 
    /* Owned large BOs */
    struct util_dynarray large_bos;
+
+   /* struct hk_marks_step: what it does to images with marks (hk_marks.h) */
+   struct util_dynarray marks_steps;
 
    /* G15: the compute barriers without the write-back (uint32_t *), rewritten
     * with it when a submission finds the device's va_alias set
@@ -1710,8 +1723,11 @@ void hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src,
                  size_t size, enum agx_barrier barrier);
 void hk_cmd_fill(struct hk_cmd_buffer *cmd, uint64_t addr, size_t range,
                  uint32_t data, enum agx_barrier barrier);
-void hk_zero_initialized_transitions(struct hk_cmd_buffer *cmd,
-                                     const VkDependencyInfo *info);
+void hk_image_transitions(struct hk_cmd_buffer *cmd,
+                          const VkDependencyInfo *info);
+bool hk_fill_metadata(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                      const VkImageSubresourceRange *range);
+void hk_decompress_image(struct hk_cmd_buffer *cmd, struct hk_image *image);
 void hk_cmd_dispatch_dgc(struct hk_cmd_buffer *cmd, uint64_t addr);
 uint64_t hk_predicate_args(struct hk_cmd_buffer *cmd, uint64_t in,
                            uint64_t count, uint32_t n, uint32_t stride_B,
