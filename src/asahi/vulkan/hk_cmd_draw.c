@@ -3755,7 +3755,7 @@ hk_vertex_location(const struct vk_vertex_input_state *vi, unsigned loc,
  * gives a Direct3D 12 input register (32 of them) its number as the location.
  * A read location the vertex input does not describe gets an empty key
  * (PIPE_FORMAT_NONE): agx_nir_lower_vbo reads it as VK_KHR_maintenance9's
- * defaultVertexAttributeValue, (0, 0, 0, 1), without a load.
+ * defaultVertexAttributeValue, zeros, without a load.
  */
 void
 agx_fill_velem_keys(const struct vk_vertex_input_state *vi,

@@ -126,29 +126,16 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    struct agx_velem_key attrib = attribs[index];
 
-   /* A location the vertex input does not describe: (0, 0, 0, 1), as
+   /* A location the vertex input does not describe: zeros, as
     * hk_physical_device reports VK_KHR_maintenance9's
-    * defaultVertexAttributeValue, its 1 an integer for an integer load. The
-    * prolog's loads carry no type and take 1.0, which an integer input reads
-    * as 0x3f800000.
+    * defaultVertexAttributeValue. A 1 in w would depend on the input's type,
+    * which is not known here: the prolog's loads carry none, and a 64-bit
+    * input is loaded as pairs of dwords.
     */
    if (attrib.format == PIPE_FORMAT_NONE) {
-      unsigned bits = intr->def.bit_size;
-      nir_alu_type t =
-         nir_intrinsic_has_dest_type(intr)
-            ? nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr))
-            : nir_type_invalid;
-      nir_def *one = (t == nir_type_int || t == nir_type_uint)
-                        ? nir_imm_intN_t(b, 1, bits)
-                        : nir_imm_floatN_t(b, 1.0, bits);
-      nir_def *zero = nir_imm_intN_t(b, 0, bits);
-      nir_def *c[4] = {zero, zero, zero, one};
-      unsigned first = nir_intrinsic_component(intr);
-      nir_def *comps[4];
-      for (unsigned i = 0; i < intr->def.num_components; ++i)
-         comps[i] = c[MIN2(first + i, 3)];
-      nir_def_rewrite_uses(&intr->def,
-                           nir_vec(b, comps, intr->def.num_components));
+      nir_def_rewrite_uses(
+         &intr->def,
+         nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
       return true;
    }
 

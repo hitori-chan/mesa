@@ -1260,7 +1260,7 @@ hk_get_device_properties(const struct agx_device *dev,
       /* VK_KHR_maintenance9 */
       .image2DViewOf3DSparse = false,
       .defaultVertexAttributeValue =
-         VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ONE_KHR,
+         VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ZERO_KHR,
 
       /* VK_KHR_maintenance10 */
       .rgba4OpaqueBlackSwizzled = true,

@@ -79,6 +79,7 @@ if with_tests
         'tests/test-marks.cpp',
         'tests/test-packing.cpp',
         'tests/test-tilebuffer.cpp',
+        'tests/test-vertex-input.cpp',
       ),
       include_directories : [inc_asahi],
       c_args : [c_msvc_compat_args, no_override_init_args],
