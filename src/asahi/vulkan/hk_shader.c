@@ -31,6 +31,7 @@
 #include "hk_descriptor_heap.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
+#include "hk_image.h"
 #include "hk_physical_device.h"
 #include "hk_sampler.h"
 #include "hk_shader.h"
@@ -96,8 +97,16 @@ struct hk_fs_key {
     * pipeline state
     */
    bool alpha_to_coverage;
+
+   /* With one_sample, hk_blend_in_main: the pipeline's colour state is static
+    * and blends, colours: a second variant is compiled with it
+    * (HK_FS_VARIANT_COLOURS)
+    */
+   bool in_main;
+   bool pad[3];
+   struct hk_fs_colours colours;
 };
-static_assert(sizeof(struct hk_fs_key) == 4, "packed");
+static_assert(sizeof(struct hk_fs_key) == 84, "packed");
 
 struct hk_vs_key {
    struct agx_velem_key attribs[32];
@@ -482,8 +491,108 @@ hk_blend_rt_key(struct agx_blend_rt_key *key,
    }
 }
 
+/* The epilog of a draw with a fragment shader's colour state, but for what the
+ * main shader gives it */
+static struct agx_fs_epilog_key
+hk_colours_epilog(const struct hk_fs_colours *c)
+{
+   struct agx_fs_epilog_key epilog = {
+      .blend = c->blend,
+      .nr_samples = 1,
+      .g15 = true,
+      .marks = agx_fs_marks(true),
+   };
+
+   typed_memcpy(epilog.remap, c->remap, ARRAY_SIZE(c->remap));
+   typed_memcpy(epilog.rt_formats, c->rt_formats, ARRAY_SIZE(c->rt_formats));
+   return epilog;
+}
+
+/* Whether a fragment shader may have its pipeline's blending in it at all: its
+ * epilog has no depth, stencil or samples to see to
+ */
+static bool
+hk_fs_may_have_colours(const nir_shader *nir)
+{
+   return !nir->info.internal &&
+          (nir->info.outputs_written >> FRAG_RESULT_DATA0) &&
+          !(nir->info.outputs_written &
+            (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+             BITFIELD64_BIT(FRAG_RESULT_STENCIL))) &&
+          !nir->info.fs.uses_sample_shading &&
+          !(nir->info.fs.early_fragment_tests &&
+            (nir->info.fs.uses_discard || nir->info.writes_memory));
+}
+
+/* hk_blend_in_main: a pipeline's colour state, where every part of it that the
+ * epilog is built from is static, it is known (a library without the fragment
+ * output state has none), and a target is blended: its tile load is then issued
+ * early. No gain was shown without a blend (Cyberpunk 2077's opaque passes). The
+ * blend constants may be dynamic: the program reads them from its uniforms. The
+ * parameters of
+ * an advanced blend cannot be (extendedDynamicState3ColorBlendAdvanced is off),
+ * though the runtime calls them so for a pipeline that has a dynamic state and
+ * a device without advancedBlendCoherentOperations: it then fills in Vulkan's
+ * defaults.
+ */
+static bool
+hk_populate_fs_colours(struct hk_fs_colours *c,
+                       const struct hk_physical_device *pdev,
+                       const struct vk_graphics_pipeline_state *state)
+{
+   static const enum mesa_vk_dynamic_graphics_state part[] = {
+      MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE,
+      MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE,
+      MESA_VK_DYNAMIC_CB_LOGIC_OP,
+      MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT,
+      MESA_VK_DYNAMIC_CB_COLOR_WRITE_ENABLES,
+      MESA_VK_DYNAMIC_CB_BLEND_ENABLES,
+      MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS,
+      MESA_VK_DYNAMIC_CB_WRITE_MASKS,
+      MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP,
+   };
+
+   if (!(pdev->perftest & HK_PERF_BLENDMAIN) || !state->ms || !state->rp ||
+       !vk_render_pass_state_has_attachment_info(state->rp) ||
+       (state->rp->color_attachment_count > 0 && !state->cb) ||
+       state->ms->alpha_to_one_enable)
+      return false;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(part); ++i) {
+      if (BITSET_TEST(state->dynamic, part[i]))
+         return false;
+   }
+
+   if (state->cb) {
+      c->blend.logicop_enable = state->cb->logic_op_enable;
+      c->blend.logicop_func = vk_logic_op_to_pipe(state->cb->logic_op);
+   }
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(c->remap); ++rt) {
+      unsigned map = state->cal ? state->cal->color_map[rt] : rt;
+      c->remap[rt] = map == MESA_VK_ATTACHMENT_UNUSED ? -1 : map;
+   }
+
+   for (unsigned i = 0; i < state->rp->color_attachment_count; ++i) {
+      c->rt_formats[i] =
+         hk_format_to_pipe_format(state->rp->color_attachment_formats[i]);
+      hk_blend_rt_key(&c->blend.rt[i], &state->cb->attachments[i],
+                      state->cb->color_write_enables & BITFIELD_BIT(i));
+   }
+
+   struct agx_fs_epilog_key epilog = hk_colours_epilog(c);
+
+   for (unsigned rt = 0; rt < ARRAY_SIZE(c->rt_formats); ++rt) {
+      if (agx_fs_epilog_reads_target(&epilog, rt))
+         return true;
+   }
+
+   return false;
+}
+
 static void
 hk_populate_fs_key(struct hk_fs_key *key,
+                   const struct hk_physical_device *pdev,
                    const struct vk_graphics_pipeline_state *state)
 {
    memset(key, 0, sizeof(*key));
@@ -524,6 +633,10 @@ hk_populate_fs_key(struct hk_fs_key *key,
        !(agx_get_compiler_debug() & AGX_DBG_OLDCOVWORD)) {
       key->one_sample = true;
       key->alpha_to_coverage = ms->alpha_to_coverage_enable;
+      key->in_main = hk_populate_fs_colours(&key->colours, pdev, state);
+
+      if (!key->in_main)
+         memset(&key->colours, 0, sizeof(key->colours));
    }
 }
 
@@ -611,8 +724,10 @@ hk_hash_graphics_state(struct vk_physical_device *device,
     * pipelines of the same shaders and another key do not share it through
     * the pipeline cache */
    if (state && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
+      const struct hk_physical_device *pdev =
+         container_of(device, struct hk_physical_device, vk);
       struct hk_fs_key key;
-      hk_populate_fs_key(&key, state);
+      hk_populate_fs_key(&key, pdev, state);
       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
    }
 
@@ -3628,6 +3743,9 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    unsigned nr_vbos = 0;
    bool kill_psiz = false;
 
+   const bool in_main =
+      sw_stage == MESA_SHADER_FRAGMENT && shader->info.fs.in_main;
+
    /* For now, only shader objects are supported */
    if (sw_stage == MESA_SHADER_VERTEX) {
       nr_vbos = DIV_ROUND_UP(
@@ -3653,6 +3771,22 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       if (key && key->fs.one_sample && key->fs.alpha_to_coverage &&
           !nir->info.internal && dev->dev.params.gpu_generation >= 15)
          NIR_PASS(a2c_main, nir, hk_lower_alpha_to_coverage_main);
+
+      /* The variant with its pipeline's blending in it, or none (code_size 0)
+       * where the epilog does more than blend and store */
+      if (shader->info.fs.in_main) {
+         struct agx_fs_epilog_key epilog = hk_colours_epilog(&key->fs.colours);
+         bool lowered = false;
+
+         if (hk_fs_may_have_colours(nir) &&
+             (!key->fs.alpha_to_coverage || a2c_main))
+            NIR_PASS(lowered, nir, agx_nir_lower_fs_colours_in_main, &epilog);
+
+         if (!lowered)
+            return VK_SUCCESS;
+
+         shader->info.fs.colours = key->fs.colours;
+      }
 
       /* Discards must be lowering before lowering MSAA to handle discards */
       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
@@ -3781,7 +3915,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    struct agx_shader_key backend_key = {
       .reserved_preamble = root + (4 * pushed),
       .dev = agx_gather_device_key(&dev->dev),
-      .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT,
+      .no_stop = nir->info.stage == MESA_SHADER_FRAGMENT && !in_main,
       .vs_prolog = sw_stage == MESA_SHADER_VERTEX && hw,
       .places_vertices = sw_stage != MESA_SHADER_COMPUTE &&
                          sw_stage != MESA_SHADER_FRAGMENT,
@@ -3798,7 +3932,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
 
    /* The pipeline's one sample, which the coverage words and tile accesses
     * take literally */
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && shader->info.fs.one_sample)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       (shader->info.fs.one_sample || in_main))
       backend_key.fs.nr_samples = 1;
 
    /* The epilog reads the colours where the main shader leaves them */
@@ -3943,6 +4078,12 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s)
       }
       _mesa_hash_table_destroy(s->linked.ht, NULL);
    }
+
+   while (s->linked.retired) {
+      struct hk_linked_shader *linked = s->linked.retired;
+      s->linked.retired = linked->next;
+      hk_destroy_linked_shader(dev, linked);
+   }
 }
 
 static struct hk_api_shader *
@@ -3962,6 +4103,223 @@ hk_api_shader_alloc(struct hk_device *dev, mesa_shader_stage stage,
    return obj;
 }
 
+/* A fragment shader's variant with its pipeline's blending in it
+ * (HK_FS_VARIANT_COLOURS), which no draw needs: it would make a pipeline's
+ * compile half as long again (Cyberpunk 2077's take 1.58 times the CPU time),
+ * so it is compiled once no pipeline waits to be ready, on a few threads of the
+ * lowest priority, from what the main variant's compile took. A draw recorded
+ * before links the main variant with its epilog.
+ *
+ * What it is compiled from waits serialized: a game may create its pipelines
+ * without a pause. Its hash names the variant in the main one's cache entry,
+ * which is thus whole, and no larger later, while the variant is still to come.
+ *
+ * The shader and the queue, or the list of what is parked, hold the job. No
+ * thread waits for one: exit() takes the queues' threads away with jobs left.
+ */
+enum hk_colours_state {
+   /* Not begun: the shader is its destroyer's */
+   HK_COLOURS_WAITING,
+   /* Its thread has the shader */
+   HK_COLOURS_RUNNING,
+   HK_COLOURS_DONE,
+   /* The shader is gone, or goes once the thread that has it is done */
+   HK_COLOURS_DOOMED,
+};
+
+struct hk_colours_job {
+   struct hk_device *dev;
+   struct hk_api_shader *obj;
+
+   /* In hk_device::later.parked */
+   struct list_head link;
+
+   /* hk_colours_write_inputs, NULL where they are in the disk cache alone */
+   void *inputs;
+   size_t inputs_size;
+
+   uint32_t refs;
+   uint32_t state;
+};
+
+static void
+hk_colours_job_unref(struct hk_colours_job *job)
+{
+   if (job && p_atomic_dec_zero(&job->refs)) {
+      free(job->inputs);
+      free(job);
+   }
+}
+
+static struct hk_colours_job *
+hk_colours_job_create(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   struct hk_colours_job *job = calloc(1, sizeof(*job));
+   if (job != NULL) {
+      job->dev = dev;
+      job->obj = obj;
+      job->refs = 1;
+      job->state = HK_COLOURS_WAITING;
+   }
+
+   return job;
+}
+
+/* What the variant is compiled from: the NIR, and what hk_compile_nir reads of
+ * the shader's info and key */
+static void
+hk_colours_write_inputs(struct blob *blob, const nir_shader *nir,
+                        const struct vk_shader_compile_info *info,
+                        const struct hk_fs_key *key,
+                        enum hk_feature_key features)
+{
+   blob_write_uint32(blob, info->flags);
+   blob_write_uint32(blob, info->internal_flags);
+   blob_write_uint32(blob, info->next_stage_mask);
+   blob_write_uint32(blob, info->set_layout_count);
+   blob_write_uint32(blob, features);
+   blob_write_bytes(blob, key, sizeof(*key));
+   blob_write_uint32(blob, info->embedded_sampler_count);
+   blob_write_bytes(
+      blob, info->embedded_samplers,
+      info->embedded_sampler_count * sizeof(*info->embedded_samplers));
+   nir_serialize(blob, nir, false);
+}
+
+/* The variant (code_size 0: hk_compile_nir has none for this shader), or an
+ * error */
+static VkResult
+hk_colours_compile(struct hk_device *dev, const void *inputs, size_t size,
+                   struct hk_shader *shader)
+{
+   struct blob_reader blob;
+   blob_reader_init(&blob, inputs, size);
+
+   struct vk_shader_compile_info info = {.stage = MESA_SHADER_FRAGMENT};
+   info.flags = blob_read_uint32(&blob);
+   info.internal_flags = blob_read_uint32(&blob);
+   info.next_stage_mask = blob_read_uint32(&blob);
+   info.set_layout_count = blob_read_uint32(&blob);
+   enum hk_feature_key features = blob_read_uint32(&blob);
+
+   union hk_key key = {};
+   blob_copy_bytes(&blob, &key.fs, sizeof(key.fs));
+
+   struct vk_sampler_state *samplers = NULL;
+   info.embedded_sampler_count = blob_read_uint32(&blob);
+   if (info.embedded_sampler_count > 0) {
+      size_t samplers_size = info.embedded_sampler_count * sizeof(*samplers);
+
+      samplers = malloc(samplers_size);
+      if (samplers == NULL)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      blob_copy_bytes(&blob, samplers, samplers_size);
+      info.embedded_samplers = samplers;
+   }
+
+   /* From the disk */
+   if (blob.overrun) {
+      free(samplers);
+      return VK_ERROR_UNKNOWN;
+   }
+
+   const nir_shader_compiler_options *options = hk_get_nir_options(
+      dev->vk.physical, MESA_SHADER_FRAGMENT, NULL);
+   nir_shader *nir = nir_deserialize(NULL, options, &blob);
+
+   shader->info.fs.in_main = true;
+   VkResult result =
+      hk_compile_nir(dev, NULL, nir, &info, &key, features, shader,
+                     MESA_SHADER_FRAGMENT, true, false, false, NULL);
+
+   ralloc_free(nir);
+   free(samplers);
+   return result;
+}
+
+/* The variants' disk cache, where the application has not turned it off
+ * (VkDevicePipelineBinaryInternalCacheControlKHR) */
+static struct disk_cache *
+hk_colours_disk_cache(const struct hk_device *dev)
+{
+   return dev->vk.disable_internal_cache ? NULL : dev->vk.physical->disk_cache;
+}
+
+/* An entry of a variant's: the variant, or what it is compiled from, for a
+ * process that finds the main one and not it (the one before ended first). The
+ * second stays once the first is there: a cache rewrites itself whole to remove
+ * an entry, and replaces none. */
+static void
+hk_colours_entry(struct disk_cache *cache, const blake3_hash hash, bool inputs,
+                 cache_key key)
+{
+   struct {
+      char what[16];
+      blake3_hash hash;
+   } data = {};
+
+   snprintf(data.what, sizeof(data.what), "hk colours %s", inputs ? "in" : "");
+   memcpy(data.hash, hash, sizeof(data.hash));
+   disk_cache_compute_key(cache, &data, sizeof(data), key);
+}
+
+/* A fragment shader's job, from what its main variant is about to be compiled
+ * from. Without one (no memory) every draw takes the epilog. */
+static void
+hk_api_shader_init_colours(struct hk_device *dev, struct hk_api_shader *obj,
+                           const nir_shader *nir,
+                           const struct vk_shader_compile_info *info,
+                           const struct hk_fs_key *key,
+                           enum hk_feature_key features)
+{
+   struct hk_colours_job *job = hk_colours_job_create(dev, NULL);
+   if (job == NULL)
+      return;
+
+   assert(nir->options ==
+          hk_get_nir_options(dev->vk.physical, MESA_SHADER_FRAGMENT, NULL));
+
+   struct blob blob;
+   blob_init(&blob);
+   hk_colours_write_inputs(&blob, nir, info, key, features);
+   if (blob.out_of_memory) {
+      blob_finish(&blob);
+      hk_colours_job_unref(job);
+      return;
+   }
+
+   blob_finish_get_buffer(&blob, &job->inputs, &job->inputs_size);
+   _mesa_blake3_compute(job->inputs, job->inputs_size, obj->colours_hash);
+   obj->has_colours = true;
+   obj->colours_job = job;
+
+   struct disk_cache *cache = hk_colours_disk_cache(dev);
+   if (cache != NULL) {
+      cache_key entry;
+      hk_colours_entry(cache, obj->colours_hash, true, entry);
+      disk_cache_put(cache, entry, job->inputs, job->inputs_size, NULL);
+   }
+}
+
+static void
+hk_api_shader_free(struct hk_device *dev, struct hk_api_shader *obj,
+                   const VkAllocationCallbacks *pAllocator)
+{
+   hk_foreach_variant(obj, shader) {
+      hk_shader_destroy(dev, shader);
+   }
+
+   hk_ray_user_release(dev, &obj->ray_user);
+   free(obj->debug_nir_dump);
+   free(obj->debug_agx_dump);
+
+   hk_colours_job_unref(obj->colours_job);
+   util_queue_fence_destroy(&obj->ready);
+   simple_mtx_destroy(&obj->later_lock);
+   vk_shader_free(&dev->vk, pAllocator, &obj->vk);
+}
+
 void
 hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
                       const VkAllocationCallbacks *pAllocator)
@@ -3973,17 +4331,24 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
    /* A pipeline destroyed while its stages compile waits for them */
    hk_api_shader_wait(obj);
 
-   hk_foreach_variant(obj, shader) {
-      hk_shader_destroy(dev, shader);
+   /* Not for the variant compiled after: it is not begun any more, or its
+    * thread frees the shader, a pipeline's, allocated from the device's
+    * allocator */
+   struct hk_colours_job *job = obj->colours_job;
+   if (job != NULL) {
+      uint32_t state = p_atomic_xchg(&job->state, HK_COLOURS_DOOMED);
+
+      if (state == HK_COLOURS_RUNNING)
+         return;
+
+      /* The queue may hold it for long yet */
+      if (state == HK_COLOURS_WAITING) {
+         free(job->inputs);
+         job->inputs = NULL;
+      }
    }
 
-   hk_ray_user_release(dev, &obj->ray_user);
-   free(obj->debug_nir_dump);
-   free(obj->debug_agx_dump);
-
-   util_queue_fence_destroy(&obj->ready);
-   simple_mtx_destroy(&obj->later_lock);
-   vk_shader_free(&dev->vk, pAllocator, &obj->vk);
+   hk_api_shader_free(dev, obj, pAllocator);
 }
 
 /* Compile a hardware mesh stage's variant; a shader the hardware path does
@@ -4069,7 +4434,7 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
 
    union hk_key key_tmp, *key = NULL;
    if (sw_stage == MESA_SHADER_FRAGMENT) {
-      hk_populate_fs_key(&key_tmp.fs, state);
+      hk_populate_fs_key(&key_tmp.fs, hk_device_physical(dev), state);
       key = &key_tmp;
 
       nir->info.fs.uses_sample_shading |= key->fs.force_sample_shading;
@@ -4461,7 +4826,14 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
          ralloc_free(clone);
       }
    } else {
-      struct hk_shader *shader = hk_only_variant(obj);
+      struct hk_shader *shader = sw_stage == MESA_SHADER_FRAGMENT
+                                    ? hk_main_fs_variant(obj)
+                                    : hk_only_variant(obj);
+
+      if (sw_stage == MESA_SHADER_FRAGMENT && key->fs.in_main &&
+          hk_fs_may_have_colours(nir)) {
+         hk_api_shader_init_colours(dev, obj, nir, info, &key->fs, features);
+      }
 
       /* hk_compile_nir does not free the NIR, even on failure */
       result = hk_compile_nir(dev, pAllocator, nir, info, key, features, shader,
@@ -4896,6 +5268,306 @@ struct hk_later_job {
    struct hk_api_shader *out[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES];
 };
 
+/* Enough to be done with a game's set of pipelines (some 1,300 of Cyberpunk
+ * 2077's blend) seconds after it, few enough to leave its frames the cores */
+#define HK_COLOURS_THREADS 4
+
+static void
+hk_colours_queue_init(const void *data)
+{
+   struct hk_device *dev = (struct hk_device *)data;
+
+   dev->colours.ok =
+      util_queue_init(&dev->colours.queue, "hk_colours", 256,
+                      HK_COLOURS_THREADS,
+                      UTIL_QUEUE_INIT_RESIZE_IF_FULL |
+                         UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
+                         UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY,
+                      NULL);
+}
+
+/* Started by the application's thread, ahead of any other that uses it: a queue
+ * is made under the lock with which exit() waits for the other queues' threads
+ */
+static void
+hk_colours_start(struct hk_device *dev)
+{
+   if (HK_PERF(dev, BLENDMAIN))
+      util_call_once_data(&dev->colours.once, hk_colours_queue_init, dev);
+}
+
+/* A key of the draws' so far that the variant matches and that has no link of
+ * the variant's among those built. Under linked.lock.
+ */
+static bool
+hk_colours_next_key(const struct hk_shader *shader,
+                    const struct hk_shader *colours,
+                    const struct hk_linked_shader *links,
+                    struct hk_fast_link_key_fs *key)
+{
+   hash_table_foreach(shader->linked.ht, entry) {
+      const struct hk_linked_shader *link = links;
+
+      while (link && memcmp(link->key, entry->key, sizeof(*key)))
+         link = link->next;
+
+      if (!link && hk_fs_colours_match(shader, colours, entry->key)) {
+         memcpy(key, entry->key, sizeof(*key));
+         return true;
+      }
+   }
+
+   return false;
+}
+
+/* What the hardware is told of a program's colours: whether it hides earlier
+ * work and needs what is behind it, and which components it writes */
+static inline bool
+hk_links_tell_the_same(const struct agx_linked_shader *a,
+                       const struct agx_linked_shader *b)
+{
+   agx_unpack(NULL, &a->fragment_control, FRAGMENT_CONTROL, x);
+   agx_unpack(NULL, &b->fragment_control, FRAGMENT_CONTROL, y);
+
+   return x.pass_type == y.pass_type &&
+          x.tag_write_disable == y.tag_write_disable && a->no_op == b->no_op &&
+          a->tib_written == b->tib_written &&
+          a->writes_memory == b->writes_memory;
+}
+
+/* The variant, in its place beside the main one, is there for the draws. The
+ * links the draws so far made for its colour state give their places to links of
+ * the variant, but live as long as the shader: command buffers hold them. The
+ * new ones are built without the lock, which a draw takes and this thread, of
+ * the lowest priority, may lose the CPU with.
+ */
+static void
+hk_shader_publish_colours(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   struct hk_shader *shader = hk_main_fs_variant(obj);
+   struct hk_shader *colours = &obj->variants[HK_FS_VARIANT_COLOURS];
+   struct hk_linked_shader *links = NULL;
+   struct hk_fast_link_key_fs key;
+
+   simple_mtx_lock(&shader->linked.lock);
+   while (hk_colours_next_key(shader, colours, links, &key)) {
+      simple_mtx_unlock(&shader->linked.lock);
+
+      struct hk_linked_shader *link = hk_link_fs(dev, shader, colours, &key);
+      link->next = links;
+      links = link;
+
+      simple_mtx_lock(&shader->linked.lock);
+   }
+
+   while (links) {
+      struct hk_linked_shader *link = links;
+      struct hash_entry *entry =
+         _mesa_hash_table_search(shader->linked.ht, link->key);
+      struct hk_linked_shader *old = entry->data;
+
+      links = link->next;
+      link->next = NULL;
+      assert(hk_links_tell_the_same(&old->b, &link->b));
+      entry->key = link->key;
+      entry->data = link;
+
+      if (p_atomic_read(&shader->linked.last) == old)
+         p_atomic_set(&shader->linked.last, link);
+
+      old->next = shader->linked.retired;
+      shader->linked.retired = old;
+   }
+
+   shader->linked.colours = colours;
+   simple_mtx_unlock(&shader->linked.lock);
+}
+
+static VkResult hk_deserialize_shader(struct hk_device *dev,
+                                      struct blob_reader *blob,
+                                      struct hk_shader *shader);
+static void hk_shader_serialize(struct vk_device *vk_dev,
+                                const struct hk_shader *shader,
+                                struct blob *blob);
+
+/* The variant from the disk cache: false where it is not there, code_size 0
+ * where it says there is none */
+static bool
+hk_colours_load(struct hk_device *dev, const blake3_hash hash,
+                struct hk_shader *shader)
+{
+   struct disk_cache *cache = hk_colours_disk_cache(dev);
+   if (cache == NULL)
+      return false;
+
+   cache_key entry;
+   size_t size;
+   hk_colours_entry(cache, hash, false, entry);
+   void *data = disk_cache_get(cache, entry, &size);
+   if (data == NULL)
+      return false;
+
+   struct blob_reader blob;
+   blob_reader_init(&blob, data, size);
+
+   bool ok = true;
+   if (blob_read_uint8(&blob) &&
+       hk_deserialize_shader(dev, &blob, shader) != VK_SUCCESS) {
+      hk_shader_destroy(dev, shader);
+      memset(shader, 0, sizeof(*shader));
+      ok = false;
+   }
+
+   free(data);
+   return ok;
+}
+
+static void
+hk_colours_store(struct hk_device *dev, const blake3_hash hash,
+                 const struct hk_shader *shader)
+{
+   struct disk_cache *cache = hk_colours_disk_cache(dev);
+   if (cache == NULL)
+      return;
+
+   struct blob blob;
+   blob_init(&blob);
+   blob_write_uint8(&blob, shader->code_size != 0);
+   if (shader->code_size)
+      hk_shader_serialize(&dev->vk, shader, &blob);
+
+   if (!blob.out_of_memory) {
+      cache_key entry;
+      hk_colours_entry(cache, hash, false, entry);
+      disk_cache_put(cache, entry, blob.data, blob.size, NULL);
+   }
+
+   blob_finish(&blob);
+}
+
+/* Bring the variant to its shader, from the disk cache or compiled. Of the two
+ * that may have the shader, one that finds the other there does not touch it.
+ */
+static void
+hk_colours_job_run(struct hk_colours_job *job)
+{
+   if (p_atomic_cmpxchg(&job->state, HK_COLOURS_WAITING, HK_COLOURS_RUNNING) !=
+       HK_COLOURS_WAITING)
+      return;
+
+   struct hk_device *dev = job->dev;
+   struct hk_api_shader *obj = job->obj;
+   struct hk_shader *shader = &obj->variants[HK_FS_VARIANT_COLOURS];
+   bool store = false;
+
+   /* No draw reads the variant before it is published */
+   if (!hk_colours_load(dev, obj->colours_hash, shader)) {
+      struct disk_cache *cache = hk_colours_disk_cache(dev);
+
+      if (job->inputs == NULL && cache != NULL) {
+         cache_key entry;
+         hk_colours_entry(cache, obj->colours_hash, true, entry);
+         job->inputs = disk_cache_get(cache, entry, &job->inputs_size);
+      }
+
+      if (job->inputs != NULL) {
+         store = hk_colours_compile(dev, job->inputs, job->inputs_size,
+                                    shader) == VK_SUCCESS;
+         if (!store) {
+            hk_shader_destroy(dev, shader);
+            memset(shader, 0, sizeof(*shader));
+         }
+      }
+   }
+
+   if (shader->code_size)
+      hk_shader_publish_colours(dev, obj);
+
+   if (store)
+      hk_colours_store(dev, obj->colours_hash, shader);
+
+   /* The shader keeps the job, not what it compiled from */
+   free(job->inputs);
+   job->inputs = NULL;
+
+   if (p_atomic_cmpxchg(&job->state, HK_COLOURS_RUNNING, HK_COLOURS_DONE) ==
+       HK_COLOURS_DOOMED)
+      hk_api_shader_free(dev, obj, &dev->vk.alloc);
+}
+
+static void
+hk_colours_job_execute(void *data, UNUSED void *gdata, UNUSED int thread_index)
+{
+   struct hk_colours_job *job = data;
+
+   hk_worker_memory_order(job->dev);
+   hk_colours_job_run(job);
+   hk_colours_job_unref(job);
+}
+
+/* Not by the inputs' size: past 256 MB of them the queue would make a thread
+ * that adds one wait */
+static void
+hk_colours_queue_job(struct hk_device *dev, struct hk_colours_job *job)
+{
+   util_queue_add_job(&dev->colours.queue, job, NULL, hk_colours_job_execute,
+                      NULL, 0);
+}
+
+/* The shader is in its place, and nobody else has it yet: its job goes to the
+ * threads, behind every pipeline (the lowest priority alone leaves a variant the
+ * second thread of a core that compiles one, and the time until they are all
+ * ready grew by a third and more), or is done here where nothing is to come
+ * later.
+ */
+static void
+hk_api_shader_start_colours(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   struct hk_colours_job *job = obj->colours_job;
+
+   if (job == NULL)
+      return;
+
+   job->obj = obj;
+
+   if (HK_PERF(dev, SYNCCOMPILE) || !dev->colours.ok) {
+      hk_colours_job_run(job);
+      return;
+   }
+
+   p_atomic_inc(&job->refs);
+
+   simple_mtx_lock(&dev->later.lock);
+   bool parked = dev->later.pending > 0;
+   if (parked)
+      list_addtail(&job->link, &dev->later.parked);
+   simple_mtx_unlock(&dev->later.lock);
+
+   if (!parked)
+      hk_colours_queue_job(dev, job);
+}
+
+/* A pipeline is compiled: with none left, what is parked goes to the threads */
+static void
+hk_later_done(struct hk_device *dev)
+{
+   struct list_head parked;
+   list_inithead(&parked);
+
+   simple_mtx_lock(&dev->later.lock);
+   assert(dev->later.pending > 0);
+   if (--dev->later.pending == 0) {
+      list_splicetail(&dev->later.parked, &parked);
+      list_inithead(&dev->later.parked);
+   }
+   simple_mtx_unlock(&dev->later.lock);
+
+   list_for_each_entry_safe(struct hk_colours_job, job, &parked, link) {
+      list_del(&job->link);
+      hk_colours_queue_job(dev, job);
+   }
+}
+
 static void
 hk_later_queue_init(const void *data)
 {
@@ -4921,6 +5593,9 @@ hk_api_shader_take(struct hk_device *dev, struct hk_api_shader *obj,
 {
    obj->is_passthrough = built->is_passthrough;
    obj->dynamic_end = built->dynamic_end;
+   obj->has_colours = built->has_colours;
+   memcpy(obj->colours_hash, built->colours_hash, sizeof(obj->colours_hash));
+   obj->colours_job = built->colours_job;
    obj->debug_nir_dump = built->debug_nir_dump;
    obj->debug_agx_dump = built->debug_agx_dump;
    memcpy(obj->variants, built->variants,
@@ -4952,6 +5627,10 @@ hk_api_shader_compiled(struct hk_device *dev, struct hk_api_shader *obj)
 
       blob_finish(&blob);
    }
+
+   /* Ahead of the readers, one of which may destroy it */
+   if (obj->result == VK_SUCCESS)
+      hk_api_shader_start_colours(dev, obj);
 
    util_queue_fence_signal(&obj->ready);
 }
@@ -4988,6 +5667,7 @@ hk_later_job_run(struct hk_later_job *job)
       hk_api_shader_compiled(dev, obj);
    }
 
+   hk_later_done(dev);
    return true;
 }
 
@@ -5150,6 +5830,10 @@ hk_compile_shaders_later(struct hk_device *dev, uint32_t shader_count,
       shaders_out[i] = &obj->vk;
    }
 
+   simple_mtx_lock(&dev->later.lock);
+   dev->later.pending++;
+   simple_mtx_unlock(&dev->later.lock);
+
    util_queue_add_job(&dev->later.queue, job, NULL, hk_later_job_execute, NULL,
                       0);
    return VK_SUCCESS;
@@ -5165,13 +5849,25 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 {
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
 
+   hk_colours_start(dev);
+
    if (hk_compile_later_ok(dev, shader_count, infos, state) &&
        hk_compile_shaders_later(dev, shader_count, infos, state, pAllocator,
                                 shaders_out) == VK_SUCCESS)
       return VK_SUCCESS;
 
-   return hk_compile_shaders_now(dev, shader_count, infos, state, features,
-                                 pAllocator, shaders_out, false);
+   VkResult result =
+      hk_compile_shaders_now(dev, shader_count, infos, state, features,
+                             pAllocator, shaders_out, false);
+
+   for (uint32_t i = 0; i < shader_count && result == VK_SUCCESS; i++) {
+      if (shaders_out[i] && !mesa_shader_stage_is_rt(shaders_out[i]->stage)) {
+         hk_api_shader_start_colours(
+            dev, container_of(shaders_out[i], struct hk_api_shader, vk));
+      }
+   }
+
+   return result;
 }
 
 void
@@ -5255,6 +5951,32 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
    return VK_SUCCESS;
 }
 
+/* The variant a cache has only the name of (hk_colours_job) */
+static bool
+hk_is_colours_variant(const struct hk_api_shader *obj,
+                      const struct hk_shader *shader)
+{
+   return obj->vk.stage == MESA_SHADER_FRAGMENT &&
+          shader == &obj->variants[HK_FS_VARIANT_COLOURS];
+}
+
+/* The variant of a shader read from a cache: from the disk cache at once, or
+ * else, where the process before this one did not come to it, by a job */
+static void
+hk_api_shader_load_colours(struct hk_device *dev, struct hk_api_shader *obj)
+{
+   struct hk_shader *shader = &obj->variants[HK_FS_VARIANT_COLOURS];
+
+   if (hk_colours_load(dev, obj->colours_hash, shader)) {
+      if (shader->code_size)
+         hk_main_fs_variant(obj)->linked.colours = shader;
+   } else if (hk_colours_disk_cache(dev) != NULL) {
+      hk_colours_start(dev);
+      obj->colours_job = hk_colours_job_create(dev, obj);
+      hk_api_shader_start_colours(dev, obj);
+   }
+}
+
 static VkResult
 hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
                           uint32_t binary_version,
@@ -5280,6 +6002,13 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    obj->dynamic_end = MIN2(dynamic_end, HK_MAX_DYNAMIC_BUFFERS);
 
    hk_foreach_variant(obj, shader) {
+      if (hk_is_colours_variant(obj, shader)) {
+         obj->has_colours = blob_read_uint8(blob);
+         if (obj->has_colours)
+            blob_copy_bytes(blob, obj->colours_hash, sizeof(obj->colours_hash));
+         continue;
+      }
+
       VkResult result = hk_deserialize_shader(dev, blob, shader);
 
       if (result != VK_SUCCESS) {
@@ -5320,6 +6049,9 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
       }
    }
 
+   if (obj->has_colours && !blob->overrun)
+      hk_api_shader_load_colours(dev, obj);
+
    *shader_out = &obj->vk;
    return VK_SUCCESS;
 }
@@ -5351,6 +6083,13 @@ hk_api_shader_serialize_compiled(struct vk_device *vk_dev,
    blob_write_uint8(blob, obj->dynamic_end);
 
    hk_foreach_variant(obj, shader) {
+      if (hk_is_colours_variant(obj, shader)) {
+         blob_write_uint8(blob, obj->has_colours);
+         if (obj->has_colours)
+            blob_write_bytes(blob, obj->colours_hash, sizeof(obj->colours_hash));
+         continue;
+      }
+
       hk_shader_serialize(vk_dev, shader, blob);
    }
 

@@ -91,6 +91,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"stcompall", HK_PERF_STCOMPALL, "G15: such a target compresses in every application, whatever its size, from its first render"},
    {"clearwait", HK_PERF_CLEARWAIT, "G15: a render's vertex stage waits for the driver's own fast clears before it, as its fragment stage does"},
    {"nosemdep",  HK_PERF_NOSEMDEP, "G15: a semaphore of the queue's own work holds no vertex stage"},
+   {"blendmain", HK_PERF_BLENDMAIN, "G15: a fragment shader that blends is compiled with its pipeline's blending in it too, for the draws with that colour state, as Metal's; the epilog's for the others (hk_blend_in_main, on for DXVK)"},
+   {"noblendmain", HK_PERF_NOBLENDMAIN, "G15: it is not, whatever hk_blend_in_main says"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -112,6 +114,13 @@ hk_parse_perftest(const struct hk_physical_device *pdev)
 
    if (instance->drirc.misc.disable_border_emulation)
       perftest |= HK_PERF_NOBORDER;
+
+   if (instance->drirc.misc.blend_in_main)
+      perftest |= HK_PERF_BLENDMAIN;
+
+   if (pdev->dev.params.gpu_generation < 15 ||
+       (perftest & HK_PERF_NOBLENDMAIN))
+      perftest &= ~HK_PERF_BLENDMAIN;
 
    /* G15 tessellates triangle and quad domains in hardware, as Metal; G13's
     * tessellator is not ours */
@@ -547,6 +556,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    hk_geometry_heap_init(dev);
    hk_result_cache_init(&dev->backend_cache);
    hk_result_cache_init(&dev->lower_cache);
+   simple_mtx_init(&dev->later.lock, mtx_plain);
+   list_inithead(&dev->later.parked);
    agx_scratch_init(&dev->dev, &dev->scratch.vs);
    agx_scratch_init(&dev->dev, &dev->scratch.fs);
    agx_scratch_init(&dev->dev, &dev->scratch.cs);
@@ -616,6 +627,15 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       util_queue_finish(&dev->later.queue);
       util_queue_destroy(&dev->later.queue);
    }
+
+   /* The last of them handed on what was parked. Of the pipelines destroyed,
+    * the variants being compiled are finished, the others are not begun */
+   if (dev->colours.ok) {
+      util_queue_finish(&dev->colours.queue);
+      util_queue_destroy(&dev->colours.queue);
+   }
+
+   simple_mtx_destroy(&dev->later.lock);
 
    if (dev->compile.ok)
       util_queue_destroy(&dev->compile.queue);

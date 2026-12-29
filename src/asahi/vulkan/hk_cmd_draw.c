@@ -1813,7 +1813,7 @@ hk_conservative_params(struct hk_cmd_buffer *cmd,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   struct hk_shader *fs = hk_main_fs_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
 
    params->flat_outputs = fs->info.fs.interp.flat;
    params->linear_outputs = fs->info.fs.interp.linear;
@@ -2635,8 +2635,8 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
     * shaders.
     */
    agx_assign_uvs(&gfx->linked_varyings, &hw_vs->info.uvs,
-                  hk_only_variant(fs)->info.fs.interp.flat,
-                  hk_only_variant(fs)->info.fs.interp.linear);
+                  hk_main_fs_variant(fs)->info.fs.interp.flat,
+                  hk_main_fs_variant(fs)->info.fs.interp.linear);
 
    for (unsigned i = 0; i < VARYING_SLOT_MAX; ++i) {
       desc->root.draw.uvs_index[i] = gfx->linked_varyings.slots[i];
@@ -2702,7 +2702,7 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
 }
 
 static struct agx_shader_part *
-hk_get_prolog_epilog(struct hk_device *dev, void *data, size_t data_size,
+hk_get_prolog_epilog(struct hk_device *dev, const void *data, size_t data_size,
                      hk_internal_builder_t builder, bool preprocess_nir,
                      bool stop, unsigned cf_base, unsigned nr_samples)
 {
@@ -2771,9 +2771,39 @@ build_fs_prolog(nir_builder *b, const void *key)
             nir_metadata_control_flow, NULL);
 }
 
-static struct hk_linked_shader *
-hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
-                             struct hk_fast_link_key_fs *key)
+/* Whether a draw's epilog is the one a fragment shader's variant has in it, and
+ * its prolog's coefficients come after the variant's: a colour no target takes
+ * may leave it fewer inputs. A draw whose tilebuffer holds the stored depth, or
+ * whose epilog tests or writes a depth of its own accord, takes the epilog.
+ */
+bool
+hk_fs_colours_match(const struct hk_shader *shader,
+                    const struct hk_shader *colours,
+                    const struct hk_fast_link_key_fs *key)
+{
+   const struct agx_fs_epilog_key *epilog = &key->epilog;
+   const struct hk_fs_colours *c = &colours->info.fs.colours;
+
+   return epilog->nr_samples == 1 && key->nr_samples_shaded == 0 &&
+          !epilog->force_small_tile && !epilog->depth_slot &&
+          !epilog->store_depth && !epilog->bounds_test &&
+          !epilog->depth_never &&
+          (!key->prolog.cf_base ||
+           key->prolog.cf_base == colours->b.info.varyings.fs.nr_cf) &&
+          !memcmp(&epilog->link, &shader->info.fs.epilog_key,
+                  sizeof(epilog->link)) &&
+          !memcmp(&epilog->blend, &c->blend, sizeof(c->blend)) &&
+          !memcmp(epilog->remap, c->remap, sizeof(c->remap)) &&
+          !memcmp(epilog->rt_formats, c->rt_formats, sizeof(c->rt_formats));
+}
+
+/* A fragment shader's link for a draw's key: of the main shader and its parts,
+ * or of the variant with its blending in it (colours), for a key it matches,
+ * whose parts the main shader's link had already
+ */
+struct hk_linked_shader *
+hk_link_fs(struct hk_device *dev, struct hk_shader *shader,
+           struct hk_shader *colours, const struct hk_fast_link_key_fs *key)
 {
    /* TODO: prolog without fs needs to work too... */
    bool needs_prolog =
@@ -2800,23 +2830,46 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
                                 prolog ? prolog->info.varyings.fs.nr_cf : 0);
    }
 
-   struct agx_shader_part *epilog = hk_get_prolog_epilog(
-      dev, &epilog_key, sizeof(epilog_key), agx_nir_fs_epilog, true,
-      epilog_stop, epilog_key.cf_base, epilog_key.nr_samples);
+   struct agx_shader_part *epilog = NULL;
+   if (!colours) {
+      epilog = hk_get_prolog_epilog(dev, &epilog_key, sizeof(epilog_key),
+                                    agx_nir_fs_epilog, true, epilog_stop,
+                                    epilog_key.cf_base, epilog_key.nr_samples);
+   } else {
+      perf_debug_dev(&dev->dev,
+                     "Colours in the main: a fragment program with no epilog");
+   }
 
    struct hk_linked_shader *linked =
-      hk_fast_link(dev, true, shader, prolog, epilog, key->nr_samples_shaded,
-                   key->epilog.nr_samples);
+      hk_fast_link(dev, true, colours ? colours : shader, prolog, epilog,
+                   key->nr_samples_shaded, key->epilog.nr_samples);
+   linked->main = colours;
+
+   /* The variant stores what this key's epilog would, so its marks are the
+    * same (agx_nir_lower_fs_colours_in_main)
+    */
    if (agx_fs_link_marks(&linked->b, &key->epilog)) {
       perf_debug_dev(&dev->dev, "Opaque with colours left out: marks 0x%x",
                      linked->b.tib_written);
    }
 
-   struct hk_fast_link_key *key_clone =
-      ralloc_memdup(shader->linked.ht, key, sizeof(*key));
+   linked->key = ralloc_memdup(linked, key, sizeof(*key));
+   return linked;
+}
 
-   linked->key = key_clone;
-   _mesa_hash_table_insert(shader->linked.ht, key_clone, linked);
+static struct hk_linked_shader *
+hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
+                             struct hk_fast_link_key_fs *key)
+{
+   /* The variant with its blending in it, for the colour state it has: its
+    * pipeline's, which a draw leaves only where an attachment is not bound
+    */
+   struct hk_shader *colours = shader->linked.colours;
+   if (colours && !hk_fs_colours_match(shader, colours, key))
+      colours = NULL;
+
+   struct hk_linked_shader *linked = hk_link_fs(dev, shader, colours, key);
+   _mesa_hash_table_insert(shader->linked.ht, linked->key, linked);
    return linked;
 }
 
@@ -3367,7 +3420,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
-   struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   struct hk_shader *fs = hk_main_fs_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
 
    bool g15 = hk_cmd_buffer_device(cmd)->dev.params.gpu_generation >= 15;
 
@@ -3616,10 +3669,12 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
    }
 
    if (dirty.fragment_shader) {
-      /* TODO: Do less often? */
-      hk_reserve_scratch(cmd, cs, fs);
+      struct hk_shader *main_fs = linked_fs->main ? linked_fs->main : fs;
 
-      uint32_t pipeline = hk_upload_usc_words(cmd, fs, linked_fs);
+      /* TODO: Do less often? */
+      hk_reserve_scratch(cmd, cs, main_fs);
+
+      uint32_t pipeline = hk_upload_usc_words(cmd, main_fs, linked_fs);
       bool zs_out = g15 && linked_fs->b.writes_zs;
 
       if (g15) {
@@ -4106,7 +4161,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    assert(cs->current + 0x1000 < cs->end && "already ensured space");
    uint8_t *out = cs->current;
 
-   struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   struct hk_shader *fs = hk_main_fs_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
 
    bool gt_dirty = IS_SHADER_DIRTY(TESS_CTRL) || IS_SHADER_DIRTY(TESS_EVAL) ||
                    IS_SHADER_DIRTY(GEOMETRY) || IS_SHADER_DIRTY(MESH);
@@ -4456,9 +4511,11 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                          dyn->cb.color_write_enables & BITFIELD_BIT(i));
       }
 
+      /* The key, not the link: the same key's is another once the variant with
+       * the blending is in place (hk_shader_publish_colours) */
       assert(hk_fs_key_dirty(gfx, dyn, vgt_dirty, fs_dirty, statistics) ||
-             hk_get_fast_linked(dev, fs, &key) ==
-                gfx->linked[MESA_SHADER_FRAGMENT]);
+             !memcmp(gfx->linked[MESA_SHADER_FRAGMENT]->key, &key,
+                     sizeof(key)));
 
       hk_update_fast_linked(cmd, fs, &key);
       gfx->key.fs_statistics = statistics;
@@ -5191,7 +5248,7 @@ hk_zls_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
 
    struct hk_shader *fs =
-      hk_only_variant(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]);
+      hk_main_fs_variant(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]);
 
    if (!fs || !fs->info.fs.writes_memory)
       return;
@@ -5465,7 +5522,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    cs->cr.vertex_stores |=
       gfx->xfb_enabled || (hw_vs && hw_vs->b.info.writes_memory);
 
-   struct hk_shader *fs = hk_only_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   struct hk_shader *fs = hk_main_fs_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
    if (fs) {
       cs->fs_stores |= fs->info.fs.writes_memory;
       cs->fs_input_attachments |= fs->info.fs.reads_input_attachments;

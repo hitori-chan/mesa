@@ -127,6 +127,16 @@ struct hk_mesh_hw_task_params {
 #define HK_MESH_HW_MAX_PRIMITIVES 512
 #define HK_MESH_HW_MAX_SHARED_B   32768
 
+/* A pipeline's colour state where it is static: what a fragment shader with its
+ * blending in it is compiled for (HK_FS_VARIANT_COLOURS), the epilog's key
+ * without what the main shader gives it */
+struct hk_fs_colours {
+   struct agx_blend_key blend;
+   int8_t remap[8];
+   enum pipe_format rt_formats[8];
+};
+static_assert(sizeof(struct hk_fs_colours) == 76, "packed");
+
 struct hk_shader_info {
    union {
       struct {
@@ -159,6 +169,11 @@ struct hk_shader_info {
           * in the main (alpha_to_coverage) */
          bool one_sample;
          bool alpha_to_coverage;
+
+         /* HK_FS_VARIANT_COLOURS: colours is the colour state in the code */
+         bool in_main;
+         uint8_t _pad[3];
+         struct hk_fs_colours colours;
       } fs;
 
       struct {
@@ -266,6 +281,12 @@ struct hk_shader {
        * lives as long as its shader
        */
       struct hk_linked_shader *last;
+
+      /* A fragment shader's HK_FS_VARIANT_COLOURS once draws may link it, and
+       * the links it took the place of, which a command buffer may hold
+       * (hk_shader_publish_colours) */
+      struct hk_shader *colours;
+      struct hk_linked_shader *retired;
    } linked;
 
    /* If there's only a single possibly linked variant, direct pointer. TODO:
@@ -344,6 +365,20 @@ enum hk_mesh_variant {
    HK_MESH_VARIANTS,
 };
 
+enum hk_fs_variant {
+   /* Linked with an epilog for the draw's colour state */
+   HK_FS_VARIANT_MAIN,
+
+   /* G15, hk_blend_in_main: with its pipeline's blending and tile accesses in it
+    * (agx_nir_lower_fs_colours_in_main), linked with no epilog by a draw with
+    * the colour state it was compiled for (hk_shader_info::fs.colours). It comes after the pipeline can be drawn
+    * with, or never (hk_colours_job): a draw takes it from the main variant's
+    * linked.colours */
+   HK_FS_VARIANT_COLOURS,
+
+   HK_FS_VARIANTS,
+};
+
 /* clang-format off */
 static const char *hk_gs_variant_name[] = {
    [HK_GS_VARIANT_RAST] = "Rasterization",
@@ -369,6 +404,9 @@ hk_num_variants(mesa_shader_stage stage)
 
    case MESA_SHADER_MESH:
       return HK_MESH_VARIANTS;
+
+   case MESA_SHADER_FRAGMENT:
+      return HK_FS_VARIANTS;
 
    default:
       return 1;
@@ -404,6 +442,13 @@ struct hk_api_shader {
    struct hk_later_job *later_job;
    struct disk_cache *disk_cache;
    cache_key disk_key;
+
+   /* A fragment shader's HK_FS_VARIANT_COLOURS: whether it has one, what it is
+    * compiled from by its hash, which names it in the disk cache
+    * (hk_colours_load), and the job that brings it, NULL where it is here */
+   bool has_colours;
+   blake3_hash colours_hash;
+   struct hk_colours_job *colours_job;
 
    /* Is this an internal passthrough geometry shader? */
    bool is_passthrough;
@@ -459,6 +504,8 @@ hk_variant_name(struct hk_api_shader *obj, struct hk_shader *variant)
    } else if (i == HK_TES_VARIANT_HW_TESS) {
       assert(obj->vk.stage == MESA_SHADER_TESS_EVAL);
       return "Hardware tessellation";
+   } else if (obj->vk.stage == MESA_SHADER_FRAGMENT) {
+      return i == HK_FS_VARIANT_COLOURS ? "With its blending" : NULL;
    } else {
       assert(i < 2);
       return i == HK_VS_VARIANT_SW ? "Software" : "Hardware";
@@ -492,6 +539,12 @@ hk_any_variant(struct hk_api_shader *obj)
 }
 
 static struct hk_shader *
+hk_main_fs_variant(struct hk_api_shader *obj)
+{
+   return obj ? &obj->variants[HK_FS_VARIANT_MAIN] : NULL;
+}
+
+static struct hk_shader *
 hk_main_gs_variant(struct hk_api_shader *obj)
 {
    return &obj->variants[HK_GS_VARIANT_MAIN];
@@ -520,6 +573,13 @@ struct hk_linked_shader {
    /* Its key in hk_shader::linked, NULL for only_linked */
    const void *key;
 
+   /* The next one in hk_shader::linked.retired */
+   struct hk_linked_shader *next;
+
+   /* The main shader linked, where it is not the shader whose cache this is in:
+    * a fragment shader's HK_FS_VARIANT_COLOURS */
+   struct hk_shader *main;
+
    /* True if the VS prolog uses software indexing, either for geom/tess or
     * adjacency primitives.
     */
@@ -541,6 +601,14 @@ struct hk_linked_shader *
 hk_fast_link(struct hk_device *dev, bool fragment, struct hk_shader *main,
              struct agx_shader_part *prolog, struct agx_shader_part *epilog,
              unsigned nr_samples_shaded, unsigned nr_samples);
+
+bool hk_fs_colours_match(const struct hk_shader *shader,
+                         const struct hk_shader *colours,
+                         const struct hk_fast_link_key_fs *key);
+
+struct hk_linked_shader *
+hk_link_fs(struct hk_device *dev, struct hk_shader *shader,
+           struct hk_shader *colours, const struct hk_fast_link_key_fs *key);
 
 void hk_blend_rt_key(struct agx_blend_rt_key *key,
                      const struct vk_color_blend_attachment_state *cb,

@@ -291,7 +291,23 @@ struct hk_device {
       struct util_queue queue;
       util_once_flag once;
       bool ok;
+
+      /* Under lock, the pipelines given to the threads and not compiled yet,
+       * and what waits until there is none (hk_colours_job): the thread done
+       * with the last one hands it on */
+      simple_mtx_t lock;
+      uint32_t pending;
+      struct list_head parked;
    } later;
+
+   /* Fragment shaders' second variants, with their pipelines' blending in them,
+    * compiled at the lowest priority once no pipeline waits to be ready
+    * (hk_colours_job) */
+   struct {
+      struct util_queue queue;
+      util_once_flag once;
+      bool ok;
+   } colours;
 
    struct {
       struct u_rwlock lock;
@@ -369,6 +385,8 @@ enum hk_perftest {
    HK_PERF_STCOMPALL = BITFIELD64_BIT(50),
    HK_PERF_CLEARWAIT = BITFIELD64_BIT(51),
    HK_PERF_NOSEMDEP = BITFIELD64_BIT(52),
+   HK_PERF_BLENDMAIN = BITFIELD64_BIT(56),
+   HK_PERF_NOBLENDMAIN = BITFIELD64_BIT(57),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
