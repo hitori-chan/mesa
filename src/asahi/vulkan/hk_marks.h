@@ -10,8 +10,10 @@
 #include "agx_marks.h"
 
 struct agx_bo;
+struct hk_cmd_buffer;
 struct hk_device;
 struct hk_image;
+struct hk_image_view;
 
 /*
  * The compression metadata of a colour target that shaders write too
@@ -47,3 +49,41 @@ void hk_marks_finish(struct hk_device *dev);
 
 VkResult hk_image_bind_marks(struct hk_device *dev, struct hk_image *image);
 void hk_image_unbind_marks(struct hk_device *dev, struct hk_image *image);
+
+enum hk_marks_kind {
+   HK_MARKS_RENDER,
+   HK_MARKS_TRANSITION,
+   HK_MARKS_PLAIN,
+};
+
+/* What a command buffer does to an image with marks (hk_cmd_buffer::
+ * marks_steps), in the order of its commands. What the step asks for is known
+ * only as the command buffer is submitted, after those before it: until then
+ * each work it may ask for is recorded in a stream of its own
+ * (hk_cs::marks_step). */
+struct hk_marks_step {
+   struct hk_image *image;
+   enum hk_marks_kind kind;
+
+   /* Of a render: it is not the rest of one that is counted already */
+   bool counts;
+
+   /* Of a transition */
+   bool to_raw;
+   enum agx_marks_contents contents;
+};
+
+/* A render pass that stores the view: its step from 1, 0 without marks */
+uint32_t hk_marks_render(struct hk_cmd_buffer *cmd,
+                         const struct hk_image_view *view, bool counts);
+
+/* Ahead of a clear by compute, in any layout. True if the image has marks: the
+ * clear must write its texels and no mark then. */
+bool hk_marks_clear(struct hk_cmd_buffer *cmd, struct hk_image *image);
+
+/* A target that spills: its decompression always runs, and its draws write
+ * texels and no mark */
+void hk_marks_spill(struct hk_cmd_buffer *cmd, struct hk_image *image);
+
+void hk_marks_transition(struct hk_cmd_buffer *cmd,
+                         const VkImageMemoryBarrier2 *barrier);

@@ -15,6 +15,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_marks.h"
 #include "hk_physical_device.h"
 
 #include "libagx_dgc.h"
@@ -23,7 +24,7 @@
 void
 hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                enum pipe_format view_format, const uint32_t *clear_value,
-               const VkImageSubresourceRange *range, bool whole_3d)
+               const VkImageSubresourceRange *range, bool whole_3d, bool plain)
 {
    const uint32_t level_count =
       vk_image_subresource_level_count(&image->vk, range);
@@ -99,7 +100,7 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
          assert((layout->layer_stride_B % 16) == 0 && "aligned");
          uint32_t layer_stride_uint4 = layout->layer_stride_B / 16;
 
-         if (ail_is_level_logically_compressed(layout, level)) {
+         if (!plain && ail_is_level_logically_compressed(layout, level)) {
             assert((layout->compression_layer_stride_B % 16) == 0 && "aligned");
             uint32_t meta_layer_stride_tl =
                layout->compression_layer_stride_B / 8;
@@ -142,8 +143,10 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
    VK_FROM_HANDLE(hk_image, image, _image);
 
    for (uint32_t r = 0; r < rangeCount; r++) {
+      bool plain = hk_marks_clear(cmd, image);
+
       hk_clear_image(cmd, image, PIPE_FORMAT_NONE, pColor->uint32, &pRanges[r],
-                     true /* whole 3D */);
+                     true /* whole 3D */, plain);
    }
 }
 
@@ -160,7 +163,7 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
    for (uint32_t r = 0; r < rangeCount; r++) {
       uint32_t colour[4] = {fui(pDepthStencil->depth), pDepthStencil->stencil};
       hk_clear_image(cmd, image, PIPE_FORMAT_NONE, colour, &pRanges[r],
-                     true /* whole 3D */);
+                     true /* whole 3D */, false);
    }
 }
 
@@ -174,12 +177,10 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
  * committed texture. Only the barrier's levels and layers: the others may be
  * in use already.
  */
-static bool
-hk_zero_initialized_metadata(struct hk_cmd_buffer *cmd,
-                             const VkImageMemoryBarrier2 *b)
+bool
+hk_fill_metadata(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                 const VkImageSubresourceRange *range)
 {
-   VK_FROM_HANDLE(hk_image, image, b->image);
-   const VkImageSubresourceRange *range = &b->subresourceRange;
    const uint32_t level_end =
       range->baseMipLevel + vk_image_subresource_level_count(&image->vk, range);
    bool filled = false;
@@ -234,19 +235,25 @@ hk_zero_initialized_metadata(struct hk_cmd_buffer *cmd,
 }
 
 void
-hk_zero_initialized_transitions(struct hk_cmd_buffer *cmd,
-                                const VkDependencyInfo *info)
+hk_image_transitions(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 {
-   bool filled = false;
+   bool worked = false;
 
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
 
-      if (b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
-         filled |= hk_zero_initialized_metadata(cmd, b);
+      VK_FROM_HANDLE(hk_image, image, b->image);
+
+      if (image->marks)
+         hk_marks_transition(cmd, b);
+      else if (b->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
+         worked |= hk_fill_metadata(cmd, image, &b->subresourceRange);
    }
 
-   /* The work after the barrier follows the fills */
-   if (filled)
+   /* The work after the barrier follows this one's, a render too: it does not
+    * go on with the pass before them */
+   if (worked) {
+      hk_rp_merge_refuse(cmd, HK_RPM_BARRIER);
       hk_cmd_buffer_end_compute(cmd);
+   }
 }

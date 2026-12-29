@@ -28,6 +28,7 @@
 #include "hk_geometry_heap.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_marks.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 
@@ -121,6 +122,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd)
    }
 
    util_dynarray_clear(&cmd->large_bos);
+   util_dynarray_clear(&cmd->marks_steps);
 
    hk_geometry_heap_unref(dev, cmd->heap);
    cmd->heap = NULL;
@@ -137,6 +139,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 
    hk_free_resettable_cmd_buffer(cmd);
    util_dynarray_fini(&cmd->large_bos);
+   util_dynarray_fini(&cmd->marks_steps);
    util_dynarray_fini(&cmd->xrpm.bars);
    util_dynarray_fini(&cmd->cdm_in_job);
    vk_command_buffer_finish(&cmd->vk);
@@ -171,6 +174,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    }
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
+   cmd->marks_steps = UTIL_DYNARRAY_INIT;
    cmd->cdm_in_job = UTIL_DYNARRAY_INIT;
    cmd->xrpm.bars = UTIL_DYNARRAY_INIT;
 
@@ -375,7 +379,8 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
-          !last->timestamp.end.handle && !cs->timestamp.start.handle) {
+          !last->timestamp.end.handle && !cs->timestamp.start.handle &&
+          !last->marks_step && !cs->marks_step) {
 
          hk_cs_merge_cdm(last, cs);
          list_del(&cs->node);
@@ -1340,6 +1345,19 @@ hk_rp_merge_same_view(const struct hk_image_view *a,
           a->vk.layer_count == b->vk.layer_count;
 }
 
+/* The command buffer's last stream but for works that a submission may leave out
+ * (hk_cs::marks_step): one it keeps, it finds between two passes itself */
+static struct hk_cs *
+hk_last_stream(struct hk_cmd_buffer *cmd)
+{
+   list_for_each_entry_rev(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (!cs->marks_step)
+         return cs;
+   }
+
+   return NULL;
+}
+
 /* A pass that resumed the suspended one of prev ends with no stream: the
  * suspended pass ended with prev->cs, if that is still the command buffer's
  * last stream and the two parts agree (Vulkan has them agree) */
@@ -1358,8 +1376,7 @@ hk_rp_merge_resumed(struct hk_cmd_buffer *cmd, const struct hk_rpm_state *prev)
 
    struct hk_rpm_state now;
    if (sr != VK_RENDERING_RESUMING_BIT ||
-       list_is_empty(&cmd->control_streams) ||
-       prev->cs != list_last_entry(&cmd->control_streams, struct hk_cs, node) ||
+       !prev->cs || prev->cs != hk_last_stream(cmd) ||
        !hk_rp_merge_ends(cmd, prev->cs, &now) ||
        now.stored != prev->stored || now.color_count != prev->color_count ||
        now.layer_count != prev->layer_count ||
@@ -1658,11 +1675,10 @@ hk_xrpm_tail(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (HK_PERF(dev, NOXRPMERGE) || list_is_empty(&cmd->control_streams))
-      return;
+   struct hk_cs *last = hk_last_stream(cmd);
 
-   struct hk_cs *last =
-      list_last_entry(&cmd->control_streams, struct hk_cs, node);
+   if (HK_PERF(dev, NOXRPMERGE) || !last)
+      return;
 
    if (last == cmd->rpm.cs && !cmd->rpm.susp) {
       hk_xrpm_keep(last, &cmd->rpm);
@@ -1830,7 +1846,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    hk_cmd_buffer_dependency(cmd, pDependencyInfo);
 
    if (HK_PERF(dev, NOBARRIER)) {
-      hk_zero_initialized_transitions(cmd, pDependencyInfo);
+      hk_image_transitions(cmd, pDependencyInfo);
       return;
    }
 
@@ -1852,7 +1868,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    /* In a render pass, what follows may read its attachments from memory */
    cmd->state.gfx.render.barrier = true;
 
-   hk_zero_initialized_transitions(cmd, pDependencyInfo);
+   hk_image_transitions(cmd, pDependencyInfo);
 }
 
 void
@@ -2906,7 +2922,8 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
 
    struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
    hk_clear_image(cmd, image, vk_format_to_pipe_format(format),
-                  att->clear_colour, &range, false /* partially clear 3D */);
+                  att->clear_colour, &range, false /* partially clear 3D */,
+                  false);
 }
 
 void
@@ -2978,6 +2995,10 @@ hk_clear_fast_kind(const struct hk_attachment *att, VkImageAspectFlags aspect,
 
    if (layout->tiling == AIL_TILING_LINEAR ||
        layout->tiling == AIL_TILING_INTERCHANGE)
+      return HK_CF_SHAPE;
+
+   /* Whether solid marks are right is known only at submission (hk_marks.h) */
+   if (att->marks_step)
       return HK_CF_SHAPE;
 
    if (ail_is_level_logically_compressed(layout, view->vk.base_mip_level))

@@ -27,6 +27,7 @@
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_instance.h"
+#include "hk_marks.h"
 #include "hk_physical_device.h"
 #include "hk_private.h"
 #include "hk_shader.h"
@@ -244,12 +245,14 @@ hk_attachment_init(struct hk_attachment *att,
       .iview = iview,
       .load_op = info->loadOp,
       .store_op = info->storeOp,
+      .layout = info->imageLayout,
    };
 
    if (info->resolveMode != VK_RESOLVE_MODE_NONE) {
       VK_FROM_HANDLE(hk_image_view, res_iview, info->resolveImageView);
       att->resolve_mode = info->resolveMode;
       att->resolve_iview = res_iview;
+      att->resolve_layout = info->resolveImageLayout;
    }
 }
 
@@ -324,6 +327,72 @@ hk_upload_pbe_ptr_g15(struct hk_cmd_buffer *cmd,
     * descriptor's address. */
    uint64_t desc_va = hk_pool_upload(cmd, words, sizeof(words), 32);
    return hk_pool_upload(cmd, &desc_va, sizeof(desc_va), 8);
+}
+
+/* Ahead of a clear of the whole view the runtime of render pass objects leaves
+ * an attachment's change of layout to the driver. Marks alone ask for anything:
+ * then it is a barrier, as every other change, and what the image held goes. */
+static void
+hk_marks_initial_layouts(struct hk_cmd_buffer *cmd,
+                         const VkRenderingInfo *pRenderingInfo)
+{
+   VkImageMemoryBarrier2 barriers[HK_MAX_RTS];
+   uint32_t count = 0;
+
+   for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
+      const VkRenderingAttachmentInfo *att =
+         &pRenderingInfo->pColorAttachments[i];
+      VK_FROM_HANDLE(hk_image_view, view, att->imageView);
+
+      if (!view || !container_of(view->vk.image, struct hk_image, vk)->marks ||
+          !vk_find_struct_const(att->pNext,
+                                RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA))
+         continue;
+
+      barriers[count++] = (VkImageMemoryBarrier2){
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = att->imageLayout,
+         .image = vk_image_to_handle(view->vk.image),
+         .subresourceRange = vk_image_view_subresource_range(&view->vk),
+      };
+   }
+
+   if (count) {
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(cmd),
+                             &(VkDependencyInfo){
+                                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                .imageMemoryBarrierCount = count,
+                                .pImageMemoryBarriers = barriers,
+                             });
+   }
+}
+
+/* The pass's steps for what its end-of-tile programs store: once for all its
+ * streams. Every target counts, whatever its store op, as a partial render
+ * stores them all. A spilled one's draws write its texels themselves
+ * (hk_decompress_spilled). */
+static void
+hk_marks_begin_render(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const bool resumes = render->flags & VK_RENDERING_RESUMING_BIT;
+
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      struct hk_attachment *att = &render->color_att[i];
+
+      if (att->iview && !render->tilebuffer.spilled[i])
+         att->marks_step = hk_marks_render(cmd, att->iview, !resumes);
+
+      /* Its last part alone resolves */
+      if (render->eot_resolve & BITFIELD_BIT(i))
+         att->resolve_marks_step =
+            hk_marks_render(cmd, att->resolve_iview, true);
+   }
 }
 
 static struct hk_bg_eot
@@ -822,7 +891,7 @@ hk_decompress_spilled(struct hk_cmd_buffer *cmd)
 
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       struct hk_image_view *view = render->color_att[i].iview;
-      if (view) {
+      if (view && render->tilebuffer.spilled[i]) {
          struct hk_image *image =
             container_of(view->vk.image, struct hk_image, vk);
 
@@ -835,6 +904,7 @@ hk_decompress_spilled(struct hk_cmd_buffer *cmd)
                                                view->vk.base_mip_level)) {
 
             perf_debug(cmd, "Decompressing in-place");
+            hk_marks_spill(cmd, image);
 
             unsigned level = view->vk.base_mip_level;
             unsigned layer = view->vk.base_array_layer;
@@ -884,6 +954,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   hk_marks_initial_layouts(cmd, pRenderingInfo);
 
    memset(render, 0, sizeof(*render));
 
@@ -999,6 +1071,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
             render->eot_resolve |= BITFIELD_BIT(i);
       }
    }
+
+   hk_marks_begin_render(cmd);
 
    render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
                                         incomplete_render_area);
@@ -1441,11 +1515,11 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
          .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
          .pNext = &vk_color_att_flags[i],
          .imageView = hk_image_view_to_handle(render->color_att[i].iview),
-         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .imageLayout = render->color_att[i].layout,
          .resolveMode = resolve_mode,
          .resolveImageView =
             hk_image_view_to_handle(render->color_att[i].resolve_iview),
-         .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .resolveImageLayout = render->color_att[i].resolve_layout,
       };
    }
 

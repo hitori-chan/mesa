@@ -51,6 +51,9 @@ void hk_image_view_init_heap(struct hk_device *dev, struct hk_image_view *view,
                              const VkImageViewCreateInfo *pCreateInfo,
                              VkDescriptorType type);
 
+VkResult hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
+                            const VkImageViewCreateInfo *pCreateInfo);
+
 /* The format the hardware descriptors of a view plane name */
 enum pipe_format hk_image_view_plane_format(struct hk_image_view *view,
                                             unsigned view_plane);
