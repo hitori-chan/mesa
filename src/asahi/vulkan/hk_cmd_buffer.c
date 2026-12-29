@@ -2950,12 +2950,9 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
                              VK_IMAGE_ASPECT_STENCIL_BIT);
 
    /* Remove the VDM control stream from the command buffer, now that it is
-    * replaced by equivalent other operations. Were it the command buffer's
-    * first render, the next one is (hk_queue_head).
+    * replaced by equivalent other operations.
     */
-   cmd->head |= cs->cr.vertex_dep_head;
-   list_del(&cs->node);
-   hk_cs_destroy(cs);
+   hk_cmd_buffer_drop_graphics(cmd, cs);
 }
 
 /*
@@ -3100,12 +3097,9 @@ hk_clear_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_clear_fast_count(dev, &dev->cf.count[kind[i]]);
    }
 
-   /* The stream is replaced by the clears'; were it the command buffer's
-    * first render, the next one is (hk_queue_head) */
-   cmd->head |= cs->cr.vertex_dep_head;
+   /* The stream is replaced by the clears' */
    bool goes_on = cs->goes_on;
-   list_del(&cs->node);
-   hk_cs_destroy(cs);
+   hk_cmd_buffer_drop_graphics(cmd, cs);
    hk_clear_fast_count(dev, &dev->cf.count[HK_CF_PASSES]);
 
    /* The rest of the pass follows the clears: what is recorded after it, a

@@ -1547,6 +1547,27 @@ bool hk_ia_update_multi(struct hk_cmd_buffer *cmd, uint64_t draws,
                         uint32_t stride_B, uint64_t count, uint32_t n,
                         bool indexed, bool predicated);
 
+/*
+ * Drop an empty pass's stream, a render no more. What it took as one goes to
+ * the next render: that it is its command buffer's first (hk_queue_head), and
+ * the barriers before the pass, which order the renders after it too. Compute
+ * work recorded in its place waits for the renders before it, but a render
+ * behind that need not wait for it in its vertex stage (hk_queue.c).
+ */
+static inline void
+hk_cmd_buffer_drop_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   assert(cs->type == HK_CS_VDM && !cs->stats.cmds);
+
+   cmd->head |= cs->cr.vertex_dep_head;
+   cmd->vertex_dep |= cs->cr.vertex_dep;
+   cmd->vertex_dep_image |= cs->cr.vertex_dep_image;
+   cmd->vertex_dep_exec |= cs->cr.vertex_dep_exec;
+
+   list_del(&cs->node);
+   hk_cs_destroy(cs);
+}
+
 static void
 hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 {
@@ -1585,11 +1606,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
          if (cmd->rpm.cs == cs)
             cmd->rpm.cs = NULL;
 
-         /* were it the command buffer's first render, the next one is
-          * (hk_queue_head) */
-         cmd->head |= cs->cr.vertex_dep_head;
-         list_del(&cs->node);
-         hk_cs_destroy(cs);
+         hk_cmd_buffer_drop_graphics(cmd, cs);
          cs = NULL;
       }
    }
