@@ -9,6 +9,7 @@
 #include "util/format/u_format.h"
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
+#include "util/u_atomic.h"
 #include "agx_bo.h"
 #include "agx_device.h"
 #include "hk_cmd_buffer.h"
@@ -316,4 +317,89 @@ hk_marks_transition(struct hk_cmd_buffer *cmd,
 
    if (to_raw || t.contents == AGX_MARKS_MEMORY)
       hk_marks_maybe_plain(cmd, image, step, t.contents);
+}
+
+static uint8_t
+hk_marks_take(struct hk_device *dev, const struct hk_marks_step *step)
+{
+   struct hk_image *image = step->image;
+   struct agx_marks *state = &image->marks->state;
+
+   switch (step->kind) {
+   case HK_MARKS_TRANSITION:
+      return agx_marks_transition(state, &image->marked, step->to_raw,
+                                  step->contents);
+
+   case HK_MARKS_PLAIN:
+      return agx_marks_make_plain(state, step->contents);
+
+   case HK_MARKS_RENDER: {
+      const bool before = image->marked.compresses;
+      const bool plain = agx_marks_render(state, &image->marked, step->counts);
+
+      if (before != image->marked.compresses) {
+         perf_debug_dev(&dev->dev, "Storage target %ux%u %s %s from now on",
+                        image->marks->width, image->marks->height,
+                        util_format_short_name(image->marks->format),
+                        before ? "stays plain" : "compresses");
+      }
+
+      return plain;
+   }
+   }
+
+   UNREACHABLE("a step's kind");
+}
+
+bool
+hk_marks_submit(struct hk_device *dev, struct vk_command_buffer *const *cmds,
+                unsigned count, struct hk_marks_taken *taken)
+{
+   unsigned n = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         container_of(cmds[i], struct hk_cmd_buffer, vk);
+      n += util_dynarray_num_elements(&cmd->marks_steps, struct hk_marks_step);
+   }
+
+   *taken = (struct hk_marks_taken){0};
+   if (likely(!n))
+      return true;
+
+   taken->steps = malloc(n);
+   if (!taken->steps)
+      return false;
+
+   simple_mtx_lock(&dev->marks.lock);
+
+   /* The GPU lost work, another process's fault, and the device goes on
+    * (hk_queue_check_status): a fill or a decompression may never have run. No
+    * later loss shows, so from now on no marks are taken for plain, but where an
+    * image rests in a raw layout: those are made so once. */
+   const bool lost = unlikely(p_atomic_read(&dev->marks.lost));
+   if (lost && !dev->marks.mended) {
+      list_for_each_entry(struct hk_marks, m, &dev->marks.list, link) {
+         if (m->state.raw)
+            hk_marks_make_plain(m);
+      }
+
+      dev->marks.mended = true;
+   }
+
+   for (unsigned i = 0; i < count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         container_of(cmds[i], struct hk_cmd_buffer, vk);
+
+      util_dynarray_foreach(&cmd->marks_steps, struct hk_marks_step, step) {
+         struct agx_marks *state = &step->image->marks->state;
+         state->dirty |= lost && !state->raw;
+
+         taken->steps[taken->count++] = hk_marks_take(dev, step);
+      }
+   }
+
+   simple_mtx_unlock(&dev->marks.lock);
+   assert(taken->count == n);
+
+   return true;
 }

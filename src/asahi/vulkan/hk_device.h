@@ -252,10 +252,12 @@ struct hk_device {
    uint32_t va_alias;
 
    /* Every struct hk_marks's fields, those of images and those whose images are
-    * gone */
+    * gone; whether the GPU lost work, and the marks right then were mended
+    * (hk_marks_submit) */
    struct {
       simple_mtx_t lock;
       struct list_head list, unused;
+      bool lost, mended;
    } marks;
 
    /* HK_PERFTEST=rpmstats: the render passes joined and refused, by

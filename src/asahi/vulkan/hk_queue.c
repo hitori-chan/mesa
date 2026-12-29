@@ -30,6 +30,7 @@
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_marks.h"
 #include "hk_physical_device.h"
 
 #include <xf86drm.h>
@@ -1960,6 +1961,22 @@ hk_submit_cs(struct hk_device *dev, struct hk_queue *queue,
    }
 }
 
+static unsigned
+hk_marks_steps(const struct hk_cmd_buffer *cmd)
+{
+   return util_dynarray_num_elements(&cmd->marks_steps, struct hk_marks_step);
+}
+
+/* Whether a stream runs in this submission: any but the works its step did not
+ * ask for. base: the steps before its command buffer's. */
+static bool
+hk_marks_keeps(const struct hk_marks_taken *taken, unsigned base,
+               const struct hk_cs *cs)
+{
+   return !cs->marks_step ||
+          taken->steps[base + cs->marks_step - 1] == cs->marks_work;
+}
+
 static VkResult
 queue_submit(struct hk_device *dev, struct hk_queue *queue,
              struct vk_queue_submit *submit)
@@ -1975,14 +1992,24 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          return result;
    }
 
-   unsigned command_count = 0;
+   /* What the images with marks ask for now, before anything is counted: a
+    * failure after this loses the queue, as the state is ahead of the GPU */
+   struct hk_marks_taken marks;
+   if (!hk_marks_submit(dev, submit->command_buffers,
+                        submit->command_buffer_count, &marks))
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   unsigned command_count = 0, marks_base = 0;
 
    /* Gather the number of individual commands to submit up front */
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmdbuf =
          (struct hk_cmd_buffer *)submit->command_buffers[i];
 
-      command_count += list_length(&cmdbuf->control_streams);
+      list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node)
+         command_count += hk_marks_keeps(&marks, marks_base, cs);
+
+      marks_base += hk_marks_steps(cmdbuf);
    }
 
    perf_debug_dev(&dev->dev,
@@ -1997,6 +2024,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                                            struct hk_cmd_buffer, vk));
       }
 
+      free(marks.steps);
       return queue_submit_empty(dev, queue, submit);
    }
 
@@ -2066,6 +2094,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    struct hk_chain_span *spans = malloc(sizeof(*spans) * command_count);
    uint8_t *heads = calloc(command_count, 1);
    if (!all || !spans || !heads) {
+      free(marks.steps);
       free(all);
       free(spans);
       free(heads);
@@ -2075,6 +2104,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    /* Each stream's command buffer, for xrpm's joins across them */
    unsigned *cbi = malloc(sizeof(*cbi) * MAX2(command_count, 1));
    if (!cbi) {
+      free(marks.steps);
       free(all);
       free(spans);
       free(heads);
@@ -2084,6 +2114,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    /* G15: each command buffer's first render takes what the ones before it
     * left (hk_queue_head) */
    unsigned n = 0;
+   marks_base = 0;
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmdbuf =
          (struct hk_cmd_buffer *)submit->command_buffers[i];
@@ -2092,17 +2123,23 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       hk_va_alias_patch(dev, cmdbuf);
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         if (!hk_marks_keeps(&marks, marks_base, cs))
+            continue;
+
          if (cs->type == HK_CS_VDM && cs->cr.vertex_dep_head)
             heads[n] = head;
          cbi[n] = i;
          all[n++] = cs;
       }
+
+      marks_base += hk_marks_steps(cmdbuf);
    }
    assert(n == command_count);
 
    unsigned nr_spans =
       hk_plan_chains(dev, all, n, submit->command_buffers, cbi, spans);
    free(cbi);
+   free(marks.steps);
 
    if (!hk_patch_chains(dev, queue, all, n, spans, nr_spans)) {
       free(all);
@@ -2208,6 +2245,9 @@ hk_queue_check_status(struct hk_device *dev, struct hk_queue *queue)
 
    if (likely(!(state & DRM_ASAHI_QUEUE_LOST_OTHER)))
       return VK_SUCCESS;
+
+   /* The work that keeps marks right may be among what was lost */
+   p_atomic_set(&dev->marks.lost, true);
 
    bool shows = p_atomic_read(&dev->shows);
 

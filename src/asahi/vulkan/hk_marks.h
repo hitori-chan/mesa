@@ -14,6 +14,7 @@ struct hk_cmd_buffer;
 struct hk_device;
 struct hk_image;
 struct hk_image_view;
+struct vk_command_buffer;
 
 /*
  * The compression metadata of a colour target that shaders write too
@@ -73,6 +74,14 @@ struct hk_marks_step {
    enum agx_marks_contents contents;
 };
 
+/* What the steps of a submission came to, its command buffers' one after the
+ * other: a render's whether it stores plain texels, the others' enum
+ * agx_marks_work */
+struct hk_marks_taken {
+   uint8_t *steps;
+   unsigned count;
+};
+
 /* A render pass that stores the view: its step from 1, 0 without marks */
 uint32_t hk_marks_render(struct hk_cmd_buffer *cmd,
                          const struct hk_image_view *view, bool counts);
@@ -87,3 +96,9 @@ void hk_marks_spill(struct hk_cmd_buffer *cmd, struct hk_image *image);
 
 void hk_marks_transition(struct hk_cmd_buffer *cmd,
                          const VkImageMemoryBarrier2 *barrier);
+
+/* Take the steps of command buffers to submit, in order and at once: no other
+ * submission's fall between. False without memory, nothing taken. */
+bool hk_marks_submit(struct hk_device *dev,
+                     struct vk_command_buffer *const *cmds, unsigned count,
+                     struct hk_marks_taken *taken);
