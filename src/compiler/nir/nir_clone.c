@@ -623,6 +623,8 @@ clone_loop(clone_state *state, struct exec_list *cf_list, const nir_loop *loop)
    nloop->control = loop->control;
    nloop->partially_unrolled = loop->partially_unrolled;
    nloop->do_while = loop->do_while;
+   nloop->versioned = loop->versioned;
+   nloop->cold = loop->cold;
 
    nir_cf_node_insert_end(cf_list, &nloop->cf_node);
 

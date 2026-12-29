@@ -14,6 +14,7 @@ struct nir_builder;
 struct nir_def;
 struct nir_intrinsic_instr;
 struct nir_tex_instr;
+struct nir_cf_node;
 
 /* A device load's or store's .base with this bit is its index's shift in bytes
  * (G15's, 0 to 4), without it in elements */
@@ -46,11 +47,28 @@ bool agx_nir_pair_unpacks(struct nir_shader *s);
 bool agx_nir_opt_phi_mods(struct nir_shader *s);
 bool agx_nir_scale_in_loops(struct nir_shader *s);
 bool agx_nir_share_differences(struct nir_shader *s);
+bool agx_nir_opt_records(struct nir_shader *s, unsigned *gain);
+bool agx_nir_is_cold(const struct nir_cf_node *node);
+bool agx_nir_remake_cold(struct nir_shader *s);
+unsigned agx_nir_count_cold(struct nir_shader *s);
 bool agx_nir_opt_turns(struct nir_shader *s);
 bool agx_folds_when_alone(const struct nir_def *def);
 bool agx_nir_remake_past_rays(struct nir_shader *s, unsigned least,
                               unsigned *held, unsigned *left);
 bool agx_nir_unswitch_loops(struct nir_shader *s);
+
+/* agx_nir_unswitch_loops.c, for agx_nir_opt_records too */
+struct nir_function_impl;
+struct nir_loop;
+struct hash_table;
+bool agx_nir_can_version_loop(struct nir_loop *loop, unsigned *size,
+                              unsigned *pass);
+struct nir_loop *agx_nir_version_loop(struct nir_function_impl *impl,
+                                      struct nir_loop *loop,
+                                      struct nir_def *flag,
+                                      struct hash_table *map);
+unsigned agx_nir_unswitch_gain(struct nir_function_impl *impl,
+                               struct nir_loop *loop);
 bool agx_nir_lower_group_ids(struct nir_shader *s);
 bool agx_nir_branch_selects(struct nir_shader *s);
 bool agx_nir_join_compares(struct nir_shader *s);

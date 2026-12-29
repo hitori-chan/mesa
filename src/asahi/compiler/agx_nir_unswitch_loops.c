@@ -92,18 +92,25 @@ instr_cost(const nir_instr *instr)
    }
 }
 
+/* How often a block of the loop runs, for one pass of the loop */
 static unsigned
-block_passes(const struct state *s, const nir_block *block)
+passes_in(const nir_loop *loop, const nir_block *block)
 {
    unsigned passes = 1;
 
-   for (const nir_cf_node *n = block->cf_node.parent; n != &s->loop->cf_node;
+   for (const nir_cf_node *n = block->cf_node.parent; n != &loop->cf_node;
         n = n->parent) {
       if (n->type == nir_cf_node_loop)
          passes *= PASSES;
    }
 
    return passes;
+}
+
+static unsigned
+block_passes(const struct state *s, const nir_block *block)
+{
+   return passes_in(s->loop, block);
 }
 
 static bool drop_src(nir_src *src, void *data);
@@ -348,6 +355,42 @@ keeps_whole(const nir_instr *instr)
    }
 }
 
+/* Whether a loop may be made two, neither it nor one in it or around it having
+ * been; what the copy adds and what one pass runs */
+bool
+agx_nir_can_version_loop(nir_loop *loop, unsigned *size, unsigned *pass)
+{
+   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+   *size = *pass = 0;
+
+   if (nir_loop_has_continue_construct(loop) ||
+       nir_block_num_preds(after) == 0)
+      return false;
+
+   for (nir_cf_node *n = &loop->cf_node; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop && nir_cf_node_as_loop(n)->versioned)
+         return false;
+   }
+
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      for (nir_cf_node *n = block->cf_node.parent; n != &loop->cf_node;
+           n = n->parent) {
+         if (n->type == nir_cf_node_loop && nir_cf_node_as_loop(n)->versioned)
+            return false;
+      }
+
+      nir_foreach_instr(instr, block) {
+         if (keeps_whole(instr))
+            return false;
+
+         *size += instr_cost(instr);
+         *pass += instr_cost(instr) * passes_in(loop, block);
+      }
+   }
+
+   return *size <= MAX_INSTRS;
+}
+
 static void
 set_flag(nir_builder *b, nir_loop *loop, struct hash_table *map,
          const struct flag *flag, bool value)
@@ -380,27 +423,13 @@ set_flag(nir_builder *b, nir_loop *loop, struct hash_table *map,
    }
 }
 
-static nir_loop *
-unswitch(nir_function_impl *impl, const struct state *s,
-         const struct flag *flag)
+/* The loop behind a test of a value known before it, and its copy, returned,
+ * where that is false. The map leads from the loop's values to the copy's. */
+nir_loop *
+agx_nir_version_loop(nir_function_impl *impl, nir_loop *loop, nir_def *flag,
+                     struct hash_table *map)
 {
-   nir_loop *loop = s->loop;
    nir_builder b = nir_builder_create(impl);
-
-   /* The flag itself before the loop, with the constants it is made of */
-   if (in_loop(s, nir_def_block(flag->def))) {
-      nir_alu_instr *alu = nir_def_as_alu(flag->def);
-      nir_block *before =
-         nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
-
-      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
-         nir_instr *src = nir_def_instr(alu->src[i].src.ssa);
-         if (in_loop(s, src->block))
-            nir_instr_move(nir_after_block(before), src);
-      }
-
-      nir_instr_move(nir_after_block(before), &alu->instr);
-   }
 
    /* What the loop leaves is read through phis in the block after it, which go
     * with it
@@ -417,10 +446,9 @@ unswitch(nir_function_impl *impl, const struct state *s,
    b.cursor = nir_cf_extract(&list, nir_before_cf_node(&loop->cf_node),
                              nir_after_phis(after));
 
-   nir_if *nif = nir_push_if(&b, flag->def);
+   nir_if *nif = nir_push_if(&b, flag);
    nir_pop_if(&b, nif);
 
-   struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
    nir_cf_list_clone(&copy, &list, &nif->cf_node, map);
    nir_cf_reinsert(&list, nir_before_cf_list(&nif->then_list));
    nir_cf_reinsert(&copy, nir_before_cf_list(&nif->else_list));
@@ -444,90 +472,161 @@ unswitch(nir_function_impl *impl, const struct state *s,
    }
 
    nir_progress(true, impl, nir_metadata_none);
+   util_dynarray_fini(&results);
+   return second;
+}
+
+static nir_loop *
+unswitch(nir_function_impl *impl, const struct state *s,
+         const struct flag *flag)
+{
+   nir_loop *loop = s->loop;
+   nir_builder b = nir_builder_create(impl);
+
+   /* The flag itself before the loop, with the constants it is made of */
+   if (in_loop(s, nir_def_block(flag->def))) {
+      nir_alu_instr *alu = nir_def_as_alu(flag->def);
+      nir_block *before =
+         nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         nir_instr *src = nir_def_instr(alu->src[i].src.ssa);
+         if (in_loop(s, src->block))
+            nir_instr_move(nir_after_block(before), src);
+      }
+
+      nir_instr_move(nir_after_block(before), &alu->instr);
+   }
+
+   struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
+   nir_loop *second = agx_nir_version_loop(impl, loop, flag->def, map);
+
    set_flag(&b, loop, NULL, flag, true);
    nir_progress(true, impl, nir_metadata_none);
    set_flag(&b, second, map, flag, false);
    nir_progress(true, impl, nir_metadata_none);
 
-   util_dynarray_fini(&results);
    _mesa_hash_table_destroy(map, NULL);
    return second;
 }
 
-static bool
-try_loop(nir_function_impl *impl, nir_loop *loop, struct set *done)
+/* The flag that takes most off a pass of the loop, if that is worth a copy: it
+ * and what it takes. The state's and the flags' memory is the caller's. */
+static struct flag *
+find_flag(nir_function_impl *impl, nir_loop *loop, struct state *s,
+          struct util_dynarray *flags, unsigned *gain)
 {
-   nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
+   unsigned size, pass;
 
-   if (nir_loop_has_continue_construct(loop) ||
-       nir_block_num_preds(after) == 0)
-      return false;
+   util_dynarray_init(flags, NULL);
+   *gain = 0;
+   if (!agx_nir_can_version_loop(loop, &size, &pass))
+      return NULL;
 
    nir_metadata_require(impl,
                         nir_metadata_block_index | nir_metadata_divergence);
 
-   struct state s = {
+   *s = (struct state){
       .loop = loop,
       .first = nir_loop_first_block(loop)->index,
       .last = nir_loop_last_block(loop)->index,
    };
 
-   struct util_dynarray flags;
-   util_dynarray_init(&flags, NULL);
-
-   unsigned size = 0, total = 0;
-   bool whole = false, progress = false;
-
    nir_foreach_block_in_cf_node(block, &loop->cf_node) {
-      unsigned passes = block_passes(&s, block);
-
       nir_foreach_instr(instr, block) {
-         size += instr_cost(instr);
-         total += instr_cost(instr) * passes;
-         whole |= keeps_whole(instr);
-
          if (instr->type == nir_instr_type_alu) {
             nir_alu_instr *alu = nir_instr_as_alu(instr);
             if (alu->op == nir_op_bcsel)
-               add_condition(&s, &flags, &alu->src[0].src);
+               add_condition(s, flags, &alu->src[0].src);
          }
       }
 
       nir_if *nif = nir_block_get_following_if(block);
       if (nif)
-         add_condition(&s, &flags, &nif->condition);
+         add_condition(s, flags, &nif->condition);
    }
 
-   if (size <= MAX_INSTRS && !whole) {
-      struct flag *best = NULL;
-      unsigned best_gain = 0;
+   struct flag *best = NULL;
+   s->dropped = _mesa_pointer_hash_table_create(NULL);
 
-      s.dropped = _mesa_pointer_hash_table_create(NULL);
+   util_dynarray_foreach(flags, struct flag, flag) {
+      unsigned g = MAX2(gain_of(s, flag, false), gain_of(s, flag, true));
 
-      util_dynarray_foreach(&flags, struct flag, flag) {
-         unsigned gain =
-            MAX2(gain_of(&s, flag, false), gain_of(&s, flag, true));
-
-         if (gain > best_gain) {
-            best = flag;
-            best_gain = gain;
-         }
-      }
-
-      _mesa_hash_table_destroy(s.dropped, NULL);
-
-      if (best_gain >= MIN_GAIN && best_gain * MIN_SHARE >= total) {
-         _mesa_set_add(done, loop);
-         _mesa_set_add(done, unswitch(impl, &s, best));
-         progress = true;
+      if (g > *gain) {
+         best = flag;
+         *gain = g;
       }
    }
 
-   util_dynarray_foreach(&flags, struct flag, flag)
+   _mesa_hash_table_destroy(s->dropped, NULL);
+
+   if (*gain >= MIN_GAIN && *gain * MIN_SHARE >= pass)
+      return best;
+
+   *gain = 0;
+   return NULL;
+}
+
+static void
+free_flags(struct util_dynarray *flags)
+{
+   util_dynarray_foreach(flags, struct flag, flag)
       util_dynarray_fini(&flag->aliases);
-   util_dynarray_fini(&flags);
+   util_dynarray_fini(flags);
+}
 
-   return progress;
+static bool
+try_loop(nir_function_impl *impl, nir_loop *loop, struct set *done)
+{
+   struct state s;
+   struct util_dynarray flags;
+   unsigned gain;
+   struct flag *best = find_flag(impl, loop, &s, &flags, &gain);
+
+   if (best) {
+      _mesa_set_add(done, loop);
+      _mesa_set_add(done, unswitch(impl, &s, best));
+   }
+
+   free_flags(&flags);
+   return best != NULL;
+}
+
+static unsigned
+list_gain(nir_function_impl *impl, struct exec_list *list)
+{
+   unsigned most = 0;
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      unsigned gain = 0;
+
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         gain = MAX2(list_gain(impl, &nif->then_list),
+                     list_gain(impl, &nif->else_list));
+      } else if (node->type == nir_cf_node_loop) {
+         gain = PASSES *
+                agx_nir_unswitch_gain(impl, nir_cf_node_as_loop(node));
+      }
+
+      most = MAX2(most, gain);
+   }
+
+   return most;
+}
+
+/* What agx_nir_unswitch_loops would take off a pass of the loop, by one flag of
+ * it or of a loop in it */
+unsigned
+agx_nir_unswitch_gain(nir_function_impl *impl, nir_loop *loop)
+{
+   struct state s;
+   struct util_dynarray flags;
+   unsigned gain;
+
+   find_flag(impl, loop, &s, &flags, &gain);
+   free_flags(&flags);
+   return MAX2(gain, list_gain(impl, &loop->body));
 }
 
 /* One loop made two, the outermost first; the list is not the same after */
