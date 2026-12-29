@@ -395,6 +395,58 @@ hk_marks_begin_render(struct hk_cmd_buffer *cmd)
    }
 }
 
+/* One store of an end-of-tile program: its descriptor's address in uniform
+ * start. With marks, which descriptor is known as the program is submitted. */
+static void
+hk_eot_store(struct hk_cmd_buffer *cmd, struct agx_usc_builder *b,
+             struct hk_marked_eot *marked, const uint8_t *usc, unsigned start,
+             const struct hk_image_view *view, uint32_t step, bool layered)
+{
+   const struct agx_pbe_packed *desc =
+      layered ? &view->planes[0].layered_eot : &view->planes[0].eot;
+   uint64_t slot = hk_upload_pbe_ptr_g15(cmd, desc);
+
+   if (step && marked) {
+      const struct agx_pbe_packed *plain = layered
+                                              ? &view->planes[0].layered_eot_plain
+                                              : &view->planes[0].eot_plain;
+
+      marked->stores[marked->count++] = (struct hk_marked_store){
+         .step = step,
+         .usc_offset = b->head - usc,
+         .start = start,
+         .slots = {slot, hk_upload_pbe_ptr_g15(cmd, plain)},
+      };
+   }
+
+   agx_usc_uniform(b, start, 4, slot);
+}
+
+/* Keep what the submission needs to write the program, with the command
+ * buffer */
+static struct hk_marked_eot *
+hk_keep_marked_eot(struct hk_cmd_buffer *cmd, const struct hk_marked_eot *marked,
+                   const uint8_t *usc, struct agx_bg_eot_shader *shader,
+                   const struct agx_tilebuffer_layout *tib)
+{
+   struct hk_marked_eot *m = malloc(sizeof(*m));
+   if (!m) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+
+   *m = *marked;
+   memcpy(m->usc, usc, sizeof(m->usc));
+   m->tib = *tib;
+   m->code =
+      agx_esl_code_for_shader(shader->ptr, shader->binary, &shader->info, NULL);
+   m->code.tib = &m->tib;
+   m->code.cache = &shader->esl;
+
+   util_dynarray_append(&cmd->marked_eots, m);
+   return m;
+}
+
 static struct hk_bg_eot
 hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                 bool store, bool partial_render, bool incomplete_render_area)
@@ -543,6 +595,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       return (struct hk_bg_eot){.usc = t.gpu};
 
    struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
+   struct hk_marked_eot marked = {0};
 
    /* On G15 the spilled render targets' descriptors and the loaded ones share
     * the table at u0. A loaded target's background texture replaces its
@@ -631,7 +684,8 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                                                 : &iview->planes[0].eot;
 
          if (g15) {
-            agx_usc_uniform(&b, 4 * rt, 4, hk_upload_pbe_ptr_g15(cmd, desc));
+            hk_eot_store(cmd, &b, &marked, t.cpu, 4 * rt, iview,
+                         render->color_att[rt].marks_step, key.tib.layered);
             uniforms = MAX2(uniforms, 4 * rt + 4);
          } else {
             agx_usc_pack(&b, TEXTURE, cfg) {
@@ -645,11 +699,10 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       }
 
       if (key.resolve & BITFIELD_BIT(rt)) {
-         struct hk_image_view *res = render->color_att[rt].resolve_iview;
-         const struct agx_pbe_packed *desc =
-            key.tib.layered ? &res->planes[0].layered_eot : &res->planes[0].eot;
-
-         agx_usc_uniform(&b, 4 * (8 + rt), 4, hk_upload_pbe_ptr_g15(cmd, desc));
+         hk_eot_store(cmd, &b, &marked, t.cpu, 4 * (8 + rt),
+                      render->color_att[rt].resolve_iview,
+                      render->color_att[rt].resolve_marks_step,
+                      key.tib.layered);
          uniforms = MAX2(uniforms, 4 * (8 + rt) + 4);
       }
    }
@@ -724,7 +777,10 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    struct hk_bg_eot ret = {.usc = t.gpu};
 
    /* G15 runs an entry program; usc is its VA */
-   if (dev->dev.params.gpu_generation >= 15) {
+   if (marked.count) {
+      ret.marked = hk_keep_marked_eot(cmd, &marked, t.cpu, shader, &key.tib);
+      ret.usc = 0;
+   } else if (dev->dev.params.gpu_generation >= 15) {
       ret.usc =
          hk_bg_eot_esl(cmd, t.cpu, shader, samples_known ? &key.tib : NULL,
                        store ? AGX_ESL_END_OF_TILE : AGX_ESL_BACKGROUND);

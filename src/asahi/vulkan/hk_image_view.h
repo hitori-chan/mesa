@@ -29,6 +29,10 @@ struct hk_image_view {
 
       struct agx_pbe_packed storage, eot, layered_eot, emrt_pbe;
 
+      /* Of an image with marks (hk_marks.h): the end-of-tile stores of plain
+       * texels, which leave the marks alone */
+      struct agx_pbe_packed eot_plain, layered_eot_plain;
+
       /* G15: the fourth word of the storage and spilled render target PBEs'
        * 32 B slots (pack_pbe_g15) */
       struct agx_pbe_g15_software_packed storage_g15_sw, emrt_g15_sw;
