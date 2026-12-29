@@ -2613,12 +2613,21 @@ agx_update_fs(struct agx_batch *batch)
    link_key.epilog.fs.blend.alpha_to_coverage &=
       msaa && agx_fs_epilog_covers_alpha(&link_key.epilog.fs.link);
 
+   /* Early tests come before that coverage. The epilog then kills nothing, it
+    * leaves the samples out of its colours' stores: the hardware tests before
+    * the program, or the prolog or the main shader does if it kills some, and a
+    * sample is tested once.
+    */
+   bool early_before_a2c = link_key.epilog.fs.blend.alpha_to_coverage &&
+                           ctx->fs->b.info.early_fragment_tests;
+   link_key.epilog.fs.link.already_ran_zs |= early_before_a2c;
+
    /* The main shader and the prolog must not run tests if the epilog will: with
     * alpha to coverage, or by its depth or stencil output
     */
-   bool epilog_discards = link_key.epilog.fs.blend.alpha_to_coverage ||
-                          link_key.epilog.fs.link.write_z ||
-                          link_key.epilog.fs.link.write_s;
+   bool epilog_discards =
+      (link_key.epilog.fs.blend.alpha_to_coverage && !early_before_a2c) ||
+      link_key.epilog.fs.link.write_z || link_key.epilog.fs.link.write_s;
    batch->uniforms.no_epilog_discard = !epilog_discards ? ~0 : 0;
 
    bool prolog_discards = (link_key.prolog.fs.api_sample_mask != 0xff ||
