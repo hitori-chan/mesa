@@ -554,6 +554,9 @@ typedef struct agx_block {
     */
    bool loop_header;
 
+   /* Runs only where a test failed that hardly ever does (agx_nir_is_cold) */
+   bool cold;
+
    /* Offset of the block in the emitted binary */
    off_t offset, last_offset;
 
@@ -632,6 +635,9 @@ typedef struct {
 
    /* Total nesting across all loops, to determine if we need push_exec */
    unsigned total_nesting;
+
+   /* Whether the blocks being made are cold */
+   bool in_cold;
 
    /* During instruction selection, for inserting control flow */
    agx_block *current_block;
