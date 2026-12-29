@@ -12,10 +12,12 @@
 #include "agx_tilebuffer.h"
 
 struct agx_bo;
+struct agx_device;
 struct hk_cmd_buffer;
 struct hk_device;
 struct hk_image;
 struct hk_image_view;
+struct hk_instance;
 struct util_dynarray;
 struct vk_command_buffer;
 
@@ -47,6 +49,11 @@ struct hk_marks {
    /* Images bound to it */
    uint32_t images;
 };
+
+/* Whether colour targets that shaders write may compress: an application that
+ * does sets a layout for each use, so VK_KHR_unified_image_layouts is hidden */
+bool hk_storage_targets_compress(const struct agx_device *dev,
+                                 const struct hk_instance *instance);
 
 void hk_marks_init(struct hk_device *dev);
 void hk_marks_finish(struct hk_device *dev);

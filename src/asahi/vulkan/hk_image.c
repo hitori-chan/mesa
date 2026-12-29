@@ -987,6 +987,48 @@ hk_lies_in_rows(const struct hk_device *dev, const VkImageCreateInfo *info)
           !(shared && shared->handleTypes);
 }
 
+/* Smaller storage targets stay uncompressed: their transitions cost more than
+ * their bytes. Cyberpunk 2077 at 3024 x 1890 has 54 above it. */
+#define HK_STORAGE_TARGET_MIN_TEXELS 1500000
+
+/* Whether an image is a colour target that shaders write too, and may compress
+ * all the same (hk_marks.h). One subresource: a transition then takes all of
+ * it. */
+static bool
+hk_compresses_storage(struct hk_device *dev, const struct hk_image *image,
+                      const VkImageCreateInfo *info)
+{
+   const VkImageUsageFlags2KHR usage = vk_image_usage_flags(info);
+   const VkImageUsageFlags2KHR needed =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+   const VkImageUsageFlags2KHR allowed = needed | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                         VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   const VkImageCreateFlags2KHR allowed_flags =
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+   const uint64_t texels = (uint64_t)info->extent.width * info->extent.height;
+
+   if ((usage & needed) != needed || (usage & ~allowed) ||
+       (image->vk.create_flags & ~allowed_flags) ||
+       !hk_storage_targets_compress(
+          &dev->dev, hk_physical_device_instance(hk_device_physical(dev))))
+      return false;
+
+   return info->tiling == VK_IMAGE_TILING_OPTIMAL &&
+          info->imageType == VK_IMAGE_TYPE_2D && info->mipLevels == 1 &&
+          info->arrayLayers == 1 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
+          image->plane_count == 1 && !image->vk.external_handle_types &&
+          !vk_find_struct_const(info->pNext, WSI_IMAGE_CREATE_INFO_MESA) &&
+          (texels >= HK_STORAGE_TARGET_MIN_TEXELS || HK_PERF(dev, STCOMPALL)) &&
+          !hk_lies_in_rows(dev, info) &&
+          hk_can_compress(&dev->dev, info->format, 0, info->extent.width,
+                          info->extent.height, info->samples, info->flags,
+                          usage & ~VK_IMAGE_USAGE_STORAGE_BIT, info->pNext,
+                          true);
+}
+
 static enum ail_tiling
 hk_map_tiling(struct hk_device *dev, const VkImageCreateInfo *info,
               uint64_t modifier)
@@ -1174,6 +1216,8 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
       image->video = true;
    }
+
+   image->storage_compressed = hk_compresses_storage(dev, image, pCreateInfo);
 
    const struct vk_format_ycbcr_info *ycbcr_info =
       vk_format_get_ycbcr_info(pCreateInfo->format);

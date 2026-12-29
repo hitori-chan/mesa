@@ -17,6 +17,21 @@
 #include "hk_device.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_instance.h"
+#include "hk_physical_device.h"
+
+bool
+hk_storage_targets_compress(const struct agx_device *dev,
+                            const struct hk_instance *instance)
+{
+   const uint64_t perftest = hk_perftest_env();
+
+   if (dev->params.gpu_generation < 15 || (perftest & HK_PERF_NOSTCOMP))
+      return false;
+
+   return instance->drirc.misc.compress_storage_targets ||
+          (perftest & HK_PERF_STCOMPALL);
+}
 
 /* Whether a shader may write an image in this layout (VkImageLayout's usage
  * table): all but these */
@@ -128,7 +143,10 @@ hk_image_bind_marks(struct hk_device *dev, struct hk_image *image)
    if (m) {
       m->images++;
       image->marks = m;
-      image->marked = (struct agx_marks_image){0};
+      image->marked = (struct agx_marks_image){
+         .compresses = HK_PERF(dev, STCOMPALL),
+         .always = HK_PERF(dev, STCOMPALL),
+      };
       plane->metadata_addr = m->bo->va->addr;
    }
 

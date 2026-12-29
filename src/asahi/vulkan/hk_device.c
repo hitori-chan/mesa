@@ -87,6 +87,8 @@ static const struct debug_named_value hk_perf_options[] = {
    {"noregroup", HK_PERF_NOREGROUP, "G15: a dispatch keeps the application's workgroup size where its shader cannot tell it"},
    {"depwait",   HK_PERF_DEPWAIT,  "G15: a memory barrier between renders holds the next vertex stage whether or not a shader stored before it"},
    {"nogathercap", HK_PERF_NOGATHERCAP, "G15: no cap on the threads a core keeps of a compute shader that gathers in a loop"},
+   {"nostcomp",  HK_PERF_NOSTCOMP, "G15: a colour target that shaders write stays uncompressed whatever hk_compress_storage_targets says"},
+   {"stcompall", HK_PERF_STCOMPALL, "G15: such a target compresses in every application, whatever its size, from its first render"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
