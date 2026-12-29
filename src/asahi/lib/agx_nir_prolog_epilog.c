@@ -842,9 +842,11 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
           * source colour. While the copy_colour above is needed even for
           * missing attachments to handle alpha-to-coverage, this copy is only
           * for blending so should be suppressed for missing attachments to keep
-          * the assert from blowing up on OpenGL.
+          * the assert from blowing up on OpenGL. One the shader does not write
+          * is 0 to nir_lower_blend.
           */
-         if (!key->blend.rt[rt].advanced_blend &&
+         if ((key->link.loc_written & BITFIELD_BIT(1)) &&
+             !key->blend.rt[rt].advanced_blend &&
              blend_uses_2src(key->blend.rt[rt]) &&
              key->rt_formats[rt] != PIPE_FORMAT_NONE) {
 
@@ -1140,6 +1142,9 @@ agx_fs_epilog_tib_written(const struct agx_fs_epilog_key *key,
 struct lower_epilog_ctx {
    struct agx_fs_epilog_link_info *info;
    nir_variable *masked_samples;
+
+   /* The channels the shader stores anywhere, 4 * location + component */
+   uint32_t stored;
 };
 
 static bool
@@ -1231,6 +1236,7 @@ lower_output_to_epilog(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    uint32_t one_f = (vec->bit_size == 32 ? fui(1.0) : _mesa_float_to_half(1.0));
    unsigned comp = nir_intrinsic_component(intr);
+   ctx->stored |= nir_intrinsic_write_mask(intr) << (4 * loc + comp);
 
    u_foreach_bit(c, nir_intrinsic_write_mask(intr)) {
       nir_scalar s = nir_scalar_resolved(vec, c);
@@ -1352,6 +1358,17 @@ agx_nir_lower_fs_output_to_epilog(nir_shader *s,
 
    nir_shader_intrinsics_pass(s, lower_output_to_epilog,
                               nir_metadata_control_flow, &ctx);
+
+   /* A channel the shader leaves out is undefined to the API, and was whatever
+    * its register held: a NaN, an infinity. A target's memory may be read as
+    * something else, as the parts a game does not write of an image laid over
+    * it are, so give it a value.
+    */
+   u_foreach_bit(loc, out->loc_written) {
+      out->zero_channels |= (0xfu << (4 * loc)) & ~ctx.stored;
+   }
+
+   out->loc0_alpha = !!(ctx.stored & BITFIELD_BIT(3));
 
    if (ctx.masked_samples) {
       nir_builder b =
