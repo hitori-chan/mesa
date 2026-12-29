@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <vector>
 
@@ -26,9 +27,18 @@
  * next bit of turns is set, else a different one. More passes than most_passes,
  * all loops together, are endless; without a limit that fails the test. With
  * folds, a rounding that the backend leaves out where a value has one reader
- * (agx_folds_when_alone) gives other bits. */
+ * (agx_folds_when_alone) gives other bits. An undefined value is all ones: any
+ * value, and one that shows, a NaN of any size. */
 class NirRun {
  public:
+   typedef std::vector<nir_const_value> value;
+
+   /* What a test runs itself, asked first: an intrinsic with its sources'
+    * values, and its result's to fill; false for one it leaves to this */
+   typedef std::function<bool(nir_intrinsic_instr *, const std::vector<value> &,
+                              value &)>
+      hook;
+
    struct result {
       std::vector<uint32_t> outputs;
       unsigned passes = 0, cold = 0, alu = 0, reads = 0;
@@ -37,9 +47,10 @@ class NirRun {
 
    static result run(nir_function_impl *impl, uint32_t shared, uint32_t own,
                      uint32_t turns = ~0, unsigned most_passes = 0,
-                     bool folds = false)
+                     bool folds = false, hook other = nullptr)
    {
       run_state s;
+      s.other = other;
       s.folds = folds;
       s.most_passes = most_passes;
       s.turns = turns;
@@ -50,8 +61,6 @@ class NirRun {
    }
 
  private:
-   typedef std::vector<nir_const_value> value;
-
    struct run_state {
       std::map<nir_def *, value> v;
       nir_block *prev = NULL;
@@ -59,8 +68,30 @@ class NirRun {
       unsigned nr_turns = 0, most_passes;
       uint32_t memory[8] = {3, 1, 4, 1, 5, 9, 2, 6};
       bool folds;
+      hook other;
       result r;
    };
+
+   static bool run_hook(nir_intrinsic_instr *intr, run_state &s)
+   {
+      const nir_intrinsic_info *info = &nir_intrinsic_infos[intr->intrinsic];
+      std::vector<value> src;
+      value dst;
+
+      if (!s.other)
+         return false;
+
+      for (unsigned i = 0; i < info->num_srcs; ++i)
+         src.push_back(s.v.at(intr->src[i].ssa));
+
+      if (!s.other(intr, src, dst))
+         return false;
+
+      if (info->has_dest)
+         s.v[&intr->def] = dst;
+
+      return true;
+   }
 
    static bool run_list(struct exec_list *list, run_state &s)
    {
@@ -121,7 +152,8 @@ class NirRun {
          }
 
          case nir_instr_type_undef:
-            s.v[nir_instr_def(instr)] = value(NIR_MAX_VEC_COMPONENTS);
+            s.v[nir_instr_def(instr)] =
+               value(NIR_MAX_VEC_COMPONENTS, nir_const_value_for_int(-1, 64));
             break;
 
          case nir_instr_type_alu:
@@ -151,7 +183,9 @@ class NirRun {
          case nir_instr_type_intrinsic: {
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
 
-            if (intr->intrinsic == nir_intrinsic_unit_test_output) {
+            if (run_hook(intr, s)) {
+               /* The test's own */
+            } else if (intr->intrinsic == nir_intrinsic_unit_test_output) {
                s.r.outputs.push_back(s.v.at(intr->src[0].ssa)[0].u32);
             } else if (intr->intrinsic ==
                           nir_intrinsic_unit_test_uniform_input ||
