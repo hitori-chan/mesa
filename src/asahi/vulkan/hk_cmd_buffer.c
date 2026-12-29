@@ -440,6 +440,92 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    return vk_command_buffer_get_record_result(&cmd->vk);
 }
 
+/* The graphics pipelines' stages in logical order, the mesh pipeline's beside
+ * the primitive one's (a stage is then taken as later than some it is not,
+ * which only widens the scopes) */
+static const VkPipelineStageFlags2 hk_stage_order[] = {
+   VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT,
+   VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT,
+   VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
+   VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
+   VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT,
+   VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT,
+   VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
+   VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+      VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT,
+   VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+};
+
+static VkPipelineStageFlags2
+hk_graphics_stages(void)
+{
+   VkPipelineStageFlags2 all = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(hk_stage_order); ++i)
+      all |= hk_stage_order[i];
+
+   return all;
+}
+
+/* A first scope: its stages and those logically earlier, with the indirect
+ * read before a dispatch */
+static VkPipelineStageFlags2
+hk_first_scope(VkPipelineStageFlags2 src)
+{
+   if (src & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+              VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
+      return ~(VkPipelineStageFlags2)0;
+
+   src = vk_expand_pipeline_stage_flags2(src);
+
+   VkPipelineStageFlags2 out = src & ~hk_graphics_stages();
+   bool on = false;
+   for (int i = ARRAY_SIZE(hk_stage_order) - 1; i >= 0; --i) {
+      on |= !!(src & hk_stage_order[i]);
+      if (on)
+         out |= hk_stage_order[i];
+   }
+
+   if (src & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+      out |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+
+   return out;
+}
+
+/* A second scope: its stages and those logically later */
+static VkPipelineStageFlags2
+hk_second_scope(VkPipelineStageFlags2 dst)
+{
+   if (dst & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+              VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
+      return ~(VkPipelineStageFlags2)0;
+
+   dst = vk_expand_pipeline_stage_flags2(dst);
+
+   VkPipelineStageFlags2 out = dst & ~hk_graphics_stages();
+   bool on = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(hk_stage_order); ++i) {
+      on |= !!(dst & hk_stage_order[i]);
+      if (on)
+         out |= hk_stage_order[i];
+   }
+
+   return out;
+}
+
+/* A barrier's stages as it names them, the scopes they make, by which barriers
+ * chain, and whether it makes writes available */
+struct hk_barrier_stages {
+   VkPipelineStageFlags2 src, dst, first, second;
+   bool writes;
+};
+
 /*
  * Whether a stage mask names work a render runs: anything but the host's and
  * compute's (transfers included, as blits and copies may be draws). Compute's
@@ -558,22 +644,22 @@ hk_chained_dependency(struct hk_cmd_buffer *cmd, unsigned chained,
 
 /*
  * Follow the writes that barriers leaving the next render's vertex stage free
- * made available, through the barriers chained to them (whose source stages
- * meet their destination stages). Returns whether this one chains to writes
- * as memory (2) or as an image's (1), or to neither (0).
+ * made available, through the barriers chained to them (whose first scope
+ * meets their second: ALL_COMMANDS or COLOR_ATTACHMENT_OUTPUT chains to
+ * FRAGMENT_SHADER). Returns whether this one chains to writes as memory (2) or
+ * as an image's (1), or to neither (0).
  */
 static unsigned
-hk_chain(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
-         VkPipelineStageFlags2 dst)
+hk_chain(struct hk_cmd_buffer *cmd, const struct hk_barrier_stages *b)
 {
    unsigned chained = 0;
 
-   if (src & cmd->avail_img) {
-      cmd->avail_img |= dst;
+   if (b->first & cmd->avail_img) {
+      cmd->avail_img |= b->second;
       chained = 1;
    }
-   if (src & cmd->avail_mem) {
-      cmd->avail_mem |= dst;
+   if (b->first & cmd->avail_mem) {
+      cmd->avail_mem |= b->second;
       chained = 2;
    }
    return chained;
@@ -588,25 +674,47 @@ hk_chain(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
  * image's). A write keeps the next vertex stage waiting.
  */
 static void
-hk_memory_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
-                     VkPipelineStageFlags2 dst, VkAccessFlags2 src_access)
+hk_memory_dependency(struct hk_cmd_buffer *cmd,
+                     const struct hk_barrier_stages *b)
 {
-   unsigned chained = hk_chain(cmd, src, dst);
-   bool writes = src_access & ~HK_READ_ACCESSES;
+   unsigned chained = hk_chain(cmd, b);
 
-   if (!hk_render_to_render(src, dst)) {
-      if (writes && hk_render_stages(src, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
-         cmd->avail_mem |= dst;
-      hk_chained_dependency(cmd, chained, dst, false);
+   if (!hk_render_to_render(b->src, b->dst)) {
+      if (b->writes &&
+          hk_render_stages(b->src, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
+         cmd->avail_mem |= b->second;
+      hk_chained_dependency(cmd, chained, b->dst, false);
       return;
    }
 
-   if (writes)
+   if (b->writes)
       cmd->vertex_dep = true;
    else if (chained)
       hk_chained_vertex_dep(cmd, chained, false);
-   else if (!hk_vertex_side(src))
+   else if (!hk_vertex_side(b->src))
       cmd->vertex_dep_exec = true;
+}
+
+/* An image barrier concerns that image alone, which the next render's vertex
+ * side reaches only through an image or texture instruction */
+static void
+hk_image_dependency(struct hk_cmd_buffer *cmd,
+                    const struct hk_barrier_stages *b)
+{
+   unsigned chained = hk_chain(cmd, b);
+
+   if (!hk_render_to_render(b->src, b->dst)) {
+      if (b->writes &&
+          hk_render_stages(b->src, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
+         cmd->avail_img |= b->second;
+      hk_chained_dependency(cmd, chained, b->dst, true);
+      return;
+   }
+
+   if (chained)
+      hk_chained_vertex_dep(cmd, chained, true);
+   else
+      cmd->vertex_dep_image = true;
 }
 
 /*
@@ -618,22 +726,43 @@ hk_memory_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
  * decide (taking such writes as memory).
  */
 static void
-hk_head_dependency(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
-                   VkPipelineStageFlags2 dst, bool image)
+hk_head_dependency(struct hk_cmd_buffer *cmd, const struct hk_barrier_stages *b,
+                   bool image)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   cmd->head_src |= src;
-   cmd->head_dst |= dst;
+   cmd->head_src |= b->first;
+   cmd->head_dst |= b->second;
 
-   if (hk_fragment_side(dst) ||
-       !hk_render_stages(dst, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
+   if (hk_fragment_side(b->dst) ||
+       !hk_render_stages(b->dst, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
       return;
 
    if (image && !HK_PERF(dev, IMGCHAIN))
-      cmd->head_img |= src;
+      cmd->head_img |= b->first;
    else
-      cmd->head_mem |= src;
+      cmd->head_mem |= b->first;
+}
+
+static void
+hk_barrier(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
+           VkAccessFlags2 src_access, VkPipelineStageFlags2 dst, bool image)
+{
+   const struct hk_barrier_stages b = {
+      .src = src,
+      .dst = dst,
+      .first = hk_first_scope(src),
+      .second = hk_second_scope(dst),
+      .writes = src_access & ~HK_READ_ACCESSES,
+   };
+
+   if (cmd->head_live)
+      hk_head_dependency(cmd, &b, image);
+
+   if (image)
+      hk_image_dependency(cmd, &b);
+   else
+      hk_memory_dependency(cmd, &b);
 }
 
 /*
@@ -648,52 +777,21 @@ void
 hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info)
 {
-   if (cmd->head_live) {
-      for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
-         const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-         hk_head_dependency(cmd, b->srcStageMask, b->dstStageMask, false);
-      }
-      for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
-         const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-         hk_head_dependency(cmd, b->srcStageMask, b->dstStageMask, false);
-      }
-      for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
-         const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-         hk_head_dependency(cmd, b->srcStageMask, b->dstStageMask, true);
-      }
-   }
-
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
-      const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      hk_memory_dependency(cmd, b->srcStageMask, b->dstStageMask,
-                           b->srcAccessMask);
+      const VkMemoryBarrier2 *m = &info->pMemoryBarriers[i];
+      hk_barrier(cmd, m->srcStageMask, m->srcAccessMask, m->dstStageMask,
+                 false);
    }
 
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
-      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-      hk_memory_dependency(cmd, b->srcStageMask, b->dstStageMask,
-                           b->srcAccessMask);
+      const VkBufferMemoryBarrier2 *m = &info->pBufferMemoryBarriers[i];
+      hk_barrier(cmd, m->srcStageMask, m->srcAccessMask, m->dstStageMask,
+                 false);
    }
 
-   /* An image barrier concerns that image alone, which the next render's
-    * vertex side reaches only through an image or texture instruction */
    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
-      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-      unsigned chained = hk_chain(cmd, b->srcStageMask, b->dstStageMask);
-
-      if (!hk_render_to_render(b->srcStageMask, b->dstStageMask)) {
-         if ((b->srcAccessMask & ~HK_READ_ACCESSES) &&
-             hk_render_stages(b->srcStageMask,
-                              VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
-            cmd->avail_img |= b->dstStageMask;
-         hk_chained_dependency(cmd, chained, b->dstStageMask, true);
-         continue;
-      }
-
-      if (chained)
-         hk_chained_vertex_dep(cmd, chained, true);
-      else
-         cmd->vertex_dep_image = true;
+      const VkImageMemoryBarrier2 *m = &info->pImageMemoryBarriers[i];
+      hk_barrier(cmd, m->srcStageMask, m->srcAccessMask, m->dstStageMask, true);
    }
 }
 
@@ -798,109 +896,6 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
     VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR |                                 \
     VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR |                                 \
     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)
-
-/* The graphics pipelines' stages in logical order, the mesh pipeline's beside
- * the primitive one's (a stage is then taken as later than some it is not,
- * which only widens the scopes) */
-static const VkPipelineStageFlags2 hk_rpm_order[] = {
-   VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
-      VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT,
-   VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-      VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT,
-   VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT,
-   VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
-      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
-   VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT,
-   VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT,
-   VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT,
-   VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
-      VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT,
-   VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
-   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-};
-
-static VkPipelineStageFlags2
-hk_rpm_graphics(void)
-{
-   VkPipelineStageFlags2 all = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(hk_rpm_order); ++i)
-      all |= hk_rpm_order[i];
-
-   return all;
-}
-
-/* A stage mask with its aggregate bits spelt out */
-static VkPipelineStageFlags2
-hk_rpm_expand(VkPipelineStageFlags2 s)
-{
-   if (s & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)
-      s |= hk_rpm_graphics();
-
-   if (s & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT)
-      s |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-           VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
-           VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
-           VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
-           VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
-           VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
-
-   if (s & VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT)
-      s |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-           VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
-
-   return s;
-}
-
-/* Whether a first scope (src: its stages and those logically earlier) meets
- * stages reached */
-static bool
-hk_rpm_reaches(VkPipelineStageFlags2 src, VkPipelineStageFlags2 reach)
-{
-   if (src & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
-              VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
-      return reach != 0;
-
-   src = hk_rpm_expand(src);
-
-   int last = -1;
-   for (unsigned i = 0; i < ARRAY_SIZE(hk_rpm_order); ++i) {
-      if (src & hk_rpm_order[i])
-         last = i;
-   }
-
-   for (int i = 0; i <= last; ++i) {
-      if (reach & hk_rpm_order[i])
-         return true;
-   }
-
-   /* Other pipelines' stages, and the indirect read before a dispatch */
-   return (src & reach & ~hk_rpm_graphics()) ||
-          ((src & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) &&
-           (reach & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT));
-}
-
-/* A second scope: its stages and those logically later */
-static VkPipelineStageFlags2
-hk_rpm_later(VkPipelineStageFlags2 dst)
-{
-   if (dst & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
-              VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
-      return ~(VkPipelineStageFlags2)0;
-
-   dst = hk_rpm_expand(dst);
-
-   VkPipelineStageFlags2 out = dst & ~hk_rpm_graphics();
-   bool on = false;
-   for (unsigned i = 0; i < ARRAY_SIZE(hk_rpm_order); ++i) {
-      on |= !!(dst & hk_rpm_order[i]);
-      if (on)
-         out |= hk_rpm_order[i];
-   }
-
-   return out;
-}
 
 void
 hk_rp_merge_count(struct hk_device *dev, enum hk_rpm what)
@@ -1134,9 +1129,9 @@ hk_rp_merge_dependency(struct hk_device *dev, struct hk_rpm_state *rpm,
 
    if (!HK_PERF(dev, NORPMERGE2)) {
       if (covers == HK_RPM_COVERS_ALL)
-         att = hk_rpm_reaches(b->src, reach);
+         att = hk_first_scope(b->src) & reach;
 
-      inside = hk_rpm_expand(b->dst) & ~HK_RPM_OUTSIDE_STAGES;
+      inside = vk_expand_pipeline_stage_flags2(b->dst) & ~HK_RPM_OUTSIDE_STAGES;
    }
 
    /* The attachments accessed through memory (sampled, as storage) inside a
@@ -1179,8 +1174,8 @@ hk_rp_merge_weigh(struct hk_device *dev, struct hk_rpm_state *rpm,
       if (!hk_rp_merge_dependency(dev, rpm, &bars[i], rpm->reach))
          return false;
 
-      if (hk_rpm_reaches(bars[i].src, rpm->reach))
-         reached |= hk_rpm_later(bars[i].dst);
+      if (hk_first_scope(bars[i].src) & rpm->reach)
+         reached |= hk_second_scope(bars[i].dst);
    }
 
    rpm->reach |= reached;
@@ -1205,8 +1200,8 @@ hk_rp_merge_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
          return;
       }
 
-      if (hk_rpm_reaches(b.src, reach))
-         reached |= hk_rpm_later(b.dst);
+      if (hk_first_scope(b.src) & reach)
+         reached |= hk_second_scope(b.dst);
    }
 
    cmd->rpm.reach |= reached;
