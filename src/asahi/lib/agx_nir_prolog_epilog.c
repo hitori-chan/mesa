@@ -802,6 +802,21 @@ lower_alpha_to_coverage(nir_builder *b, const struct agx_fs_epilog_key *key)
    return NULL;
 }
 
+/*
+ * A normalized target's blend takes a NaN as 0, as Direct3D has it, in a factor
+ * of 1 - alpha too, the shader's or the tile's: without this NIR makes
+ * 1 - sat(a) sat(1 - a), 0 for a NaN, wherever the clamped alpha has no other
+ * use.
+ */
+static bool
+keep_clamped_nan(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op == nir_op_fsat)
+      alu->fp_math_ctrl |= nir_fp_preserve_nan;
+
+   return false;
+}
+
 void
 agx_nir_fs_epilog(nir_builder *b, const void *key_)
 {
@@ -1005,6 +1020,7 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
    unsigned rt_spill = key->link.rt_spill_base;
    NIR_PASS(_, b->shader, agx_nir_lower_tilebuffer, &tib, colormasks, &rt_spill,
             write_samples, &force_translucent);
+   nir_shader_alu_pass(b->shader, keep_clamped_nan, nir_metadata_all, NULL);
    NIR_PASS(_, b->shader, agx_nir_lower_texture_gen, key->g15);
    NIR_PASS(_, b->shader, agx_nir_lower_multisampled_image_store, key->g15);
 

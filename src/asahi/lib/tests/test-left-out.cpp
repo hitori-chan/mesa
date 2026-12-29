@@ -272,3 +272,29 @@ TEST_F(Epilog, TakesASecondColourLeftOutAsZero)
    key.link.loc_written = 3;
    expect(PIPE_FORMAT_R16G16B16A16_FLOAT, {0.75, 0.75, 0.875, 1.25});
 }
+
+TEST_F(Epilog, BlendsByOneMinusANaNAsByOne)
+{
+   key.link.loc_written = 1;
+   colour[0][3] = NAN;
+
+   /* The clamped alpha has no other use than the factor */
+   blend(PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_INV_SRC_ALPHA);
+   expect(PIPE_FORMAT_R8G8B8A8_UNORM, {tile[0], tile[1], tile[2], tile[3]});
+
+   blend(PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_INV_SRC_ALPHA);
+   expect(PIPE_FORMAT_R8G8B8A8_UNORM, {0.75, 0.75, 0.875, 0.5});
+}
+
+TEST_F(Epilog, BlendsByOneMinusANaNOfTheTileAsByOne)
+{
+   key.link.loc_written = 1;
+   tile[0] = tile[3] = NAN;
+
+   /* Half floats in the tile, clamped at the load */
+   blend(PIPE_BLENDFACTOR_INV_DST_COLOR, PIPE_BLENDFACTOR_ZERO);
+   expect(PIPE_FORMAT_B4G4R4A4_UNORM, {0.5, 0.125, 0.03125, 0.75});
+
+   blend(PIPE_BLENDFACTOR_INV_DST_ALPHA, PIPE_BLENDFACTOR_ZERO);
+   expect(PIPE_FORMAT_B5G5R5A1_UNORM, {0.5, 0.25, 0.125, 0.75});
+}
