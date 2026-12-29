@@ -581,6 +581,15 @@ typedef struct {
    bool early_own_tier;
    bool early_past_own;
 
+   /* G15, AGX_G15_LAT=raylive: the halves that the allocator needed over the
+    * registers (agx_ra), whether the program's own pressure was within them,
+    * and by how many less the early issue fills them when it is compiled again
+    * (agx_pressure_schedule)
+    */
+   unsigned over_file;
+   bool own_fits;
+   unsigned early_less;
+
    /* G15, AGX_G15_LAT=licm: the most threads the program's own demand might
     * have allowed before values moved out of its loops, 0 when none did
     * (agx_opt_loop_motion)
@@ -1158,6 +1167,10 @@ agx_builder_insert(agx_cursor *cursor, agx_instr *I)
 
 bool agx_instr_accepts_uniform(enum agx_opcode op, unsigned src_index,
                                unsigned value, enum agx_size size);
+
+agx_context *agx_translate_function(nir_shader *nir, nir_function_impl *impl,
+                                    struct agx_shader_key *key,
+                                    struct agx_shader_info *out);
 
 /* Routines defined for AIR */
 void agx_print_index(agx_index index, bool is_float, FILE *fp);

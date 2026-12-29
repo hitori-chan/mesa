@@ -15,12 +15,15 @@
 /* A shader run for one invocation: ALU, ifs, loops and phis, its inputs
  * unit_test_uniform_input (shared, shifted right by the base) and
  * unit_test_divergent_input (own), its results unit_test_output. What the
- * preamble keeps (load_preamble) is as a shared input. A
+ * preamble keeps (load_preamble) is as a shared input, the invocation's place
+ * some function of its own. The ray unit does nothing. A
  * load_constant_agx and a txf read, and a store_agx writes, eight words. A
  * texture's handle and a derivative are some function of what they read. Of
  * another invocation, each read in turn has this one's own value where the
  * next bit of turns is set, else a different one. More passes than most_passes,
- * all loops together, are endless; without a limit that fails the test. */
+ * all loops together, are endless; without a limit that fails the test. With
+ * folds, a rounding that the backend leaves out where a value has one reader
+ * (agx_folds_when_alone) gives other bits. */
 class NirRun {
  public:
    struct result {
@@ -30,9 +33,11 @@ class NirRun {
    };
 
    static result run(nir_function_impl *impl, uint32_t shared, uint32_t own,
-                     uint32_t turns = ~0, unsigned most_passes = 0)
+                     uint32_t turns = ~0, unsigned most_passes = 0,
+                     bool folds = false)
    {
       run_state s;
+      s.folds = folds;
       s.most_passes = most_passes;
       s.turns = turns;
       s.shared = shared;
@@ -50,6 +55,7 @@ class NirRun {
       uint32_t shared, own, turns;
       unsigned nr_turns = 0, most_passes;
       uint32_t memory[8] = {3, 1, 4, 1, 5, 9, 2, 6};
+      bool folds;
       result r;
    };
 
@@ -117,6 +123,8 @@ class NirRun {
          case nir_instr_type_alu:
             ++s.r.alu;
             run_alu(nir_instr_as_alu(instr), s.v);
+            if (s.folds && folded(nir_instr_as_alu(instr)))
+               s.v[nir_instr_def(instr)][0].u16 ^= 1;
             break;
 
          case nir_instr_type_tex: {
@@ -191,7 +199,15 @@ class NirRun {
                   s.v[&intr->def][0].u32 ^= 0x155;
             } else if (intr->intrinsic == nir_intrinsic_first_invocation) {
                s.v[&intr->def] = value(1, nir_const_value_for_uint(0, 32));
-            } else if (intr->intrinsic != nir_intrinsic_barrier) {
+            } else if (intr->intrinsic ==
+                       nir_intrinsic_load_global_invocation_id) {
+               s.v[&intr->def].clear();
+               for (unsigned c = 0; c < intr->def.num_components; ++c)
+                  s.v[&intr->def].push_back(
+                     nir_const_value_for_uint(s.own * 3 + c, 32));
+            } else if (intr->intrinsic != nir_intrinsic_barrier &&
+                       intr->intrinsic != nir_intrinsic_intersect_ray_agx &&
+                       intr->intrinsic != nir_intrinsic_continue_ray_agx) {
                ADD_FAILURE() << "an intrinsic the test does not run";
             }
             break;
@@ -203,6 +219,53 @@ class NirRun {
       }
 
       return true;
+   }
+
+   /* What makes the value that alu alone reads, through others of one operation
+    * that nothing else reads */
+   static nir_instr *alone(nir_alu_instr *alu, unsigned s, nir_op through)
+   {
+      nir_def *def = alu->src[s].src.ssa;
+
+      while (list_is_singular(&def->uses)) {
+         nir_alu_instr *from = nir_def_as_alu_or_null(def);
+         if (!from || from->op != through)
+            return nir_def_instr(def);
+         def = from->src[0].src.ssa;
+      }
+
+      return NULL;
+   }
+
+   static bool is_float(nir_instr *instr)
+   {
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         return op == nir_intrinsic_ddx_coarse ||
+                op == nir_intrinsic_ddy_coarse;
+      }
+
+      return instr->type == nir_instr_type_alu &&
+             nir_alu_type_get_base_type(
+                nir_op_infos[nir_instr_as_alu(instr)->op].output_type) ==
+                nir_type_float;
+   }
+
+   static bool folded(nir_alu_instr *alu)
+   {
+      if (alu->op == nir_op_f2f16) {
+         nir_instr *from = alone(alu, 0, nir_op_fsat);
+         return from && is_float(from);
+      }
+
+      for (unsigned s = 0; alu->op == nir_op_fadd && s < 2; ++s) {
+         nir_instr *from = alone(alu, s, nir_op_fneg);
+         if (from && from->type == nir_instr_type_alu &&
+             nir_instr_as_alu(from)->op == nir_op_fsqrt)
+            return true;
+      }
+
+      return false;
    }
 
    static void run_alu(nir_alu_instr *alu, std::map<nir_def *, value> &v)

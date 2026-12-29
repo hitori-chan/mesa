@@ -136,6 +136,13 @@ agx_opt_cse(agx_context *ctx)
             }
          }
 
+         /* What agx_nir_remake_past_rays makes again behind a ray stays apart
+          * from what it is a copy of */
+         if ((instr->op == AGX_OPCODE_INTERSECT_RAY ||
+              instr->op == AGX_OPCODE_CONTINUE_RAY) &&
+             ctx->out && ctx->out->ray_held)
+            _mesa_set_clear(instr_set, NULL);
+
          if (!instr_can_cse(instr))
             continue;
 

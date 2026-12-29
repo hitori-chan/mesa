@@ -1630,6 +1630,12 @@ agx_pressure_schedule(agx_context *ctx)
          else
             ctx->early_past_own = true;
       }
+
+      /* AGX_G15_LAT=raylive: what the early issue filled past the allocator's
+       * registers gave a kernel that waits for rays a stack */
+      ctx->own_fits = early_tex && !over;
+      if (ctx->own_fits)
+         budget -= ctx->early_less;
    }
 
    bool thru_arm = early_tex && over && !ctx->is_preamble;
@@ -1639,7 +1645,7 @@ agx_pressure_schedule(agx_context *ctx)
     * reserve below the table base pairs (16 halves, agx_spill_reserved) takes
     * it past them, so that it spills all the same: 2094's peak is 185 halves,
     * and the allocator spills 10 values at 187 and the 16 */
-   bool xthru = early_tex && !ctx->is_preamble &&
+   bool xthru = early_tex && !ctx->is_preamble && !ctx->early_less &&
                 (agx_g15_latency() & AGX_G15_LAT_XTHRU) &&
                 (over || peak + (ctx->g15_tex_base ? AGX_G15_TEX_BASE_REG + 8
                                                    : 0) >

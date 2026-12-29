@@ -279,6 +279,8 @@ agx_optimizer_not(agx_instr *I, agx_instr *use)
    return true;
 }
 
+/* At fewer bits the result is rounded once, not twice: agx_folds_when_alone
+ * knows of it, and of any such fold added here */
 static bool
 agx_optimizer_fmov_rev(agx_instr *I, agx_instr *use, bool g15)
 {
