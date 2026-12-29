@@ -367,6 +367,7 @@ enum hk_perftest {
    HK_PERF_NOGATHERCAP = BITFIELD64_BIT(48),
    HK_PERF_NOSTCOMP = BITFIELD64_BIT(49),
    HK_PERF_STCOMPALL = BITFIELD64_BIT(50),
+   HK_PERF_CLEARWAIT = BITFIELD64_BIT(51),
 };
 
 #define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)

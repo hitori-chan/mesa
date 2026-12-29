@@ -897,6 +897,18 @@ enum drm_asahi_render_flags {
 	DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT = (1U << 8),
 
 	/**
+	 * @DRM_ASAHI_RENDER_COMPUTE_FRAGMENT: The render's barrier on the
+	 * queue's compute work (the header's cdm_barrier) holds its fragment
+	 * stage alone: its vertex stage reads nothing that work writes and
+	 * writes nothing it reads, as with a Metal fence waited for before the
+	 * fragment stage. The vertex stage still starts after the vertex stages
+	 * of the queue's earlier renders, whatever those wait for. In-syncs hold
+	 * both stages. Kernels that do not know it ignore it on G15, and the
+	 * vertex stage waits too.
+	 */
+	DRM_ASAHI_RENDER_COMPUTE_FRAGMENT = (1U << 9),
+
+	/**
 	 * @DRM_ASAHI_RENDER_DBIAS_IS_INT: Use integer depth bias formula.
 	 *
 	 * Graphics specifications contain two alternate formulas for depth

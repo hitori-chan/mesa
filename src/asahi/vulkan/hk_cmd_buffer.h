@@ -874,6 +874,9 @@ struct hk_cs {
     */
    uint32_t movable_cmds;
 
+   /* CDM: the launches that clear a pass with no draw (hk_clear_fast) */
+   uint32_t clear_cmds;
+
    /* VDM, G15: the stream is the last of a render pass instance that
     * suspends (VK_RENDERING_SUSPENDING_BIT), or the first of one that resumes
     * (VK_RENDERING_RESUMING_BIT): at submission a suspending stream and the
@@ -1029,6 +1032,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    a->post_gfx &= b->post_gfx;
    a->marker |= b->marker;
    a->movable_cmds += b->movable_cmds;
+   a->clear_cmds += b->clear_cmds;
    a->cdm_unordered = b->cdm_unordered;
 
    /* b's last barrier is the job's, unless b emitted none */

@@ -3082,6 +3082,9 @@ hk_clear_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    perf_debug(cmd, "Empty render pass cleared by compute");
 
+   struct hk_cs *before = cmd->current_cs.cs;
+   uint32_t cmds = before ? before->stats.cmds : 0;
+
    for (unsigned i = 0; i < n; ++i) {
       if (kind[i] != HK_CF_FAST && kind[i] != HK_CF_FILL)
          continue;
@@ -3090,6 +3093,12 @@ hk_clear_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          cmd, render, atts[i],
          aspects[i] == VK_IMAGE_ASPECT_COLOR_BIT ? ~0 : aspects[i]);
       hk_clear_fast_count(dev, &dev->cf.count[kind[i]]);
+   }
+
+   struct hk_cs *clears_cs = cmd->current_cs.cs;
+   if (clears_cs) {
+      clears_cs->clear_cmds +=
+         clears_cs->stats.cmds - (clears_cs == before ? cmds : 0);
    }
 
    /* The stream is replaced by the clears' */
