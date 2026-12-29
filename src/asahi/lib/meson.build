@@ -76,6 +76,7 @@ if with_tests
       'libasahi_tests',
       files(
         'tests/test-left-out.cpp',
+        'tests/test-marks.cpp',
         'tests/test-packing.cpp',
         'tests/test-tilebuffer.cpp',
       ),
