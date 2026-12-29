@@ -18,7 +18,7 @@ libagx_tess_setup_indirect(
    uint64_t vertex_outputs /* bitfield */,
 
    /* Tess control invocation counter if active, else zero */
-   global uint32_t *tcs_statistic,
+   global uint64_t *tcs_statistic,
 
    /* A sequence's index buffer, else null */
    constant uint32_t *dgc_index, uint32_t dgc_index_dx)

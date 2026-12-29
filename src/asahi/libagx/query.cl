@@ -118,16 +118,16 @@ libagx_copy_xfb_counters(constant struct libagx_xfb_counter_copy *push)
 }
 
 KERNEL(1)
-libagx_increment_statistic(global uint32_t *statistic, uint32_t delta)
+libagx_increment_statistic(global uint64_t *statistic, uint64_t delta)
 {
    *statistic += delta;
 }
 
 KERNEL(1)
-libagx_increment_cs_invocations(global uint *grid, global uint32_t *statistic,
+libagx_increment_cs_invocations(global uint *grid, global uint64_t *statistic,
                                 uint32_t local_size_threads)
 {
-   *statistic += local_size_threads * grid[0] * grid[1] * grid[2];
+   *statistic += (uint64_t)local_size_threads * grid[0] * grid[1] * grid[2];
 }
 
 /* An indirect dispatch's grid as an indirect-local launch reads it: threads,

@@ -28,10 +28,10 @@ libagx_heap_reset(global struct poly_heap *heap, global uint32_t *peak)
 }
 
 KERNEL(1)
-libagx_increment_ia(global uint32_t *ia_vertices,
-                    global uint32_t *ia_primitives,
-                    global uint32_t *vs_invocations, global uint32_t *c_prims,
-                    global uint32_t *c_invs, constant uint32_t *draw,
+libagx_increment_ia(global uint64_t *ia_vertices,
+                    global uint64_t *ia_primitives,
+                    global uint64_t *vs_invocations, global uint64_t *c_prims,
+                    global uint64_t *c_invs, constant uint32_t *draw,
                     enum mesa_prim prim, unsigned verts_per_patch)
 {
    poly_increment_ia(ia_vertices, ia_primitives, vs_invocations, c_prims,
@@ -39,10 +39,10 @@ libagx_increment_ia(global uint32_t *ia_vertices,
 }
 
 KERNEL(1024)
-libagx_increment_ia_restart(global uint32_t *ia_vertices,
-                            global uint32_t *ia_primitives,
-                            global uint32_t *vs_invocations,
-                            global uint32_t *c_prims, global uint32_t *c_invs,
+libagx_increment_ia_restart(global uint64_t *ia_vertices,
+                            global uint64_t *ia_primitives,
+                            global uint64_t *vs_invocations,
+                            global uint64_t *c_prims, global uint64_t *c_invs,
                             constant uint32_t *draw, uint64_t index_buffer,
                             uint32_t index_buffer_range_el,
                             uint32_t restart_index, uint32_t index_size_B,
@@ -73,7 +73,7 @@ libagx_increment_ia_restart(global uint32_t *ia_vertices,
    /* Elect a single thread from the workgroup to increment the counters */
    if (tid == 0) {
       poly_increment_counters(ia_vertices, vs_invocations, NULL,
-                              scratch * draw[1]);
+                              (uint64_t)scratch * draw[1]);
    }
 
    /* TODO: We should vectorize this */
@@ -96,21 +96,41 @@ libagx_increment_ia_restart(global uint32_t *ia_vertices,
             prim, count - last_restart - 1, verts_per_patch);
       }
 
-      poly_increment_counters(ia_primitives, c_prims, c_invs, accum * draw[1]);
+      poly_increment_counters(ia_primitives, c_prims, c_invs,
+                              (uint64_t)accum * draw[1]);
    }
 }
 
+/* Several threads add to a 64-bit counter, with 32-bit atomics: the one whose
+ * count wraps the low word carries */
 static void
-libagx_add_counters(global uint32_t *a, global uint32_t *b, global uint32_t *c,
-                    uint count)
+libagx_add_counters(global uint64_t *a, global uint64_t *b, global uint64_t *c,
+                    uint64_t count)
 {
-   global uint32_t *ptr[] = {a, b, c};
+   global uint64_t *ptr[] = {a, b, c};
+   uint lo = count, hi = count >> 32;
 
    for (uint i = 0; i < 3; ++i) {
       if (ptr[i] && count) {
-         atomic_fetch_add((volatile atomic_uint *)(ptr[i]), count);
+         volatile global atomic_uint *word =
+            (volatile global atomic_uint *)(ptr[i]);
+         uint before = atomic_fetch_add(&word[0], lo);
+         uint carry = hi + (before + lo < before);
+
+         if (carry)
+            atomic_fetch_add(&word[1], carry);
       }
    }
+}
+
+/* The workgroup's sum of x, up to 2^44 each, in two parts that cannot wrap */
+static uint64_t
+libagx_work_group_sum(uint64_t x, local uint *scratch)
+{
+   uint64_t lo = poly_work_group_scan_inclusive_add(x & 0x3fffff, scratch)[1];
+   uint64_t hi = poly_work_group_scan_inclusive_add(x >> 22, scratch)[1];
+
+   return lo + (hi << 22);
 }
 
 /*
@@ -123,10 +143,10 @@ libagx_add_counters(global uint32_t *a, global uint32_t *b, global uint32_t *c,
  * workgroups add their sums.
  */
 KERNEL(1024)
-libagx_increment_ia_multi(global uint32_t *ia_vertices,
-                          global uint32_t *ia_primitives,
-                          global uint32_t *vs_invocations,
-                          global uint32_t *c_prims, global uint32_t *c_invs,
+libagx_increment_ia_multi(global uint64_t *ia_vertices,
+                          global uint64_t *ia_primitives,
+                          global uint64_t *vs_invocations,
+                          global uint64_t *c_prims, global uint64_t *c_invs,
                           constant uint32_t *draws, uint32_t stride_el,
                           constant uint32_t *count, constant uint32_t *cond,
                           uint32_t cond_inv, uint32_t n, uint32_t threads,
@@ -134,7 +154,7 @@ libagx_increment_ia_multi(global uint32_t *ia_vertices,
                           unsigned verts_per_patch)
 {
    local uint scratch[32];
-   uint verts = 0, prims = 0;
+   uint64_t verts = 0, prims = 0;
 
    if (cond && (*cond != 0) == (cond_inv != 0))
       return;
@@ -146,14 +166,14 @@ libagx_increment_ia_multi(global uint32_t *ia_vertices,
    for (uint i = cl_global_id.x; i < n; i += min(threads, n - i)) {
       constant uint32_t *draw = draws + (i * stride_el);
 
-      verts += draw[0] * draw[1];
-      prims += poly_decomposed_prims_for_vertices_with_tess(prim, draw[0],
-                                                            verts_per_patch) *
+      verts += (uint64_t)draw[0] * draw[1];
+      prims += (uint64_t)poly_decomposed_prims_for_vertices_with_tess(
+                  prim, draw[0], verts_per_patch) *
                draw[1];
    }
 
-   verts = poly_work_group_scan_inclusive_add(verts, scratch)[1];
-   prims = poly_work_group_scan_inclusive_add(prims, scratch)[1];
+   verts = libagx_work_group_sum(verts, scratch);
+   prims = libagx_work_group_sum(prims, scratch);
 
    if (cl_local_id.x == 0) {
       libagx_add_counters(ia_vertices, vs_invocations, NULL, verts * views);
@@ -167,9 +187,9 @@ libagx_increment_ia_multi(global uint32_t *ia_vertices,
  */
 KERNEL(32)
 libagx_increment_ia_restart_multi(
-   global uint32_t *ia_vertices, global uint32_t *ia_primitives,
-   global uint32_t *vs_invocations, global uint32_t *c_prims,
-   global uint32_t *c_invs, constant uint32_t *draws, uint32_t stride_el,
+   global uint64_t *ia_vertices, global uint64_t *ia_primitives,
+   global uint64_t *vs_invocations, global uint64_t *c_prims,
+   global uint64_t *c_invs, constant uint32_t *draws, uint32_t stride_el,
    constant uint32_t *count, constant uint32_t *cond, uint32_t cond_inv,
    uint32_t n, uint32_t groups, uint32_t views, uint64_t index_buffer,
    uint32_t index_buffer_range_el, uint32_t restart_index,
@@ -207,7 +227,7 @@ libagx_increment_ia_restart_multi(
        * thread, as libagx_increment_ia_restart */
       if (lane == 0) {
          libagx_add_counters(ia_vertices, vs_invocations, NULL,
-                             verts * instances * views);
+                             (uint64_t)verts * instances * views);
 
          if (ia_primitives || c_prims || c_invs) {
             uint accum = 0;
@@ -227,7 +247,7 @@ libagx_increment_ia_restart_multi(
                prim, index_count - last_restart - 1, verts_per_patch);
 
             libagx_add_counters(ia_primitives, c_prims, c_invs,
-                                accum * instances * views);
+                                (uint64_t)accum * instances * views);
          }
       }
    }
@@ -324,8 +344,9 @@ libagx_prefix_sum_geom(constant struct poly_geometry_params *p)
 }
 
 KERNEL(1024)
-libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
-                       global uint *c_invs, uint increment_stats__2)
+libagx_prefix_sum_tess(global struct poly_tess_params *p,
+                       global uint64_t *c_prims, global uint64_t *c_invs,
+                       uint increment_stats__2)
 {
    local uint scratch[32];
    poly_prefix_sum(scratch, p->counts, p->nr_patches, 1 /* words */,
@@ -486,10 +507,10 @@ libagx_mesh_setup_hw_from_task(global struct poly_mesh_params *p,
  */
 KERNEL(1024)
 libagx_mesh_queries(global struct poly_mesh_params *p,
-                    global uint32_t *ts_invocations,
-                    global uint32_t *ms_invocations,
-                    global uint32_t *prims_generated, global uint32_t *c_prims,
-                    global uint32_t *c_invs, uint record_stride_B,
+                    global uint64_t *ts_invocations,
+                    global uint64_t *ms_invocations,
+                    global uint64_t *prims_generated, global uint64_t *c_prims,
+                    global uint64_t *c_invs, uint record_stride_B,
                     uint max_primitives)
 {
    uint tid = cl_global_id.x;
@@ -515,9 +536,11 @@ libagx_mesh_queries(global struct poly_mesh_params *p,
       poly_increment_counters(prims_generated, c_prims, c_invs, scratch);
 
       if (ts_invocations)
-         *ts_invocations += p->task_grid[0] * p->task_grid[1] * p->task_grid[2];
+         *ts_invocations +=
+            (uint64_t)p->task_grid[0] * p->task_grid[1] * p->task_grid[2];
 
       if (ms_invocations)
-         *ms_invocations += p->mesh_grid[0] * p->mesh_grid[1] * p->mesh_grid[2];
+         *ms_invocations +=
+            (uint64_t)p->mesh_grid[0] * p->mesh_grid[1] * p->mesh_grid[2];
    }
 }

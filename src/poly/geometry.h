@@ -782,11 +782,12 @@ poly_prefix_sum(local uint *scratch, global uint *buffer, uint len, uint words,
    }
 }
 
+/* Queries' counters: 64 bits each, as a count can pass 2^32 in one draw */
 static inline void
-poly_increment_counters(global uint32_t *a, global uint32_t *b,
-                        global uint32_t *c, uint count)
+poly_increment_counters(global uint64_t *a, global uint64_t *b,
+                        global uint64_t *c, uint64_t count)
 {
-   global uint32_t *ptr[] = {a, b, c};
+   global uint64_t *ptr[] = {a, b, c};
 
    for (uint i = 0; i < 3; ++i) {
       if (ptr[i]) {
@@ -796,17 +797,17 @@ poly_increment_counters(global uint32_t *a, global uint32_t *b,
 }
 
 static inline void
-poly_increment_ia(global uint32_t *ia_vertices, global uint32_t *ia_primitives,
-                  global uint32_t *vs_invocations, global uint32_t *c_prims,
-                  global uint32_t *c_invs, constant uint32_t *draw,
+poly_increment_ia(global uint64_t *ia_vertices, global uint64_t *ia_primitives,
+                  global uint64_t *vs_invocations, global uint64_t *c_prims,
+                  global uint64_t *c_invs, constant uint32_t *draw,
                   enum mesa_prim prim, unsigned verts_per_patch)
 {
    poly_increment_counters(ia_vertices, vs_invocations, NULL,
-                           draw[0] * draw[1]);
+                           (uint64_t)draw[0] * draw[1]);
 
-   uint prims = poly_decomposed_prims_for_vertices_with_tess(prim, draw[0],
-                                                             verts_per_patch) *
-                draw[1];
+   uint64_t prims = (uint64_t)poly_decomposed_prims_for_vertices_with_tess(
+                       prim, draw[0], verts_per_patch) *
+                    draw[1];
 
    poly_increment_counters(ia_primitives, c_prims, c_invs, prims);
 }
