@@ -1021,6 +1021,9 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
       if (store_entry) {
          state->store = store_entry->data;
          state->offset = nir_intrinsic_base(state->store);
+
+         /* The store may have fallen back on the general class */
+         state->class = nir_intrinsic_preamble_class(state->store);
       } else {
 
          size[c] = ALIGN_POT(size[c], state->align);

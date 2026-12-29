@@ -129,6 +129,7 @@ if with_tests
          'test/test-hoist-join-reads.cpp',
          'test/test-join-compares.cpp',
          'test/test-minifloat.cpp',
+         'test/test-opt-preamble.cpp',
          'test/test-optimizer.cpp',
          'test/test-lower-pseudo.cpp',
          'test/test-kill-cse.cpp',
