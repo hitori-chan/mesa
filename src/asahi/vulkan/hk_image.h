@@ -10,6 +10,7 @@
 #include "asahi/layout/layout.h"
 #include "vulkan/vulkan_core.h"
 
+#include "agx_marks.h"
 #include "hk_private.h"
 #include "hk_video.h"
 
@@ -73,6 +74,8 @@ struct hk_image_plane {
    struct agx_bo *sparse_map;
 };
 
+struct hk_marks;
+
 struct hk_image {
    struct vk_image vk;
 
@@ -84,6 +87,12 @@ struct hk_image {
 
    uint8_t plane_count;
    struct hk_image_plane planes[3];
+
+   /* A colour target that shaders write too, compressed: its metadata lies in
+    * marks (hk_marks.h), from the bind on, and its memory ends at the texels */
+   bool storage_compressed;
+   struct hk_marks *marks;
+   struct agx_marks_image marked;
 
    /* A decode picture (hk_video.c): linear NV12 or P010 as the AVD's CAPTURE
     * format lays it out, the memory it is bound to and where */

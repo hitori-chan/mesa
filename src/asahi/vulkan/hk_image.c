@@ -20,6 +20,7 @@
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_marks.h"
 #include "hk_physical_device.h"
 
 #include "vk_format.h"
@@ -1212,8 +1213,9 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       }
 
       bool compressed =
-         !image->video &&
-         hk_map_compression(dev, pCreateInfo, plane, image->vk.drm_format_mod);
+         image->storage_compressed ||
+         (!image->video && hk_map_compression(dev, pCreateInfo, plane,
+                                              image->vk.drm_format_mod));
 
       image->planes[plane].layout = (struct ail_layout){
          .tiling = image->video
@@ -1238,6 +1240,10 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       };
 
       ail_make_miptree(&image->planes[plane].layout);
+
+      if (image->storage_compressed)
+         image->planes[plane].layout.size_B =
+            image->planes[plane].layout.metadata_offset_B;
    }
 
    return VK_SUCCESS;
@@ -1313,6 +1319,7 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
                             pAllocator);
    }
 
+   hk_image_unbind_marks(dev, image);
    vk_image_finish(&image->vk);
 }
 
@@ -1727,6 +1734,8 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
                     const VkBindImageMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
+   VkResult result = VK_SUCCESS;
+
    for (uint32_t i = 0; i < bindInfoCount; ++i) {
       VK_FROM_HANDLE(hk_device_memory, mem, pBindInfos[i].memory);
       VK_FROM_HANDLE(hk_image, image, pBindInfos[i].image);
@@ -1749,7 +1758,8 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
 #endif
 
       assert(mem);
-      bool init_metadata = !alias && !mem->vk.import_handle_type;
+      bool init_metadata =
+         !alias && !mem->vk.import_handle_type && !image->storage_compressed;
       uint64_t offset_B = pBindInfos[i].memoryOffset;
       if (image->disjoint) {
          const VkBindImagePlaneMemoryInfo *plane_info = vk_find_struct_const(
@@ -1780,13 +1790,20 @@ hk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
          hk_video_invalidate(image);
       }
 
+      VkResult bound = VK_SUCCESS;
+      if (image->storage_compressed)
+         bound = hk_image_bind_marks(dev, image);
+
       const VkBindMemoryStatusKHR *status =
          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS_KHR);
       if (status != NULL && status->pResult != NULL)
-         *status->pResult = VK_SUCCESS;
+         *status->pResult = bound;
+
+      if (bound != VK_SUCCESS)
+         result = bound;
    }
 
-   return VK_SUCCESS;
+   return result;
 }
 
 static uint32_t

@@ -13,6 +13,7 @@
 #include "hk_descriptor_table.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
+#include "hk_marks.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 
@@ -538,6 +539,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    *pDevice = hk_device_to_handle(dev);
 
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
+   hk_marks_init(dev);
    hk_geometry_heap_init(dev);
    hk_result_cache_init(&dev->backend_cache);
    hk_result_cache_init(&dev->lower_cache);
@@ -634,6 +636,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_scratch_fini(&dev->scratch.fs);
    agx_scratch_fini(&dev->scratch.cs);
    simple_mtx_destroy(&dev->scratch.lock);
+   hk_marks_finish(dev);
 
    if (dev->null_fs) {
       hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, pAllocator);

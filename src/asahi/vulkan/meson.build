@@ -41,6 +41,8 @@ hk_files = files(
   'hk_image_view.h',
   'hk_instance.c',
   'hk_instance.h',
+  'hk_marks.c',
+  'hk_marks.h',
   'hk_nir_lower_atomic64.c',
   'hk_nir_lower_descriptor_heap.c',
   'hk_nir_lower_descriptors.c',
