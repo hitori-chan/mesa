@@ -8,10 +8,31 @@
 #include "asahi/layout/layout.h"
 #include "util/format/u_format.h"
 #include "util/simple_mtx.h"
+#include "util/u_dynarray.h"
 #include "agx_bo.h"
 #include "agx_device.h"
+#include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
+#include "hk_image_view.h"
+
+/* Whether a shader may write an image in this layout (VkImageLayout's usage
+ * table): all but these */
+static bool
+hk_layout_is_raw(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+      return false;
+   default:
+      return true;
+   }
+}
 
 static struct hk_marks *
 hk_marks_find(struct hk_device *dev, uint64_t texels,
@@ -151,4 +172,148 @@ hk_marks_finish(struct hk_device *dev)
    }
 
    simple_mtx_destroy(&dev->marks.lock);
+}
+
+/* Record one step of an image with marks; its number from 1, 0 without marks.
+ * A secondary command buffer's commands are recorded again, in its primary one
+ * (vk_cmd_queue): what it begins itself never runs. */
+static uint32_t
+hk_marks_step(struct hk_cmd_buffer *cmd, struct hk_marks_step step)
+{
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      return 0;
+
+   util_dynarray_append(&cmd->marks_steps, step);
+   return util_dynarray_num_elements(&cmd->marks_steps, struct hk_marks_step);
+}
+
+/* The work a step may ask for, in a stream of its own: the submission keeps it
+ * or leaves it out */
+static void
+hk_marks_work(struct hk_cmd_buffer *cmd, struct hk_image *image, uint32_t step,
+              enum agx_marks_work work)
+{
+   const VkImageSubresourceRange all = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .levelCount = 1,
+      .layerCount = 1,
+   };
+
+   /* Left out, it keeps no two passes apart, and kept it is found between them
+    * (hk_chain_xmerges) */
+   const bool open = cmd->xrpm.open;
+
+   hk_cmd_buffer_end_compute(cmd);
+
+   if (work == AGX_MARKS_FILL)
+      hk_fill_metadata(cmd, image, &all);
+   else
+      hk_decompress_image(cmd, image);
+
+   if (cmd->current_cs.cs) {
+      cmd->current_cs.cs->marks_step = step;
+      cmd->current_cs.cs->marks_work = work;
+   }
+
+   hk_cmd_buffer_end_compute(cmd);
+   cmd->xrpm.open = open;
+}
+
+static void
+hk_marks_maybe_plain(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                     uint32_t step, enum agx_marks_contents contents)
+{
+   if (!step)
+      return;
+
+   /* Kept contents may have been discarded by then */
+   hk_marks_work(cmd, image, step, AGX_MARKS_FILL);
+   if (contents == AGX_MARKS_KEPT)
+      hk_marks_work(cmd, image, step, AGX_MARKS_DECOMPRESS);
+}
+
+uint32_t
+hk_marks_render(struct hk_cmd_buffer *cmd, const struct hk_image_view *view,
+                bool counts)
+{
+   struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+
+   if (likely(!image->marks))
+      return 0;
+
+   return hk_marks_step(cmd, (struct hk_marks_step){
+                                .image = image,
+                                .kind = HK_MARKS_RENDER,
+                                .counts = counts,
+                             });
+}
+
+bool
+hk_marks_clear(struct hk_cmd_buffer *cmd, struct hk_image *image)
+{
+   if (likely(!image->marks))
+      return false;
+
+   const uint32_t step = hk_marks_step(cmd, (struct hk_marks_step){
+                                               .image = image,
+                                               .kind = HK_MARKS_PLAIN,
+                                               .contents = AGX_MARKS_DISCARDED,
+                                            });
+   hk_marks_maybe_plain(cmd, image, step, AGX_MARKS_DISCARDED);
+
+   return true;
+}
+
+void
+hk_marks_spill(struct hk_cmd_buffer *cmd, struct hk_image *image)
+{
+   if (unlikely(image->marks)) {
+      hk_marks_step(cmd, (struct hk_marks_step){
+                            .image = image,
+                            .kind = HK_MARKS_PLAIN,
+                            .contents = AGX_MARKS_KEPT,
+                         });
+   }
+}
+
+void
+hk_marks_transition(struct hk_cmd_buffer *cmd,
+                    const VkImageMemoryBarrier2 *barrier)
+{
+   VK_FROM_HANDLE(hk_image, image, barrier->image);
+   const VkImageLayout from = barrier->oldLayout, to = barrier->newLayout;
+
+   if (likely(!image->marks))
+      return;
+
+   /* Where shaders are to write, an optimal layout's name is not trusted:
+    * vkd3d-proton gives one to Direct3D 12's layouts of a single queue, common
+    * and for unordered access */
+   const bool to_raw =
+      hk_layout_is_raw(to) ||
+      (barrier->dstAccessMask &
+       (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+        VK_ACCESS_2_MEMORY_WRITE_BIT));
+
+   /* Equal layouts keep the contents, undefined ones too. In a render pass
+    * object they are all a barrier may have, and what the pass stores is chosen
+    * as it begins. */
+   if (from == to && (cmd->vk.render_pass || hk_layout_is_raw(from) == to_raw))
+      return;
+
+   const struct hk_marks_step t = {
+      .image = image,
+      .kind = HK_MARKS_TRANSITION,
+      .to_raw = to_raw,
+      .contents = from == VK_IMAGE_LAYOUT_UNDEFINED ? AGX_MARKS_DISCARDED
+                  : from == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+                        from == VK_IMAGE_LAYOUT_PREINITIALIZED
+                     ? AGX_MARKS_MEMORY
+                     : AGX_MARKS_KEPT,
+   };
+
+   const uint32_t step = hk_marks_step(cmd, t);
+
+   if (to_raw || t.contents == AGX_MARKS_MEMORY)
+      hk_marks_maybe_plain(cmd, image, step, t.contents);
 }
