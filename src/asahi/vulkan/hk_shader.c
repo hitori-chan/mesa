@@ -3801,6 +3801,12 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    shader->code_ptr = shader->b.binary;
    shader->code_size = shader->b.info.binary_size;
 
+   if (shader->b.info.record_loops) {
+      perf_debug_dev(&dev->dev, "Bounds once a record: %u loops of a %s shader",
+                     shader->b.info.record_loops,
+                     _mesa_shader_stage_to_string(sw_stage));
+   }
+
    /* The prolog stores every read slot past the registers' to the stack
     * (agx_nir_lower_vs_input_to_prolog), read by the main shader or not: its
     * stack holds them all */

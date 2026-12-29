@@ -12,6 +12,7 @@
 #include "util/u_dynarray.h"
 #include "agx_compiler.h"
 #include "agx_debug.h"
+#include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "nir.h"
 #include "nir_builder_opcodes.h"
@@ -843,6 +844,30 @@ instr_cost_g15(nir_instr *instr, const void *data)
       cost *= 1.0f + 3.0f * g15_loop_depth(instr);
 
    return cost;
+}
+
+/* In a program with a loop that hardly ever runs, what is made there and what
+ * it costs to take it from a uniform weigh next to nothing: by the same rule as
+ * elsewhere, but behind all others where the room does not do for all */
+#define COLD_WEIGHT (1.0f / 65536.0f)
+
+static float
+instr_cost_cold(nir_instr *instr, const void *data)
+{
+   const nir_opt_preamble_options *options = data;
+   float cost = options->instr_cost_cb(instr, options->cb_data);
+
+   return agx_nir_is_cold(&instr->block->cf_node) ? cost * COLD_WEIGHT : cost;
+}
+
+static float
+rewrite_cost_cold(nir_def *def, const void *data)
+{
+   const nir_opt_preamble_options *options = data;
+   float cost = options->rewrite_cost_cb(def, options->cb_data);
+
+   return agx_nir_is_cold(&nir_def_block(def)->cf_node) ? cost * COLD_WEIGHT
+                                                        : cost;
 }
 
 /* A handle's table and index as preamble uniforms, or false; *imm is the index
@@ -1926,6 +1951,13 @@ agx_nir_opt_preamble(nir_shader *nir, unsigned *sizes, bool g15)
       if ((agx_g15_texops() & (AGX_G15_TEXOPS_HIDX | AGX_G15_TEXOPS_LOWPAIRS)) ==
           (AGX_G15_TEXOPS_HIDX | AGX_G15_TEXOPS_LOWPAIRS))
          options.rewrite_cost_cb = rewrite_cost_g15;
+   }
+
+   const nir_opt_preamble_options plain = options;
+   if (agx_nir_count_cold(nir)) {
+      options.instr_cost_cb = instr_cost_cold;
+      options.rewrite_cost_cb = rewrite_cost_cold;
+      options.cb_data = &plain;
    }
 
    unsigned reserved = sizes[0];

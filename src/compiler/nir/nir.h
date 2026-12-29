@@ -4004,6 +4004,10 @@ typedef struct nir_loop {
    bool partially_unrolled;
    bool do_while;
 
+   /** One of the two that a loop was made (agx_nir_opt_records), not to be made
+    * two again; cold: the one for what hardly ever holds, not worth a uniform */
+   bool versioned, cold;
+
    /**
     * Whether some loop-active invocations might take a different control-flow path:
     * divergent_continue indicates that a continue statement might be taken by

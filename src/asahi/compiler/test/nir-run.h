@@ -17,7 +17,10 @@
  * unit_test_divergent_input (own), its results unit_test_output. What the
  * preamble keeps (load_preamble) is as a shared input, the invocation's place
  * some function of its own. The ray unit does nothing. A
- * load_constant_agx and a txf read, and a store_agx writes, eight words. A
+ * load_constant_agx and a txf read, and a store_agx writes, eight words; a
+ * load_global reads some function of its address, zero from 256 to 324 GiB. A
+ * store_global and an atomic there are results, their address and value, but
+ * for those from 448 GiB on, which go nowhere; no load sees them. A
  * texture's handle and a derivative are some function of what they read. Of
  * another invocation, each read in turn has this one's own value where the
  * next bit of turns is set, else a different one. More passes than most_passes,
@@ -28,7 +31,7 @@ class NirRun {
  public:
    struct result {
       std::vector<uint32_t> outputs;
-      unsigned passes = 0, alu = 0, reads = 0;
+      unsigned passes = 0, cold = 0, alu = 0, reads = 0;
       bool endless = false;
    };
 
@@ -77,6 +80,7 @@ class NirRun {
             do {
                s.r.endless =
                   ++s.r.passes > (s.most_passes ? s.most_passes : 20000);
+               s.r.cold += l->cold;
             } while (!s.r.endless && run_list(&l->body, s));
 
             if (s.r.endless) {
@@ -158,6 +162,31 @@ class NirRun {
             } else if (intr->intrinsic ==
                        nir_intrinsic_unit_test_divergent_input) {
                s.v[&intr->def] = value(1, nir_const_value_for_uint(s.own, 32));
+            } else if (intr->intrinsic == nir_intrinsic_load_global ||
+                       intr->intrinsic == nir_intrinsic_load_global_constant) {
+               uint64_t at = s.v.at(intr->src[0].ssa)[0].u64;
+               bool hole = at >> 32 >= 0x40 && at >> 32 < 0x51;
+               s.v[&intr->def].clear();
+               for (unsigned c = 0; c < intr->def.num_components; ++c)
+                  s.v[&intr->def].push_back(nir_const_value_for_uint(
+                     hole ? 0 : (((at + 4 * c) * 0x9e3779b97f4a7c15ull) >> 32) | 1,
+                     32));
+               ++s.r.reads;
+            } else if (intr->intrinsic == nir_intrinsic_store_global ||
+                       intr->intrinsic == nir_intrinsic_global_atomic) {
+               bool store = intr->intrinsic == nir_intrinsic_store_global;
+               uint64_t at = s.v.at(intr->src[store].ssa)[0].u64;
+
+               if (at >> 32 < 0x70) {
+                  s.r.outputs.push_back(at);
+                  s.r.outputs.push_back(at >> 32);
+                  s.r.outputs.push_back(s.v.at(intr->src[!store].ssa)[0].u32);
+               }
+
+               if (!store)
+                  s.v[&intr->def] = value(
+                     1, nir_const_value_for_uint(
+                           (at * 0x9e3779b97f4a7c15ull) >> 32, 32));
             } else if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
                uint32_t x = s.v.at(intr->src[1].ssa)[0].u32;
                s.v[&intr->def] =

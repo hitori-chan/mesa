@@ -124,14 +124,17 @@ pass(agx_context *ctx, void *memctx)
     * luma weights and epsilons, one use a loop each, ranked 30th to 61st
     * behind constants its straight code reads up to 45 times once a pixel,
     * and stayed a mov_imm each a light. Four times a level (the preamble's
-    * loopw) promoted two of the five. */
+    * loopw) promoted two of the five. A loop that hardly ever runs takes no
+    * other use's place: half of one outside. */
    unsigned *depth = NULL;
    if (ctx->key->dev.gpu_generation >= 15 && (agx_g15_pre() & AGX_G15_PRE_LOOPC))
       depth = loop_depths(ctx, memctx);
 
    /* Gather constant definitions and use */
    agx_foreach_block(ctx, block) {
-      unsigned weight = depth ? 1 + 15 * depth[block->index] : 1;
+      unsigned weight = 2 * (depth ? 1 + 15 * depth[block->index] : 1);
+      if (block->cold)
+         weight = 1;
 
       agx_foreach_instr_in_block(block, I) {
          if (I->op == AGX_OPCODE_MOV_IMM) {

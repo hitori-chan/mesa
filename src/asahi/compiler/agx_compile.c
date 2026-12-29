@@ -334,6 +334,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"scswait", AGX_G15_LAT_SCSWAIT, "G15: a load of the ray unit's SCS memory waited for at its first reader (agx3_wait_tile_loads)"},
    {"raylat", AGX_G15_LAT_RAYLAT, "G15: the ray unit's programs ordered by every instruction's latency (agx_pressure_schedule)"},
    {"raylive", AGX_G15_LAT_RAYLIVE, "G15: a value held over a ray is made again behind it where constants, uniforms, the invocation's place and what is held anyway make it (agx_nir_remake_past_rays)"},
+   {"records", AGX_G15_LAT_RECORDS, "G15: a loop whose records lie in their buffer whole or not at all asks once a record, behind one test before it (agx_nir_opt_records)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -5782,6 +5783,7 @@ agx_create_block(agx_context *ctx)
 
    /* This is conservative, TODO: divergence analysis */
    blk->divergent = ctx->total_nesting > 0;
+   blk->cold = ctx->in_cold;
 
    util_dynarray_init(&blk->predecessors, blk);
 
@@ -5815,6 +5817,21 @@ emit_block(agx_context *ctx, nir_block *block)
 
 static agx_block *emit_cf_list(agx_context *ctx, struct exec_list *list);
 
+/* The blocks of one side of an if; those of a test of records that fails are
+ * cold */
+static agx_block *
+emit_side(agx_context *ctx, struct exec_list *list)
+{
+   bool in_cold = ctx->in_cold;
+   if (ctx->out->record_loops)
+      ctx->in_cold |= agx_nir_is_cold(
+         exec_node_data(nir_cf_node, exec_list_get_head(list), node));
+
+   agx_block *start = emit_cf_list(ctx, list);
+   ctx->in_cold = in_cold;
+   return start;
+}
+
 static void
 emit_if(agx_context *ctx, nir_if *nif)
 {
@@ -5831,14 +5848,14 @@ emit_if(agx_context *ctx, nir_if *nif)
    uint16_t waited = ctx->already_pixel_waited;
 
    /* Emit the two subblocks. */
-   agx_block *if_block = emit_cf_list(ctx, &nif->then_list);
+   agx_block *if_block = emit_side(ctx, &nif->then_list);
    agx_block *end_then = ctx->current_block;
    uint16_t waited_then = ctx->already_pixel_waited;
 
    _b.cursor = agx_after_block(ctx->current_block);
    ctx->already_pixel_waited = waited;
 
-   agx_block *else_block = emit_cf_list(ctx, &nif->else_list);
+   agx_block *else_block = emit_side(ctx, &nif->else_list);
    agx_block *end_else = ctx->current_block;
    ctx->already_pixel_waited &= waited_then;
 
@@ -6847,12 +6864,21 @@ agx_agrees_on_position(const nir_shader *nir, const struct agx_shader_key *key)
 static void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                  uint8_t *ts_count, uint8_t *ss_count, bool g15, bool agrees,
-                 bool rt_kernel, bool *ahead)
+                 bool rt_kernel, bool *ahead, unsigned *records)
 {
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
 
    agx_optimize_loop_nir(nir);
+
+   /* Before the vectorizer: the words of a record are not apart any more */
+   if (*records) {
+      bool versioned = false;
+      NIR_PASS(versioned, nir, agx_nir_opt_records, records);
+
+      if (versioned)
+         agx_optimize_loop_nir(nir);
+   }
 
    if (g15 && (agx_g15_cf() & AGX_G15_CF_UNSWITCH)) {
       /* The two loops' other flags once the sides not taken are gone */
@@ -7202,6 +7228,16 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
 
    NIR_PASS(_, nir, nir_opt_sink, move_all);
    NIR_PASS(_, nir, nir_opt_move, move_all);
+
+   /* After the constant program took what it takes; the copies below drop what
+    * nothing reads then */
+   if (*records) {
+      bool remade = false;
+      NIR_PASS(remade, nir, agx_nir_remake_cold);
+
+      if (remade)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    if (g15 && nir->info.stage == MESA_SHADER_FRAGMENT) {
       nir_divergence_analysis(nir);
@@ -8640,7 +8676,7 @@ agx_loop_gathers(nir_shader *nir, bool *reads)
 static void
 agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
                             struct agx_shader_part *out, bool no_preamble,
-                            bool *remade, bool *ahead)
+                            bool *remade, bool *ahead, unsigned *records)
 {
    agx_compiler_debug = agx_get_compiler_debug();
    struct agx_shader_info *info = &out->info;
@@ -8798,13 +8834,17 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
             nir_metadata_control_flow, NULL);
 
    info->push_count = key->reserved_preamble;
+   info->record_loops = 0;
    bool preamble = !key->secondary && !no_preamble;
    agx_optimize_nir(
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,
       (!preamble || !key->promote_textures) ? NULL : &info->texture_state_count,
       (!preamble || !key->promote_textures) ? NULL : &info->sampler_state_count,
       key->dev.gpu_generation >= 15, agx_agrees_on_position(nir, key),
-      key->rt_kernel, ahead);
+      key->rt_kernel, ahead, records);
+
+   if (*records)
+      info->record_loops = agx_nir_count_cold(nir);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        key->dev.gpu_generation >= 15 && agx_one_sample_g15(key)) {
@@ -9009,7 +9049,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
 static bool
 agx_keep_reads_ahead(nir_shader *nir, struct agx_shader_key *key,
                      struct agx_shader_part *out, bool no_preamble,
-                     bool *remade)
+                     bool *remade, unsigned records)
 {
    const struct agx2_stats *with = &out->info.stats;
 
@@ -9019,7 +9059,8 @@ agx_keep_reads_ahead(nir_shader *nir, struct agx_shader_key *key,
    struct agx_shader_part part;
    const struct agx2_stats *without = &part.info.stats;
    bool ahead = false;
-   agx_compile_shader_nir_impl(nir, key, &part, no_preamble, remade, &ahead);
+   agx_compile_shader_nir_impl(nir, key, &part, no_preamble, remade, &ahead,
+                               &records);
 
    /* The preamble is made before the reads move */
    assert(!part.info.preamble_too_big);
@@ -9035,6 +9076,52 @@ agx_keep_reads_ahead(nir_shader *nir, struct agx_shader_key *key,
 
    if (!keep)
       SWAP(*out, part);
+
+   free(part.binary);
+   return keep;
+}
+
+/* AGX_G15_LAT=records: a loop's second copy takes registers and a program's
+ * stack too. That is not worth a step of the occupancy table, nor more stores
+ * to the stack and loads from it. A program with all its threads and no stack
+ * has nothing to lose. nir: the shader as it came, consumed. Returns whether
+ * the loops stay two; if not, *ahead is the other program's.
+ */
+static bool
+agx_keep_records(nir_shader *nir, struct agx_shader_key *key,
+                 struct agx_shader_part *out, bool *remade, bool allow,
+                 bool *ahead)
+{
+   const struct agx2_stats *with = &out->info.stats;
+   unsigned stack = with->spills + with->fills;
+
+   if (!out->info.preamble_too_big && !stack &&
+       with->threads == agx_occupancy_for_register_count(0).max_threads)
+      return true;
+
+   struct agx_shader_part part;
+   const struct agx2_stats *without = &part.info.stats;
+   unsigned records = 0;
+   bool moved = allow;
+   agx_compile_shader_nir_impl(nir, key, &part, false, remade, &moved,
+                               &records);
+
+   bool keep = part.info.preamble_too_big && !out->info.preamble_too_big;
+
+   if (part.info.preamble_too_big == out->info.preamble_too_big) {
+      keep = with->threads >= without->threads &&
+             stack <= without->spills + without->fills;
+   }
+
+   if (agx_should_dump(nir, AGX_DBG_SHADERS)) {
+      printf("Records: of the last two programs the %s is kept\n\n",
+             keep ? "first" : "second");
+   }
+
+   if (!keep) {
+      SWAP(*out, part);
+      *ahead = moved;
+   }
 
    free(part.binary);
    return keep;
@@ -9061,14 +9148,34 @@ agx_compile_shader_tries(nir_shader *nir, struct agx_shader_key *key,
       copy && !nir->info.internal && (agx_g15_cf() & AGX_G15_CF_AHEAD);
    bool ahead = allow, no_preamble = false;
 
-   agx_compile_shader_nir_impl(nir, key, out, false, remade, &ahead);
+   /* In, whether loops may be made two; out, what that takes off them */
+   const unsigned allow_records =
+      copy && !nir->info.internal && (agx_g15_latency() & AGX_G15_LAT_RECORDS)
+         ? 1
+         : 0;
+   unsigned records = allow_records;
+
+   agx_compile_shader_nir_impl(nir, key, out, false, remade, &ahead, &records);
+
+   if (records) {
+      nir_shader *again = nir_shader_clone(NULL, copy);
+
+      if (agx_keep_records(again, key, out, remade, allow, &ahead)) {
+         ralloc_free(again);
+      } else {
+         nir_shader_replace(nir, again);
+         records = 0;
+      }
+   }
 
    if (out->info.preamble_too_big) {
       nir_shader *again = allow ? nir_shader_clone(NULL, copy) : copy;
 
       ahead = allow;
       no_preamble = true;
-      agx_compile_shader_nir_impl(again, key, out, true, remade, &ahead);
+      records = 0;
+      agx_compile_shader_nir_impl(again, key, out, true, remade, &ahead,
+                                  &records);
 
       if (again == copy)
          copy = NULL;
@@ -9077,7 +9184,8 @@ agx_compile_shader_tries(nir_shader *nir, struct agx_shader_key *key,
       nir_shader_replace(nir, again);
    }
 
-   if (ahead && !agx_keep_reads_ahead(copy, key, out, no_preamble, remade)) {
+   if (ahead &&
+       !agx_keep_reads_ahead(copy, key, out, no_preamble, remade, records)) {
       ahead = false;
       nir_shader_replace(nir, copy);
       copy = NULL;
