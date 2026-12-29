@@ -148,6 +148,9 @@ bool agx_tilebuffer_supports_mask(struct agx_tilebuffer_layout *tib,
 
 void agx_tilebuffer_pack_usc(struct agx_tilebuffer_layout *tib);
 
+uint32_t agx_tilebuffer_mark_units(const struct agx_tilebuffer_layout *tib,
+                                   uint32_t written, bool *split);
+
 #ifdef __cplusplus
 } /* extern C */
 #endif
