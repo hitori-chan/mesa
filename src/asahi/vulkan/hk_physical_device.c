@@ -1813,8 +1813,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
    unsigned st_idx = 0;
-   pdev->syncobj_sync_type = vk_drm_syncobj_get_type(fd);
-   pdev->sync_types[st_idx++] = &pdev->syncobj_sync_type;
+   hk_sync_type_init(&pdev->syncobj_sync_type, vk_drm_syncobj_get_type(fd));
+   pdev->sync_types[st_idx++] = &pdev->syncobj_sync_type.vk;
    pdev->sync_types[st_idx++] = NULL;
    assert(st_idx <= ARRAY_SIZE(pdev->sync_types));
    pdev->vk.supported_sync_types = pdev->sync_types;

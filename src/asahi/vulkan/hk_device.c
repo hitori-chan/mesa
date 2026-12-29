@@ -90,6 +90,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"nostcomp",  HK_PERF_NOSTCOMP, "G15: a colour target that shaders write stays uncompressed whatever hk_compress_storage_targets says"},
    {"stcompall", HK_PERF_STCOMPALL, "G15: such a target compresses in every application, whatever its size, from its first render"},
    {"clearwait", HK_PERF_CLEARWAIT, "G15: a render's vertex stage waits for the driver's own fast clears before it, as its fragment stage does"},
+   {"nosemdep",  HK_PERF_NOSEMDEP, "G15: a semaphore of the queue's own work holds no vertex stage"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

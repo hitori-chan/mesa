@@ -499,7 +499,7 @@ hk_first_scope(VkPipelineStageFlags2 src)
 }
 
 /* A second scope: its stages and those logically later */
-static VkPipelineStageFlags2
+VkPipelineStageFlags2
 hk_second_scope(VkPipelineStageFlags2 dst)
 {
    if (dst & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
@@ -552,6 +552,13 @@ hk_fragment_side(VkPipelineStageFlags2 dst)
                     VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
                     VK_PIPELINE_STAGE_2_HOST_BIT |
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+}
+
+bool
+hk_reaches_vertex_stage(VkPipelineStageFlags2 dst)
+{
+   return !hk_fragment_side(dst) &&
+          hk_render_stages(dst, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 }
 
 /*

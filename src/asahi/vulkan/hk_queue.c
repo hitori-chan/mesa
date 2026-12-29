@@ -32,6 +32,7 @@
 #include "hk_image_view.h"
 #include "hk_marks.h"
 #include "hk_physical_device.h"
+#include "hk_sync.h"
 
 #include <xf86drm.h>
 #include "util/bitset.h"
@@ -1739,6 +1740,83 @@ hk_queue_head(struct hk_queue *queue, const struct hk_cmd_buffer *cmd)
    return (dep ? HK_HEAD_DEP : 0) | (soft ? HK_HEAD_SOFT : 0);
 }
 
+/* The device's queue in struct hk_sync, neither HK_SYNC_UNKNOWN nor
+ * HK_SYNC_MANY */
+static uint32_t
+hk_queue_sync_id(const struct hk_queue *queue)
+{
+   assert(queue->vk.index_in_family < 0x100);
+   return ((queue->vk.queue_family_index + 1) << 8) | queue->vk.index_in_family;
+}
+
+/*
+ * G15: the semaphores of this queue's own work that a submission waits for, as
+ * a barrier before its first command buffer. The kernel orders another queue's
+ * job before both stages of the first render, but of the queue's own it lets
+ * an overlapping vertex stage pass earlier renders.
+ *
+ * Its first scope is all the queue ran before the signal, its writes included,
+ * whatever the barriers since made available. So a wait into the vertex stage
+ * is a dependency on memory (tail_dep), as a barrier with a write on its
+ * source side is: the next render waits if a shader stored or an attachment
+ * was linear since a render last waited, or if its vertex side accesses images
+ * or stores, which tail_soft alone would ask and tail_dep does too; if neither,
+ * the dependency stays pending as one through images (vertex_dep_pending).
+ *
+ * A wait into later stages alone, or compute's, leaves the vertex stage free,
+ * but those writes are available to these stages (avail): a barrier from one
+ * of them to the vertex stage chains to them (hk_queue_head).
+ *
+ * Without a render in the submission both stay for the next one, as what
+ * command buffers without one leave does.
+ */
+static void
+hk_queue_take_waits(struct hk_device *dev, struct hk_queue *queue,
+                    const struct vk_queue_submit *submit)
+{
+   if (HK_PERF(dev, NOSEMDEP))
+      return;
+
+   for (unsigned i = 0; i < submit->wait_count; ++i) {
+      const struct vk_sync_wait *wait = &submit->waits[i];
+
+      if (!hk_sync_may_be_own(wait->sync, hk_queue_sync_id(queue)))
+         continue;
+
+      if (hk_reaches_vertex_stage(wait->stage_mask))
+         queue->tail_dep = true;
+      else
+         queue->avail |= hk_second_scope(wait->stage_mask);
+   }
+}
+
+/*
+ * Before a submission's semaphores are signalled: by this queue. One without a
+ * command signals the queue's timeline, and with it what it and those like it
+ * before waited for: a fence of the queue that then waits for this one's
+ * semaphore may be among them, as no job of this queue's stands between.
+ */
+static void
+hk_queue_give_signals(struct hk_queue *queue,
+                      const struct vk_queue_submit *submit, bool empty)
+{
+   uint32_t id = hk_queue_sync_id(queue);
+
+   if (!empty)
+      queue->hands_on = false;
+
+   for (unsigned i = 0; empty && i < submit->wait_count; ++i) {
+      const struct vk_sync *sync = submit->waits[i].sync;
+
+      queue->hands_on |= !hk_sync_is_of(sync, id);
+   }
+
+   for (unsigned i = 0; i < submit->signal_count; ++i) {
+      hk_sync_signalled(submit->signals[i].sync,
+                        queue->hands_on ? HK_SYNC_MANY : id);
+   }
+}
+
 static void
 hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
                struct hk_cs *merged)
@@ -2156,6 +2234,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    perf_debug_dev(&dev->dev,
                   "Submitting %u control streams (%u command buffers)",
                   command_count, submit->command_buffer_count);
+
+   hk_queue_take_waits(dev, queue, submit);
+   hk_queue_give_signals(queue, submit, command_count == 0);
 
    if (command_count == 0) {
       /* A command buffer with barriers alone has no stream, and the next render

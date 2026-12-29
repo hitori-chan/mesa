@@ -93,6 +93,11 @@ struct hk_queue {
    VkPipelineStageFlags2 avail;
    uint8_t head_carry;
 
+   /* Since the last submission with a command, one without waited for what may
+    * be another queue's work: the queue's timeline, which the next one without
+    * hands on to its semaphores, stands for that too (hk_queue_give_signals) */
+   bool hands_on;
+
    /* G15: compute work no later render has waited for, a report behind a
     * render not counted */
    bool compute_pending;
