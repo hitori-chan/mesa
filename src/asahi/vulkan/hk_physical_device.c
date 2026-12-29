@@ -24,6 +24,7 @@
 #include "hk_image.h"
 #include "hk_image_view.h"
 #include "hk_instance.h"
+#include "hk_marks.h"
 #include "hk_private.h"
 #include "hk_shader.h"
 #include "hk_wsi.h"
@@ -173,7 +174,8 @@ hk_get_device_extensions(const struct agx_device *dev,
       .KHR_swapchain_mutable_format = true,
 #endif
       .KHR_synchronization2 = true,
-      .KHR_unified_image_layouts = true,
+      /* A storage target's compression follows its layouts (hk_marks.h) */
+      .KHR_unified_image_layouts = !hk_storage_targets_compress(dev, instance),
       .KHR_uniform_buffer_standard_layout = true,
       .KHR_variable_pointers = true,
       .KHR_vertex_attribute_divisor = true,
@@ -784,13 +786,15 @@ hk_get_device_features(
 
       /* VK_KHR_unified_image_layouts: every layout is one on hk (compression
        * is chosen by usage when the image is made, and a barrier acts on
-       * ZERO_INITIALIZED alone)
+       * ZERO_INITIALIZED alone) unless storage targets compress
        */
-      .unifiedImageLayouts = true,
+      .unifiedImageLayouts = supported_extensions->KHR_unified_image_layouts,
       /* The decode pictures are linear NV12 as the AVD writes them, and the
        * decode path reads no image layout
        */
-      .unifiedImageLayoutsVideo = supported_extensions->KHR_video_queue,
+      .unifiedImageLayoutsVideo =
+         supported_extensions->KHR_unified_image_layouts &&
+         supported_extensions->KHR_video_queue,
 
       /* VK_KHR_video_decode_vp9 */
       .videoDecodeVP9 = supported_extensions->KHR_video_decode_vp9,
