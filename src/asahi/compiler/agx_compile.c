@@ -333,6 +333,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"turns",  AGX_G15_LAT_TURNS, "G15: a loop whose subgroup takes turns by a value (x == readFirstInvocation(x)) runs every invocation's own in each pass (agx_nir_opt_turns)"},
    {"scswait", AGX_G15_LAT_SCSWAIT, "G15: a load of the ray unit's SCS memory waited for at its first reader (agx3_wait_tile_loads)"},
    {"raylat", AGX_G15_LAT_RAYLAT, "G15: the ray unit's programs ordered by every instruction's latency (agx_pressure_schedule)"},
+   {"raylive", AGX_G15_LAT_RAYLIVE, "G15: a value held over a ray is made again behind it where constants, uniforms, the invocation's place and what is held anyway make it (agx_nir_remake_past_rays)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -4815,6 +4816,30 @@ agx_ishl_of_low_bits(agx_builder *b, nir_alu_instr *shl, nir_alu_src **x,
    return false;
 }
 
+/* The root that source i of an add takes the multiply of (agx_try_sqrt_add),
+ * perhaps through a negate. alone: only where nothing else reads either. */
+static nir_alu_instr *
+sqrt_add_root(nir_alu_instr *add, unsigned i, bool alone, bool *neg)
+{
+   const unsigned fixed = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
+   nir_alu_instr *root = nir_src_as_alu(add->src[i].src);
+
+   if (add->op != nir_op_fadd || add->def.bit_size != 32 ||
+       (add->fp_math_ctrl & fixed))
+      return NULL;
+
+   *neg = root && root->op == nir_op_fneg &&
+          (!alone || list_is_singular(&root->def.uses));
+   if (*neg)
+      root = nir_src_as_alu(root->src[0].src);
+
+   if (!root || root->op != nir_op_fsqrt || (root->fp_math_ctrl & fixed) ||
+       (alone && !list_is_singular(&root->def.uses)))
+      return NULL;
+
+   return root;
+}
+
 /*
  * AGX_G15_CF=sqrtadd: sqrt(x) + c, the root read by the add alone. A root is x
  * times its reciprocal root (0 at 0), so the add takes that multiply. x lives
@@ -4824,26 +4849,17 @@ agx_ishl_of_low_bits(agx_builder *b, nir_alu_instr *shl, nir_alu_src **x,
 static agx_instr *
 agx_try_sqrt_add(agx_builder *b, nir_alu_instr *add, agx_index dst)
 {
-   const unsigned fixed = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
-
    if (b->shader->key->dev.gpu_generation < 15 ||
-       !(agx_g15_cf() & AGX_G15_CF_SQRTADD) || add->def.bit_size != 32 ||
-       (add->fp_math_ctrl & fixed) || b->shader->key->places_vertices ||
+       !(agx_g15_cf() & AGX_G15_CF_SQRTADD) ||
+       b->shader->key->places_vertices ||
        !mesa_shader_stage_is_compute(b->shader->stage))
       return NULL;
 
    for (unsigned i = 0; i < 2; i++) {
-      nir_alu_instr *root = nir_src_as_alu(add->src[i].src);
-      nir_alu_instr *neg = NULL;
+      bool neg;
+      nir_alu_instr *root = sqrt_add_root(add, i, true, &neg);
 
-      if (root && root->op == nir_op_fneg &&
-          list_is_singular(&root->def.uses)) {
-         neg = root;
-         root = nir_src_as_alu(neg->src[0].src);
-      }
-
-      if (!root || root->op != nir_op_fsqrt ||
-          !list_is_singular(&root->def.uses) || (root->fp_math_ctrl & fixed))
+      if (!root)
          continue;
 
       agx_index x = agx_alu_src_index(b, root->src[0]);
@@ -4853,6 +4869,97 @@ agx_try_sqrt_add(agx_builder *b, nir_alu_instr *add, agx_index dst)
    }
 
    return NULL;
+}
+
+/* A conversion to fewer bits reads it, perhaps through a saturate
+ * (agx_optimizer_fmov_rev) */
+static bool
+read_at_fewer_bits(const nir_def *def)
+{
+   nir_foreach_use(src, def) {
+      nir_instr *instr = nir_src_use_instr(src);
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      switch (alu->op) {
+      case nir_op_f2f16:
+      case nir_op_f2f16_rtne:
+      case nir_op_f2f16_rtz:
+      case nir_op_f2fmp:
+         return true;
+      case nir_op_fsat:
+         if (read_at_fewer_bits(&alu->def))
+            return true;
+         break;
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
+/* An add that would take the root's multiply reads it, perhaps through a
+ * negate (agx_try_sqrt_add) */
+static bool
+read_by_sqrt_add(const nir_def *def)
+{
+   nir_foreach_use(src, def) {
+      nir_instr *instr = nir_src_use_instr(src);
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      bool neg;
+
+      if (alu->op == nir_op_fneg && read_by_sqrt_add(&alu->def))
+         return true;
+
+      for (unsigned i = 0; alu->op == nir_op_fadd && i < 2; ++i) {
+         if (alu->src[i].src.ssa == def && sqrt_add_root(alu, i, false, &neg))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+/*
+ * The folds that take a value into its reader or the reader into it only where
+ * nothing else reads it, and that leave out a rounding: its reader's bits hang
+ * on how many readers it has. A pass that runs behind the algebraic ones and
+ * gives a value readers or takes some asks here, for each value as it finds it,
+ * and leaves those of one reader with one and the others with more. A new fold
+ * of that kind goes in here; FoldsWhenAlone.EveryFoldIsKnown finds one that is
+ * not. A saturate at the same size folds as well, to the same bits.
+ */
+bool
+agx_folds_when_alone(const nir_def *def)
+{
+   nir_instr *instr = nir_def_instr((nir_def *)def);
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_ddx:
+      case nir_intrinsic_ddx_coarse:
+      case nir_intrinsic_ddx_fine:
+      case nir_intrinsic_ddy:
+      case nir_intrinsic_ddy_coarse:
+      case nir_intrinsic_ddy_fine:
+         return read_at_fewer_bits(def);
+      default:
+         return false;
+      }
+   }
+
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_op op = nir_instr_as_alu(instr)->op;
+   return nir_alu_type_get_base_type(nir_op_infos[op].output_type) ==
+             nir_type_float &&
+          (read_at_fewer_bits(def) || read_by_sqrt_add(def));
 }
 
 static agx_instr *
@@ -7681,6 +7788,7 @@ agx_should_dump(nir_shader *nir, unsigned agx_dbg_bit)
 #define AGX_WITHOUT_LOWER_TIER (1 << 0)
 #define AGX_WITHOUT_MOTION     (1 << 1)
 #define AGX_KEEP_MOTION        (1 << 2)
+#define AGX_WITHOUT_STACK      (1 << 3)
 
 struct agx_again {
    /* What a compile asks of the next, 0 when its program stands */
@@ -7688,22 +7796,21 @@ struct agx_again {
 
    /* The threads the loop motion left, for the compile without it to beat */
    unsigned motion_threads;
+
+   /* The halves left free of early reads, for a kernel that waits for rays to
+    * have no stack */
+   unsigned less;
 };
 
-static unsigned
-agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
-                              struct agx_shader_key *key,
-                              struct util_dynarray *binary,
-                              struct agx_shader_info *out, unsigned without,
-                              struct agx_again *again,
-                              unsigned preamble_halfregs)
+/* A function's instructions, optimized, before its registers matter */
+agx_context *
+agx_translate_function(nir_shader *nir, nir_function_impl *impl,
+                       struct agx_shader_key *key, struct agx_shader_info *out)
 {
    nir_index_blocks(impl);
    nir_index_ssa_defs(impl);
 
    agx_context *ctx = rzalloc(NULL, agx_context);
-   ctx->early_own_tier = without & AGX_WITHOUT_LOWER_TIER;
-   ctx->preamble_halfregs = preamble_halfregs;
    ctx->nir = nir;
    ctx->is_preamble = impl->function->is_preamble;
    ctx->out = out;
@@ -7770,6 +7877,22 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
          AGX_PASS(ctx, agx_opt_promote_constants);
       }
    }
+
+   return ctx;
+}
+
+static unsigned
+agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
+                              struct agx_shader_key *key,
+                              struct util_dynarray *binary,
+                              struct agx_shader_info *out, unsigned without,
+                              struct agx_again *again,
+                              unsigned preamble_halfregs)
+{
+   agx_context *ctx = agx_translate_function(nir, impl, key, out);
+   ctx->early_own_tier = without & AGX_WITHOUT_LOWER_TIER;
+   ctx->early_less = again ? again->less : 0;
+   ctx->preamble_halfregs = preamble_halfregs;
 
    /* For correctness, lower uniform sources after copyprop (for correctness,
     * as copyprop creates uniform sources). To keep register pressure in
@@ -7850,6 +7973,21 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
        (spills || threads <= again->motion_threads)) {
       again->without = AGX_KEEP_MOTION;
       again->motion_threads = 0;
+      ralloc_free(ctx);
+      return 0;
+   }
+
+   /* AGX_G15_LAT=raylive: the registers that values remade behind a ray leave
+    * free are filled with early reads, by the scheduler's count, which has
+    * neither the allocator's reserve nor the holes behind vec3s: of Cyberpunk
+    * 2077's reflections (9832 instructions) four such reads in flight took 4
+    * halves too many. A stack slows every ray of the kernel (spec
+    * ray-tracing.md), so one whose own order fits is ordered again with that
+    * much less for them. */
+   if (again && !again->less && ctx->out->ray_held && ctx->own_fits &&
+       ctx->scratch_size_B > ctx->spill_base_B) {
+      again->without = AGX_WITHOUT_STACK;
+      again->less = MAX2(ctx->over_file, 4);
       ralloc_free(ctx);
       return 0;
    }
@@ -8305,7 +8443,7 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    unsigned offset, without = 0, with_motion = 0;
 
    /* Each cause asks once at most, but fitspill once with the loop motion and
-    * once without, where the early issue may fit: five compiles at most */
+    * once without, where the early issue may fit: six compiles at most */
    do {
       *out = before;
       again.without = 0;
@@ -8513,10 +8651,18 @@ agx_loop_gathers(nir_shader *nir, bool *reads)
    return gathers;
 }
 
+/* AGX_G15_LAT=raylive: a client's rays gained nothing below 16 half registers
+ * held, and 15 to 20 % from 80 to 16; what lies between is not measured */
+#define AGX_G15_LEAST_HELD 32
+
+/* and the instructions under which a program that it changed is always compared
+ * with the one without it (agx_compile_shader_nir) */
+#define AGX_G15_SHORT_RAYS 14000
+
 static void
 agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
                             struct agx_shader_part *out, bool no_preamble,
-                            bool *ahead)
+                            bool *remade, bool *ahead)
 {
    agx_compiler_debug = agx_get_compiler_debug();
    struct agx_shader_info *info = &out->info;
@@ -8713,6 +8859,18 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
    }
 
+   /* Behind every pass that merges equal values. remade: NULL, not at all;
+    * else set where it changes anything, and left as it was where not. */
+   if (remade) {
+      bool progress = false;
+      NIR_PASS(progress, nir, agx_nir_remake_past_rays, AGX_G15_LEAST_HELD,
+               &info->ray_held, &info->ray_left);
+      if (progress) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         *remade = true;
+      }
+   }
+
    /* The passes that move reads out of their ifs are done */
    if (agx_marks_unread_phis(key))
       agx_nir_mark_unread_phis(nir);
@@ -8872,7 +9030,8 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
  */
 static bool
 agx_keep_reads_ahead(nir_shader *nir, struct agx_shader_key *key,
-                     struct agx_shader_part *out, bool no_preamble)
+                     struct agx_shader_part *out, bool no_preamble,
+                     bool *remade)
 {
    const struct agx2_stats *with = &out->info.stats;
 
@@ -8882,7 +9041,7 @@ agx_keep_reads_ahead(nir_shader *nir, struct agx_shader_key *key,
    struct agx_shader_part part;
    const struct agx2_stats *without = &part.info.stats;
    bool ahead = false;
-   agx_compile_shader_nir_impl(nir, key, &part, no_preamble, &ahead);
+   agx_compile_shader_nir_impl(nir, key, &part, no_preamble, remade, &ahead);
 
    /* The preamble is made before the reads move */
    assert(!part.info.preamble_too_big);
@@ -8903,9 +9062,12 @@ agx_keep_reads_ahead(nir_shader *nir, struct agx_shader_key *key,
    return keep;
 }
 
-void
-agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
-                       struct agx_shader_part *out)
+/* The compile and its second tries. remade: NULL, what is held over a ray is
+ * not made again; else set where any of them did. nir becomes the kept
+ * program's. Returns whether its reads moved over an if. */
+static bool
+agx_compile_shader_tries(nir_shader *nir, struct agx_shader_key *key,
+                         struct agx_shader_part *out, bool *remade)
 {
    /* G15: a preamble cannot spill (agx_ra). When one needs more registers
     * than G15 has (a long uniform computation, as fp64 builtins), compile
@@ -8921,14 +9083,14 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
       copy && !nir->info.internal && (agx_g15_cf() & AGX_G15_CF_AHEAD);
    bool ahead = allow, no_preamble = false;
 
-   agx_compile_shader_nir_impl(nir, key, out, false, &ahead);
+   agx_compile_shader_nir_impl(nir, key, out, false, remade, &ahead);
 
    if (out->info.preamble_too_big) {
       nir_shader *again = allow ? nir_shader_clone(NULL, copy) : copy;
 
       ahead = allow;
       no_preamble = true;
-      agx_compile_shader_nir_impl(again, key, out, true, &ahead);
+      agx_compile_shader_nir_impl(again, key, out, true, remade, &ahead);
 
       if (again == copy)
          copy = NULL;
@@ -8937,10 +9099,79 @@ agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
       nir_shader_replace(nir, again);
    }
 
-   if (ahead && !agx_keep_reads_ahead(copy, key, out, no_preamble)) {
+   if (ahead && !agx_keep_reads_ahead(copy, key, out, no_preamble, remade)) {
       ahead = false;
       nir_shader_replace(nir, copy);
       copy = NULL;
+   }
+
+   ralloc_free(copy);
+   return ahead;
+}
+
+static bool
+agx_waits_for_rays(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+            if (op == nir_intrinsic_intersect_ray_agx ||
+                op == nir_intrinsic_continue_ray_agx)
+               return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+void
+agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
+                       struct agx_shader_part *out)
+{
+   /* AGX_G15_LAT=raylive: what is made again behind a ray may take more
+    * registers there than it frees over it. A program that stores and fills
+    * more for it is compiled as with the switch off, from a copy.
+    *
+    * 25 of Cyberpunk 2077's 39 kernels with rays use their stack with the pass
+    * and without, and to compile them all twice took 47 % longer for its 48 ray
+    * pipelines. So it is asked of a program with few accesses, which might have
+    * none, and of a short one whatever it has: its own scratch, hit attributes,
+    * counts among them and hides what the pass adds. Short is the most that
+    * adds 1 % to those pipelines' time; the next longer kernel makes it 1.7 %.
+    * Of the 19 kernels not asked, 18 have fewer accesses with the pass, up to
+    * 18 %, and one has 0.5 % more.
+    */
+   bool remake = key->dev.gpu_generation >= 15 && !key->secondary &&
+                 (agx_g15_latency() & AGX_G15_LAT_RAYLIVE) &&
+                 agx_waits_for_rays(nir);
+   nir_shader *copy = remake ? nir_shader_clone(NULL, nir) : NULL;
+   bool remade = false;
+   bool ahead =
+      agx_compile_shader_tries(nir, key, out, remake ? &remade : NULL);
+   const struct agx2_stats *with = &out->info.stats;
+
+   unsigned stack = with->spills + with->fills;
+
+   if (remade && stack &&
+       (stack < with->instrs / 32 || with->instrs < AGX_G15_SHORT_RAYS)) {
+      struct agx_shader_part part;
+      const struct agx2_stats *without = &part.info.stats;
+      bool ahead_without = agx_compile_shader_tries(copy, key, &part, NULL);
+
+      if (with->scratch > without->scratch ||
+          stack > without->spills + without->fills) {
+         SWAP(*out, part);
+         ahead = ahead_without;
+         nir_shader_replace(nir, copy);
+         copy = NULL;
+      }
+
+      free(part.binary);
    }
 
    /* Once a shader, of the program that is kept */

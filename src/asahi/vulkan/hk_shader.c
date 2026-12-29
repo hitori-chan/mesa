@@ -3793,6 +3793,11 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    if (lock)
       simple_mtx_unlock(lock);
 
+   if (shader->b.info.ray_held) {
+      perf_debug_dev(&dev->dev, "Past the rays: %u halves held over one, %u left",
+                     shader->b.info.ray_held, shader->b.info.ray_left);
+   }
+
    shader->code_ptr = shader->b.binary;
    shader->code_size = shader->b.info.binary_size;
 

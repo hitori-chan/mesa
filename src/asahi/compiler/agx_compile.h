@@ -161,6 +161,10 @@ struct agx_shader_info {
     * the latencies, for the driver to tell */
    unsigned latency_blocks;
 
+   /* AGX_G15_LAT=raylive: the half registers held over a ray at most, and what
+    * is left of them, for the driver to tell */
+   unsigned ray_held, ray_left;
+
    /* G15: the pixel fences (wait_pix masks) the shader waits on. A fragment
     * program signals them at its end, and its entry program releases all the
     * others (demo15's fragment shader waits 0x20C and signals it, its entry
