@@ -578,11 +578,14 @@ typedef struct {
    /* G15, AGX_G15_LAT=fitspill: early_own_tier keeps the early issue within
     * the program's own occupancy tier (agx_pressure_schedule), which sets
     * early_past_own when its budget went past that tier in a program whose
-    * pressure fits the registers. A ray-unit program that AGX_G15_LAT=raylat
-    * ordered sets it too, and early_own_tier leaves that order out.
+    * pressure fits the registers. ray_ordered says that AGX_G15_LAT=raylat
+    * ordered a block of a ray-unit program, and ray_unordered leaves that order
+    * out. agx_without_to_fit takes both from a program that spills.
     */
    bool early_own_tier;
    bool early_past_own;
+   bool ray_ordered;
+   bool ray_unordered;
 
    /* G15, AGX_G15_LAT=raylive: the halves that the allocator needed over the
     * registers (agx_ra), whether the program's own pressure was within them,
@@ -1173,6 +1176,16 @@ agx_builder_insert(agx_cursor *cursor, agx_instr *I)
 
 bool agx_instr_accepts_uniform(enum agx_opcode op, unsigned src_index,
                                unsigned value, enum agx_size size);
+
+/* What a program is compiled again without (agx_compile_function_nir);
+ * AGX_KEEP_MOTION: with the loop motion after all, asked for no more */
+#define AGX_WITHOUT_LOWER_TIER (1 << 0)
+#define AGX_WITHOUT_MOTION     (1 << 1)
+#define AGX_KEEP_MOTION        (1 << 2)
+#define AGX_WITHOUT_STACK      (1 << 3)
+#define AGX_WITHOUT_RAY_ORDER  (1 << 4)
+
+unsigned agx_without_to_fit(const agx_context *ctx);
 
 agx_context *agx_translate_function(nir_shader *nir, nir_function_impl *impl,
                                     struct agx_shader_key *key,

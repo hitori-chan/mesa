@@ -685,7 +685,7 @@ live_out_size(agx_block *block, const BITSET_WORD *thru, const uint8_t *size)
 /* The registers such an order may take, in halves, the table base pairs'
  * among them: the unit's programs have 128, and vectors leave holes. One that
  * the allocator spills all the same is compiled again without the order
- * (early_past_own): it has no stack, and the driver would refuse it. */
+ * (ray_ordered): it has no stack, and the driver would refuse it. */
 #define RAY_HALFREGS 104
 
 static bool
@@ -1702,7 +1702,7 @@ agx_pressure_schedule(agx_context *ctx)
                  (agx_g15_latency() & AGX_G15_LAT_PLEVEL);
    bool mlevel = early_tex && !ctx->is_preamble &&
                  (agx_g15_latency() & AGX_G15_LAT_MLEVEL);
-   bool raylat = early_tex && ctx->key->ray_program && !ctx->early_own_tier &&
+   bool raylat = early_tex && ctx->key->ray_program && !ctx->ray_unordered &&
                  (agx_g15_latency() & AGX_G15_LAT_RAYLAT);
    signed ray_halfregs =
       RAY_HALFREGS - (ctx->g15_tex_base ? AGX_G15_TEX_BASE_REG + 8 : 0);
@@ -1848,7 +1848,7 @@ agx_pressure_schedule(agx_context *ctx)
             if (time > 1 &&
                 schedule_by_level(ctx, block, &sctx, size, memctx, last_write,
                                   ray_halfregs, time)) {
-               ctx->early_past_own = true;
+               ctx->ray_ordered = true;
                if (ctx->out)
                   ctx->out->latency_blocks++;
             }

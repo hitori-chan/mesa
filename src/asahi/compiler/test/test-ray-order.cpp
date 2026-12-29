@@ -344,22 +344,35 @@ TEST_F(RayOrder, StaysWithinTheRegisters)
    EXPECT_LE(peak(), 88);
 }
 
-/* A program that spilled for the order is compiled again without it */
-TEST_F(RayOrder, LeavesTheOrderOutOfTheRetry)
+/* A program that spills is compiled again within its own tier, the order kept,
+ * then without the order, then no more */
+TEST_F(RayOrder, LeavesTheOrderOutOfTheLastTry)
 {
-   if (!on(AGX_G15_LAT_RAYLAT))
+   if (!on(AGX_G15_LAT_RAYLAT) || !on(AGX_G15_LAT_FITSPILL))
       GTEST_SKIP();
 
    sums(100);
    agx_pressure_schedule(ctx);
    EXPECT_TRUE(ctx->early_past_own);
+   EXPECT_TRUE(ctx->ray_ordered);
+   EXPECT_EQ(agx_without_to_fit(ctx), AGX_WITHOUT_LOWER_TIER);
 
    start();
    sums(100);
    ctx->early_own_tier = true;
    agx_pressure_schedule(ctx);
    EXPECT_FALSE(ctx->early_past_own);
+   EXPECT_TRUE(ctx->ray_ordered);
+   EXPECT_EQ(info.latency_blocks, 1);
+   EXPECT_EQ(agx_without_to_fit(ctx), AGX_WITHOUT_RAY_ORDER);
+
+   start();
+   sums(100);
+   ctx->early_own_tier = ctx->ray_unordered = true;
+   agx_pressure_schedule(ctx);
+   EXPECT_FALSE(ctx->ray_ordered);
    EXPECT_EQ(info.latency_blocks, 0);
+   EXPECT_EQ(agx_without_to_fit(ctx), 0);
 }
 
 /* The loads go out together, waited for once, before the first reader; a

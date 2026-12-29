@@ -7798,13 +7798,6 @@ agx_should_dump(nir_shader *nir, unsigned agx_dbg_bit)
       agx_validate(ctx, #pass);                                                \
    } while (0)
 
-/* What a program is compiled again without (agx_compile_function_nir);
- * AGX_KEEP_MOTION: with the loop motion after all, asked for no more */
-#define AGX_WITHOUT_LOWER_TIER (1 << 0)
-#define AGX_WITHOUT_MOTION     (1 << 1)
-#define AGX_KEEP_MOTION        (1 << 2)
-#define AGX_WITHOUT_STACK      (1 << 3)
-
 struct agx_again {
    /* What a compile asks of the next, 0 when its program stands */
    unsigned without;
@@ -7896,6 +7889,21 @@ agx_translate_function(nir_shader *nir, nir_function_impl *impl,
    return ctx;
 }
 
+/* What a program that spills is to be compiled again without, 0 when the
+ * spills are its own: first the early issue past its own tier, then the ray
+ * unit's order, which a program may keep within that tier. */
+unsigned
+agx_without_to_fit(const agx_context *ctx)
+{
+   if (!(agx_g15_latency() & AGX_G15_LAT_FITSPILL))
+      return 0;
+
+   if (ctx->early_past_own)
+      return AGX_WITHOUT_LOWER_TIER;
+
+   return ctx->ray_ordered ? AGX_WITHOUT_RAY_ORDER : 0;
+}
+
 static unsigned
 agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               struct agx_shader_key *key,
@@ -7906,6 +7914,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
 {
    agx_context *ctx = agx_translate_function(nir, impl, key, out);
    ctx->early_own_tier = without & AGX_WITHOUT_LOWER_TIER;
+   ctx->ray_unordered = without & AGX_WITHOUT_RAY_ORDER;
    ctx->early_less = again ? again->less : 0;
    ctx->preamble_halfregs = preamble_halfregs;
 
@@ -7960,9 +7969,8 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
     */
    bool spills = ctx->scratch_size_B > ctx->spill_base_B || ctx->edge_temps;
 
-   if (again && ctx->early_past_own && spills &&
-       (agx_g15_latency() & AGX_G15_LAT_FITSPILL)) {
-      again->without = AGX_WITHOUT_LOWER_TIER;
+   if (again && spills && agx_without_to_fit(ctx)) {
+      again->without = agx_without_to_fit(ctx);
       ralloc_free(ctx);
       return 0;
    }
@@ -8457,8 +8465,8 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    struct agx_again again = {0};
    unsigned offset, without = 0, with_motion = 0;
 
-   /* Each cause asks once at most, but fitspill once with the loop motion and
-    * once without, where the early issue may fit: six compiles at most */
+   /* Each cause asks once at most, but fitspill's two once with the loop motion
+    * and once without, where the early issue may fit: eight compiles at most */
    do {
       *out = before;
       again.without = 0;
