@@ -432,6 +432,41 @@ struct hk_render_registers {
    uint32_t slc_count;
 };
 
+/* rpsubset (unless HK_PERFTEST=norpsubset): a render pass instance whose
+ * attachments are some of those of the one before it in its command buffer,
+ * which may go on in that one's render with its tilebuffer layout
+ * (hk_rp_subset_offer). Offered as the pass begins, taken or left at its first
+ * draw (hk_rp_subset_decide). */
+#define HK_NO_SLOT 0xff
+
+struct hk_rp_subset {
+   /* The last stream of the pass before while the pass is offered, or NULL */
+   struct hk_cs *prev;
+
+   /* The pass's tilebuffer is laid out as the one's before, its colour
+    * attachment i at render target slot[i] (HK_NO_SLOT without a view). tib is
+    * that layout, once taken the pass's own. */
+   bool taken;
+   uint8_t slot[HK_MAX_RTS];
+   struct agx_tilebuffer_layout tib;
+
+   /* The render targets the pass leaves alone that the one before stored, which
+    * their render stores at its end: their views and steps (hk_marks.h) */
+   uint8_t rest;
+   const struct hk_image_view *views[HK_MAX_RTS];
+   uint32_t marks_step[HK_MAX_RTS];
+
+   /* Only with shaders that access no image, and what the barriers between ask
+    * (HK_RPM_ORDER_*) */
+   bool no_images;
+   uint8_t order;
+
+   /* What the pass's first stream took as one that follows the pass before, not
+    * the renders after its targets' stores (hk_cs_init_graphics) */
+   VkPipelineStageFlags2 avail_mem, avail_img;
+   bool head_live;
+};
+
 struct hk_rendering_state {
    VkRenderingFlagBits flags;
 
@@ -475,6 +510,8 @@ struct hk_rendering_state {
     * barriers between ask of the shaders (HK_RPM_ORDER_*) */
    bool merge;
    uint8_t merge_order;
+
+   struct hk_rp_subset subset;
 
    /* Depth bounds: a draw since the stream began wrote depth, so the
     * tilebuffer's copy (agx_tilebuffer_layout::depth_slot) is not it */
@@ -910,6 +947,13 @@ struct hk_cs {
    bool merge_next, merge_prev;
    uint8_t merge_order;
 
+   /* VDM, rpsubset: of a merge_prev stream, its pass is on some of the targets
+    * of the one before (struct hk_rp_subset), whose render ends with it: in
+    * that render the end-of-tile program is joined_eot, which stores the
+    * others too. subset_no_images: only if its shaders access no image. */
+   bool subset, subset_no_images;
+   struct hk_bg_eot joined_eot;
+
    /* VDM, xrpm (rpmerge across command buffers, unless
     * HK_PERFTEST=noxrpmerge): the stream is its command buffer's last and
     * ends a render pass instance the first pass of a later command buffer
@@ -932,10 +976,11 @@ struct hk_cs {
       VkPipelineStageFlags2 reach;
    } xrpm;
 
-   /* VDM: a draw's fragment shader writes memory, and reads input
-    * attachments */
+   /* VDM: a draw's fragment shader writes memory, reads input attachments, and
+    * samples, reads or writes an image */
    bool fs_stores;
    bool fs_input_attachments;
+   bool fs_images;
 
    /* VDM: the ZLS word before hk_trim_zls, and the depth and stencil
     * accesses of its pass's draws (HK_ZS_*; all of its attachments' for a
@@ -1080,6 +1125,10 @@ struct hk_rpm_state {
    uint32_t color_count, layer_count, view_mask, samples;
    uint8_t stored;
    uint8_t order;
+
+   /* rpsubset: its tilebuffer's layout, and its steps on images with marks */
+   struct agx_tilebuffer_layout tib;
+   uint32_t marks_step[HK_MAX_RTS];
 
    /* rpmerge2 (unless HK_PERFTEST=norpmerge2): the stages the
     * attachments' accesses reach through the barriers recorded since
@@ -1380,6 +1429,7 @@ void hk_rp_merge_barrier(struct hk_cmd_buffer *cmd,
 void hk_rp_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_rp_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                        bool incomplete_render_area);
+bool hk_rp_subset_admits(struct hk_cmd_buffer *cmd);
 void hk_xrpm_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info);
 void hk_xrpm_first(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    const VkRenderingInfo *info, bool incomplete_render_area);

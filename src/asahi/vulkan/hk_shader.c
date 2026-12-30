@@ -3757,6 +3757,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       NIR_PASS(_, nir, hk_lower_per_primitive_inputs, g15);
 
       shader->info.fs.writes_memory = nir->info.writes_memory;
+      shader->info.fs.accesses_images = hk_accesses_images(nir);
       shader->info.fs.reads_input_attachments =
          nir->info.fs.reads_input_attachments;
       shader->info.fs.interp.linear = nir->info.linear_varyings;

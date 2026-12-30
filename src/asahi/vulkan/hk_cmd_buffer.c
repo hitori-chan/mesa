@@ -944,21 +944,24 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
 
    fprintf(stderr,
            "hk-exp: rpmerge: joined %" PRIu64 " of %" PRIu64
-           " candidates (%" PRIu64 " after a suspension); refused: barrier %" PRIu64 " event %" PRIu64
+           " candidates (%" PRIu64
+           " after a suspension); refused: barrier %" PRIu64 " event %" PRIu64
            " pass %" PRIu64 " targets %" PRIu64 " clear %" PRIu64
            " store-none %" PRIu64 " stream %" PRIu64 " stores %" PRIu64
            " inputs %" PRIu64 " release %" PRIu64
            "; across command buffers joined %" PRIu64 " of %" PRIu64
            " candidates; refused: head %" PRIu64 " barrier %" PRIu64
-           " pass %" PRIu64 " render %" PRIu64 " release %" PRIu64 "%s\n",
+           " pass %" PRIu64 " render %" PRIu64 " release %" PRIu64
+           "; on some of the targets joined %" PRIu64 " of %" PRIu64
+           " candidates; refused: reads %" PRIu64 "%s\n",
            c[HK_RPM_JOINED], c[HK_RPM_CANDIDATE], c[HK_RPM_RESUMED],
-           c[HK_RPM_BARRIER],
-           c[HK_RPM_EVENT], c[HK_RPM_PASS], c[HK_RPM_TARGETS], c[HK_RPM_CLEAR],
-           c[HK_RPM_STORE_NONE], c[HK_RPM_STREAM], c[HK_RPM_STORES],
-           c[HK_RPM_INPUTS], c[HK_RPM_RELEASE], c[HK_RPM_XJOINED], c[HK_RPM_XCANDIDATE],
+           c[HK_RPM_BARRIER], c[HK_RPM_EVENT], c[HK_RPM_PASS],
+           c[HK_RPM_TARGETS], c[HK_RPM_CLEAR], c[HK_RPM_STORE_NONE],
+           c[HK_RPM_STREAM], c[HK_RPM_STORES], c[HK_RPM_INPUTS],
+           c[HK_RPM_RELEASE], c[HK_RPM_XJOINED], c[HK_RPM_XCANDIDATE],
            c[HK_RPM_XHEAD], c[HK_RPM_XBARRIER], c[HK_RPM_XPASS],
-           c[HK_RPM_XSTREAM], c[HK_RPM_XRELEASE],
-           final ? " (end)" : "");
+           c[HK_RPM_XSTREAM], c[HK_RPM_XRELEASE], c[HK_RPM_SUBJOINED],
+           c[HK_RPM_SUBSET], c[HK_RPM_SUBREADS], final ? " (end)" : "");
 }
 
 /* The pass that ended last is not continued by the next one */
@@ -1318,6 +1321,9 @@ hk_rp_merge_ends(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    out->layer_count = render->layer_count;
    out->view_mask = render->view_mask;
    out->samples = render->tilebuffer.nr_samples;
+   out->tib = render->tilebuffer;
+   for (unsigned i = 0; i < HK_MAX_RTS; ++i)
+      out->marks_step[i] = render->color_att[i].marks_step;
    out->stored = render->stored;
    out->order = 0;
    out->reach = HK_RPM_ATT_STAGES;
@@ -1417,6 +1423,14 @@ hk_rp_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_rpm_state st;
 
    cmd->rpm.cs = NULL;
+
+   /* rpsubset: a pass in the tiles of the one before is the last of their
+    * render: its layout is not that of a pass on its targets alone */
+   if (render->subset.taken)
+      return;
+
+   if (render->subset.prev)
+      hk_rp_merge_count(dev, HK_RPM_TARGETS);
 
    /* xrpm: vkd3d-proton suspends every pass it begins, in case the list
     * ends in it, and ends one the list goes past by resuming it with
@@ -1549,6 +1563,228 @@ hk_rp_merge_writes(const VkRenderingInfo *info)
    return writes;
 }
 
+/* Whether two attachments of the pass that ended share texels, as a pass that
+ * writes both may not have them */
+static bool
+hk_rp_merge_shares(const struct hk_rpm_state *rpm, unsigned i, unsigned j)
+{
+   const struct hk_image_view *a = rpm->views[i], *b = rpm->views[j];
+
+   if (a->vk.image != b->vk.image)
+      return rpm->mem[i].lo < rpm->mem[j].hi && rpm->mem[j].lo < rpm->mem[i].hi;
+
+   return a->vk.base_mip_level == b->vk.base_mip_level &&
+          a->vk.base_array_layer < b->vk.base_array_layer + b->vk.layer_count &&
+          b->vk.base_array_layer < a->vk.base_array_layer + a->vk.layer_count;
+}
+
+/*
+ * rpsubset (unless HK_PERFTEST=norpsubset): a pass on some of the attachments
+ * of the one before it, in any order, may run in that one's render too, as its
+ * last pass. Elden Ring's light pass writes two targets and tests the depth;
+ * the next pass draws on one of them with the same depth, and its render
+ * loaded and stored both again.
+ *
+ * The render has the tilebuffer layout of the pass before, which that one's
+ * programs hold. So the next pass takes it: its draws' epilogs, and the
+ * programs of its own render for a submission that does not join the two, find
+ * each target at its slot there (hk_rp_subset::slot). A target the pass leaves
+ * alone (rest) is one no draw of it writes, as VK_ATTACHMENT_UNUSED in
+ * vkCmdSetRenderingAttachmentLocations makes one: an epilog marks the
+ * components it writes (agx_tilebuffer_mark_units), so that a draw over the
+ * whole layout does not hide what an earlier one left in it. The joined
+ * render's end-of-tile program stores the rest with what the pass stores
+ * (hk_cs::joined_eot), where the pass before stored it; the depth and stencil
+ * a pass has not are stored as the pass before stores them (hk_chain_zls).
+ *
+ * What the join changes for the application is when the rest reach memory:
+ * after the pass, not before it. Vulkan lets the pass access them, or what
+ * aliases their memory, as a pass on all of them may not:
+ *
+ * - its shaders may read them, after a barrier that gives their memory to
+ *   accesses other than as attachments inside a render (rpm->release), and
+ *   with no barrier where the pass before left what was there (a colour target
+ *   it does not store; of the depth and stencil no record is kept). Then its
+ *   shaders must access no image: a buffer over the memory of an image that is
+ *   not linear reads nothing defined (Vulkan, Memory Aliasing). A pass with a
+ *   linear target is not followed so.
+ * - its shaders may write that memory as another resource's, over which the
+ *   store at the end would land: they must write none, whatever the barriers.
+ * - the barriers between make the rest visible to the vertex stage of a later
+ *   render, which follows them no more: they hold the next render as if they
+ *   came after the pass (hk_rp_subset_admits).
+ *
+ * The draws are not known as the pass begins, and a layout for more targets
+ * than the pass has is only worth its join: the first draw decides, by its
+ * shaders. The rest of the pass's are weighed at submission (hk_queue.c).
+ *
+ * A pass with a target the one before has not is refused: a target's place in
+ * the layout is compiled into the draws already recorded.
+ */
+static bool
+hk_rp_subset_offer(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+                   bool incomplete_render_area)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct hk_rpm_state *rpm = &cmd->rpm;
+   const struct hk_render_registers *a = &rpm->cs->cr, *b = &render->cr;
+   struct hk_rp_subset sub = {.tib = rpm->tib, .order = rpm->order};
+
+   if (HK_PERF(hk_cmd_buffer_device(cmd), NORPSUBSET) ||
+       render->layer_count != rpm->layer_count ||
+       render->view_mask != rpm->view_mask ||
+       render->tilebuffer.nr_samples != rpm->samples || a->width != b->width ||
+       a->height != b->height || a->layers != b->layers ||
+       a->linear_attachment || rpm->tib.depth_slot ||
+       render->tilebuffer.tile_size != rpm->tib.tile_size ||
+       render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE ||
+       render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE)
+      return false;
+
+   bool clear;
+   uint8_t store_none;
+   hk_rp_merge_ops(info, incomplete_render_area, &clear, &store_none);
+   if (clear)
+      return false;
+
+   /* The attachments the pass writes by its ops, by the slots of the pass
+    * before */
+   const uint16_t zs = BITFIELD_RANGE(HK_MAX_RTS, 2);
+   const uint16_t ops = hk_rp_merge_writes(info);
+   uint16_t writes = ops & zs;
+   uint8_t used = 0;
+
+   for (unsigned i = 0; i < HK_MAX_RTS; ++i) {
+      const struct hk_image_view *view = hk_rp_merge_view(render, i);
+      sub.slot[i] = HK_NO_SLOT;
+      if (!view)
+         continue;
+
+      for (unsigned s = 0; s < HK_MAX_RTS && sub.slot[i] == HK_NO_SLOT; ++s) {
+         if (!(used & BITFIELD_BIT(s)) &&
+             hk_rp_merge_same_view(rpm->views[s], view))
+            sub.slot[i] = s;
+      }
+
+      if (sub.slot[i] == HK_NO_SLOT ||
+          render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE)
+         return false;
+
+      const uint8_t bit = BITFIELD_BIT(sub.slot[i]);
+      if ((store_none & BITFIELD_BIT(i)) && (rpm->stored & bit))
+         return false;
+
+      used |= bit;
+      writes |= ops & BITFIELD_BIT(i) ? bit : 0;
+   }
+
+   /* The depth and stencil of the pass before, or neither */
+   const struct hk_image_view *z = render->depth_att.iview;
+   const struct hk_image_view *s = render->stencil_att.iview;
+   const struct hk_image_view *was_z = rpm->views[HK_MAX_RTS];
+   const struct hk_image_view *was_s = rpm->views[HK_MAX_RTS + 1];
+
+   if ((z || s) &&
+       (!hk_rp_merge_same_view(was_z, z) || !hk_rp_merge_same_view(was_s, s)))
+      return false;
+
+   if (!used && !z && !s)
+      return false;
+
+   uint8_t rest = 0;
+   for (unsigned i = 0; i < HK_MAX_RTS; ++i) {
+      if (!rpm->views[i] || (used & BITFIELD_BIT(i)))
+         continue;
+
+      u_foreach_bit(j, used) {
+         if (hk_rp_merge_shares(rpm, i, j))
+            return false;
+      }
+
+      rest |= BITFIELD_BIT(i);
+      sub.views[i] = rpm->views[i];
+      sub.marks_step[i] = rpm->marks_step[i];
+   }
+
+   sub.rest = rest & rpm->stored;
+   sub.no_images = (rpm->release & ~writes) || (rest & ~rpm->stored) ||
+                   (!z && !s && (was_z || was_s));
+   sub.prev = rpm->cs;
+   render->subset = sub;
+   return true;
+}
+
+/* The first draw of a pass that hk_rp_subset_offer offered: whether the pass
+ * joins the one before, which its stream then follows (the caller lays out the
+ * tilebuffer anew: hk_rp_subset_decide) */
+bool
+hk_rp_subset_admits(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_rp_subset *sub = &gfx->render.subset;
+   struct hk_cs *cs = cmd->current_cs.gfx, *prev = sub->prev;
+
+   sub->prev = NULL;
+
+   /* Only the pass's first stream follows the pass before, with no other
+    * between: nor one of the draw's own stages run by compute */
+   bool ok = cs && gfx->render.nr_gfx_cs == 1 && !cs->stats.cmds &&
+             !cmd->current_cs.pre_gfx && !prev->timestamp.end.handle &&
+             !gfx->shaders[MESA_SHADER_TESS_CTRL] &&
+             !gfx->shaders[MESA_SHADER_TESS_EVAL] &&
+             !gfx->shaders[MESA_SHADER_GEOMETRY] &&
+             !gfx->shaders[MESA_SHADER_TASK] && !gfx->shaders[MESA_SHADER_MESH];
+
+   if (ok) {
+      const struct list_head *n = cs->node.prev;
+      while (n != &cmd->control_streams &&
+             list_entry(n, struct hk_cs, node)->marks_step)
+         n = n->prev;
+
+      ok = n == &prev->node;
+   }
+
+   if (ok) {
+      const struct hk_shader *fs =
+         hk_main_fs_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+      const struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
+
+      ok = vs && !gfx->xfb_enabled &&
+           !vs->variants[HK_VS_VARIANT_HW].b.info.writes_memory &&
+           !(fs && (fs->info.fs.writes_memory ||
+                    fs->info.fs.reads_input_attachments));
+
+      if (ok && sub->no_images)
+         ok = !vs->variants[HK_VS_VARIANT_HW].info.vs.accesses_images &&
+              !(fs && fs->info.fs.accesses_images);
+   }
+
+   if (!ok) {
+      hk_rp_merge_count(dev, HK_RPM_TARGETS);
+      return false;
+   }
+
+   sub->taken = true;
+   prev->merge_next = true;
+   cs->merge_prev = cs->subset = true;
+   cs->merge_order = sub->order;
+   cs->subset_no_images = sub->no_images;
+
+   /* The rest are stored after the pass: the barriers since the pass before
+    * hold a later render's vertex stage as they would this one's */
+   cmd->vertex_dep |= cs->cr.vertex_dep;
+   cmd->vertex_dep_image |= cs->cr.vertex_dep_image;
+   cmd->vertex_dep_exec |= cs->cr.vertex_dep_exec;
+   cmd->avail_mem |= sub->avail_mem;
+   cmd->avail_img |= sub->avail_img;
+   cmd->head_live |= sub->head_live;
+
+   hk_rp_merge_count(dev, HK_RPM_CANDIDATE);
+   hk_rp_merge_count(dev, HK_RPM_SUBSET);
+   return true;
+}
+
 /* A pass begins (render filled in from info): it may continue the pass that
  * ended last, which its first stream then follows in one render */
 void
@@ -1585,7 +1821,11 @@ hk_rp_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          hk_rp_merge_same_view(cmd->rpm.views[i], hk_rp_merge_view(render, i));
 
    if (!same) {
-      hk_rp_merge_refuse(cmd, HK_RPM_TARGETS);
+      if (hk_rp_subset_offer(cmd, info, incomplete_render_area))
+         cmd->rpm.cs = NULL;
+      else
+         hk_rp_merge_refuse(cmd, HK_RPM_TARGETS);
+
       return;
    }
 
@@ -2805,6 +3045,11 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->cr.vertex_dep_exec = cmd->vertex_dep_exec;
    cs->cr.vertex_dep_head = cmd->head;
    cmd->head = false;
+   if (render->subset.prev) {
+      render->subset.avail_mem = cmd->avail_mem;
+      render->subset.avail_img = cmd->avail_img;
+      render->subset.head_live = cmd->head_live;
+   }
    /* A vertex stage that waits follows every render before it; one in the
     * render of the pass it continues (rpmerge) does not follow that pass */
    if (cmd->vertex_dep && !cs->merge_prev) {

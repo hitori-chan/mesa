@@ -127,6 +127,12 @@ enum hk_rpm {
    HK_RPM_XPASS,
    HK_RPM_XSTREAM,
    HK_RPM_XRELEASE,
+   /* rpsubset: of the candidates, the passes on some of the targets of the
+    * one before; joined, or refused at submission as their shaders may reach
+    * what the join leaves unstored until its end */
+   HK_RPM_SUBSET,
+   HK_RPM_SUBJOINED,
+   HK_RPM_SUBREADS,
    HK_RPM_COUNT,
 };
 
@@ -387,6 +393,7 @@ enum hk_perftest {
    HK_PERF_NOSEMDEP = BITFIELD64_BIT(52),
    HK_PERF_NOPREBATCH = BITFIELD64_BIT(53),
    HK_PERF_NOPREPACK = BITFIELD64_BIT(54),
+   HK_PERF_NORPSUBSET = BITFIELD64_BIT(55),
    HK_PERF_BLENDMAIN = BITFIELD64_BIT(56),
    HK_PERF_NOBLENDMAIN = BITFIELD64_BIT(57),
 };
