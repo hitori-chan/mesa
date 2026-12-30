@@ -4485,6 +4485,12 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
       }
 
       NIR_PASS(_, nir, poly_nir_lower_tcs, true);
+
+      /* A launch may put several patches in a workgroup
+       * (hk_prerast_workgroup)
+       */
+      if (dev->dev.params.gpu_generation >= 15)
+         NIR_PASS(_, nir, poly_nir_lower_tcs_any_workgroup);
    } else if (sw_stage == MESA_SHADER_TASK) {
       NIR_PASS(_, nir, poly_nir_lower_task, &obj->variants[0].info.mesh);
       NIR_PASS(_, nir, hk_nir_lower_atomic64);
