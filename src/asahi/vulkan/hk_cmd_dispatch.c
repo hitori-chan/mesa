@@ -135,10 +135,92 @@ hk_va_alias_patch(struct hk_device *dev, struct hk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->cdm_in_job);
 }
 
+static struct agx_cdm_launch_word_0_packed
+hk_cdm_launch_word(const struct agx_shader_info *info)
+{
+   struct agx_cdm_launch_word_0_packed launch;
+   agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
+      cfg.texture_state_register_count = info->texture_state_count;
+      cfg.sampler_state_register_count =
+         agx_translate_sampler_state_count(info->sampler_state_count, false);
+      cfg.uniform_register_count = info->push_count;
+      cfg.preshader_register_count = info->nr_preamble_gprs;
+   }
+
+   return launch;
+}
+
+static void
+hk_cdm_emit_launch(struct hk_device *dev, struct hk_cs *cs,
+                   struct agx_cdm_launch_word_0_packed launch, uint32_t usc,
+                   struct agx_grid grid, struct agx_workgroup wg)
+{
+   cs->stats.cmds++;
+   cs->current = agx_cdm_launch(cs->current, dev->dev.chip, grid, wg, launch,
+                                dev->dev.shader_base, usc);
+}
+
+struct hk_held_launch {
+   struct agx_cdm_launch_word_0_packed launch;
+   uint32_t usc;
+   struct agx_grid grid;
+   struct agx_workgroup wg;
+};
+
+void
+hk_cdm_hold(struct hk_cs *cs, struct agx_shader_info *info, uint32_t usc,
+            struct agx_grid grid, struct agx_workgroup wg)
+{
+   assert(cs->type == HK_CS_CDM);
+
+   if (!usc) {
+      fprintf(stderr, "G15: dispatch skipped (no entry program)\n");
+      return;
+   }
+
+   struct hk_held_launch held = {
+      .launch = hk_cdm_launch_word(info),
+      .usc = usc,
+      .grid = grid,
+      .wg = wg,
+   };
+
+   util_dynarray_append(&cs->held, held);
+}
+
+/* The launches held back: behind the barrier they waited for, unordered among
+ * themselves
+ */
+static void
+hk_cdm_release(struct hk_device *dev, struct hk_cs *cs)
+{
+   unsigned nr = util_dynarray_num_elements(&cs->held, struct hk_held_launch);
+
+   if (likely(!nr))
+      return;
+
+   perf_debug(dev, "%u launches behind one barrier", nr);
+
+   hk_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
+   if (cs->cdm_unordered)
+      hk_cdm_cache_flush(dev, cs);
+
+   util_dynarray_foreach(&cs->held, struct hk_held_launch, held) {
+      hk_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
+      hk_cdm_emit_launch(dev, cs, held->launch, held->usc, held->grid,
+                         held->wg);
+   }
+
+   util_dynarray_clear(&cs->held);
+   cs->cdm_unordered = true;
+}
+
 /* The barrier after the unordered launches since the last one, if any */
 void
 hk_cdm_order(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   hk_cdm_release(hk_cmd_buffer_device(cmd), cs);
+
    if (!cs->cdm_unordered)
       return;
 
@@ -163,20 +245,25 @@ hk_dispatch_with_usc_launch(struct hk_device *dev, struct hk_cs *cs,
                             struct agx_workgroup wg, bool ordered)
 {
    hk_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
-   cs->stats.cmds++;
 
    if (dev->dev.params.gpu_generation >= 15 && !usc) {
+      cs->stats.cmds++;
       fprintf(stderr, "G15: dispatch skipped (no entry program)\n");
       return;
    }
 
    ordered |= dev->dev.params.gpu_generation < 15 || HK_PERF(dev, CDMSERIAL);
 
-   if (ordered && cs->cdm_unordered)
-      hk_cdm_cache_flush(dev, cs);
+   if (ordered) {
+      hk_cdm_release(dev, cs);
 
-   cs->current = agx_cdm_launch(cs->current, dev->dev.chip, grid, wg, launch,
-                                dev->dev.shader_base, usc);
+      if (cs->cdm_unordered) {
+         hk_ensure_cs_has_space(cs->cmd, cs, 0x2000 /* TODO */);
+         hk_cdm_cache_flush(dev, cs);
+      }
+   }
+
+   hk_cdm_emit_launch(dev, cs, launch, usc, grid, wg);
 
    if (ordered)
       hk_cdm_cache_flush(dev, cs);
@@ -190,16 +277,8 @@ hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
                      struct agx_grid grid, struct agx_workgroup local_size,
                      bool ordered)
 {
-   struct agx_cdm_launch_word_0_packed launch;
-   agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
-      cfg.texture_state_register_count = info->texture_state_count;
-      cfg.sampler_state_register_count =
-         agx_translate_sampler_state_count(info->sampler_state_count, false);
-      cfg.uniform_register_count = info->push_count;
-      cfg.preshader_register_count = info->nr_preamble_gprs;
-   }
-
-   hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, local_size, ordered);
+   hk_dispatch_with_usc_launch(dev, cs, hk_cdm_launch_word(info), usc, grid,
+                               local_size, ordered);
 }
 
 /* 512 threads: 8x64, 16x32 where the grid has no more rows than that, so that

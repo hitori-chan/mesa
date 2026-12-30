@@ -71,6 +71,7 @@ hk_cs_create(struct hk_cmd_buffer *cmd)
    list_del(&cs->node);
 
    util_dynarray_clear(&cs->imm_writes);
+   util_dynarray_clear(&cs->held);
    util_dynarray_clear(&cs->scissor);
    util_dynarray_clear(&cs->depth_bias);
    util_dynarray_clear(&cs->vp_words);
@@ -88,6 +89,7 @@ hk_cmd_pool_destroy_cs(struct hk_cmd_pool *pool)
 {
    list_for_each_entry_safe(struct hk_cs, cs, &pool->free_cs, node) {
       util_dynarray_fini(&cs->imm_writes);
+      util_dynarray_fini(&cs->held);
       util_dynarray_fini(&cs->scissor);
       util_dynarray_fini(&cs->depth_bias);
       util_dynarray_fini(&cs->vp_words);

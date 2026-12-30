@@ -1990,7 +1990,8 @@ hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
          : POLY_TESS_PARTITIONING_FRACTIONAL_EVEN;
 
    struct poly_tess_params args = {
-      .heap = hk_heap(cmd),
+      /* The software tessellator's coordinates and indices */
+      .heap = gfx->tess.hw ? 0 : hk_heap(cmd),
       .tcs_stride_el = tcs->info.tess.tcs_output_stride / 4,
       .statistic = hk_pipeline_stat_addr(
          cmd,
@@ -2312,6 +2313,27 @@ hk_draw_without_restart(struct hk_cmd_buffer *cmd, struct agx_draw draw,
                                     draw.index_size, false /* restart */);
 }
 
+/* prebatch (G15, unless HK_PERFTEST=noprebatch): the vertex shader and the
+ * geometry or tessellation control shader of a direct draw run as two compute
+ * launches ahead of the render, the second behind the first. They share
+ * nothing with another draw's: each draw has its own parameters, vertex
+ * outputs, patches, factors and indices, and Vulkan orders the stores of two
+ * draws' shaders only by a barrier, which ends the stream. So the vertex
+ * launches of successive draws run beside each other and their second launches
+ * after them, all behind one barrier (hk_cdm_hold), where each draw alone took
+ * two. A draw that a kernel of ours prepares or finishes keeps its turn: an
+ * ordered launch releases what is held back before it.
+ */
+static bool
+hk_batches_prerast(struct hk_cmd_buffer *cmd, struct agx_draw draw)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return dev->dev.params.gpu_generation >= 15 && !HK_PERF(dev, NOPREBATCH) &&
+          !HK_PERF(dev, CDMSERIAL) && !agx_is_indirect(draw.b) &&
+          !cmd->state.gfx.dgc.index_token;
+}
+
 static struct agx_draw
 hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      struct agx_draw draw)
@@ -2387,15 +2409,6 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       grid_gs.count[0] = u_decomposed_prims_for_vertices(mode, draw.b.count[0]);
    }
 
-   /* Launch the vertex shader first */
-   hk_reserve_scratch(cmd, cs, vs);
-   hk_dispatch_with_usc(dev, cs, &vs->b.info,
-                        hk_upload_usc_words(cmd, vs,
-                                            vs->info.stage == MESA_SHADER_VERTEX
-                                               ? gfx->linked[MESA_SHADER_VERTEX]
-                                               : vs->only_linked),
-                        grid_vs, wg, true);
-
    /* Transform feedback and various queries require extra dispatching,
     * determine if we need that here.
     */
@@ -2408,6 +2421,18 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_root_descriptor_table *root = &cmd->state.gfx.descriptors.root;
    bool xfb_or_queries =
       main->info.gs.xfb || (root->draw.pipeline_stats_flags & gs_queries);
+
+   bool batch = hk_batches_prerast(cmd, draw) &&
+                !gfx->shaders[MESA_SHADER_TESS_EVAL] && !xfb_or_queries;
+
+   /* Launch the vertex shader first */
+   hk_reserve_scratch(cmd, cs, vs);
+   hk_dispatch_with_usc(dev, cs, &vs->b.info,
+                        hk_upload_usc_words(cmd, vs,
+                                            vs->info.stage == MESA_SHADER_VERTEX
+                                               ? gfx->linked[MESA_SHADER_VERTEX]
+                                               : vs->only_linked),
+                        grid_vs, wg, !batch);
 
    if (xfb_or_queries) {
       /* If we need counts, launch the count shader and prefix sum the results. */
@@ -2429,7 +2454,14 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* Pre-rast geometry shader */
-   hk_dispatch_with_local_size(cmd, cs, main, grid_gs, wg, true);
+   if (!batch) {
+      hk_dispatch_with_local_size(cmd, cs, main, grid_gs, wg, true);
+   } else if (!agx_is_shader_empty(&main->b)) {
+      hk_reserve_scratch(cmd, cs, main);
+      hk_cdm_hold(cs, &main->b.info,
+                  hk_upload_usc_words(cmd, main, main->only_linked), grid_gs,
+                  wg);
+   }
 
    if (poly_gs_indexed(count->info.gs.shape)) {
       enum agx_index_size index_size =
@@ -2528,15 +2560,22 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_reserve_scratch(cmd, cs, vs);
    hk_reserve_scratch(cmd, cs, tcs);
 
+   bool batch = gfx->tess.hw && hk_batches_prerast(cmd, draw);
+
    hk_dispatch_with_usc(
       dev, cs, &vs->b.info,
       hk_upload_usc_words(cmd, vs, gfx->linked[MESA_SHADER_VERTEX]), grid_vs,
-      agx_workgroup(64, 1, 1), true);
+      agx_workgroup(64, 1, 1), !batch);
 
-   hk_dispatch_with_usc(
-      dev, cs, &tcs->b.info, hk_upload_usc_words(cmd, tcs, tcs->only_linked),
-      grid_tcs, agx_workgroup(tcs->info.tess.tcs_output_patch_size, 1, 1),
-      true);
+   struct agx_workgroup wg_tcs =
+      agx_workgroup(tcs->info.tess.tcs_output_patch_size, 1, 1);
+   uint32_t usc_tcs = hk_upload_usc_words(cmd, tcs, tcs->only_linked);
+
+   if (batch)
+      hk_cdm_hold(cs, &tcs->b.info, usc_tcs, grid_tcs, wg_tcs);
+   else
+      hk_dispatch_with_usc(dev, cs, &tcs->b.info, usc_tcs, grid_tcs, wg_tcs,
+                           true);
 
    /* The hardware tessellator takes the levels the TCS wrote: the draw is
     * hk_vdm_tessellate's.
