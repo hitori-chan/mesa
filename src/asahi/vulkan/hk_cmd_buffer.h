@@ -957,6 +957,11 @@ struct hk_cs {
     */
    bool cdm_unordered;
 
+   /* G15 CDM: launches kept back until the stream's next barrier, which they
+    * follow (struct hk_held_launch, hk_cdm_hold)
+    */
+   struct util_dynarray held;
+
    /* G15 CDM: the last barrier emitted, between two launches of the job
     * (agx_cdm_barrier_in_job) until the stream's end makes it the job's last
     * (hk_cdm_end_job)
@@ -1011,6 +1016,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b)
    assert(a->cmd == b->cmd);
    assert(!a->timestamp.end.handle && !b->timestamp.start.handle);
    assert(!a->cdm_unordered && "a stream ends ordered (hk_cdm_order)");
+   assert(!a->held.size && !b->held.size && "and holds nothing back");
 
    agx_cdm_jump(a->current, b->addr);
    a->current = b->current;
@@ -1420,6 +1426,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          .end = root.cpu + initial_size,
          .post_gfx = ptr == &cmd->current_cs.post_gfx,
          .imm_writes = cs->imm_writes,
+         .held = cs->held,
          .scissor = cs->scissor,
          .depth_bias = cs->depth_bias,
          .vp_words = cs->vp_words,
@@ -1826,6 +1833,13 @@ void hk_dispatch_with_usc(struct hk_device *dev, struct hk_cs *cs,
                           struct agx_shader_info *info, uint32_t usc,
                           struct agx_grid grid, struct agx_workgroup local_size,
                           bool ordered);
+
+/* A launch that must follow the stream's unordered launches so far, and that
+ * nothing before the stream's next ordered launch or end depends on: it waits
+ * for the next barrier, so that several such pairs take one barrier.
+ */
+void hk_cdm_hold(struct hk_cs *cs, struct agx_shader_info *info, uint32_t usc,
+                 struct agx_grid grid, struct agx_workgroup local_size);
 
 static inline void
 hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,

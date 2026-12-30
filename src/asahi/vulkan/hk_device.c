@@ -93,6 +93,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"nosemdep",  HK_PERF_NOSEMDEP, "G15: a semaphore of the queue's own work holds no vertex stage"},
    {"blendmain", HK_PERF_BLENDMAIN, "G15: a fragment shader that blends is compiled with its pipeline's blending in it too, for the draws with that colour state, as Metal's; the epilog's for the others (hk_blend_in_main, on for DXVK)"},
    {"noblendmain", HK_PERF_NOBLENDMAIN, "G15: it is not, whatever hk_blend_in_main says"},
+   {"noprebatch", HK_PERF_NOPREBATCH, "G15: each draw with a tessellation control or geometry shader launches it and its vertex shader behind barriers of its own"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
