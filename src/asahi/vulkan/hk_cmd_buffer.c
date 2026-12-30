@@ -830,9 +830,10 @@ hk_cmd_buffer_dependency(struct hk_cmd_buffer *cmd,
  *
  * At the next pass's start (hk_rp_merge_begin) its attachments must be the
  * same views of the same memory in the same formats, its load ops none of a
- * clear in the background program, and none of its store ops NONE where the
- * pass before stored. A submission then links the two passes' streams as a
- * render chain's (hk_queue.c), as long as no other stream sits between them.
+ * clear in the background program, and none of its store ops one that would
+ * lose what the pass before stored (hk_rp_merge_ops). A submission then links
+ * the two passes' streams as a render chain's (hk_queue.c), as long as no
+ * other stream sits between them.
  */
 #define HK_RPM_ATT_ACCESS                                                      \
    (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |                                    \
@@ -1467,7 +1468,9 @@ hk_rp_merge_alone(struct hk_cmd_buffer *cmd)
 
 /* A pass's attachments loaded by a clear in its background program (a clear
  * by draw, an incomplete render area's, runs in the pass), and its colour
- * attachments with no store */
+ * attachments whose store op leaves a render without what the pass before
+ * stored: STORE_OP_NONE, and with an incomplete render area DONT_CARE, which
+ * gives up the texels inside the area alone */
 static void
 hk_rp_merge_ops(const VkRenderingInfo *info, bool incomplete_render_area,
                 bool *clear, uint8_t *store_none)
@@ -1492,7 +1495,10 @@ hk_rp_merge_ops(const VkRenderingInfo *info, bool incomplete_render_area,
 
       /* The render's stores are the last pass's: depth and stencil are
        * stored whatever the op (hk_trim_zls), a colour attachment not */
-      if (i < HK_MAX_RTS && atts[i]->storeOp == VK_ATTACHMENT_STORE_OP_NONE)
+      if (i < HK_MAX_RTS &&
+          (atts[i]->storeOp == VK_ATTACHMENT_STORE_OP_NONE ||
+           (atts[i]->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
+            incomplete_render_area)))
          *store_none |= BITFIELD_BIT(i);
    }
 }
