@@ -391,7 +391,8 @@ enum hk_perftest {
    HK_PERF_NOBLENDMAIN = BITFIELD64_BIT(57),
 };
 
-#define HK_PERF(dev, flag) unlikely((dev)->perftest &HK_PERF_##flag)
+/* HK_PERF(dev, A | HK_PERF_B): either */
+#define HK_PERF(dev, flags) unlikely((dev)->perftest &(HK_PERF_##flags))
 
 /* The options that change the code compiled, part of the shader cache's key:
  * a shader compiled under one is never loaded under another */
