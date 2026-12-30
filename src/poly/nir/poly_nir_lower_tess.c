@@ -311,6 +311,278 @@ poly_nir_lower_tcs_any_workgroup(nir_shader *tcs)
 }
 
 /*
+ * A vertex and a tessellation control shader in one kernel. As two, each vertex
+ * the one writes and the other reads goes through memory, which the control
+ * shader's outputs then pass once more. Where a patch has as many vertices as
+ * the control shader puts out, its invocations are those of the vertex shader
+ * for the same place in the grid (poly_nir_lower_sw_vs,
+ * poly_nir_lower_tcs_any_workgroup): the vertex shader runs first and its
+ * outputs stay in registers. What a control shader's invocation reads of
+ * another's vertex goes through threadgroup memory: a patch is within a
+ * workgroup, and a workgroup within a subgroup, so in step.
+ *
+ * poly_nir_lower_tcs_inputs takes the control shader's inputs ahead of
+ * poly_nir_lower_tcs, and poly_nir_append_tcs puts the lowered shader behind
+ * the vertex shader, whose outputs are still store_output.
+ */
+#define TCS_WORKGROUP_MAX 32
+
+static unsigned
+tcs_input_slot(nir_intrinsic_instr *intr)
+{
+   return nir_intrinsic_io_semantics(intr).location +
+          nir_src_as_uint(*nir_get_io_offset_src(intr));
+}
+
+/* Whether an invocation reads its own vertex's input */
+static bool
+tcs_input_is_own(nir_intrinsic_instr *intr, unsigned verts)
+{
+   nir_intrinsic_instr *vertex = nir_src_as_intrinsic(intr->src[0]);
+
+   return verts == 1 ||
+          (vertex && vertex->intrinsic == nir_intrinsic_load_invocation_id);
+}
+
+static bool
+io_is_plain(nir_intrinsic_instr *intr, unsigned bit_size)
+{
+   nir_src *offset = nir_get_io_offset_src(intr);
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+
+   return bit_size == 32 && nir_src_is_const(*offset) && !sem.high_16bits &&
+          sem.location + nir_src_as_uint(*offset) < VARYING_SLOT_TESS_MAX;
+}
+
+static bool
+stops_append(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   bool *stops = data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_output:
+      if (b->shader->info.stage == MESA_SHADER_VERTEX)
+         *stops |= !io_is_plain(intr, nir_src_bit_size(intr->src[0]));
+      break;
+
+   case nir_intrinsic_load_per_vertex_input:
+      *stops |= !io_is_plain(intr, intr->def.bit_size);
+      break;
+
+   case nir_intrinsic_load_output:
+   case nir_intrinsic_store_per_view_output:
+      *stops |= b->shader->info.stage == MESA_SHADER_VERTEX;
+      break;
+
+   default:
+      break;
+   }
+
+   return false;
+}
+
+/* Both shaders' constant offsets are folded */
+bool
+poly_nir_can_append_tcs(nir_shader *vs, nir_shader *tcs)
+{
+   bool stops = false;
+
+   if (vs->xfb_info || tcs->info.tess.tcs_vertices_out == 0 ||
+       tcs->info.tess.tcs_vertices_out > TCS_WORKGROUP_MAX ||
+       vs->info.float_controls_execution_mode !=
+          tcs->info.float_controls_execution_mode ||
+       vs->info.writes_memory || tcs->constant_data_size || tcs->scratch_size)
+      return false;
+
+   nir_shader_intrinsics_pass(vs, stops_append, nir_metadata_all, &stops);
+   nir_shader_intrinsics_pass(tcs, stops_append, nir_metadata_all, &stops);
+   return !stops;
+}
+
+static bool
+gather_tcs_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct poly_tcs_inputs *in = data;
+
+   if (intr->intrinsic != nir_intrinsic_load_per_vertex_input)
+      return false;
+
+   unsigned slot = tcs_input_slot(intr);
+
+   if (tcs_input_is_own(intr, b->shader->info.tess.tcs_vertices_out)) {
+      in->own |= BITFIELD64_BIT(slot);
+   } else {
+      in->shared[slot] |= BITFIELD_RANGE(nir_intrinsic_component(intr),
+                                         intr->def.num_components);
+   }
+
+   return false;
+}
+
+/* Each slot takes the components from its first to its last read one */
+static unsigned
+shared_components(const struct poly_tcs_inputs *in, unsigned slot)
+{
+   return in->shared[slot]
+             ? util_last_bit(in->shared[slot]) - (ffs(in->shared[slot]) - 1)
+             : 0;
+}
+
+static unsigned
+shared_offset_B(const struct poly_tcs_inputs *in, unsigned slot)
+{
+   unsigned components = 0;
+   for (unsigned i = 0; i < slot; ++i)
+      components += shared_components(in, i);
+
+   return components * 4;
+}
+
+static nir_variable *
+vertex_variable(nir_shader *s, unsigned slot)
+{
+   nir_foreach_variable_with_modes(var, s, nir_var_shader_temp) {
+      if (var->data.location == slot)
+         return var;
+   }
+
+   nir_variable *var = nir_variable_create(s, nir_var_shader_temp,
+                                           glsl_uvec4_type(), "vertex_output");
+   var->data.location = slot;
+   return var;
+}
+
+static bool
+lower_tcs_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const struct poly_tcs_inputs *in = data;
+
+   if (intr->intrinsic != nir_intrinsic_load_per_vertex_input)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   unsigned verts = b->shader->info.tess.tcs_vertices_out;
+   unsigned slot = tcs_input_slot(intr);
+   unsigned first = nir_intrinsic_component(intr);
+   unsigned nr = intr->def.num_components;
+   nir_def *repl;
+
+   if (tcs_input_is_own(intr, verts)) {
+      repl = nir_channels(b, nir_load_var(b, vertex_variable(b->shader, slot)),
+                          BITFIELD_RANGE(first, nr));
+   } else {
+      nir_def *vertex = intr->src[0].ssa;
+      if (!nir_src_is_const(intr->src[0]))
+         vertex = nir_umin_imm(b, vertex, verts - 1);
+
+      nir_def *place = nir_iadd(b,
+                                nir_isub(b, nir_load_local_invocation_index(b),
+                                         nir_load_invocation_id(b)),
+                                vertex);
+
+      repl = nir_load_shared(b, nr, 32, nir_imul_imm(b, place, in->stride_B),
+                             .base = shared_offset_B(in, slot) +
+                                     (first - (ffs(in->shared[slot]) - 1)) * 4,
+                             .align_mul = 4);
+   }
+
+   nir_def_replace(&intr->def, repl);
+   return true;
+}
+
+bool
+poly_nir_lower_tcs_inputs(nir_shader *tcs, struct poly_tcs_inputs *in)
+{
+   *in = (struct poly_tcs_inputs){0};
+   nir_shader_intrinsics_pass(tcs, gather_tcs_input, nir_metadata_all, in);
+
+   in->stride_B = shared_offset_B(in, VARYING_SLOT_TESS_MAX);
+   return nir_shader_intrinsics_pass(tcs, lower_tcs_input,
+                                     nir_metadata_control_flow, in);
+}
+
+static bool
+lower_vs_output_to_variable(nir_builder *b, nir_intrinsic_instr *intr,
+                            void *data)
+{
+   const struct poly_tcs_inputs *in = data;
+
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   b->cursor = nir_instr_remove(&intr->instr);
+
+   unsigned slot = tcs_input_slot(intr);
+   unsigned first = nir_intrinsic_component(intr);
+
+   if (!(in->own & BITFIELD64_BIT(slot)) && !in->shared[slot])
+      return true;
+
+   nir_def *value = nir_shift_channels(b, intr->src[0].ssa, first, 4);
+
+   nir_store_var(b, vertex_variable(b->shader, slot), value,
+                 nir_intrinsic_write_mask(intr) << first);
+   return true;
+}
+
+bool
+poly_nir_append_tcs(nir_shader *vs, nir_shader *tcs,
+                    const struct poly_tcs_inputs *in)
+{
+   nir_shader_intrinsics_pass(vs, lower_vs_output_to_variable,
+                              nir_metadata_control_flow, (void *)in);
+
+   nir_builder b =
+      nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(vs)));
+
+   if (in->stride_B) {
+      nir_def *offset =
+         nir_imul_imm(&b, nir_load_local_invocation_index(&b), in->stride_B);
+
+      for (unsigned slot = 0; slot < ARRAY_SIZE(in->shared); ++slot) {
+         if (!in->shared[slot])
+            continue;
+
+         nir_def *value = nir_load_var(&b, vertex_variable(vs, slot));
+         nir_def *read =
+            nir_channels(&b, value,
+                         BITFIELD_RANGE(ffs(in->shared[slot]) - 1,
+                                        shared_components(in, slot)));
+
+         nir_store_shared(&b, read, offset, .base = shared_offset_B(in, slot),
+                          .align_mul = 4);
+      }
+
+      /* The invocations of a patch run in step: the order alone */
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+   }
+
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   nir_foreach_variable_with_modes(var, tcs, nir_var_shader_temp)
+      _mesa_hash_table_insert(remap, var,
+                              vertex_variable(vs, var->data.location));
+
+   nir_inline_function_impl(&b, nir_shader_get_entrypoint(tcs), NULL, remap);
+   _mesa_hash_table_destroy(remap, NULL);
+   nir_index_ssa_defs(b.impl);
+   nir_progress(true, b.impl, nir_metadata_none);
+
+   NIR_PASS(_, vs, nir_lower_global_vars_to_local);
+   NIR_PASS(_, vs, nir_lower_vars_to_ssa);
+   NIR_PASS(_, vs, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   NIR_PASS(_, vs, nir_opt_copy_prop);
+   NIR_PASS(_, vs, nir_opt_dce);
+
+   vs->info.shared_size = in->stride_B * TCS_WORKGROUP_MAX;
+   nir_shader_gather_info(vs, nir_shader_get_entrypoint(vs));
+   return true;
+}
+
+/*
  * For a hardware tessellator, mirror each store of a tessellation level into
  * the factor buffer as well (poly_tcs_store_hw_factor), which does nothing
  * unless the draw gives one. Runs before poly_nir_lower_tcs, which lowers the

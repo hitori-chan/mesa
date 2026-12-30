@@ -741,6 +741,10 @@ struct hk_graphics_state {
        */
       bool hw;
 
+      /* The draw's vertex and control shaders run as one program, decided per
+       * draw: the vertex shader's HK_VS_VARIANT_TCS */
+      bool merged;
+
       /* The hardware tessellator's factor buffer, its size and the patches
        * of the draw, unrolled over its instances
        */
@@ -1380,6 +1384,8 @@ hk_bound_sw_vs(struct hk_graphics_state *gfx)
 
    if (!vs || hw_vs == &vs->variants[HK_VS_VARIANT_HW])
       return hw_vs;
+   else if (gfx->tess.merged)
+      return &vs->variants[HK_VS_VARIANT_TCS];
    else
       return &vs->variants[HK_VS_VARIANT_SW];
 }
