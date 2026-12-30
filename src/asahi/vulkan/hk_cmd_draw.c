@@ -2292,7 +2292,7 @@ hk_build_meta_shader_locked(struct hk_device *dev, struct hk_internal_key *key,
    hk_preprocess_nir_internal(dev->vk.physical, b.shader);
 
    struct hk_api_shader *s;
-   if (hk_compile_shader(dev, &info, NULL, NULL, NULL, &s) != VK_SUCCESS)
+   if (hk_compile_shader(dev, &info, NULL, NULL, NULL, NULL, &s) != VK_SUCCESS)
       return NULL;
 
    /* ..and cache it before we return. The key is on the stack right now, so
@@ -2684,25 +2684,32 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    /* First launch the VS and TCS */
-   hk_reserve_scratch(cmd, cs, vs);
-   hk_reserve_scratch(cmd, cs, tcs);
-
    bool batch = gfx->tess.hw && hk_batches_prerast(cmd, draw);
-
-   hk_dispatch_with_usc(
-      dev, cs, &vs->b.info,
-      hk_upload_usc_words(cmd, vs, gfx->linked[MESA_SHADER_VERTEX]), grid_vs,
-      hk_prerast_workgroup(cmd, grid_vs, 0), !batch);
-
    struct agx_workgroup wg_tcs =
       hk_prerast_workgroup(cmd, grid_tcs, tcs->info.tess.tcs_output_patch_size);
-   uint32_t usc_tcs = hk_upload_usc_words(cmd, tcs, tcs->only_linked);
 
-   if (batch)
-      hk_cdm_hold(cs, &tcs->b.info, usc_tcs, grid_tcs, wg_tcs);
-   else
-      hk_dispatch_with_usc(dev, cs, &tcs->b.info, usc_tcs, grid_tcs, wg_tcs,
-                           true);
+   uint32_t usc_vs =
+      hk_upload_usc_words(cmd, vs, gfx->linked[MESA_SHADER_VERTEX]);
+   hk_reserve_scratch(cmd, cs, vs);
+
+   if (gfx->tess.merged) {
+      perf_debug(cmd, "Vertex and tessellation control shader in one launch");
+
+      hk_dispatch_with_usc(dev, cs, &vs->b.info, usc_vs, grid_tcs, wg_tcs,
+                           !batch);
+   } else {
+      uint32_t usc_tcs = hk_upload_usc_words(cmd, tcs, tcs->only_linked);
+      hk_reserve_scratch(cmd, cs, tcs);
+
+      hk_dispatch_with_usc(dev, cs, &vs->b.info, usc_vs, grid_vs,
+                           hk_prerast_workgroup(cmd, grid_vs, 0), !batch);
+
+      if (batch)
+         hk_cdm_hold(cs, &tcs->b.info, usc_tcs, grid_tcs, wg_tcs);
+      else
+         hk_dispatch_with_usc(dev, cs, &tcs->b.info, usc_tcs, grid_tcs, wg_tcs,
+                              true);
+   }
 
    /* The hardware tessellator takes the levels the TCS wrote: the draw is
     * hk_vdm_tessellate's.
@@ -5413,6 +5420,29 @@ hk_tess_use_hw(struct hk_cmd_buffer *cmd, const struct agx_draw *draw)
    return true;
 }
 
+/*
+ * Whether a tessellated draw runs its vertex and control shaders as one program
+ * (tessmerge: hk_append_tcs): its patches have as many vertices as the control
+ * shader puts out, and the vertex shader's variant holds the one bound.
+ */
+static bool
+hk_tess_merges(struct hk_cmd_buffer *cmd)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
+   struct hk_api_shader *tcs = gfx->shaders[MESA_SHADER_TESS_CTRL];
+
+   if (!vs || !tcs || HK_PERF(hk_cmd_buffer_device(cmd), NOTESSMERGE))
+      return false;
+
+   const struct hk_shader *both = &vs->variants[HK_VS_VARIANT_TCS];
+   const struct hk_shader *tesc = hk_only_variant(tcs);
+
+   return both->code_size && both->info.vs.tcs_id == tesc->info.tess.tcs_id &&
+          cmd->vk.dynamic_graphics_state.ts.patch_control_points ==
+             tesc->info.tess.tcs_output_patch_size;
+}
+
 static void
 hk_zls_drop_depth_only(struct agx_zls_control_packed *zls)
 {
@@ -5721,6 +5751,13 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (gfx->tess.hw != hw_tess) {
       gfx->tess.hw = hw_tess;
       gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_TESS_EVAL);
+   }
+
+   /* So is the vertex shader's */
+   bool merged = hk_tess_merges(cmd);
+   if (gfx->tess.merged != merged) {
+      gfx->tess.merged = merged;
+      gfx->shaders_dirty |= BITFIELD_BIT(MESA_SHADER_VERTEX);
    }
 
    hk_flush_shaders(cmd);

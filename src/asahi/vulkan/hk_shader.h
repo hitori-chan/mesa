@@ -150,7 +150,9 @@ struct hk_shader_info {
           * AGX_ABI_VIN_REG_SLOTS (agx_nir_lower_vs_input_to_prolog), 0 with
           * none */
          uint16_t vin_stack_B;
-         uint8_t _pad[4];
+
+         /* HK_VS_VARIANT_TCS: the control shader in it (tess.tcs_id) */
+         uint64_t tcs_id;
       } vs;
 
       struct {
@@ -180,6 +182,10 @@ struct hk_shader_info {
 
       struct {
          uint64_t tcs_per_vertex_outputs;
+
+         /* A control shader's name by its code (hk_tcs_pair), 0 without */
+         uint64_t tcs_id;
+
          uint32_t tcs_output_stride;
          uint8_t tcs_output_patch_size;
          uint8_t tcs_nr_patch_outputs;
@@ -318,6 +324,12 @@ enum hk_vs_variant {
    /* Hardware compute shader, when next is geometry/tessellation */
    HK_VS_VARIANT_SW,
 
+   /* The same with the pipeline's tessellation control shader behind it, for
+    * the draws whose patches have as many vertices as that one puts out. None
+    * (code_size 0) where the two do not go together.
+    */
+   HK_VS_VARIANT_TCS,
+
    HK_VS_VARIANTS,
 };
 
@@ -325,8 +337,8 @@ enum hk_vs_variant {
  * fed by the hardware tessellator (HK_PERFTEST=hwtess on G15), compiled only
  * with that knob, for triangle and quad domains outside points mode.
  */
-#define HK_TES_VARIANT_HW_TESS HK_VS_VARIANTS
-#define HK_TES_VARIANTS        (HK_VS_VARIANTS + 1)
+#define HK_TES_VARIANT_HW_TESS (HK_VS_VARIANT_SW + 1)
+#define HK_TES_VARIANTS        (HK_VS_VARIANT_SW + 2)
 
 enum hk_gs_variant {
    /* Hardware vertex shader used for rasterization */
@@ -503,6 +515,8 @@ hk_variant_name(struct hk_api_shader *obj, struct hk_shader *variant)
              : i == HK_MESH_VARIANT_HW        ? "Hardware"
              : i == HK_MESH_VARIANT_HW_OBJECT ? "Hardware passthrough object"
                                               : "Main";
+   } else if (obj->vk.stage == MESA_SHADER_VERTEX && i == HK_VS_VARIANT_TCS) {
+      return "Software, with tessellation control";
    } else if (i == HK_TES_VARIANT_HW_TESS) {
       assert(obj->vk.stage == MESA_SHADER_TESS_EVAL);
       return "Hardware tessellation";
@@ -707,11 +721,14 @@ hk_build_mesh_hw_passthrough(const nir_shader_compiler_options *options,
 bool hk_nir_lower_shared_atomic64(nir_shader *nir);
 bool hk_nir_lower_image_r64(nir_shader *nir);
 
+struct hk_tcs_pair;
+
 VkResult hk_compile_shader(struct hk_device *dev,
                            struct vk_shader_compile_info *info,
                            const struct vk_graphics_pipeline_state *state,
                            const struct vk_features *features,
                            const VkAllocationCallbacks *pAllocator,
+                           const struct hk_tcs_pair *pair,
                            struct hk_api_shader **shader_out);
 
 void hk_result_cache_init(struct hk_result_cache *cache);

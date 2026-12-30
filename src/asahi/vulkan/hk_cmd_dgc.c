@@ -147,7 +147,11 @@ hk_dgc_attribs(struct hk_cmd_buffer *cmd,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
+
+   /* Every variant reads the same attributes, and which one the draw takes is
+    * not settled yet */
+   struct hk_shader *sw_vs =
+      &gfx->shaders[MESA_SHADER_VERTEX]->variants[HK_VS_VARIANT_HW];
 
    /* The arrays the shader's prolog reads (hk_vi32) */
    bool vi32 = hk_vi32(hk_vs_attrib_slots(sw_vs));

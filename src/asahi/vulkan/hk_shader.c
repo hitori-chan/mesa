@@ -157,9 +157,9 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
     * HK_HWRT_CAND their path, HK_HWRT_ELECT=0 their unit words a lane each,
     * HK_HWRT_PIPE the pipelines' traces and HK_PERFTEST=noahunit their
     * any-hits, ahuloop their slot program's form; varclamp, descriptor
-    * indices. Every bit of the key is taken (the compiler's flags 0-25 and
-    * 60-61), so each of the seven is a 64-bit tag XORed in, no tag in the
-    * key when it is off. */
+    * indices; notessmerge, a vertex shader's variants. Every bit of the key
+    * is taken (the compiler's flags 0-25 and 60-61), so each is a 64-bit
+    * tag of its own XORed in, no tag in the key when it is off. */
    const uint64_t rq_unit =
       !!(pdev->dev.params.features & DRM_ASAHI_FEATURE_RAY_QUERY);
    const bool hwrt = pdev->dev.params.gpu_generation >= 15 &&
@@ -173,6 +173,8 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                                  ? 0x85ebca77c2b2ae63ull : 0) ^
                              (pdev->perftest & HK_PERF_AHULOOP
                                  ? 0x94d049bb133111ebull : 0) ^
+                             (pdev->perftest & HK_PERF_NOTESSMERGE
+                                 ? 0x2545f4914f6cdd1dull : 0) ^
                              (!hk_hwrt_elect() ? 0xbf58476d1ce4e5b9ull : 0) ^
                              (instance->drirc.misc.disable_aniso_single_level
                                  ? 0xd6e8feb86659fd93ull : 0);
@@ -704,6 +706,17 @@ hk_drops_varyings(uint64_t perftest,
              VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT));
 }
 
+/* The vertices of a patch where the pipeline has them, else 0 */
+static uint8_t
+hk_static_patch_size(const struct vk_graphics_pipeline_state *state)
+{
+   return state && state->ts &&
+                !BITSET_TEST(state->dynamic,
+                             MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS)
+             ? state->ts->patch_control_points
+             : 0;
+}
+
 static void
 hk_hash_graphics_state(struct vk_physical_device *device,
                        const struct vk_graphics_pipeline_state *state,
@@ -743,6 +756,13 @@ hk_hash_graphics_state(struct vk_physical_device *device,
                            VK_SHADER_STAGE_MESH_BIT_EXT))) {
       const bool conservative = hk_may_rasterize_conservative(NULL, state);
       _mesa_blake3_update(&blake3_ctx, &conservative, sizeof(conservative));
+   }
+
+   /* A vertex shader built with its control shader behind it, or without
+    * (hk_pair_tcs) */
+   if (stages & VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) {
+      const uint8_t patch_size = hk_static_patch_size(state);
+      _mesa_blake3_update(&blake3_ctx, &patch_size, sizeof(patch_size));
    }
 
    /* A last vertex stage built with or without its varyings */
@@ -4401,15 +4421,128 @@ hk_dynamic_end(const struct vk_shader_compile_info *info)
    return MIN2(end, HK_MAX_DYNAMIC_BUFFERS);
 }
 
+/* A pipeline's tessellation control shader for its vertex shader's
+ * HK_VS_VARIANT_TCS: its NIR ahead of any lowering, NULL for none, and the
+ * hash of it that both shaders keep. A draw takes the variant only with the
+ * control shader of the same hash: a shader from a cache, or bound beside
+ * another pipeline's, may meet one linked otherwise.
+ */
+struct hk_tcs_pair {
+   nir_shader *tcs;
+   const struct vk_shader_compile_info *info;
+   uint64_t id;
+};
+
+static struct hk_tcs_pair
+hk_pair_tcs(struct hk_device *dev, uint32_t count,
+            const struct vk_shader_compile_info *infos,
+            const struct vk_graphics_pipeline_state *state)
+{
+   struct hk_tcs_pair pair = {0};
+
+   if (dev->dev.params.gpu_generation < 15 || HK_PERF(dev, NOTESSMERGE))
+      return pair;
+
+   for (uint32_t i = 0; i + 1 < count; ++i) {
+      if (infos[i].stage != MESA_SHADER_VERTEX ||
+          infos[i + 1].stage != MESA_SHADER_TESS_CTRL)
+         continue;
+
+      const nir_shader *tcs = infos[i + 1].nir;
+
+      /* Another patch size for good: no draw could use it */
+      const uint8_t patch_size = hk_static_patch_size(state);
+      if (patch_size && patch_size != tcs->info.tess.tcs_vertices_out)
+         continue;
+
+      struct blob blob;
+      blake3_hash hash;
+
+      blob_init(&blob);
+      nir_serialize(&blob, tcs, true);
+
+      if (!blob.out_of_memory) {
+         _mesa_blake3_compute(blob.data, blob.size, hash);
+         memcpy(&pair.id, hash, sizeof(pair.id));
+         pair.tcs = nir_shader_clone(NULL, tcs);
+         pair.info = &infos[i + 1];
+      }
+
+      blob_finish(&blob);
+      break;
+   }
+
+   return pair;
+}
+
+static void
+hk_lower_tcs(struct hk_device *dev, nir_shader *nir)
+{
+   /* With the hardware tessellator, every TCS also writes the levels where
+    * the hardware reads them, for the draws that use it
+    */
+   if (HK_PERF(dev, HWTESS))
+      NIR_PASS(_, nir, poly_nir_lower_tcs_hw_factors);
+
+   NIR_PASS(_, nir, poly_nir_lower_tcs, true);
+
+   /* A launch may put several patches in a workgroup
+    * (hk_prerast_workgroup)
+    */
+   if (dev->dev.params.gpu_generation >= 15)
+      NIR_PASS(_, nir, poly_nir_lower_tcs_any_workgroup);
+}
+
+/* tessmerge (G15, unless HK_PERFTEST=notessmerge): the pair's control shader
+ * behind the vertex shader VS, with the vertex shader's attributes lowered:
+ * what the one hands the other stays in registers and threadgroup memory
+ * instead of going to memory and back (poly_nir_append_tcs). INFO, a copy,
+ * gets what the program needs for both. Returns false, and leaves VS alone,
+ * where they do not go together.
+ */
+static bool
+hk_append_tcs(struct hk_device *dev, nir_shader *vs,
+              struct vk_shader_compile_info *info,
+              const struct hk_tcs_pair *pair)
+{
+   bool heaps = hk_uses_heaps(pair->info);
+
+   if (hk_uses_heaps(info) != heaps ||
+       (heaps && pair->info->embedded_sampler_count))
+      return false;
+
+   nir_shader *tcs = nir_shader_clone(NULL, pair->tcs);
+   NIR_PASS(_, tcs, nir_opt_constant_folding);
+
+   bool ok = poly_nir_can_append_tcs(vs, tcs);
+
+   if (ok) {
+      struct poly_tcs_inputs in;
+
+      NIR_PASS(_, tcs, poly_nir_lower_tcs_inputs, &in);
+      hk_lower_tcs(dev, tcs);
+      NIR_PASS(_, vs, poly_nir_append_tcs, tcs, &in);
+      NIR_PASS(_, vs, agx_nir_lower_shared_bitsize);
+
+      info->set_layout_count =
+         MAX2(info->set_layout_count, pair->info->set_layout_count);
+   }
+
+   ralloc_free(tcs);
+   return ok;
+}
+
 /* RT_KERNEL: a ray-tracing pipeline's kernel, which hk_rt_pipeline.c runs as
  * the dispatcher when its stack passes what a thread can have, so its stack
  * is not refused here
  */
 static VkResult
-hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info,
+hk_compile_shader_any(struct hk_device *dev,
+                      struct vk_shader_compile_info *info,
                       const struct vk_graphics_pipeline_state *state,
                       const struct vk_features *vk_features,
                       const VkAllocationCallbacks *pAllocator, bool rt_kernel,
+                      const struct hk_tcs_pair *pair,
                       struct hk_api_shader **shader_out)
 {
    VkResult result;
@@ -4477,21 +4610,9 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
       hk_populate_vs_key(&key_tmp.vs, state);
       key = &key_tmp;
    } else if (sw_stage == MESA_SHADER_TESS_CTRL) {
-      /* With the hardware tessellator, every TCS also writes the levels where
-       * the hardware reads them, for the draws that use it
-       */
-      if (HK_PERF(dev, HWTESS)) {
-         NIR_PASS(_, nir, poly_nir_lower_tcs_hw_factors);
-         obj->variants[0].info.tess.hw_factors = true;
-      }
-
-      NIR_PASS(_, nir, poly_nir_lower_tcs, true);
-
-      /* A launch may put several patches in a workgroup
-       * (hk_prerast_workgroup)
-       */
-      if (dev->dev.params.gpu_generation >= 15)
-         NIR_PASS(_, nir, poly_nir_lower_tcs_any_workgroup);
+      obj->variants[0].info.tess.hw_factors = HK_PERF(dev, HWTESS);
+      obj->variants[0].info.tess.tcs_id = pair ? pair->id : 0;
+      hk_lower_tcs(dev, nir);
    } else if (sw_stage == MESA_SHADER_TASK) {
       NIR_PASS(_, nir, poly_nir_lower_task, &obj->variants[0].info.mesh);
       NIR_PASS(_, nir, hk_nir_lower_atomic64);
@@ -4732,7 +4853,12 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
          !nir->info.tess.point_mode &&
          nir->info.tess._primitive_mode != TESS_PRIMITIVE_ISOLINES;
 
+      /* The control shader behind the vertex shader, in one program */
+      bool compile_tcs =
+         sw_stage == MESA_SHADER_VERTEX && compile_sw && pair && pair->tcs;
+
       unsigned last_variant = compile_hw_tess ? HK_TES_VARIANT_HW_TESS
+                              : compile_tcs   ? HK_VS_VARIANT_TCS
                               : compile_sw    ? HK_VS_VARIANT_SW
                                               : HK_VS_VARIANT_HW;
 
@@ -4740,12 +4866,16 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
          if (v == HK_VS_VARIANT_SW && !compile_sw)
             continue;
 
-         if (v == HK_TES_VARIANT_HW_TESS && !compile_hw_tess)
+         bool with_tcs =
+            sw_stage == MESA_SHADER_VERTEX && v == HK_VS_VARIANT_TCS;
+         bool hw_tess =
+            sw_stage == MESA_SHADER_TESS_EVAL && v == HK_TES_VARIANT_HW_TESS;
+
+         if ((with_tcs && !compile_tcs) || (hw_tess && !compile_hw_tess))
             continue;
 
          struct hk_shader *shader = &obj->variants[v];
-         bool hw = v != HK_VS_VARIANT_SW;
-         bool hw_tess = v == HK_TES_VARIANT_HW_TESS;
+         bool hw = v == HK_VS_VARIANT_HW || hw_tess;
          bool last = v == last_variant;
 
          /* Each variant gets its own NIR. To save an extra clone, we use the
@@ -4810,10 +4940,30 @@ hk_compile_shader_any(struct hk_device *dev, struct vk_shader_compile_info *info
             }
          }
 
+         struct vk_shader_compile_info vinfo = *info;
+
+         if (with_tcs && !hk_append_tcs(dev, clone, &vinfo, pair)) {
+            memset(&shader->info, 0, sizeof(shader->info));
+            ralloc_free(clone);
+            continue;
+         }
+
          /* hk_compile_nir does not free the NIR, even on failure */
-         result = hk_compile_nir(dev, pAllocator, clone, info, key, features,
-                                 shader, sw_stage, hw, hw_tess, false,
-                                 nir->xfb_info);
+         result =
+            hk_compile_nir(dev, pAllocator, clone, &vinfo, key, features,
+                           shader, sw_stage, hw, hw_tess, false, nir->xfb_info);
+
+         /* The two programs do without it (a stack past what a thread has) */
+         if (with_tcs && result != VK_SUCCESS) {
+            hk_shader_destroy(dev, shader);
+            memset(shader, 0, sizeof(*shader));
+            ralloc_free(clone);
+            continue;
+         }
+
+         if (with_tcs)
+            shader->info.vs.tcs_id = pair->id;
+
          if (result != VK_SUCCESS) {
             ralloc_free(clone);
             hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
@@ -4896,10 +5046,11 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
                   const struct vk_graphics_pipeline_state *state,
                   const struct vk_features *vk_features,
                   const VkAllocationCallbacks *pAllocator,
+                  const struct hk_tcs_pair *pair,
                   struct hk_api_shader **shader_out)
 {
    return hk_compile_shader_any(dev, info, state, vk_features, pAllocator,
-                                false, shader_out);
+                                false, pair, shader_out);
 }
 
 static void
@@ -4958,6 +5109,7 @@ struct hk_compile_job {
    const struct vk_graphics_pipeline_state *state;
    const struct vk_features *features;
    const VkAllocationCallbacks *pAllocator;
+   const struct hk_tcs_pair *pair;
    struct hk_api_shader **out;
    struct util_queue_fence fence;
    bool queued, done;
@@ -5012,8 +5164,9 @@ hk_worker_memory_order(struct hk_device *dev)
 static void
 hk_compile_job_run(struct hk_compile_job *job)
 {
-   job->result = hk_compile_shader(job->dev, job->info, job->state,
-                                   job->features, job->pAllocator, job->out);
+   job->result =
+      hk_compile_shader(job->dev, job->info, job->state, job->features,
+                        job->pAllocator, job->pair, job->out);
    job->done = true;
 }
 
@@ -5146,6 +5299,8 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
          shaders[i]->info.next_stage = MESA_SHADER_FRAGMENT;
    }
 
+   struct hk_tcs_pair pair = hk_pair_tcs(dev, shader_count, infos, state);
+
    if (shader_count > 1 && !serial && !HK_PERF(dev, SERIALCOMPILE)) {
       util_call_once_data(&dev->compile.once, hk_compile_queue_init, dev);
 
@@ -5162,6 +5317,7 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
                .state = state,
                .features = features,
                .pAllocator = pAllocator,
+               .pair = &pair,
                .out = (struct hk_api_shader **)&shaders_out[i],
             };
 
@@ -5204,13 +5360,14 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
             memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
          }
 
+         ralloc_free(pair.tcs);
          return result;
       }
    }
 
    for (uint32_t i = 0; i < shader_count; i++) {
       VkResult result =
-         hk_compile_shader(dev, &infos[i], state, features, pAllocator,
+         hk_compile_shader(dev, &infos[i], state, features, pAllocator, &pair,
                            (struct hk_api_shader **)&shaders_out[i]);
       if (result != VK_SUCCESS) {
          /* Clean up all the shaders before this point */
@@ -5224,10 +5381,12 @@ hk_compile_shaders_now(struct hk_device *dev, uint32_t shader_count,
          /* Memset the output array */
          memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
 
+         ralloc_free(pair.tcs);
          return result;
       }
    }
 
+   ralloc_free(pair.tcs);
    return VK_SUCCESS;
 }
 
@@ -5898,7 +6057,7 @@ hk_compile_rt_kernel(struct hk_device *dev, struct vk_shader_compile_info *info,
    hk_lower_nir(dev, info->nir, info, false, hk_make_feature_key(features));
 
    return hk_compile_shader_any(dev, info, NULL, features, pAllocator, true,
-                                shader_out);
+                                NULL, shader_out);
 }
 
 static VkResult

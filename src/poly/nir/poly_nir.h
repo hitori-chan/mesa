@@ -80,6 +80,27 @@ bool poly_nir_lower_tcs(struct nir_shader *tcs,
                         bool can_ignore_shader_out_barriers);
 bool poly_nir_lower_tcs_any_workgroup(struct nir_shader *tcs);
 
+/* What a control shader takes of the vertex shader's outputs when both are one
+ * kernel (poly_nir_append_tcs), by the slot */
+struct poly_tcs_inputs {
+   /* Read by an invocation of its own vertex, in registers */
+   uint64_t own;
+
+   /* The components read of another vertex, in threadgroup memory */
+   uint8_t shared[VARYING_SLOT_TESS_MAX];
+
+   /* The threadgroup memory of a vertex */
+   uint16_t stride_B;
+};
+
+bool poly_nir_can_append_tcs(struct nir_shader *vs, struct nir_shader *tcs);
+
+bool poly_nir_lower_tcs_inputs(struct nir_shader *tcs,
+                               struct poly_tcs_inputs *in);
+
+bool poly_nir_append_tcs(struct nir_shader *vs, struct nir_shader *tcs,
+                         const struct poly_tcs_inputs *in);
+
 void poly_nir_tes_write_primitive_id(struct nir_shader *tes);
 bool poly_nir_lower_tes(struct nir_shader *tes, bool to_hw_vs);
 bool poly_nir_lower_tcs_hw_factors(struct nir_shader *tcs);
