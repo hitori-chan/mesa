@@ -258,6 +258,59 @@ poly_nir_lower_tcs(nir_shader *tcs, bool can_ignore_shader_out_barriers)
 }
 
 /*
+ * A TCS lowered as above wants a workgroup a patch, one invocation for each of
+ * the patch's output vertices. Hardware that gives every workgroup SIMD groups
+ * of its own then leaves most of their lanes idle. So take the patch, the
+ * instance and the vertex from the place in the grid, which is the same (the
+ * instance's patches' vertices, then the instances): a driver may then give a
+ * workgroup several patches and instances. A workgroup must hold whole patches
+ * and fit a subgroup, as what drops the barriers of shader outputs counts on
+ * (the invocations of a patch branch alike, and so run in step). A barrier that
+ * stays, for its buffers or images, is the patch's too, not the workgroup's: a
+ * patch beside it may never come to it. Runs after poly_nir_lower_tcs and
+ * poly_nir_lower_tcs_hw_factors.
+ */
+static bool
+lower_tcs_any_workgroup(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *data)
+{
+   if (intr->intrinsic == nir_intrinsic_barrier &&
+       nir_intrinsic_execution_scope(intr) > SCOPE_SUBGROUP) {
+      nir_intrinsic_set_execution_scope(intr, SCOPE_SUBGROUP);
+      return true;
+   }
+
+   if (intr->intrinsic != nir_intrinsic_load_workgroup_id &&
+       intr->intrinsic != nir_intrinsic_load_local_invocation_id)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   unsigned verts = b->shader->info.tess.tcs_vertices_out;
+   nir_def *place = nir_load_global_invocation_id(b, 32);
+   nir_def *x = nir_channel(b, place, 0);
+   nir_def *repl;
+
+   if (intr->intrinsic == nir_intrinsic_load_workgroup_id) {
+      repl = nir_vec3(b, nir_udiv_imm(b, x, verts), nir_channel(b, place, 1),
+                      nir_imm_int(b, 0));
+   } else {
+      repl = nir_vec3(b, nir_umod_imm(b, x, verts), nir_imm_int(b, 0),
+                      nir_imm_int(b, 0));
+   }
+
+   nir_def_replace(&intr->def, nir_u2uN(b, repl, intr->def.bit_size));
+   return true;
+}
+
+bool
+poly_nir_lower_tcs_any_workgroup(nir_shader *tcs)
+{
+   return nir_shader_intrinsics_pass(tcs, lower_tcs_any_workgroup,
+                                     nir_metadata_control_flow, NULL);
+}
+
+/*
  * For a hardware tessellator, mirror each store of a tessellation level into
  * the factor buffer as well (poly_tcs_store_hw_factor), which does nothing
  * unless the draw gives one. Runs before poly_nir_lower_tcs, which lowers the

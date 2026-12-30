@@ -2334,6 +2334,56 @@ hk_batches_prerast(struct hk_cmd_buffer *cmd, struct agx_draw draw)
           !cmd->state.gfx.dgc.index_token;
 }
 
+/* prepack (G15, unless HK_PERFTEST=noprepack): the workgroup for a launch
+ * ahead of the render whose grid is a draw's vertices, primitives or patches
+ * by its instances. The hardware gives each workgroup SIMD groups of its own:
+ * a draw of a few vertices and many instances, or a tessellation control
+ * shader at a patch a workgroup, ran 1 to 4 of their 32 lanes. The shaders
+ * take their vertex, patch and instance from the place in the grid alone, so
+ * a workgroup may take several of each. A control shader's, of `patch` output
+ * vertices (0: another stage), holds whole patches and fits a SIMD group
+ * (poly_nir_lower_tcs_any_workgroup). Off, and for a grid in memory, it is a
+ * patch, or 64 vertices or primitives.
+ */
+static struct agx_workgroup
+hk_prerast_workgroup(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                     unsigned patch)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   unsigned unit = MAX2(patch, 1), max = patch ? 32 : 64;
+
+   if (dev->dev.params.gpu_generation < 15 || HK_PERF(dev, NOPREPACK) ||
+       agx_is_indirect(grid))
+      return agx_workgroup(patch ? patch : 64, 1, 1);
+
+   unsigned x = CLAMP(grid.count[0], unit, max / unit * unit);
+   unsigned best_x = x, best_y = 1;
+   uint64_t fewest = UINT64_MAX;
+
+   /* As wide as the draw first, then narrower and taller: the shape with the
+    * fewest SIMD groups
+    */
+   for (;;) {
+      unsigned y = CLAMP(grid.count[1], 1, max / x);
+      uint64_t groups = (uint64_t)DIV_ROUND_UP(grid.count[0], x) *
+                        DIV_ROUND_UP(grid.count[1], y) *
+                        DIV_ROUND_UP(x * y, 32);
+
+      if (groups < fewest) {
+         fewest = groups;
+         best_x = x;
+         best_y = y;
+      }
+
+      if (x == unit || grid.count[1] <= 1)
+         break;
+
+      x = DIV_ROUND_UP(x / unit, 2) * unit;
+   }
+
+   return agx_workgroup(best_x, best_y, 1);
+}
+
 static struct agx_draw
 hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                      struct agx_draw draw)
@@ -2352,7 +2402,6 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint64_t vertex_params = desc->root.draw.vertex_params;
    uint64_t geometry_params = desc->root.draw.geometry_params;
    unsigned count_words = count->info.gs.count_words;
-   struct agx_workgroup wg = agx_workgroup(64, 1, 1);
 
    if (false /* TODO */)
       perf_debug(cmd, "Transform feedbck");
@@ -2409,6 +2458,8 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       grid_gs.count[0] = u_decomposed_prims_for_vertices(mode, draw.b.count[0]);
    }
 
+   struct agx_workgroup wg = hk_prerast_workgroup(cmd, grid_gs, 0);
+
    /* Transform feedback and various queries require extra dispatching,
     * determine if we need that here.
     */
@@ -2432,7 +2483,7 @@ hk_launch_gs_prerast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                             vs->info.stage == MESA_SHADER_VERTEX
                                                ? gfx->linked[MESA_SHADER_VERTEX]
                                                : vs->only_linked),
-                        grid_vs, wg, !batch);
+                        grid_vs, hk_prerast_workgroup(cmd, grid_vs, 0), !batch);
 
    if (xfb_or_queries) {
       /* If we need counts, launch the count shader and prefix sum the results. */
@@ -2565,10 +2616,10 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    hk_dispatch_with_usc(
       dev, cs, &vs->b.info,
       hk_upload_usc_words(cmd, vs, gfx->linked[MESA_SHADER_VERTEX]), grid_vs,
-      agx_workgroup(64, 1, 1), !batch);
+      hk_prerast_workgroup(cmd, grid_vs, 0), !batch);
 
    struct agx_workgroup wg_tcs =
-      agx_workgroup(tcs->info.tess.tcs_output_patch_size, 1, 1);
+      hk_prerast_workgroup(cmd, grid_tcs, tcs->info.tess.tcs_output_patch_size);
    uint32_t usc_tcs = hk_upload_usc_words(cmd, tcs, tcs->only_linked);
 
    if (batch)
