@@ -7591,22 +7591,32 @@ lower_wide_texture_index_g15(nir_builder *b, nir_instr *instr, void *data)
 
 /* G15: a texture index masked to the 16 bits the instructions read (the
  * drivers' sign of a table below 65536 entries) needs no mask once
- * lower_wide_texture_index_g15 has seen it */
+ * lower_wide_texture_index_g15 has seen it. And they read a sampler by its
+ * index alone: its offset in bytes, for G13's heap, goes, or the preamble
+ * would compute it and a uniform hold it for no one. */
 static bool
 drop_texture_index_mask_g15(nir_builder *b, nir_intrinsic_instr *intr,
                             UNUSED void *data)
 {
+   bool progress = false;
    nir_src *src;
-   if (intr->intrinsic == nir_intrinsic_bindless_image_agx)
+   if (intr->intrinsic == nir_intrinsic_bindless_image_agx) {
       src = &intr->src[0];
-   else if (intr->intrinsic == nir_intrinsic_bindless_sampler_agx)
+   } else if (intr->intrinsic == nir_intrinsic_bindless_sampler_agx) {
+      if (!nir_src_is_const(intr->src[0])) {
+         b->cursor = nir_before_instr(&intr->instr);
+         nir_src_rewrite(&intr->src[0], nir_imm_int(b, 0));
+         progress = true;
+      }
+
       src = &intr->src[1];
-   else
+   } else {
       return false;
+   }
 
    nir_scalar s = nir_get_scalar(src->ssa, 0);
    if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iand)
-      return false;
+      return progress;
 
    for (unsigned i = 0; i < 2; ++i) {
       nir_scalar mask = nir_scalar_chase_alu_src(s, i);
@@ -7618,7 +7628,7 @@ drop_texture_index_mask_g15(nir_builder *b, nir_intrinsic_instr *intr,
       }
    }
 
-   return false;
+   return progress;
 }
 
 /* The address of a texture or PBE descriptor, for libagx's descriptor crawls

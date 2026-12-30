@@ -324,9 +324,11 @@ rewrite_cost_g15(nir_def *def, const void *data)
       nir_instr *u = nir_src_is_if(use) ? NULL : nir_src_use_instr(use);
       if (u && u->type == nir_instr_type_intrinsic) {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(u);
-         bool h = use == &intr->src[0] &&
-                  (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
-                   intr->intrinsic == nir_intrinsic_bindless_image_base_agx ||
+         /* a sampler handle's index is its second source */
+         bool h = (use == &intr->src[0] &&
+                   (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+                    intr->intrinsic == nir_intrinsic_bindless_image_base_agx)) ||
+                  (use == &intr->src[1] &&
                    intr->intrinsic == nir_intrinsic_bindless_sampler_agx);
          handle |= h;
          other |= !h;
