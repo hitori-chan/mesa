@@ -447,12 +447,24 @@ hk_keep_marked_eot(struct hk_cmd_buffer *cmd, const struct hk_marked_eot *marked
    return m;
 }
 
+/* A background or end-of-tile program of the pass. joined: the end-of-tile
+ * program of the render the pass ends for the one before it, on more targets
+ * (rpsubset), which stores the others too. */
 static struct hk_bg_eot
 hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                bool store, bool partial_render, bool incomplete_render_area)
+                bool store, bool partial_render, bool incomplete_render_area,
+                bool joined)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   /* The render targets of the tilebuffer: the pass's attachments, each at its
+    * own index but in the tiles of the pass before */
+   struct {
+      const VkRenderingAttachmentInfo *info;
+      const struct hk_image_view *view;
+      uint32_t marks_step;
+   } rts[HK_MAX_RTS] = {0};
 
    /* Construct the key */
    struct agx_bg_eot_key key = {.tib = render->tilebuffer};
@@ -468,11 +480,16 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       if (att_info->imageView == VK_NULL_HANDLE)
          continue;
 
+      unsigned rt = render->subset.taken ? render->subset.slot[i] : i;
+      rts[rt].info = att_info;
+      rts[rt].view = render->color_att[i].iview;
+      rts[rt].marks_step = render->color_att[i].marks_step;
+
       /* Partial render programs exist only to store/load the tilebuffer to
        * main memory. When render targets are already spilled to main memory,
        * there's nothing to do.
        */
-      if (key.tib.spilled[i] && (partial_render || store))
+      if (key.tib.spilled[rt] && (partial_render || store))
          continue;
 
       if (store) {
@@ -481,7 +498,8 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          /* Resolved here, the samples are stored only for their own sake or
           * for the render pass resuming this one */
          if (!partial_render && (render->eot_resolve & BITFIELD_BIT(i))) {
-            key.resolve |= BITFIELD_BIT(i);
+            assert(rt == i && "a pass that resolves joins no other's tiles");
+            key.resolve |= BITFIELD_BIT(rt);
             should_store = att_info->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
                            (render->flags & VK_RENDERING_SUSPENDING_BIT);
          }
@@ -490,7 +508,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          should_store |= partial_render;
 
          if (should_store)
-            key.op[i] = AGX_EOT_STORE;
+            key.op[rt] = AGX_EOT_STORE;
       } else {
          bool load = att_info->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
          bool clear = att_info->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -506,7 +524,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          load |= incomplete_render_area;
 
          /* Don't read back spilled render targets, they're already in memory */
-         load &= !key.tib.spilled[i];
+         load &= !key.tib.spilled[rt];
 
          /* This is a very frustrating corner case. From the spec:
           *
@@ -536,13 +554,23 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          /* Don't apply clears for spilled render targets when we clear the
           * render area explicitly after.
           */
-         if (key.tib.spilled[i] && incomplete_render_area)
+         if (key.tib.spilled[rt] && incomplete_render_area)
             continue;
 
          if (load)
-            key.op[i] = AGX_BG_LOAD;
+            key.op[rt] = AGX_BG_LOAD;
          else if (clear)
-            key.op[i] = AGX_BG_CLEAR;
+            key.op[rt] = AGX_BG_CLEAR;
+      }
+   }
+
+   if (joined) {
+      assert(store && render->subset.taken);
+
+      u_foreach_bit(rt, render->subset.rest) {
+         rts[rt].view = render->subset.views[rt];
+         rts[rt].marks_step = render->subset.marks_step[rt];
+         key.op[rt] = AGX_EOT_STORE;
       }
    }
 
@@ -635,8 +663,8 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    unsigned nr_tex = 0;
 
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
-      const VkRenderingAttachmentInfo *att_info = &info->pColorAttachments[rt];
-      struct hk_image_view *iview = render->color_att[rt].iview;
+      const VkRenderingAttachmentInfo *att_info = rts[rt].info;
+      const struct hk_image_view *iview = rts[rt].view;
 
       if (key.op[rt] == AGX_BG_LOAD) {
          uses_txf = true;
@@ -685,7 +713,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 
          if (g15) {
             hk_eot_store(cmd, &b, &marked, t.cpu, 4 * rt, iview,
-                         render->color_att[rt].marks_step, key.tib.layered);
+                         rts[rt].marks_step, key.tib.layered);
             uniforms = MAX2(uniforms, 4 * rt + 4);
          } else {
             agx_usc_pack(&b, TEXTURE, cfg) {
@@ -795,6 +823,20 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    }
 
    return ret;
+}
+
+/* The pass's four programs, for its tilebuffer's layout */
+static void
+hk_build_programs(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+                  bool incomplete_render_area)
+{
+   struct hk_render_registers *cr = &cmd->state.gfx.render.cr;
+   const bool part = incomplete_render_area;
+
+   cr->bg.main = hk_build_bg_eot(cmd, info, false, false, part, false);
+   cr->eot.main = hk_build_bg_eot(cmd, info, true, false, part, false);
+   cr->bg.partial = hk_build_bg_eot(cmd, info, false, true, part, false);
+   cr->eot.partial = hk_build_bg_eot(cmd, info, true, true, part, false);
 }
 
 /* Whether a colour attachment's memory is laid out as a buffer over it sees it
@@ -1130,15 +1172,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    hk_marks_begin_render(cmd);
 
-   render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
-                                        incomplete_render_area);
-   render->cr.eot.main =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, false, incomplete_render_area);
-
-   render->cr.bg.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, false, true, incomplete_render_area);
-   render->cr.eot.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, true, incomplete_render_area);
+   hk_build_programs(cmd, pRenderingInfo, incomplete_render_area);
 
    render->cr.isp_bgobjvals = 0x300;
 
@@ -1509,6 +1543,45 @@ hk_trim_zls(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
                         &zls);
 }
 
+/* The pass as it began, from its state */
+struct hk_pass_info {
+   VkRenderingAttachmentInfo color[HK_MAX_RTS], depth;
+   VkRenderingInfo info;
+};
+
+static void
+hk_pass_info_init(struct hk_pass_info *pass,
+                  const struct hk_rendering_state *render)
+{
+   for (unsigned i = 0; i < render->color_att_count; ++i)
+      pass->color[i] = hk_attachment_info(&render->color_att[i]);
+   pass->depth = hk_attachment_info(&render->depth_att);
+
+   pass->info = (VkRenderingInfo){
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = render->area,
+      .layerCount = render->layer_count,
+      .viewMask = render->view_mask,
+      .colorAttachmentCount = render->color_att_count,
+      .pColorAttachments = pass->color,
+      .pDepthAttachment = &pass->depth,
+   };
+}
+
+/* rpsubset: the end-of-tile program of the render that the pass's first stream
+ * ends for the pass before (hk_cs::joined_eot). goes_on: the pass goes on in
+ * another stream, which loads what this one stores of its attachments. */
+static struct hk_bg_eot
+hk_build_joined_eot(struct hk_cmd_buffer *cmd, bool goes_on)
+{
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_pass_info pass;
+   hk_pass_info_init(&pass, render);
+
+   return hk_build_bg_eot(cmd, &pass.info, true, goes_on,
+                          hk_incomplete_render_area(render), true);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                        const VkRenderingEndInfoKHR *pRenderingEndInfo)
@@ -1523,8 +1596,11 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (cs) {
       cs->goes_on = render->flags & VK_RENDERING_SUSPENDING_BIT;
-      if (!cs->goes_on)
+      if (!cs->goes_on) {
          cs->cr.eot.main = render->cr.eot.main;
+         if (cs->subset)
+            cs->joined_eot = hk_build_joined_eot(cmd, false);
+      }
 
       cs->zls_full = cs->cr.zls_control;
       cs->zs_use = hk_render_zs_use(cmd);
@@ -4593,11 +4669,36 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       assert(!fs->info.fs.alpha_to_coverage || fs->info.fs.one_sample);
 
       struct hk_rendering_state *render = &cmd->state.gfx.render;
-      for (uint32_t i = 0; i < render->color_att_count; i++) {
-         key.epilog.rt_formats[i] =
-            hk_format_to_pipe_format(render->color_att[i].vk_format);
 
-         hk_blend_rt_key(&key.epilog.blend.rt[i], &dyn->cb.attachments[i],
+      /* rpsubset: the tilebuffer is the pass before's, each attachment at its
+       * slot there; the draws write none of the other targets */
+      const bool subset = render->subset.taken;
+      if (subset) {
+         for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
+            key.epilog.remap[rt] = -1;
+            key.epilog.rt_formats[rt] = render->tilebuffer.logical_format[rt];
+            key.epilog.blend.rt[rt] = (struct agx_blend_rt_key){
+               .mode = agx_pack_blend_standard(
+                  PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+                  PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
+            };
+         }
+      }
+
+      for (uint32_t i = 0; i < render->color_att_count; i++) {
+         const unsigned rt = subset ? render->subset.slot[i] : i;
+
+         if (!subset) {
+            key.epilog.rt_formats[i] =
+               hk_format_to_pipe_format(render->color_att[i].vk_format);
+         } else if (rt == HK_NO_SLOT) {
+            continue;
+         } else {
+            int map = dyn->cal.color_map[i];
+            key.epilog.remap[rt] = map == MESA_VK_ATTACHMENT_UNUSED ? -1 : map;
+         }
+
+         hk_blend_rt_key(&key.epilog.blend.rt[rt], &dyn->cb.attachments[i],
                          dyn->cb.color_write_enables & BITFIELD_BIT(i));
       }
 
@@ -5350,72 +5451,20 @@ hk_zls_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    hk_zls_drop_depth_only(&cs->zls_full);
 }
 
-/*
- * Depth bounds test on G15, which has no such test (Metal's setter for it is a
- * trap) and whose fragment programs cannot read the depth buffer's tile. The
- * tilebuffer keeps a copy of the stored depth in a slot of its own, which the
- * background program loads, and the fragment prolog tests that copy
- * (agx_nir_prolog_epilog.c, depth_bounds_test).
- *
- * The slot is added at the pass's first draw that tests: with no draw before
- * it, to its stream, whose background program takes the depth's clear or load;
- * else to a new stream, the depth stored between as in any split. A draw that
- * writes depth leaves the slot stale, and the next draw that tests starts a new
- * stream; one that tests too also stores its depth in the slot, for its own
- * later fragments (store_depth_slot). A deferred renderer's light volumes, after
- * its depth is drawn, take one split at most.
- */
+/* The pass's tilebuffer has got another layout: its programs again, and its
+ * stream's, NULL or one with no draw yet */
 static void
-hk_add_depth_slot(struct hk_cmd_buffer *cmd)
+hk_relayout_pass(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    struct hk_rendering_state *render = &cmd->state.gfx.render;
-   struct hk_cs *cs = cmd->current_cs.gfx;
-
-   if (cs && cs->stats.cmds) {
-      perf_debug(cmd, "Splitting control stream for the depth bounds test");
-      hk_cmd_buffer_end_graphics(cmd);
-      cs = NULL;
-   }
-
-   render->depth_slot_stale = false;
-
-   /* The new stream's background program loads the slot */
-   if (render->tilebuffer.depth_slot)
-      return;
-
-   bool spilled = agx_tilebuffer_spills(&render->tilebuffer);
-   agx_tilebuffer_add_depth_slot(&render->tilebuffer);
-
-   if (!spilled && agx_tilebuffer_spills(&render->tilebuffer)) {
-      perf_debug(cmd, "Spilling a render target for the depth bounds test");
-      hk_decompress_spilled(cmd);
-   }
-
-   VkRenderingAttachmentInfo color[HK_MAX_RTS], depth;
-   for (unsigned i = 0; i < render->color_att_count; ++i)
-      color[i] = hk_attachment_info(&render->color_att[i]);
-   depth = hk_attachment_info(&render->depth_att);
-
-   const VkRenderingInfo info = {
-      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .renderArea = render->area,
-      .layerCount = render->layer_count,
-      .viewMask = render->view_mask,
-      .colorAttachmentCount = render->color_att_count,
-      .pColorAttachments = color,
-      .pDepthAttachment = &depth,
-   };
-
-   bool incomplete = hk_incomplete_render_area(render);
    bool first = cs && cs->cr.bg.main.usc == render->cr.bg.main.usc;
 
-   render->cr.bg.main = hk_build_bg_eot(cmd, &info, false, false, incomplete);
-   render->cr.eot.main = hk_build_bg_eot(cmd, &info, true, false, incomplete);
-   render->cr.bg.partial = hk_build_bg_eot(cmd, &info, false, true, incomplete);
-   render->cr.eot.partial = hk_build_bg_eot(cmd, &info, true, true, incomplete);
+   struct hk_pass_info pass;
+   hk_pass_info_init(&pass, render);
+   hk_build_programs(cmd, &pass.info, hk_incomplete_render_area(render));
 
    /* Metal's mark of a pass with no colour output is not known to run the
-    * programs a slot needs */
+    * programs a depth slot needs, nor with another pass's targets */
    if (render->zls_args.depth_only) {
       render->zls_args.depth_only = false;
       hk_zls_drop_depth_only(&render->cr.zls_control);
@@ -5437,6 +5486,80 @@ hk_add_depth_slot(struct hk_cmd_buffer *cmd)
 
    /* The parts and their entry programs hold the tilebuffer's layout */
    hk_cmd_buffer_dirty_all(cmd);
+}
+
+/*
+ * Depth bounds test on G15, which has no such test (Metal's setter for it is a
+ * trap) and whose fragment programs cannot read the depth buffer's tile. The
+ * tilebuffer keeps a copy of the stored depth in a slot of its own, which the
+ * background program loads, and the fragment prolog tests that copy
+ * (agx_nir_prolog_epilog.c, depth_bounds_test).
+ *
+ * The slot is added at the pass's first draw that tests: with no draw before
+ * it, to its stream, whose background program takes the depth's clear or load;
+ * else to a new stream, the depth stored between as in any split. A draw that
+ * writes depth leaves the slot stale, and the next draw that tests starts a new
+ * stream; one that tests too also stores its depth in the slot, for its own
+ * later fragments (store_depth_slot). A deferred renderer's light volumes, after
+ * its depth is drawn, take one split at most.
+ */
+static void
+hk_add_depth_slot(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_cs *cs = cmd->current_cs.gfx;
+
+   if (cs && (cs->stats.cmds || cs->subset)) {
+      perf_debug(cmd, "Splitting control stream for the depth bounds test");
+      hk_cmd_buffer_end_graphics(cmd);
+      cs = NULL;
+   }
+
+   render->depth_slot_stale = false;
+
+   /* rpsubset: the slot goes in the pass's own layout, for a render of its own
+    */
+   if (render->subset.taken) {
+      render->tilebuffer = render->subset.tib;
+      render->subset.taken = false;
+   }
+
+   /* The new stream's background program loads the slot */
+   if (render->tilebuffer.depth_slot)
+      return;
+
+   bool spilled = agx_tilebuffer_spills(&render->tilebuffer);
+   agx_tilebuffer_add_depth_slot(&render->tilebuffer);
+
+   if (!spilled && agx_tilebuffer_spills(&render->tilebuffer)) {
+      perf_debug(cmd, "Spilling a render target for the depth bounds test");
+      hk_decompress_spilled(cmd);
+   }
+
+   hk_relayout_pass(cmd, cs);
+}
+
+/* rpsubset: the first draw of a pass that may go on in the tiles of the one
+ * before it, on some of its targets (hk_rp_subset_offer) */
+static void
+hk_rp_subset_decide(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   /* The stored depth's copy would be a layout of its own */
+   if (cmd->vk.dynamic_graphics_state.ds.depth.bounds_test.enable) {
+      render->subset.prev = NULL;
+      hk_rp_merge_count(hk_cmd_buffer_device(cmd), HK_RPM_TARGETS);
+      return;
+   }
+
+   if (!hk_rp_subset_admits(cmd))
+      return;
+
+   perf_debug(cmd, "Render pass on some of the targets of the one before");
+   SWAP(render->tilebuffer, render->subset.tib);
+   hk_relayout_pass(cmd, cmd->current_cs.gfx);
+   cmd->current_cs.gfx->joined_eot = hk_build_joined_eot(cmd, true);
 }
 
 /* The draw's depth bounds test, before the draw takes its control stream */
@@ -5514,6 +5637,8 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       &cmd->vk.dynamic_graphics_state;
 
    hk_update_ds(cmd);
+   if (unlikely(gfx->render.subset.prev))
+      hk_rp_subset_decide(cmd);
    hk_flush_depth_bounds(cmd);
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
@@ -5616,6 +5741,7 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (fs) {
       cs->fs_stores |= fs->info.fs.writes_memory;
       cs->fs_input_attachments |= fs->info.fs.reads_input_attachments;
+      cs->fs_images |= fs->info.fs.accesses_images;
    }
 
    /* Only a plain vertex shader's accesses are followed */

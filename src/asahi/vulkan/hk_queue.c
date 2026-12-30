@@ -1212,10 +1212,15 @@ hk_ts_owed(struct hk_device *dev, struct hk_queue *queue,
 }
 
 /* A stream that a render chain may continue: one that suspends its pass, or
- * the last of a pass the next one continues (rpmerge) */
+ * the last of a pass the next one continues (rpmerge). Not one in the tiles of
+ * the pass before (rpsubset): it ends that one's render, and what resumes or
+ * follows its pass has the layout of its own targets. */
 static bool
 hk_chain_links(struct hk_device *dev, const struct hk_cs *cs)
 {
+   if (cs->subset)
+      return false;
+
    return (cs->suspends && !HK_PERF(dev, NOCHAIN)) || cs->merge_next ||
           cs->xrpm_tail;
 }
@@ -1285,6 +1290,15 @@ hk_chain_resumes(const struct hk_cs *first, struct hk_cs *cs,
            dbias == b->dbias_is_int);
 }
 
+/* rpsubset: whether the stream's pass has neither the depth nor the stencil
+ * of the pass whose render it joins, if that has any */
+static bool
+hk_chain_without_zs(const struct hk_cs *cs)
+{
+   return cs->subset && !cs->att_views[HK_MAX_RTS] &&
+          !cs->att_views[HK_MAX_RTS + 1];
+}
+
 /* Whether cs may run in the render of the chain that starts at head, of
  * which dbias is the depth bias kind so far: the same render shape */
 static bool
@@ -1292,15 +1306,17 @@ hk_chain_same_render(const struct hk_cs *head, struct hk_cs *cs,
                      enum u_tristate dbias)
 {
    const struct hk_render_registers *a = &head->cr, *b = &cs->cr;
+   const bool same_zs =
+      hk_chain_without_zs(cs) ||
+      (a->zls_width == b->zls_width && a->zls_height == b->zls_height &&
+       a->depth.buffer == b->depth.buffer &&
+       a->stencil.buffer == b->stencil.buffer);
 
    /* The stored depth's copy is loaded by a stream's own background program */
    return !agx_tilebuffer_spills(&cs->tib) && !cs->tib.depth_slot &&
           !memcmp(&head->tib, &cs->tib, sizeof(cs->tib)) &&
           a->width == b->width && a->height == b->height &&
-          a->layers == b->layers && a->zls_width == b->zls_width &&
-          a->zls_height == b->zls_height &&
-          a->depth.buffer == b->depth.buffer &&
-          a->stencil.buffer == b->stencil.buffer &&
+          a->layers == b->layers && same_zs &&
           head->ppp_multisamplectl == cs->ppp_multisamplectl &&
           (dbias == U_TRISTATE_UNSET || b->dbias_is_int == U_TRISTATE_UNSET ||
            dbias == b->dbias_is_int);
@@ -1358,6 +1374,15 @@ hk_chain_merges(struct hk_device *dev, struct hk_cs **all, unsigned n,
 
    if (hk_chain_reads_attachments(cs)) {
       hk_rp_merge_count(dev, HK_RPM_INPUTS);
+      return false;
+   }
+
+   /* rpsubset: what the render stores after the pass and not before it, the
+    * pass's shaders may not reach (hk_rp_subset_offer) */
+   if (cs->subset &&
+       (cs->fs_stores || cs->cr.vertex_stores || cs->fs_input_attachments ||
+        (cs->subset_no_images && (cs->fs_images || cs->cr.vertex_images)))) {
+      hk_rp_merge_count(dev, HK_RPM_SUBREADS);
       return false;
    }
 
@@ -1492,6 +1517,8 @@ hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
 
             if (merge && all[last]->merge_next)
                hk_rp_merge_count(dev, HK_RPM_JOINED);
+            if (merge && all[k]->subset)
+               hk_rp_merge_count(dev, HK_RPM_SUBJOINED);
 
             joins |= merge;
             scissors = s;
@@ -1673,17 +1700,20 @@ hk_patch_chains(struct hk_device *dev, struct hk_queue *queue,
  * chain reads or writes it, and stored only if one writes it, as hk_trim_zls
  * does for one stream. The streams' words before that trim, which knew only
  * their own part: a part that only wrote depth and a later one that only
- * tested stencil left neither the depth's store nor the stencil's load. */
+ * tested stencil left neither the depth's store nor the stencil's load. A last
+ * pass with neither aspect (rpsubset) leaves the stores to the one before. */
 static void
 hk_chain_zls(struct agx_zls_control_packed *out, struct hk_cs **all,
              const struct hk_chain_span *span)
 {
-   const struct hk_cs *first = all[span->first], *last = all[span->last];
+   const struct hk_cs *first = all[span->first], *last = NULL;
    uint8_t use = 0;
 
    for (unsigned j = span->first; j <= span->last; ++j) {
-      if (all[j]->type == HK_CS_VDM)
+      if (all[j]->type == HK_CS_VDM && !hk_chain_without_zs(all[j])) {
          use |= all[j]->zs_use;
+         last = all[j];
+      }
    }
 
    agx_unpack(NULL, &first->zls_full, ZLS_CONTROL, f);
@@ -1817,6 +1847,17 @@ hk_queue_give_signals(struct hk_queue *queue,
    }
 }
 
+/* The end-of-tile program of a stream's render, or a chain's: the last
+ * stream's, which has another for the render of the pass before (rpsubset) */
+static const struct hk_bg_eot *
+hk_chain_eot(struct hk_cs **all, const struct hk_chain_span *span)
+{
+   const struct hk_cs *last = all[span->last];
+
+   return last->subset && span->first != span->last ? &last->joined_eot
+                                                    : &last->cr.eot.main;
+}
+
 static void
 hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
                struct hk_cs *merged)
@@ -1824,7 +1865,7 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
    const struct hk_cs *first = all[span->first], *last = all[span->last];
 
    *merged = *first;
-   merged->cr.eot.main = last->cr.eot.main;
+   merged->cr.eot.main = *hk_chain_eot(all, span);
    hk_chain_zls(&merged->cr.zls_control, all, span);
 
    /* G15: depth-only (bit 0) only if each of its passes' streams is */
@@ -1938,7 +1979,7 @@ hk_write_marked_eots(struct hk_device *dev, struct hk_queue *queue,
       if (first->type != HK_CS_VDM)
          continue;
 
-      const struct hk_marked_eot *eot = last->cr.eot.main.marked;
+      const struct hk_marked_eot *eot = hk_chain_eot(all, span)->marked;
       const struct hk_marked_eot *partial = first->cr.eot.partial.marked;
 
       ok = hk_append_marked_eot(dev, &code, eot, marks, bases[span->last],
@@ -2402,9 +2443,12 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       struct hk_cs merged;
       hk_merge_chain(all, span, &merged);
       hk_set_marked_eots(&merged, span);
-      perf_debug_dev(&dev->dev, "Render chain: %u streams as one render%s",
+      perf_debug_dev(&dev->dev, "Render chain: %u streams as one render%s%s",
                      merged.stats.merged + 1,
-                     span->joins ? ", joining passes (rpmerge)" : "");
+                     span->joins ? ", joining passes (rpmerge)" : "",
+                     all[span->last]->subset
+                        ? ", the last on some of the targets (rpsubset)"
+                        : "");
       for (unsigned j = span->first; j <= span->last; ++j)
          queue->head_carry |= heads[j];
       hk_submit_cs(dev, queue, &payload, &merged, &nr_vdm, &nr_cdm);

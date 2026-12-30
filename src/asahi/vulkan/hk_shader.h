@@ -163,6 +163,8 @@ struct hk_shader_info {
          bool early_fragment_tests;
          bool writes_memory;
          bool reads_input_attachments;
+         /* The shader samples, reads or writes an image */
+         bool accesses_images;
 
          /* Builds a coverage word, built for its pipeline's one sample
           * (hk_fs_key::one_sample) with alpha to coverage off, or on and run
