@@ -93,8 +93,8 @@ main(void)
          driver_should_merge_primitives(should_merge, target_id, triangle.triangle_id);
          if (should_merge) {
             vk_aabb merged_aabb;
-            merged_aabb.min = min(bounds.min, v3);
-            merged_aabb.max = max(bounds.max, v3);
+            merged_aabb.min = min(min(target_v0, target_v1), min(target_v2, v3));
+            merged_aabb.max = max(max(target_v0, target_v1), max(target_v2, v3));
             float surface_area = aabb_half_surface_area(merged_aabb);
             float min_surface_area = subgroupMin(surface_area);
             if (surface_area != min_surface_area)
