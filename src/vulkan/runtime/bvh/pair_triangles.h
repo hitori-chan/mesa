@@ -91,11 +91,24 @@ main(void)
 
          bool should_merge = shared_edges != 0xffffffff && gl_SubgroupInvocationID != target_invocation;
          driver_should_merge_primitives(should_merge, target_id, triangle.triangle_id);
+
+         /* A ray visits a leaf as often as its box is large, and pays the same for
+          * one triangle as for two: a quad whose box is larger than its triangles'
+          * boxes together is worse than two leaves. Refused before the least is
+          * taken, so the next best partner has its turn.
+          */
+         float surface_area = 0.0;
          if (should_merge) {
-            vk_aabb merged_aabb;
-            merged_aabb.min = min(min(target_v0, target_v1), min(target_v2, v3));
-            merged_aabb.max = max(max(target_v0, target_v1), max(target_v2, v3));
-            float surface_area = aabb_half_surface_area(merged_aabb);
+            vk_aabb target_aabb, merged_aabb;
+            target_aabb.min = min(min(target_v0, target_v1), target_v2);
+            target_aabb.max = max(max(target_v0, target_v1), target_v2);
+            merged_aabb.min = min(target_aabb.min, v3);
+            merged_aabb.max = max(target_aabb.max, v3);
+            surface_area = aabb_half_surface_area(merged_aabb);
+            should_merge = surface_area <= aabb_half_surface_area(target_aabb) +
+                                              aabb_half_surface_area(bounds);
+         }
+         if (should_merge) {
             float min_surface_area = subgroupMin(surface_area);
             if (surface_area != min_surface_area)
                should_merge = false;
