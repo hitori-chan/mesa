@@ -1207,8 +1207,11 @@ lower_cube_g15(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
  * in cr0 and cr1 and the LOD word in cr3 with the cube at bits 0:10 and the
  * face at 12, as libLLVM 32023's cube array read sequence packs them
  * (sub_25092FC54: code 4 at 0, code 10 at 12); a cube is cube 0. The
- * direction is projected onto its face here, as Apple's compiler does for
- * cubedir. The hardware filters across the faces (seamless).
+ * direction is projected onto its face here with compares and selects.
+ * Apple's compiler has an instruction for it (cem_calc, 12 B: one word for
+ * each of three results, the face beside the first; 513 words in D3DMetal's
+ * Cyberpunk 2077 programs), which is not emitted: what each result means is
+ * unproved on the hardware. The hardware filters across the faces (seamless).
  */
 /*
  * G15 has no known minimum-LOD form for a cube read: a fragment shader's

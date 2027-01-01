@@ -2266,8 +2266,10 @@ lower_derivatives_g15(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 /*
- * G15 has no bit interleave (none among libLLVM 32023's AGX3 instructions):
- * spread each 16-bit source over every other bit with shifts and masks.
+ * G15's bit interleave (libLLVM 32023's shfl, 10 B: two 16-bit sources, a
+ * 32-bit result; 36 words in 5 of D3DMetal's Cyberpunk 2077 mains) is not
+ * emitted, its bit order unproved on the hardware: spread each 16-bit source
+ * over every other bit with shifts and masks.
  */
 static nir_def *
 spread_bits_g15(nir_builder *b, nir_def *x)
