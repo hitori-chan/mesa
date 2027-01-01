@@ -288,6 +288,10 @@ struct agx_shader_info {
     * second one behind it (agx_nir_opt_records; 255 at most) */
    uint8_t record_loops;
 
+   /* G15: the table bases that a loop's textures find in their reserved pair
+    * from before the loop on (agx_lower_g15_tex_base; 255 at most) */
+   uint8_t loop_bases;
+
    /* There may be constants in the binary. The driver must map these to uniform
     * registers as specified hre.
     */

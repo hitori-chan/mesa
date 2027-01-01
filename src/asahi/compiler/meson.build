@@ -144,6 +144,7 @@ if with_tests
          'test/test-schedule-kill.cpp',
          'test/test-spill-edge.cpp',
          'test/test-switches.cpp',
+         'test/test-tex-base.cpp',
          'test/test-phi-mods.cpp',
          'test/test-records.cpp',
          'test/test-turns.cpp',

@@ -1281,6 +1281,7 @@ void agx3_fixup_branches(struct util_dynarray *emission,
 unsigned agx3_stack_size(const agx_instr *I, unsigned scratch_B);
 unsigned agx3_cr_count(const agx_instr *I);
 void agx3_assign_groups(agx_context *ctx);
+void agx_lower_g15_tex_base(agx_context *ctx);
 void agx3_assign_crs(agx_context *ctx);
 void agx3_wait_tile_loads(agx_context *ctx);
 void agx3_wait_srs(agx_context *ctx);

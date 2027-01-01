@@ -4007,6 +4007,13 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                      _mesa_shader_stage_to_string(sw_stage));
    }
 
+   if (shader->b.info.loop_bases) {
+      perf_debug_dev(&dev->dev,
+                     "Table bases ahead of their loops: %u of a %s shader",
+                     shader->b.info.loop_bases,
+                     _mesa_shader_stage_to_string(sw_stage));
+   }
+
    /* The prolog stores every read slot past the registers' to the stack
     * (agx_nir_lower_vs_input_to_prolog), read by the main shader or not: its
     * stack holds them all */

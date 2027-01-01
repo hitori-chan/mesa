@@ -378,6 +378,7 @@ static const struct debug_named_value agx_g15_texops_options[] = {
    {"lowpairs",  AGX_G15_TEXOPS_LOWPAIRS,  "G15: a uniform texture or sampler index's descriptor address in a preamble pair below u32, named with index 0 (agx_nir_opt_preamble)"},
    {"txfss",     AGX_G15_TEXOPS_TXFSS,     "G15, with lowpairs: a fetch's sampler, the entry after its texture, from the texture's pair with index 1"},
    {"fwdbase",   AGX_G15_TEXOPS_FWDBASE,   "G15: a register table base read by one texture alone is computed into its reserved pair (agx_lower_g15_tex_base)"},
+   {"loopbase",  AGX_G15_TEXOPS_LOOPBASE,  "G15: a loop whose textures all take one uniform table base through a reserved pair has it moved there once before the loop, not in each pass (agx_lower_g15_tex_base)"},
    {"layer0",    AGX_G15_TEXOPS_LAYER0,    "G15: a 2D array's layer 0 by construction is the sample's immediate, an explicit level F42's (a constant or a uniform), as Apple's"},
    {"masked",    AGX_G15_TEXOPS_MASKED,    "G15: a read of some channels takes registers for those alone, as Apple's (G13's reads write four whatever the mask)"},
    {"grads",     AGX_G15_TEXOPS_GRADS,     "G15, with nocollect and direct: a gradient read's gradient words and minimum LOD as its coordinates, and a coordinate or gradient vector's copy that several textures read dropped for all of them (agx3_assign_crs)"},
@@ -3160,11 +3161,214 @@ agx_forward_g15_tex_base(agx_block *block, agx_instr *I, unsigned s,
    return true;
 }
 
+static bool
+agx_g15_reads_table(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD;
+}
+
+/* A texture instruction's source for each reserved pair: its texture table's
+ * base and its sampler table's */
+static const unsigned agx_g15_tex_base_src[2] = {2, 6};
+
+static agx_index
+agx_g15_tex_base_pair(unsigned i)
+{
+   return agx_register(AGX_G15_TEX_BASE_REG + 4 * i, AGX_SIZE_64);
+}
+
+/* Whether a table base goes through its reserved pair: one in registers, or a
+ * uniform pair the instruction cannot name (it names those below u32) */
+static bool
+agx_g15_moves_base(agx_index base)
+{
+   return base.type == AGX_INDEX_REGISTER ||
+          (base.type == AGX_INDEX_UNIFORM &&
+           ((base.value & 3) != 0 || base.value >= 64));
+}
+
+static bool
+agx_same_base(agx_index a, agx_index b)
+{
+   return agx_is_equiv(a, b) && a.size == b.size;
+}
+
+/* Whether every pass of the loop at header, whose blocks are body, that comes
+ * round to the header again runs block: no way leads from the header round to
+ * itself past it. A pass that leaves the loop may: a loop that leaves in its
+ * first pass ahead of block has then moved the base for nothing, once. */
+static bool
+agx_g15_in_every_pass(agx_context *ctx, agx_block *header, agx_block *block,
+                      const BITSET_WORD *body)
+{
+   if (block == header)
+      return true;
+
+   BITSET_WORD *seen = BITSET_CALLOC(ctx->num_blocks);
+   agx_block **stack = malloc(ctx->num_blocks * sizeof(*stack));
+   unsigned top = 0;
+   bool every = true;
+
+   BITSET_SET(seen, header->index);
+   stack[top++] = header;
+
+   while (top && every) {
+      agx_block *at = stack[--top];
+
+      agx_foreach_successor(at, succ) {
+         if (succ == header) {
+            every = false;
+         } else if (succ != block && BITSET_TEST(body, succ->index) &&
+                    !BITSET_TEST(seen, succ->index)) {
+            BITSET_SET(seen, succ->index);
+            stack[top++] = succ;
+         }
+      }
+   }
+
+   free(seen);
+   free(stack);
+   return every;
+}
+
+/* AGX_G15_TEXOPS=loopbase: a loop whose textures all take one uniform table
+ * base through a reserved pair, one of them in every pass, has the pair hold
+ * it from before the loop on. The block ahead of the loop moves it there at
+ * its end, unless it holds it already, and forced names it for each of the
+ * loop's blocks: nothing else writes the pair in there, so no texture of the
+ * loop moves it again. Without this the loop's header knows nothing of what
+ * its back edges hold, and the first texture of each pass moved the base.
+ *
+ * pos is each block's place in the program's order, held what each block
+ * lowered so far leaves in the pairs. Returns the pairs so held. */
+static unsigned
+agx_g15_hoist_loop_tex_bases(agx_context *ctx, agx_block *header,
+                             const unsigned *pos, agx_index *held,
+                             agx_index *forced)
+{
+   BITSET_WORD *body = BITSET_CALLOC(ctx->num_blocks);
+   agx_block **stack = malloc(ctx->num_blocks * sizeof(*stack));
+   agx_block *before = NULL;
+   unsigned top = 0, bases = 0;
+   bool natural = true;
+
+   /* The loop's blocks: the header, and those that reach a back edge without
+    * it. All of them lie behind the header. */
+   BITSET_SET(body, header->index);
+
+   agx_foreach_predecessor(header, pred) {
+      if (pos[(*pred)->index] < pos[header->index]) {
+         natural &= before == NULL;
+         before = *pred;
+      } else if (!BITSET_TEST(body, (*pred)->index)) {
+         BITSET_SET(body, (*pred)->index);
+         stack[top++] = *pred;
+      }
+   }
+
+   while (top && natural) {
+      agx_block *at = stack[--top];
+
+      agx_foreach_predecessor(at, pred) {
+         if (pos[(*pred)->index] < pos[header->index]) {
+            natural = false;
+         } else if (!BITSET_TEST(body, (*pred)->index)) {
+            BITSET_SET(body, (*pred)->index);
+            stack[top++] = *pred;
+         }
+      }
+   }
+
+   /* One way in, from a block that leads nowhere else: what it moves, only
+    * the loop pays for */
+   if (!natural || !before || before->successors[0] != header ||
+       before->successors[1])
+      goto out;
+
+   /* The move goes behind that block's last instruction and ahead of its
+    * control flow, so that must leave the lanes as they are: a jump, or the
+    * loop's own push_exec (an if of every lane, with nowhere to go). A
+    * pop_exec there would bring lanes into the loop that the move never ran
+    * for. */
+   agx_foreach_instr_in_block_rev(before, I) {
+      if (!instr_after_logical_end(I))
+         break;
+
+      if (I->op != AGX_OPCODE_JMP_EXEC_ANY &&
+          I->op != AGX_OPCODE_JMP_EXEC_NONE &&
+          !(I->op == AGX_OPCODE_IF_FCMP && !I->target))
+         goto out;
+   }
+
+   for (unsigned i = 0; i < 2; ++i) {
+      agx_index pair = agx_g15_tex_base_pair(i);
+      agx_index base = agx_null();
+      bool only = true, every = false;
+
+      /* An outer loop holds the pair through this one already */
+      if (!agx_is_null(forced[2 * header->index + i]))
+         continue;
+
+      agx_foreach_block(ctx, block) {
+         if (!BITSET_TEST(body, block->index))
+            continue;
+
+         agx_foreach_instr_in_block(block, I) {
+            /* A preamble's uniform store changes what the pair would hold;
+             * nothing but this pass writes the pair itself */
+            if (I->op == AGX_OPCODE_UNIFORM_STORE ||
+                agx_instr_touches(I, pair, I->op == AGX_OPCODE_SWAP, true))
+               only = false;
+
+            if (!agx_g15_reads_table(I))
+               continue;
+
+            agx_index b = I->src[agx_g15_tex_base_src[i]];
+
+            if (!agx_g15_moves_base(b))
+               continue;
+
+            if (b.type != AGX_INDEX_UNIFORM ||
+                (!agx_is_null(base) && !agx_same_base(base, b))) {
+               only = false;
+            } else {
+               base = b;
+               every = every ||
+                       agx_g15_in_every_pass(ctx, header, block, body);
+            }
+         }
+      }
+
+      if (!only || !every || agx_is_null(base))
+         continue;
+
+      if (!agx_same_base(held[2 * before->index + i], base)) {
+         agx_builder b =
+            agx_init_builder(ctx, agx_after_block_logical(before));
+
+         agx_mov_to(&b, pair, base);
+         held[2 * before->index + i] = base;
+      }
+
+      unsigned n;
+      BITSET_FOREACH_SET(n, body, ctx->num_blocks)
+         forced[2 * n + i] = base;
+
+      ++bases;
+   }
+
+out:
+   free(body);
+   free(stack);
+   return bases;
+}
+
 /* G15: a texture or sampler table base in registers, or in a uniform pair the
  * instruction cannot name (it names a pair below r32 or u32), moves to its
  * reserved pair: the texture's at AGX_G15_TEX_BASE_REG, the sampler's after
  * it */
-static void
+void
 agx_lower_g15_tex_base(agx_context *ctx)
 {
    /* The uniform pair each reserved pair holds at a block's end (null where
@@ -3172,15 +3376,33 @@ agx_lower_g15_tex_base(agx_context *ctx)
     * its value through the main program, so a pair that holds a texture's
     * uniform base on every path to it is not written again: a loop of eight
     * fetches of one table moved its two bases before each fetch. A back
-    * edge's state is not known at the loop's header, so the first texture of
-    * each iteration moves them; a base in registers moves every time, but
-    * with AGX_G15_TEXOPS=holdbase, where it is held until written. */
+    * edge's state is not known at the loop's header, but where the whole
+    * loop holds one base (AGX_G15_TEXOPS=loopbase,
+    * agx_g15_hoist_loop_tex_bases); else the first texture of each pass moves
+    * them. A base in registers moves every time, but with
+    * AGX_G15_TEXOPS=holdbase, where it is held until written. */
    agx_index *held = calloc(2 * ctx->num_blocks, sizeof(agx_index));
+   agx_index *forced = calloc(2 * ctx->num_blocks, sizeof(agx_index));
+   unsigned *pos = calloc(ctx->num_blocks, sizeof(unsigned));
    BITSET_WORD *done = BITSET_CALLOC(ctx->num_blocks);
+   bool loopbase = (agx_g15_texops() & AGX_G15_TEXOPS_LOOPBASE) &&
+                   !(agx_compiler_debug & AGX_DBG_OLDTEXBASE);
+   unsigned nr = 0, loop_bases = 0;
+
+   agx_foreach_block(ctx, block)
+      pos[block->index] = nr++;
 
    agx_foreach_block(ctx, block) {
       agx_index cur[2] = {agx_null(), agx_null()};
-      bool first = true;
+      bool first = true, header = false;
+
+      agx_foreach_predecessor(block, pred)
+         header |= !BITSET_TEST(done, (*pred)->index);
+
+      if (header && loopbase) {
+         loop_bases +=
+            agx_g15_hoist_loop_tex_bases(ctx, block, pos, held, forced);
+      }
 
       agx_foreach_predecessor(block, pred) {
          for (unsigned i = 0; i < 2; ++i) {
@@ -3190,11 +3412,16 @@ agx_lower_g15_tex_base(agx_context *ctx)
 
             if (first)
                cur[i] = h;
-            else if (!agx_is_equiv(cur[i], h) || cur[i].size != h.size)
+            else if (!agx_same_base(cur[i], h))
                cur[i] = agx_null();
          }
 
          first = false;
+      }
+
+      for (unsigned i = 0; i < 2; ++i) {
+         if (!agx_is_null(forced[2 * block->index + i]))
+            cur[i] = forced[2 * block->index + i];
       }
 
       agx_foreach_instr_in_block(block, I) {
@@ -3202,27 +3429,22 @@ agx_lower_g15_tex_base(agx_context *ctx)
          if (I->op == AGX_OPCODE_UNIFORM_STORE)
             cur[0] = cur[1] = agx_null();
 
-         if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
-             I->op != AGX_OPCODE_TEXTURE_LOAD &&
-             I->op != AGX_OPCODE_IMAGE_LOAD) {
+         if (!agx_g15_reads_table(I)) {
             agx_g15_tex_base_written(I, cur);
             continue;
          }
 
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-         const unsigned srcs[2] = {2, 6};
 
          for (unsigned i = 0; i < 2; ++i) {
-            agx_index base = I->src[srcs[i]];
+            const unsigned s = agx_g15_tex_base_src[i];
+            agx_index base = I->src[s];
 
             /* a pair the instruction names (below u32) is read in place */
-            if (base.type != AGX_INDEX_REGISTER &&
-                (base.type != AGX_INDEX_UNIFORM ||
-                 ((base.value & 3) == 0 && base.value < 64)))
+            if (!agx_g15_moves_base(base))
                continue;
 
-            agx_index pair =
-               agx_register(AGX_G15_TEX_BASE_REG + 4 * i, AGX_SIZE_64);
+            agx_index pair = agx_g15_tex_base_pair(i);
 
             /* AGX_G15_TEXOPS=holdbase: a register base is held as a uniform
              * one, until the register is written (the half-size CS of
@@ -3230,15 +3452,14 @@ agx_lower_g15_tex_base(agx_context *ctx)
              * ten gathers) */
             bool held = base.type == AGX_INDEX_UNIFORM ||
                         (agx_g15_texops() & AGX_G15_TEXOPS_HOLDBASE);
-            bool have = held && agx_is_equiv(cur[i], base) &&
-                        cur[i].size == base.size &&
+            bool have = held && agx_same_base(cur[i], base) &&
                         !(agx_compiler_debug & AGX_DBG_OLDTEXBASE);
 
             if (!have && (agx_g15_texops() & AGX_G15_TEXOPS_FWDBASE) &&
                 !(agx_compiler_debug & AGX_DBG_OLDTEXBASE) &&
-                agx_forward_g15_tex_base(block, I, srcs[i], pair)) {
+                agx_forward_g15_tex_base(block, I, s, pair)) {
                cur[i] = agx_null();
-               I->src[srcs[i]] = pair;
+               I->src[s] = pair;
                continue;
             }
 
@@ -3246,7 +3467,7 @@ agx_lower_g15_tex_base(agx_context *ctx)
                agx_mov_to(&b, pair, base);
 
             cur[i] = held ? base : agx_null();
-            I->src[srcs[i]] = pair;
+            I->src[s] = pair;
          }
 
          agx_g15_tex_base_written(I, cur);
@@ -3257,7 +3478,13 @@ agx_lower_g15_tex_base(agx_context *ctx)
       BITSET_SET(done, block->index);
    }
 
+   /* Of the compile that is kept: one made again starts here again */
+   if (ctx->out)
+      ctx->out->loop_bases = MIN2(loop_bases, 255);
+
    free(held);
+   free(forced);
+   free(pos);
    free(done);
 }
 
@@ -8854,6 +9081,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
 
    info->push_count = key->reserved_preamble;
    info->record_loops = 0;
+   info->loop_bases = 0;
    bool preamble = !key->secondary && !no_preamble;
    agx_optimize_nir(
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,
