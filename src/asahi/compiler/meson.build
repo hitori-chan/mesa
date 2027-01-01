@@ -152,6 +152,7 @@ if with_tests
          'test/test-unread-phis.cpp',
          'test/test-unroll-shared.cpp',
          'test/test-early-room.cpp',
+         'test/test-end-helpers.cpp',
          'test/test-folds-when-alone.cpp',
          'test/test-group-ids.cpp',
          'test/test-ray-order.cpp',

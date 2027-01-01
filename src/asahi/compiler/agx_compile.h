@@ -296,6 +296,10 @@ struct agx_shader_info {
     * the preamble wrote (agx_lower_uniform_sources; 255 at most) */
    uint8_t bases_in_place;
 
+   /* G15: a fragment program reads sr4 after its helper lanes' end
+    * (agx3_end_helpers) */
+   bool helpers_end_active;
+
    /* There may be constants in the binary. The driver must map these to uniform
     * registers as specified hre.
     */

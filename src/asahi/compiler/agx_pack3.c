@@ -3514,8 +3514,13 @@ a3_mov_cr(struct a3 *a, const agx_instr *I, unsigned cr, agx_index value,
  * ends the helpers is inferred). Likewise here: on the last sample or
  * derivative in program order, when nothing after it reads another lane (a
  * sample, a derivative, a quad or subgroup operation, a register of the
- * active lanes) and no loop runs it again. AGX_MESA_DEBUG=helpers keeps the
- * helpers to the end. */
+ * quad's or the group's active lanes, the coverage) and no loop runs it
+ * again. AGX_MESA_DEBUG=helpers keeps the helpers to the end.
+ *
+ * A read of sr4 (is_active_thread) is not one: a lane that runs after the end
+ * is an active one, and D3DMetal's Cyberpunk 2077 programs read sr4 after it
+ * for the coverage word (250 reads in 246 of the 1,276 fragment mains with an
+ * end; sr66, the coverage, 23 times and never after it). */
 static bool
 a3_reads_lanes(const agx_instr *I)
 {
@@ -3545,16 +3550,15 @@ a3_reads_lanes(const agx_instr *I)
    case AGX_OPCODE_GET_SR:
    case AGX_OPCODE_GET_SR_BARRIER:
    case AGX_OPCODE_GET_SR_COVERAGE:
-      return (I->sr >= AGX_SR_ACTIVE_THREAD_INDEX_IN_QUAD &&
-              I->sr <= AGX_SR_COVERAGE_MASK) ||
-             I->sr == AGX_SR_IS_ACTIVE_THREAD;
+      return I->sr >= AGX_SR_ACTIVE_THREAD_INDEX_IN_QUAD &&
+             I->sr <= AGX_SR_COVERAGE_MASK;
    default:
       return false;
    }
 }
 
-void
-agx3_end_helpers(agx_context *ctx)
+static void
+a3_place_ends(agx_context *ctx)
 {
    /* A prolog runs before the main program, whose own samples follow it; a
     * program agx_fast_link runs once a sample loops back to its start,
@@ -3592,6 +3596,36 @@ agx3_end_helpers(agx_context *ctx)
    }
 
    last->g15_end_helpers = true;
+}
+
+/* What the ends spare the helper lanes, for the driver's perf lines: a read
+ * of sr4 after the first of them in the program's order */
+static void
+a3_note_ends(agx_context *ctx)
+{
+   bool ended = false;
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (!ended) {
+            ended = I->g15_end_helpers;
+         } else if ((I->op == AGX_OPCODE_GET_SR ||
+                     I->op == AGX_OPCODE_GET_SR_BARRIER ||
+                     I->op == AGX_OPCODE_GET_SR_COVERAGE) &&
+                    I->sr == AGX_SR_IS_ACTIVE_THREAD) {
+            ctx->out->helpers_end_active = true;
+         }
+      }
+   }
+}
+
+void
+agx3_end_helpers(agx_context *ctx)
+{
+   a3_place_ends(ctx);
+
+   if (ctx->out)
+      a3_note_ends(ctx);
 }
 
 void
