@@ -5022,9 +5022,10 @@
   </ins>
 
   <ins name="pop_exec" display="pop_exec" length="6">
-    <exact bit="0:11">011000001111</exact>
+    <exact bit="0:10">11000001111</exact>
     <immediate name="n" bit="24:39"/>
     <modifier name="unk" bit="18" kind="expect1"/>
+    <modifier name="end_helpers" bit="11" display="end_helpers"/>
   </ins>
 
   <ins name="jmp_exec_none" display="jmp_exec_none" length="10">

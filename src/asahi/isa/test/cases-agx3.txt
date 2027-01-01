@@ -175,6 +175,8 @@ a707540002048470     convert  s16_to_f, r0, r1l, rtz
 0f042401             else     cc0, 1
 8f045405             while    cc1, 1
 0f0604010000         pop_exec 1
+0f0e04010000         pop_exec 1, end_helpers
+0f0e04020000         pop_exec 2, end_helpers
 8f0554010000         break    cc0, 1
 8f025600             ret      0
 c70454000204022c0000 simd_shuffle_xor r0, r1, 1

@@ -3527,7 +3527,26 @@ a3_mov_cr(struct a3 *a, const agx_instr *I, unsigned cr, agx_index value,
  * the end, in 44 mains, and none has the end itself; no other sample does
  * (a level's, 653 and 143, has the end in 72 mains and never follows one).
  * So only that form is left out here (a3_tex_own_gradients). Where nothing
- * else can have the end, the last such sample has it, as before. */
+ * else can have the end, the last such sample has it, as before.
+ *
+ * Where a loop runs the last reader again, the end is bit 11 of a pop_exec
+ * after it, as in those programs: of the 26 mains whose first end comes after
+ * their last reader, all 26 have a loop's branch back between the two, and no
+ * main has a branch back after an end. Theirs is the last pop_exec of the run
+ * that follows the branch back, whatever it closes: it leaves the program at
+ * its top level in 18 (an enclosing if's in 12; the loop's own, "jmp_exec_any,
+ * pop_exec 2", in 6) and levels open in 8 (one in 6, the G-buffer's, inside an
+ * else around the whole body; two in 1; six in 1), where some groups never
+ * come by it. Ours is the stricter place: the first pop_exec after the last
+ * branch back that leaves the top level, which every group comes by. That is
+ * Apple's in the 18, and later or none in the 8: never sooner for a group.
+ * 874 pop_exec have the bit in all (n 1: 660, n 2: 214; the rest after a
+ * reader with the end in a branch), and the encoder (libLLVM 32023, cndend)
+ * has a one-bit field there. That the bit ends a lane on a pop_exec, and what
+ * it does for a lane masked there, is inferred from those places: a wrong
+ * guess costs the gain, no picture. Apple's other carriers (simd_shuffle
+ * 160, if 59, iter 22, tile_load 14, ldcf 9, pack_unorm 9, log2 3,
+ * device_load 2) are not emitted. */
 static bool
 a3_tex_own_gradients(const agx_instr *I)
 {
@@ -3587,6 +3606,59 @@ a3_runs_again(agx_context *ctx, agx_block *from)
    return false;
 }
 
+/* The first pop_exec after the program's last branch back (from the block
+ * from on) that leaves it at its top level: the last one of a block before a
+ * block of no masked lanes, so every group comes by it. With 1 or 2 levels,
+ * the only ones Apple's have with the bit. */
+static agx_instr *
+a3_end_pop(agx_context *ctx, agx_block *from)
+{
+   agx_block *latch = NULL;
+
+   agx_foreach_block_from(ctx, from, block) {
+      agx_foreach_successor(block, succ) {
+         if (succ->index <= block->index)
+            latch = block;
+      }
+   }
+
+   if (!latch)
+      return NULL;
+
+   agx_foreach_block_from(ctx, latch, block) {
+      bool jumped = block != latch;
+      agx_instr *pop = NULL;
+
+      agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_JMP_EXEC_ANY)
+            jumped = true;
+         else if (jumped && I->op == AGX_OPCODE_POP_EXEC)
+            pop = I;
+      }
+
+      /* The program's last block has nothing after it to end them for */
+      if (pop && block->link.next != &ctx->blocks &&
+          !agx_next_block(block)->divergent)
+         return (pop->nest == 1 || pop->nest == 2) ? pop : NULL;
+   }
+
+   return NULL;
+}
+
+/* Whether a comes before b in the program's order */
+static bool
+a3_comes_before(agx_context *ctx, const agx_instr *a, const agx_instr *b)
+{
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (I == a || I == b)
+            return I == a;
+      }
+   }
+
+   UNREACHABLE("both are the program's");
+}
+
 static void
 a3_place_ends(agx_context *ctx)
 {
@@ -3621,10 +3693,31 @@ a3_place_ends(agx_context *ctx)
       }
    }
 
-   if (last && !a3_runs_again(ctx, last_block))
+   if (last && !a3_runs_again(ctx, last_block)) {
       last->g15_end_helpers = true;
-   else if (grad && !a3_runs_again(ctx, grad_block))
+      return;
+   }
+
+   /* After a loop that runs the last reader again: the pop_exec, and before
+    * it the last sample with gradients that no loop runs again, as without
+    * the pop_exec: the groups that come by it stop sooner */
+   agx_instr *pop = NULL;
+
+   if (last_block && a3_runs_again(ctx, last_block))
+      pop = a3_end_pop(ctx, last_block);
+
+   bool grad_ends = grad && !a3_runs_again(ctx, grad_block) &&
+                    (!pop || a3_comes_before(ctx, grad, pop));
+
+   if (grad_ends)
       grad->g15_end_helpers = true;
+
+   /* Every group came by a sample at the top level */
+   if (pop && !(grad_ends && !grad_block->divergent)) {
+      pop->g15_end_helpers = true;
+      if (ctx->out)
+         ctx->out->helpers_end_pop = true;
+   }
 }
 
 /* What the ends spare the helper lanes, for the driver's perf lines: a read
@@ -7559,9 +7652,11 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
       a3_exec(&a, I, AGX3_BREAK, T_BREAK, CC_ALWAYS, I->nest, emission);
       return;
 
+   /* Bit 11 ends the quad's helper lanes (agx3_end_helpers) */
    case AGX_OPCODE_POP_EXEC:
       a3_begin(&a, I, AGX3_POP_EXEC, T_POP_EXEC);
       a3_set(&a, 0, I->nest);
+      a3_set(&a, a3_op_at_bit(&a, 11), I->g15_end_helpers);
       a3_emit(&a, emission);
       return;
 

@@ -250,9 +250,8 @@ class EndHelpers : public testing::Test {
       });
    }
 
-   /* What reads another lane, by this test's own list: a sample but the one form
-    * with gradients, a
-    * derivative and READERS */
+   /* What reads another lane, by this test's own list: a sample but the one
+    * form with gradients, a derivative and READERS */
    static bool reads_lanes(const agx_instr *I)
    {
       switch (I->op) {
@@ -325,8 +324,7 @@ class EndHelpers : public testing::Test {
          for (unsigned l = 0; l < LANES; ++l) {
             cond[l] = stale() & 1;
 
-            if (off[l] == 0 && I->nr_srcs == 2 &&
-                I->op != AGX_OPCODE_QUAD_SHUFFLE) {
+            if (off[l] == 0 && I->nr_srcs == 2 && !reads_lanes(I)) {
                bool all = agx_is_equiv(I->src[0], agx_zero());
                unsigned id = I->src[0].value;
                cond[l] =
@@ -344,8 +342,8 @@ class EndHelpers : public testing::Test {
          case AGX_OPCODE_DFDX:
          case AGX_OPCODE_DFDY:
          case AGX_OPCODE_GET_SR:
+         case AGX_OPCODE_GET_SR_BARRIER:
          case AGX_OPCODE_GET_SR_COVERAGE:
-         case AGX_OPCODE_QUAD_SHUFFLE:
             break;
          case AGX_OPCODE_IF_ICMP:
          case AGX_OPCODE_IF_FCMP:
@@ -369,8 +367,13 @@ class EndHelpers : public testing::Test {
             }
             break;
          case AGX_OPCODE_POP_EXEC:
-            for (unsigned l = 0; l < LANES; ++l)
+            for (unsigned l = 0; l < LANES; ++l) {
                off[l] -= MIN2(off[l], I->nest);
+               /* The one with the end is the program's top level again */
+               if (I->g15_end_helpers) {
+                  EXPECT_EQ(off[l], 0u) << "a lane waits past the end";
+               }
+            }
             break;
          case AGX_OPCODE_JMP_EXEC_ANY:
             if (mask)
@@ -386,7 +389,8 @@ class EndHelpers : public testing::Test {
                pc = last[I->target] - 1;
             break;
          default:
-            ADD_FAILURE() << "instruction";
+            /* The rest of READERS change no lane's mask */
+            EXPECT_TRUE(reads_lanes(I)) << "instruction " << I->op;
          }
       }
 
@@ -397,23 +401,67 @@ class EndHelpers : public testing::Test {
    }
 
    /* The instructions with an end, in program order; and that none that reads
-    * lanes comes after the first in the code */
+    * lanes comes after the first in the code, nor a branch back after a
+    * pop_exec's, nor another end after it */
    std::vector<agx_instr *> ends()
    {
       std::vector<agx_instr *> out;
+      bool pop = false;
 
       agx_foreach_block(ctx, block) {
          agx_foreach_instr_in_block(block, I) {
             if (!out.empty()) {
                EXPECT_FALSE(reads_lanes(I)) << "a lane reader after the end";
             }
+            if (pop) {
+               EXPECT_NE(I->op, AGX_OPCODE_JMP_EXEC_ANY) << "a loop after it";
+               EXPECT_FALSE(I->g15_end_helpers) << "an end after the pop's";
+            }
 
-            if (I->g15_end_helpers)
+            if (I->g15_end_helpers) {
+               EXPECT_TRUE(I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                           I->op == AGX_OPCODE_DFDX ||
+                           I->op == AGX_OPCODE_DFDY ||
+                           I->op == AGX_OPCODE_POP_EXEC)
+                  << "a carrier that Apple's programs may have, not ours";
+               pop |= I->op == AGX_OPCODE_POP_EXEC;
                out.push_back(I);
+            }
          }
       }
 
       return out;
+   }
+
+   std::vector<agx_instr *> pops()
+   {
+      std::vector<agx_instr *> out;
+
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_POP_EXEC)
+            out.push_back(I);
+      }
+
+      return out;
+   }
+
+   std::string bytes(agx_instr *I)
+   {
+      struct util_dynarray emission, fixups;
+      std::string s;
+      char buf[3];
+
+      util_dynarray_init(&emission, mem_ctx);
+      util_dynarray_init(&fixups, mem_ctx);
+      I->g15_nosync = true;
+      agx3_pack_instr(&emission, &fixups, I, 0, NULL);
+
+      for (unsigned i = 0; i < emission.size; i++) {
+         snprintf(buf, sizeof(buf), "%02x", ((const uint8_t *)emission.data)[i]);
+         s += buf;
+      }
+
+      return s;
    }
 
    /* The pass on the program as built, and as the passes before it leave its
@@ -531,12 +579,16 @@ TEST_F(EndHelpers, ShuffleAfterTheSample)
    EXPECT_EQ(pass(), marks{});
 }
 
+/* A loop at the top level: its own pop_exec, "jmp_exec_any, pop_exec" with
+ * the end as in 6 of Apple's mains */
 TEST_F(EndHelpers, LoopRunsItAgain)
 {
    loop([&]() { sample(); });
    work();
 
-   EXPECT_EQ(pass(), marks{});
+   marks pop = pops();
+   ASSERT_EQ(pop.size(), 2u);
+   EXPECT_EQ(pass(), marks{pop[1]});
 }
 
 /* A loop after the last sample does not run it again */
@@ -644,7 +696,8 @@ TEST_F(EndHelpers, GradientsAfterALoopsSample)
       last = grad();
    });
 
-   EXPECT_EQ(pass(), marks{last});
+   /* and the if's pop_exec, for the groups that went around it */
+   EXPECT_EQ(pass(), (marks{last, pops().back()}));
 }
 
 TEST_F(EndHelpers, GradientsInTheLoop)
@@ -654,7 +707,7 @@ TEST_F(EndHelpers, GradientsInTheLoop)
       grad();
    });
 
-   EXPECT_EQ(pass(), marks{});
+   EXPECT_EQ(pass(), marks{pops().back()});
 }
 
 /* Only the form Apple's programs have after an end: gradients without a
@@ -676,6 +729,108 @@ TEST_F(EndHelpers, OtherGradients)
 
       EXPECT_EQ(pass(), marks{last}) << form;
    }
+}
+
+/* A loop in an if: the if's pop_exec, which every group comes by, not the
+ * loop's own ("jmp_exec_any, pop_exec 2, pop_exec 1" with the end on the
+ * last, as in 19 of Apple's mains) */
+TEST_F(EndHelpers, LoopInAnIf)
+{
+   if_([&]() {
+      loop([&]() { sample(); });
+      work();
+   });
+   work();
+
+   EXPECT_EQ(pass(), marks{pops().back()});
+}
+
+TEST_F(EndHelpers, LoopInAnElse)
+{
+   if_([&]() { work(); },
+       [&]() {
+          loop([&]() {
+             dfdx();
+             if_([&]() { sample(); });
+          });
+       });
+   work();
+
+   EXPECT_EQ(pass(), marks{pops().back()});
+}
+
+/* No branch back after an end */
+TEST_F(EndHelpers, LoopAfterTheLoop)
+{
+   loop([&]() { sample(); });
+   loop([&]() { work(); });
+   if_([&]() { work(); });
+
+   marks pop = pops();
+   ASSERT_EQ(pop.size(), 5u);
+   EXPECT_EQ(pass(), marks{pop[3]});
+}
+
+TEST_F(EndHelpers, ShuffleInALoop)
+{
+   sample();
+   loop([&]() { lane_op(); });
+   work();
+
+   EXPECT_EQ(pass(), marks{pops().back()});
+}
+
+/* After the pop_exec nothing else has one */
+TEST_F(EndHelpers, GradientsAfterTheLoop)
+{
+   loop([&]() { sample(); });
+   grad();
+   if_([&]() { grad(); });
+
+   EXPECT_EQ(pass(), marks{pops()[1]});
+}
+
+/* A reader in a branch keeps the end itself, and no pop_exec has one */
+TEST_F(EndHelpers, NoPopWithoutALoop)
+{
+   agx_instr *last = NULL;
+
+   if_([&]() { last = sample(); });
+   work();
+
+   EXPECT_EQ(pass(), marks{last});
+}
+
+TEST_F(EndHelpers, ReaderAfterTheLoop)
+{
+   loop([&]() { sample(); });
+   if_([&]() { lane_op(); });
+
+   EXPECT_EQ(pass(), marks{});
+}
+
+/* Apple's have 1 or 2 levels */
+TEST_F(EndHelpers, ThreeLevels)
+{
+   loop([&]() { sample(); });
+   work();
+   pops().back()->nest = 3;
+
+   agx3_end_helpers(ctx);
+   agx_foreach_instr_global(ctx, I)
+      EXPECT_FALSE(I->g15_end_helpers);
+}
+
+/* Apple's bytes: 0f0e04010000 in 643 mains' ends, 0f0e04020000 in 132 */
+TEST_F(EndHelpers, PopExecBytes)
+{
+   agx_instr *I = agx_pop_exec(b, 1);
+
+   EXPECT_EQ(bytes(I), "0f0604010000");
+   I->g15_end_helpers = true;
+   EXPECT_EQ(bytes(I), "0f0e04010000");
+   I->nest = 2;
+   EXPECT_EQ(bytes(I), "0f0e04020000");
 }
 
 TEST_F(EndHelpers, Random)
@@ -743,4 +898,51 @@ TEST_F(EndHelpers, TellsOfTheGradients)
    grad();
    pass();
    EXPECT_TRUE(info.helpers_end_grad);
+}
+
+/* The sample between the loops is the earlier place, and every group comes
+ * by it */
+TEST_F(EndHelpers, GradientsBetweenTheLoops)
+{
+   loop([&]() { sample(); });
+   agx_instr *last = grad();
+   loop([&]() { work(); });
+   work();
+
+   EXPECT_EQ(pass(), marks{last});
+}
+
+/* Not every group comes by one in a branch: the pop_exec is for the rest */
+TEST_F(EndHelpers, GradientsInAnIfBetweenTheLoops)
+{
+   agx_instr *last = NULL;
+
+   loop([&]() { sample(); });
+   if_([&]() { last = grad(); });
+   loop([&]() { work(); });
+   work();
+
+   EXPECT_EQ(pass(), (marks{last, pops().back()}));
+}
+
+/* A loop runs the one between them again: the pop_exec alone */
+TEST_F(EndHelpers, GradientsInALoopBetweenTheLoops)
+{
+   loop([&]() { sample(); });
+   loop([&]() { grad(); });
+   loop([&]() { work(); });
+   work();
+
+   EXPECT_EQ(pass(), marks{pops().back()});
+}
+
+TEST_F(EndHelpers, TellsOfThePop)
+{
+   struct agx_shader_info info = {};
+   ctx->out = &info;
+
+   loop([&]() { sample(); });
+   work();
+   pass();
+   EXPECT_TRUE(info.helpers_end_pop);
 }

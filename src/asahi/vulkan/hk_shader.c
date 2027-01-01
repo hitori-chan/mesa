@@ -4014,6 +4014,12 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                      _mesa_shader_stage_to_string(sw_stage));
    }
 
+   if (shader->b.info.helpers_end_pop) {
+      perf_debug_dev(&dev->dev,
+                     "Helper lanes end at the pop_exec after a loop: a %s shader",
+                     _mesa_shader_stage_to_string(sw_stage));
+   }
+
    if (shader->b.info.helpers_end_active) {
       perf_debug_dev(&dev->dev,
                      "Helper lanes end before a read of the active lane: a %s shader",

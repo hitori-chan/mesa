@@ -191,7 +191,7 @@ if A n unk
 else A n unk
 while A n unk
 break A n unk
-pop_exec n unk
+pop_exec n unk end_helpers
 jmp_exec_none branch unk
 jmp_exec_any branch unk
 call branch unk unk

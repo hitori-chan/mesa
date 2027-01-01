@@ -304,6 +304,10 @@ struct agx_shader_info {
     * lanes' end (agx3_end_helpers) */
    bool helpers_end_grad;
 
+   /* G15: a fragment program's helper lanes end at the pop_exec after the
+    * loop that holds its last lane reader (agx3_end_helpers) */
+   bool helpers_end_pop;
+
    /* There may be constants in the binary. The driver must map these to uniform
     * registers as specified hre.
     */
