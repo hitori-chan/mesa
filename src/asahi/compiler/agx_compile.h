@@ -300,6 +300,10 @@ struct agx_shader_info {
     * (agx3_end_helpers) */
    bool helpers_end_active;
 
+   /* G15: a fragment program has a sample with gradients after its helper
+    * lanes' end (agx3_end_helpers) */
+   bool helpers_end_grad;
+
    /* There may be constants in the binary. The driver must map these to uniform
     * registers as specified hre.
     */

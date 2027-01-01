@@ -9085,6 +9085,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    info->loop_bases = 0;
    info->bases_in_place = 0;
    info->helpers_end_active = false;
+   info->helpers_end_grad = false;
    bool preamble = !key->secondary && !no_preamble;
    agx_optimize_nir(
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,

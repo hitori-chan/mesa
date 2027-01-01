@@ -3520,12 +3520,28 @@ a3_mov_cr(struct a3 *a, const agx_instr *I, unsigned cr, agx_index value,
  * A read of sr4 (is_active_thread) is not one: a lane that runs after the end
  * is an active one, and D3DMetal's Cyberpunk 2077 programs read sr4 after it
  * for the coverage word (250 reads in 246 of the 1,276 fragment mains with an
- * end; sr66, the coverage, 23 times and never after it). */
+ * end; sr66, the coverage, 23 times and never after it).
+ *
+ * Nor is a sample with gradients, which takes its LOD from them: in those
+ * programs 119 samples with gradients and a minimum (code 399) come after
+ * the end, in 44 mains, and none has the end itself; no other sample does
+ * (a level's, 653 and 143, has the end in 72 mains and never follows one).
+ * So only that form is left out here (a3_tex_own_gradients). Where nothing
+ * else can have the end, the last such sample has it, as before. */
+static bool
+a3_tex_own_gradients(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+          I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN && I->g15_layer0 &&
+          !I->shadow && I->gather == AGX_GATHER_NONE;
+}
+
 static bool
 a3_reads_lanes(const agx_instr *I)
 {
    switch (I->op) {
    case AGX_OPCODE_TEXTURE_SAMPLE:
+      return !a3_tex_own_gradients(I);
    case AGX_OPCODE_DFDX:
    case AGX_OPCODE_DFDY:
    case AGX_OPCODE_QUAD_REDUCE:
@@ -3557,6 +3573,20 @@ a3_reads_lanes(const agx_instr *I)
    }
 }
 
+/* Whether a branch back runs from's instructions again */
+static bool
+a3_runs_again(agx_context *ctx, agx_block *from)
+{
+   agx_foreach_block_from(ctx, from, block) {
+      agx_foreach_successor(block, succ) {
+         if (succ->index <= from->index)
+            return true;
+      }
+   }
+
+   return false;
+}
+
 static void
 a3_place_ends(agx_context *ctx)
 {
@@ -3569,37 +3599,37 @@ a3_place_ends(agx_context *ctx)
        (agx_compiler_debug & AGX_DBG_HELPERS))
       return;
 
-   agx_instr *last = NULL;
-   agx_block *last_block = NULL;
+   /* The last lane reader, if it can have the end, and the last sample with
+    * gradients after every reader */
+   agx_instr *last = NULL, *grad = NULL;
+   agx_block *last_block = NULL, *grad_block = NULL;
 
    agx_foreach_block(ctx, block) {
       agx_foreach_instr_in_block(block, I) {
-         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE || I->op == AGX_OPCODE_DFDX ||
-             I->op == AGX_OPCODE_DFDY) {
-            last = I;
-            last_block = block;
+         if (a3_tex_own_gradients(I)) {
+            grad = I;
+            grad_block = block;
          } else if (a3_reads_lanes(I)) {
-            last = NULL;
+            bool carries = I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                           I->op == AGX_OPCODE_DFDX ||
+                           I->op == AGX_OPCODE_DFDY;
+
+            last = carries ? I : NULL;
+            last_block = block;
+            grad = NULL;
          }
       }
    }
 
-   if (!last)
-      return;
-
-   /* A branch back to the sample's block or before it runs the sample again */
-   agx_foreach_block_from(ctx, last_block, block) {
-      agx_foreach_successor(block, succ) {
-         if (succ->index <= last_block->index)
-            return;
-      }
-   }
-
-   last->g15_end_helpers = true;
+   if (last && !a3_runs_again(ctx, last_block))
+      last->g15_end_helpers = true;
+   else if (grad && !a3_runs_again(ctx, grad_block))
+      grad->g15_end_helpers = true;
 }
 
 /* What the ends spare the helper lanes, for the driver's perf lines: a read
- * of sr4 after the first of them in the program's order */
+ * of sr4 after the first of them in the program's order, a sample with
+ * gradients */
 static void
 a3_note_ends(agx_context *ctx)
 {
@@ -3614,6 +3644,8 @@ a3_note_ends(agx_context *ctx)
                      I->op == AGX_OPCODE_GET_SR_COVERAGE) &&
                     I->sr == AGX_SR_IS_ACTIVE_THREAD) {
             ctx->out->helpers_end_active = true;
+         } else if (a3_tex_own_gradients(I)) {
+            ctx->out->helpers_end_grad = true;
          }
       }
    }

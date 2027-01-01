@@ -115,6 +115,22 @@ class EndHelpers : public testing::Test {
                                    false);
    }
 
+   /* With gradients and a minimum LOD, a 2D texture read as layer 0 of an
+    * array: code 399, the only sample of Apple's programs after an end */
+   agx_instr *grad()
+   {
+      agx_instr *I = sample(AGX_LOD_MODE_LOD_GRAD_MIN);
+      I->g15_layer0 = true;
+      return I;
+   }
+
+   static bool own_gradients(const agx_instr *I)
+   {
+      return I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN && I->g15_layer0 &&
+             !I->shadow && I->gather == AGX_GATHER_NONE;
+   }
+
    agx_instr *dfdx()
    {
       at_end();
@@ -234,12 +250,14 @@ class EndHelpers : public testing::Test {
       });
    }
 
-   /* What reads another lane, by this test's own list: a sample, a
+   /* What reads another lane, by this test's own list: a sample but the one form
+    * with gradients, a
     * derivative and READERS */
    static bool reads_lanes(const agx_instr *I)
    {
       switch (I->op) {
       case AGX_OPCODE_TEXTURE_SAMPLE:
+         return !own_gradients(I);
       case AGX_OPCODE_DFDX:
       case AGX_OPCODE_DFDY:
          return true;
@@ -460,6 +478,16 @@ class EndHelpers : public testing::Test {
       case 6:
          lane_op();
          break;
+      case 7:
+      case 8:
+         if (rng() % 8 == 0)
+            grad()->gather = AGX_GATHER_R;
+         else
+            grad();
+         break;
+      case 9:
+         sample(rng() % 2 ? AGX_LOD_MODE_LOD_GRAD : AGX_LOD_MODE_LOD_GRAD_MIN);
+         break;
       default:
          work();
       }
@@ -565,6 +593,91 @@ TEST_F(EndHelpers, CoverageAfterTheSample)
    }
 }
 
+/* A sample with gradients needs no other lane */
+TEST_F(EndHelpers, GradientsAfterTheSample)
+{
+   agx_instr *last = sample();
+   grad();
+   if_([&]() { grad(); });
+   work();
+
+   EXPECT_EQ(pass(), marks{last});
+}
+
+TEST_F(EndHelpers, GradientsAfterTheDerivative)
+{
+   dfdx();
+   agx_instr *last = dfdx();
+   grad();
+   sr(AGX_SR_IS_ACTIVE_THREAD);
+
+   EXPECT_EQ(pass(), marks{last});
+}
+
+/* With no other place, the last one has the end, as it had */
+TEST_F(EndHelpers, GradientsOnly)
+{
+   grad();
+   agx_instr *last = grad();
+   work();
+
+   EXPECT_EQ(pass(), marks{last});
+}
+
+TEST_F(EndHelpers, GradientsAfterAShuffle)
+{
+   sample();
+   lane_op();
+   grad();
+   agx_instr *last = grad();
+
+   EXPECT_EQ(pass(), marks{last});
+}
+
+TEST_F(EndHelpers, GradientsAfterALoopsSample)
+{
+   agx_instr *last = NULL;
+
+   if_([&]() {
+      loop([&]() { sample(); });
+      grad();
+      last = grad();
+   });
+
+   EXPECT_EQ(pass(), marks{last});
+}
+
+TEST_F(EndHelpers, GradientsInTheLoop)
+{
+   loop([&]() {
+      sample();
+      grad();
+   });
+
+   EXPECT_EQ(pass(), marks{});
+}
+
+/* Only the form Apple's programs have after an end: gradients without a
+ * minimum, with a layer of its own, with a compare or gathered read as any
+ * sample */
+TEST_F(EndHelpers, OtherGradients)
+{
+   for (unsigned form = 0; form < 4; ++form) {
+      ralloc_free(mem_ctx);
+      init();
+      sample();
+
+      agx_instr *last = sample(form == 0 ? AGX_LOD_MODE_LOD_GRAD
+                                         : AGX_LOD_MODE_LOD_GRAD_MIN);
+      last->g15_layer0 = form != 1;
+      last->shadow = form == 2;
+      last->gather = form == 3 ? AGX_GATHER_R : AGX_GATHER_NONE;
+      work();
+
+      EXPECT_EQ(pass(), marks{last}) << form;
+   }
+}
+
 TEST_F(EndHelpers, Random)
 {
    unsigned with = 0;
@@ -615,4 +728,19 @@ TEST_F(EndHelpers, TellsOfTheActiveThread)
    sr(AGX_SR_IS_ACTIVE_THREAD);
    pass();
    EXPECT_TRUE(info.helpers_end_active);
+}
+
+TEST_F(EndHelpers, TellsOfTheGradients)
+{
+   struct agx_shader_info info = {};
+   ctx->out = &info;
+
+   sample();
+   work();
+   pass();
+   EXPECT_FALSE(info.helpers_end_grad);
+
+   grad();
+   pass();
+   EXPECT_TRUE(info.helpers_end_grad);
 }
