@@ -3220,6 +3220,8 @@ a3_texture(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
    a3_set(a, TEX_SS, a3_tex_index(a, TEX_SS, A3_SS, sampler));
    a3_set(a, TEX_USMP, a3_tex_pair(a, I->src[6]));
    a3_set(a, TEX_UTEX, a3_tex_pair(a, I->src[2]));
+   assert(agx_g15_tex_uniform_rows(I) <= 4 &&
+          "a texture instruction that names five uniform rows hangs the GPU");
 
    /* a fetch's level is F28's 12-bit immediate */
    if (has_lod && !coded)

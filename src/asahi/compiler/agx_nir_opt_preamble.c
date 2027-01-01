@@ -1269,19 +1269,18 @@ g15_pair_address(nir_builder *b, nir_def *table, nir_def *index)
 /*
  * uidx in a compute program: a sample whose level or bias is the preamble's
  * q5.6 uniform (F42's or F28's) and whose texture and sampler indices both
- * read slots names three uniforms. With its two slots in two 128-bit rows
- * (u4n:u4n+3 a row) such samples hang the GPU (no fault): Cyberpunk 2077's
- * compute program a2ceb020 hung with eight of them (u30 and u32, ...) and ran
- * with one, and with the eight laid out a row each; the game ran under this
- * rule and hung without it, whether the samplers beside a texture with no
- * slot read slots or registers. Apple's D3DMetal compute programs move the
- * sampler's uniform to a register right before the sample (`mov rN, uM`) in
- * 3,753 of the 3,823 such samples whose two slots fall in two rows, and in
- * none whose two share one (c0b3fa0d moves u18 where its texture is u20, not
- * where it is u16); its fragment programs mix rows in 9,409 of 13,387, and
- * Cyberpunk ran with them mixed in ours. So in a compute program each such
- * sample's two slots take one row, the samples in a loop first; a sample
- * whose slots are already apart takes its sampler's index from a register.
+ * read slots must not name five 128-bit rows (u4n:u4n+3 a row) with its two
+ * tables' (g15_keep_four_rows, which takes the sampler's slot from one that
+ * would). A compute program's first two tables lie in two rows (u2:u3 and
+ * u4:u5), so there two slots in two more rows make five: here each such
+ * sample's two slots are given one row between them instead, the samples in a
+ * loop first, and both stay. This is how the rule was first met: Cyberpunk
+ * 2077's compute program a2ceb020 hung with eight such samples (slots u30 and
+ * u32, ...), ran with one, and with the eight laid out a row each; the game
+ * ran under this layout and hung without it. A sample whose two tables share
+ * a row (one table's texture and sampler, say) names four rows wherever its
+ * slots lie and asks for none. One whose two slots other samples have put in
+ * two rows takes its sampler's index from a register.
  * Rows go after the pairs, each from a slot that starts a row, a slot no row
  * takes filling the gap before one (a hole where none is left); order becomes
  * the candidates' list, holes included, of at most max positions. Returns
@@ -1320,6 +1319,10 @@ g15_slot_rows(struct util_dynarray *uses, struct g15_pair_key *K,
 
          unsigned s = U[i].key;
          if (t < 0 || (unsigned)t == s)
+            continue;
+
+         /* the tables in one row: four rows wherever the slots are */
+         if (K[t].utable / 8 == K[s].utable / 8)
             continue;
 
          if (row[t] < 0 && row[s] < 0) {
@@ -1396,7 +1399,92 @@ g15_slot_rows(struct util_dynarray *uses, struct g15_pair_key *K,
    return n;
 }
 
-static bool
+/*
+ * uidx: a sample whose level or bias is the preamble's q5.6 uniform and whose
+ * texture and sampler indices both read slots names five uniforms: that one,
+ * the two slots and the two pushed tables. In five 128-bit rows (u4n:u4n+3 a
+ * row) such samples hang the GPU with no fault: Cyberpunk 2077's vertex shader
+ * db6279fea852f78e with five of them (level u103h, tables u26:u27 and
+ * u28:u29, slots u34 and u36) hung the game's benchmark, where the
+ * tables one word higher, u28:u29 and u30:u31 in one row, ran. It is the rule
+ * behind g15_slot_rows: a compute program's two tables lie in two rows (u2:u3
+ * and u4:u5), so its two slots in two more made five. No texture instruction
+ * of Apple's names five rows (the 16,324 read in the main functions of 3,292
+ * programs of D3DMetal's, Wine's and MTLReplayer's caches, 3,170 of them
+ * samples with all five uniforms: 916 in three rows, 2,254 in four), and none
+ * of ours did in 25,318 programs before that shader's tables moved. So where
+ * the slots and the tables make four rows by themselves, the level's taken
+ * for a fifth, the sampler's index comes from a register, as Apple's; a key
+ * left with no use takes no slot, its position a hole. The slots' positions
+ * are final here: order[i] is at half first + 4 i.
+ */
+static void
+g15_keep_four_rows(struct util_dynarray *uses, struct g15_pair_key *K,
+                   unsigned nkeys, unsigned *order, unsigned npair,
+                   unsigned ncand, unsigned first)
+{
+   unsigned nuses = util_dynarray_num_elements(uses, struct g15_pair_use);
+   struct g15_pair_use *U = uses->data;
+   int *pos = malloc(MAX2(nkeys, 1) * sizeof(int));
+
+   for (unsigned k = 0; k < nkeys; ++k)
+      pos[k] = -1;
+
+   for (unsigned i = npair; i < ncand; ++i) {
+      if (order[i] != G15_SLOT_HOLE)
+         pos[order[i]] = i;
+   }
+
+   for (unsigned i = 0; i < nuses; ++i) {
+      nir_tex_instr *tex = U[i].tex;
+      if (U[i].key < 0 || pos[U[i].key] < 0 ||
+          tex->src[U[i].src].src_type != nir_tex_src_sampler_handle ||
+          !(tex->backend_flags & AGX_TEXTURE_FLAG_BIAS_Q56))
+         continue;
+
+      int t = -1;
+      for (unsigned j = 0; j < nuses; ++j) {
+         if (U[j].tex == tex && U[j].key >= 0 && pos[U[j].key] >= 0 &&
+             tex->src[U[j].src].src_type == nir_tex_src_texture_handle)
+            t = U[j].key;
+      }
+
+      if (t < 0)
+         continue;
+
+      unsigned s = U[i].key;
+      unsigned rows[4] = {
+         (first + 4 * pos[t]) / 8,
+         (first + 4 * pos[s]) / 8,
+         K[t].utable / 8,
+         K[s].utable / 8,
+      };
+      unsigned distinct = 0;
+      for (unsigned a = 0; a < 4; ++a) {
+         bool seen = false;
+         for (unsigned b = 0; b < a; ++b)
+            seen |= rows[b] == rows[a];
+
+         distinct += !seen;
+      }
+
+      if (distinct < 4)
+         continue;
+
+      /* the sampler's index from a register: its handle stays */
+      K[s].weight -= 1.0f + 8.0f * g15_loop_depth(&tex->instr);
+      U[i].key = -1;
+   }
+
+   for (unsigned i = npair; i < ncand; ++i) {
+      if (order[i] != G15_SLOT_HOLE && K[order[i]].weight <= 0.5f)
+         order[i] = G15_SLOT_HOLE;
+   }
+
+   free(pos);
+}
+
+bool
 agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
 {
    nir_function_impl *preamble = nir_shader_get_preamble(nir);
@@ -1599,6 +1687,10 @@ agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved)
        nir->info.stage != MESA_SHADER_FRAGMENT)
       ncand = g15_slot_rows(&uses, K, nkeys, order, npair, ncand, first,
                             (128 - first) / 4);
+
+   /* uidx: no sample names five rows, in any stage (g15_keep_four_rows) */
+   if (uidx)
+      g15_keep_four_rows(&uses, K, nkeys, order, npair, ncand, first);
 
    /* the preamble's stores past the pushed uniforms */
    nir_foreach_block(block, preamble) {

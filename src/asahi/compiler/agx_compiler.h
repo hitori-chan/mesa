@@ -1219,6 +1219,36 @@ void agx_dce(agx_context *ctx, bool partial);
 void agx_pressure_schedule(agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 
+/* G15: how many 128-bit uniform rows (u4n:u4n+3) a texture instruction names:
+ * its q5.6 level's or bias's, its two table pairs' and its two index slots'.
+ * Five hang the GPU (agx_nir_opt_preamble.c, g15_keep_four_rows). Of the
+ * sources that are uniforms, so exact once agx_lower_uniform_sources has run
+ * and the bases that move have moved (agx_lower_g15_tex_base). A level or
+ * bias that is not q5.6 is another instruction's operand (the packer's
+ * pack_smpir ahead of the sample), whatever uniform it is. */
+static inline unsigned
+agx_g15_tex_uniform_rows(const agx_instr *I)
+{
+   static const uint8_t srcs[] = {1, 2, 3, 4, 6};
+   unsigned rows[ARRAY_SIZE(srcs)], nr = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(srcs); ++i) {
+      if (srcs[i] >= I->nr_srcs || I->src[srcs[i]].type != AGX_INDEX_UNIFORM ||
+          (srcs[i] == 1 && !I->g15_bias_q56))
+         continue;
+
+      unsigned row = I->src[srcs[i]].value / 8;
+      bool seen = false;
+      for (unsigned j = 0; j < nr; ++j)
+         seen |= rows[j] == row;
+
+      if (!seen)
+         rows[nr++] = row;
+   }
+
+   return nr;
+}
+
 /* The registers agx_spill holds back below those it fills, in 16-bit halves:
  * its temporaries for memory-memory swaps, or G15's table base pairs, which RA
  * reserves with everything below their end; under AGX_G15_SPILL=edge what
@@ -1398,6 +1428,10 @@ void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 
 bool agx_nir_merge_uniform_loads(nir_shader *s);
 bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes, bool g15);
+/* A part of it, for its unit test: the texture pairs and slots of a shader
+ * whose preamble is made, past reserved pushed halves; size is the preamble's
+ * uniforms' */
+bool agx_nir_g15_tex_pairs(nir_shader *nir, unsigned *size, unsigned reserved);
 bool agx_nir_lower_load_mask(nir_shader *shader);
 bool agx_nir_lower_ubo(nir_shader *shader);
 bool agx_nir_lower_shared_bitsize(nir_shader *shader);
