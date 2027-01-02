@@ -296,20 +296,19 @@ libagx_copy_indices(global uchar *dst, constant uchar *src,
                                len / 16, tid, group_size);
 }
 
-/* Precondition: count must be <= the group size */
 static void
 libagx_zero_indices(global uchar *dst, enum agx_index_size size, uint count,
-                    uint tid)
+                    uint tid, uint group_size)
 {
-   if (tid >= count)
-      return;
-
-   if (size == AGX_INDEX_SIZE_U32)
-      ((global uint *)dst)[tid] = 0;
-   else if (size == AGX_INDEX_SIZE_U16)
-      ((global ushort *)dst)[tid] = 0;
-   else
-      dst[tid] = 0;
+   /* 64 bits: the count may be the largest of an API's draw */
+   for (uint64_t i = tid; i < count; i += group_size) {
+      if (size == AGX_INDEX_SIZE_U32)
+         ((global uint *)dst)[i] = 0;
+      else if (size == AGX_INDEX_SIZE_U16)
+         ((global ushort *)dst)[i] = 0;
+      else
+         dst[i] = 0;
+   }
 }
 
 /*
@@ -353,13 +352,9 @@ libagx_robust_index_draw(global uint32_t *vdm, global struct poly_heap *heap,
       uint in_size_el = agx_draw_index_range_el(draw);
       uint in_size_B = agx_indices_to_B(in_size_el, index_size);
 
-      /* After a small number of zeroes at the end, extra zeroes cannot change
-       * rendering since they will duplicate the same degenerate primitive many
-       * times. Therefore we clamp the number of zeroes we need to extend with.
-       * This makes the memset constant time.
-       */
+      /* The zeroes we need to extend with, at most 32 for triangles */
       draw.b.count[0] =
-         min((uint64_t)draw.b.count[0], (uint64_t)in_size_el + 32);
+         agx_robust_index_count(topology, draw.b.count[0], in_size_el);
 
       uint out_size_el = draw.b.count[0];
       uint64_t out_size_B = (uint64_t)out_size_el << index_size;
@@ -396,9 +391,8 @@ libagx_robust_index_draw(global uint32_t *vdm, global struct poly_heap *heap,
        */
       libagx_copy_indices(padded, in_buf, index_size, in_size_el, tid, 32);
 
-      /* Extend with up to 32 zero indices, one a thread */
       libagx_zero_indices(padded + in_size_B, index_size,
-                          out_size_el - in_size_el, tid);
+                          out_size_el - in_size_el, tid, 32);
    }
 
    if (first) {

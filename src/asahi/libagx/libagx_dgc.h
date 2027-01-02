@@ -235,6 +235,23 @@ agx_direct_draw_overreads_indices(struct agx_draw d)
    return range_B > d.index_buffer_range_B;
 }
 
+/* The indices a direct draw keeps when only the first `valid` of its count lie
+ * in the index buffer, the rest reading as 0. After a small number of zeroes,
+ * more only repeat a triangle of one vertex, which covers nothing: 32 do. A
+ * point is drawn each time, and what the hardware makes of a line without
+ * length is not known.
+ */
+static inline uint32_t
+agx_robust_index_count(enum agx_primitive topology, uint32_t count,
+                       uint32_t valid)
+{
+   bool triangles = topology == AGX_PRIMITIVE_TRIANGLES ||
+                    topology == AGX_PRIMITIVE_TRIANGLE_STRIP ||
+                    topology == AGX_PRIMITIVE_TRIANGLE_FAN;
+
+   return triangles ? MIN2((uint64_t)count, (uint64_t)valid + 32) : count;
+}
+
 enum agx_chip {
    AGX_CHIP_G13G,
    AGX_CHIP_G13X,

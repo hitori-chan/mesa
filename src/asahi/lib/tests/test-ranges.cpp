@@ -61,6 +61,18 @@ TEST(Ranges, IndexCount)
    EXPECT_EQ(buffer_range_el(4 * GiB, 2), 1u << 31);
 }
 
+/* An index past its buffer reads as 0, and a point or a line there is drawn */
+TEST(Ranges, RobustIndexCount)
+{
+   EXPECT_EQ(robust_points(100, 1), 100);
+   EXPECT_EQ(robust_lines(100, 1), 100);
+   EXPECT_EQ(robust_points(UINT32_MAX, 1), UINT32_MAX);
+
+   EXPECT_EQ(robust_strip(100, 1), 33);
+   EXPECT_EQ(robust_strip(20, 1), 20);
+   EXPECT_EQ(robust_strip(UINT32_MAX, UINT32_MAX - 8), UINT32_MAX);
+}
+
 /* Transform feedback has two reports a query, the statistics eleven */
 TEST(Ranges, QueryReports)
 {
