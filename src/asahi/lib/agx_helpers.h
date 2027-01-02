@@ -221,6 +221,48 @@ agx_pack_buffer_pbe_g15(void *out, enum pipe_format format, uint64_t address,
    ((uint32_t *)out)[4] = offset_el;
 }
 
+/* A part of a copy between a buffer and an image, in blocks */
+struct agx_copy_part {
+   /* Its start in the buffer, from the copy's */
+   uint64_t offset_el;
+
+   uint32_t layer, layers;
+   uint32_t row, rows;
+};
+
+/* The copy's part i, with no layers past the last. Its shaders count blocks from
+ * a part's start in 32 bits, which all but copies of 4 GiB and more fit whole:
+ * the others go by layers, and by rows where a layer alone does not fit.
+ */
+static inline struct agx_copy_part
+agx_copy_part(uint32_t width_el, uint32_t height_el, uint32_t layers,
+              uint32_t row_stride_el, uint64_t layer_stride_el, uint32_t i)
+{
+   const uint64_t most = 1ull << 32;
+   uint64_t layer_el = (uint64_t)(height_el - 1) * row_stride_el + width_el;
+   uint32_t batch = 1, rows = height_el;
+
+   if (layer_el <= most)
+      batch = MIN2((most - layer_el) / MAX2(layer_stride_el, 1) + 1, layers);
+   else
+      rows = (most - width_el) / row_stride_el + 1;
+
+   uint32_t parts = DIV_ROUND_UP(height_el, rows);
+   uint64_t layer = (uint64_t)(i / parts) * batch;
+   uint32_t row = (i % parts) * rows;
+
+   if (layer >= layers)
+      return (struct agx_copy_part){0};
+
+   return (struct agx_copy_part){
+      .offset_el = layer * layer_stride_el + (uint64_t)row * row_stride_el,
+      .layer = layer,
+      .layers = MIN2(batch, layers - layer),
+      .row = row,
+      .rows = MIN2(rows, height_el - row),
+   };
+}
+
 /* The samples a linear 2D view counts, the layers past the first included */
 static inline uint64_t
 agx_ms_view_size(const struct ail_layout *layout, unsigned layer,

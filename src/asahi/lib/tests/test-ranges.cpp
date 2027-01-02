@@ -81,6 +81,22 @@ TEST(Ranges, QueryReports)
    EXPECT_EQ(query_first_report(UINT32_MAX, 11), UINT32_MAX * 11ull);
 }
 
+/* Bytes: a block of more has its 4 GiB earlier */
+TEST(Ranges, CopyParts)
+{
+   EXPECT_EQ(copy_parts(1, 1, 1, 1, 1), 1);
+   EXPECT_EQ(copy_parts(16384, 16384, 15, 16384, 1u << 28), 1);
+   EXPECT_EQ(copy_parts(16384, 16384, 16, 16384, 1u << 28), 1);
+   EXPECT_EQ(copy_parts(16384, 16384, 2048, 16384, 1u << 28), 128);
+
+   /* Rows 1 GiB apart, then layers 4 GiB apart, then both */
+   EXPECT_EQ(copy_parts(8, 4, 1, 1u << 30, 4 * GiB), 1);
+   EXPECT_EQ(copy_parts(8, 5, 1, 1u << 30, 5 * GiB), 2);
+   EXPECT_EQ(copy_parts(8, 3, 2, 65536, 4 * GiB), 2);
+   EXPECT_EQ(copy_parts(8, 9, 3, 1u << 30, 16 * GiB), 9);
+   EXPECT_EQ(copy_parts(8, 2, 1, UINT32_MAX, 8 * GiB), 2);
+}
+
 TEST(Ranges, VertexClamp)
 {
    bool zeros;
