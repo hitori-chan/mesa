@@ -226,7 +226,7 @@ main(void)
    uint32_t global_id = gl_GlobalInvocationID.x;
    uint32_t primitive_id = args.geom_data.first_id + global_id;
 
-   uint32_t src_offset = global_id * args.geom_data.stride;
+   uint64_t src_offset = uint64_t(global_id) * args.geom_data.stride;
 
    uint32_t dst_stride = vk_ir_node_size(args.geom_data.geometry_type);
    uint32_t node_type;
