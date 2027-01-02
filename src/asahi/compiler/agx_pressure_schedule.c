@@ -743,6 +743,7 @@ result_wait(const agx_instr *I)
    case AGX_OPCODE_BFEIL:
    case AGX_OPCODE_EXTR:
    case AGX_OPCODE_ASR:
+   case AGX_OPCODE_INTL:
       return 4;
    default:
       return 1;

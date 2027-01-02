@@ -1035,6 +1035,7 @@ a3_memshift(const struct a3 *a, unsigned bytes)
 #define T_IADD_SH  "9f0154000200f8c81004"     /* iadd r0, 0, r0, lsl 1 */
 #define T_BFEIL    "a70054000200001090100800" /* bfeil r0, r1, 0, 0 */
 #define T_ASR      "a7015400020408182200"     /* asr r0, r1, r2 */
+#define T_SHFL     "2704540002040c881800"     /* shfl r0, r1l, r1h */
 #define T_IUNOP    "2705540002044c04"         /* popcount r0, r1 */
 #define T_F2I      "27075400020494480300"     /* convert f_to_s32 */
 #define T_I2F      "a707540002048c20"         /* convert u32_to_f */
@@ -1460,6 +1461,8 @@ static const struct a3_alu a3_bfeil = {AGX3_BFEIL, T_BFEIL, {2, 3, 4}, 1,
 static const struct a3_alu a3_extr = {AGX3_EXTR, T_BFEIL, {2, 3, 4}, 1,
                                       -1,        -1,      true};
 static const struct a3_alu a3_asr = {AGX3_ASR, T_ASR, {2, 3}, 1, -1, -1, true};
+static const struct a3_alu a3_shfl = {
+   AGX3_SHFL, T_SHFL, {2, 3}, 1, -1, -1, true};
 static const struct a3_alu a3_bitrev = {AGX3_BITREV, T_IUNOP, {2}, 1,
                                         -1,          -1,      true};
 static const struct a3_alu a3_popcount = {
@@ -6641,6 +6644,7 @@ a3_hints(const agx_instr *I)
    case AGX_OPCODE_BFEIL:
    case AGX_OPCODE_EXTR:
    case AGX_OPCODE_ASR:
+   case AGX_OPCODE_INTL:
    case AGX_OPCODE_BITREV:
    case AGX_OPCODE_POPCOUNT:
    case AGX_OPCODE_FFS:
@@ -7431,6 +7435,10 @@ a3_pack_instr(struct util_dynarray *emission, struct util_dynarray *fixups,
          a3_fail(&a, "saturate not supported");
       a3_vt(&a, a3_asr.vt);
       a3_emit(&a, emission);
+      return;
+
+   case AGX_OPCODE_INTL:
+      a3_alu(&a, I, &a3_shfl, I->src, emission);
       return;
 
    case AGX_OPCODE_BITREV:

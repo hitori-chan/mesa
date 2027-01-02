@@ -341,6 +341,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"raylive", AGX_G15_LAT_RAYLIVE, "G15: a value held over a ray is made again behind it where constants, uniforms, the invocation's place and what is held anyway make it (agx_nir_remake_past_rays)"},
    {"records", AGX_G15_LAT_RECORDS, "G15: a loop whose records lie in their buffer whole or not at all asks once a record, behind one test before it (agx_nir_opt_records)"},
    {"memoff", AGX_G15_LAT_MEMOFF, "G15: a constant in a load's or a store's address is the instruction's byte offset, as Apple's, not an addition before it (agx_nir_lower_address)"},
+   {"shfl", AGX_G15_LAT_SHFL, "G15: the bit interleave of an image atomic's address is one instruction (shfl), as Apple's, not shifts and masks (lower_interleave_g15)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -2279,9 +2280,7 @@ lower_derivatives_g15(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 /*
- * G15's bit interleave (libLLVM 32023's shfl, 10 B: two 16-bit sources, a
- * 32-bit result; 36 words in 5 of D3DMetal's Cyberpunk 2077 mains) is not
- * emitted, its bit order unproved on the hardware: spread each 16-bit source
+ * G15's bit interleave with AGX_G15_LAT=shfl off: spread each 16-bit source
  * over every other bit with shifts and masks.
  */
 static nir_def *
@@ -5244,7 +5243,10 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       BINOP(iand, and);
       BINOP(ior, or);
       BINOP(ixor, xor);
-      BINOP(interleave, intl);
+
+   case nir_op_interleave:
+      b->shader->out->interleaves = MIN2(b->shader->out->interleaves + 1, 255);
+      return agx_intl_to(b, dst, s0, s1);
 
    case nir_op_fadd: {
       agx_instr *I = agx_try_sqrt_add(b, instr, dst);
@@ -9011,7 +9013,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    if (key->dev.gpu_generation >= 15)
       NIR_PASS(_, nir, agx_nir_lower_subgroups, true);
 
-   if (key->dev.gpu_generation >= 15)
+   if (key->dev.gpu_generation >= 15 && !(agx_g15_latency() & AGX_G15_LAT_SHFL))
       NIR_PASS(_, nir, nir_shader_alu_pass, lower_interleave_g15,
                nir_metadata_control_flow, NULL);
 
@@ -9111,6 +9113,7 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    info->record_loops = 0;
    info->loop_bases = 0;
    info->bases_in_place = 0;
+   info->interleaves = 0;
    info->helpers_end_active = false;
    info->helpers_end_grad = false;
    info->helpers_end_pop = false;

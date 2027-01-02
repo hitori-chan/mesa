@@ -303,6 +303,9 @@ struct agx_shader_info {
    /* Reads moved before the if that tests their place (AGX_G15_CF=tested) */
    uint8_t tested_reads;
 
+   /* Bit interleaves in one instruction, an image atomic's address each */
+   uint8_t interleaves;
+
    /* G15: dot products of bytes made in floats (agx_nir_lower_dot8) */
    bool byte_dots;
 

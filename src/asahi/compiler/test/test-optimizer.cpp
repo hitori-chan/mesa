@@ -490,6 +490,22 @@ TEST_F(Optimizer, IfInvertedCondition)
       agx_if_fcmp(b, hx, hy, 1, AGX_FCOND_LT, true, NULL));
 }
 
+/* G15's bit interleave reads registers and uniforms in Apple's programs, no
+ * immediate; G13's takes one */
+TEST_F(Optimizer, InterleaveConstant)
+{
+   struct agx_shader_key key = {};
+
+   CASE32(agx_intl_to(b, out, hx, agx_mov_imm(b, 16, 5)),
+          agx_intl_to(b, out, hx, agx_immediate(5)));
+
+   key.dev.gpu_generation = 15;
+   NEGCASE32({
+      b->shader->key = &key;
+      agx_intl_to(b, out, hx, agx_mov_imm(b, 16, 5));
+   });
+}
+
 /* A G15 select's own source modifier (AGX_G15_CF=selneg) */
 TEST_F(Optimizer, SelectNegate)
 {

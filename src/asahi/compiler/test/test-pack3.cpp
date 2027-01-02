@@ -364,6 +364,18 @@ TEST_F(Pack3, SpecialFunctionUniforms)
    EXPECT_EQ(pack(agx_exp2_to(b, r32(0), agx_neg(u))), "af0254000240b0000100");
 }
 
+/* The bit interleave of Apple's image atomics, by three of D3DMetal's Cyberpunk
+ * 2077 programs' words with the register-cache hints (bits 32, 49, 58, 60 and
+ * 61) left out, which agx_opt_register_cache sets */
+TEST_F(Pack3, BitInterleave)
+{
+   EXPECT_EQ(pack(agx_intl_to(b, r32(3), r16(6), r16(7))), "27045406020c1c881800");
+   EXPECT_EQ(pack(agx_intl_to(b, r32(2), r16(40), r16(38))), "27045404025098881800");
+   EXPECT_EQ(pack(agx_intl_to(b, r32(0), agx_uniform(79, AGX_SIZE_16),
+                                         agx_uniform(79, AGX_SIZE_16))),
+             "27045400029e3cb90000");
+}
+
 #ifndef NDEBUG
 /* A uniform base's field counts 64-bit words: a pair that starts in the middle
  * of one has no encoding, and is not cut to its neighbour's */

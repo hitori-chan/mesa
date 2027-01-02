@@ -3838,6 +3838,23 @@
     <modifier name="unk" bit="18 20 22" kind="expect3"/>
   </ins>
 
+  <!--
+   The bit interleave of a twiddled texel's address, the first source in the
+   even bits: 36 words in 5 of D3DMetal's Cyberpunk 2077 programs, each on
+   (x & mask, y & mask) ahead of an image atomic. Two 16-bit registers or
+   uniforms, a 32-bit register.
+  -->
+  <ins name="shfl" display="shfl" length="10">
+    <exact bit="0:11">010000100111</exact>
+    <dest kind="fdst" bit="24 25:31 32 33 63 59 =0 =0 =0"/>
+    <modifier name="vt" bit="66 63" kind="dst_vt"/>
+    <src kind="fsrc" bit="41 42:48 49 67 60 =0 =0 =0 =0 =0 =0"/>
+    <src kind="fsrc" bit="50 51:57 58 68 61 =0 =0 =0 =0 =0 =0"/>
+    <modifier name="group" bit="62 64:65 63" kind="fgroup"/>
+    <modifier name="wait" bit="12:17" kind="wait"/>
+    <modifier name="unk" bit="18 20 22" kind="expect3"/>
+  </ins>
+
   <ins name="asrh" display="asrh" length="10">
     <exact bit="0:11">001110100111</exact>
     <dest kind="fdst" bit="24 25:31 32 33 65 59 =0 =0 =0"/>

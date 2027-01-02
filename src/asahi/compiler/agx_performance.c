@@ -88,6 +88,7 @@ struct alu_timing op_timings[] = {
    [AGX_OPCODE_BFEIL]         = { IC, 3, 2 },
    [AGX_OPCODE_EXTR]          = { IC, 3, 2 },
    [AGX_OPCODE_ASR]           = { IC, 3, 2 },
+   [AGX_OPCODE_INTL]          = { IC, 3, 2 },
    [AGX_OPCODE_FLOOR]         = { IC, 3, 2 },
    [AGX_OPCODE_SIN_PT_1]      = { IC, 3, 2 },
    [AGX_OPCODE_SIN_PT_2]      = { IC, 5, 2 },

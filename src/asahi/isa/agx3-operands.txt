@@ -81,6 +81,7 @@ extr fdst vt fsrc fsrc fsrc mask group wait unk
 shlhi fdst vt fsrc fsrc fsrc mask group wait unk
 shrhi fdst vt fsrc fsrc fsrc mask group wait unk
 asr fdst vt fsrc fsrc group wait unk
+shfl fdst vt fsrc fsrc group wait unk
 asrh fdst vt fsrc fsrc group wait unk
 st_var crsrc uvslot g wait unk
 allocate_uvb src9 src9 wait unk

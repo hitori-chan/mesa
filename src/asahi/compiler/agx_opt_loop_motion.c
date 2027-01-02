@@ -55,6 +55,7 @@ move_gain(const agx_instr *I)
    case AGX_OPCODE_BFEIL:
    case AGX_OPCODE_EXTR:
    case AGX_OPCODE_ASR:
+   case AGX_OPCODE_INTL:
    case AGX_OPCODE_FLOOR:
    case AGX_OPCODE_CEIL:
    case AGX_OPCODE_TRUNC:
