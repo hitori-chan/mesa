@@ -557,6 +557,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    *pDevice = hk_device_to_handle(dev);
 
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
+   simple_mtx_init(&dev->bind_lock, mtx_plain);
    hk_marks_init(dev);
    hk_geometry_heap_init(dev);
    hk_result_cache_init(&dev->backend_cache);
@@ -665,6 +666,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    agx_scratch_fini(&dev->scratch.fs);
    agx_scratch_fini(&dev->scratch.cs);
    simple_mtx_destroy(&dev->scratch.lock);
+   simple_mtx_destroy(&dev->bind_lock);
    hk_marks_finish(dev);
 
    if (dev->null_fs) {

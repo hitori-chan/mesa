@@ -257,6 +257,9 @@ struct hk_device {
     */
    uint32_t va_alias;
 
+   /* Held over the binds of a vkQueueBindSparse */
+   simple_mtx_t bind_lock;
+
    /* Every struct hk_marks's fields, those of images and those whose images are
     * gone; whether the GPU lost work, and the marks right then were mended
     * (hk_marks_submit) */

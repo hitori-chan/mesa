@@ -783,7 +783,8 @@ static enum vk_sync_wait_flags
 vk_queue_submit_wait_flags(const struct vk_queue *queue,
                            const struct vk_queue_submit *submit)
 {
-   return queue->host_binds && vk_queue_submit_has_bind(submit)
+   return queue->host_submits ||
+                (queue->host_binds && vk_queue_submit_has_bind(submit))
              ? VK_SYNC_WAIT_COMPLETE
              : VK_SYNC_WAIT_PENDING;
 }

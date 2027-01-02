@@ -1022,10 +1022,11 @@ hk_sparse_image_bind_memory(struct hk_device *device,
 }
 
 static VkResult
-hk_queue_submit_bind_sparse_memory(struct hk_device *device,
-                                   struct vk_queue_submit *submission)
+hk_bind_sparse_memory_locked(struct hk_device *device,
+                             struct vk_queue_submit *submission)
 {
    assert(submission->command_buffer_count == 0);
+   simple_mtx_assert_locked(&device->bind_lock);
 
    for (uint32_t i = 0; i < submission->buffer_bind_count; ++i) {
       VkResult result =
@@ -1049,6 +1050,20 @@ hk_queue_submit_bind_sparse_memory(struct hk_device *device,
    }
 
    return VK_SUCCESS;
+}
+
+/* Two queues may bind pages of one resource at once, and pages share a word of
+ * a buffer's residency bitmap
+ */
+static VkResult
+hk_queue_submit_bind_sparse_memory(struct hk_device *device,
+                                   struct vk_queue_submit *submission)
+{
+   simple_mtx_lock(&device->bind_lock);
+   VkResult result = hk_bind_sparse_memory_locked(device, submission);
+   simple_mtx_unlock(&device->bind_lock);
+
+   return result;
 }
 
 /*
@@ -2524,11 +2539,11 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 VkResult
 hk_queue_check_status(struct hk_device *dev, struct hk_queue *queue)
 {
-   if (queue->video)
-      return VK_SUCCESS;
-
    if (vk_queue_is_lost(&queue->vk))
       return VK_ERROR_DEVICE_LOST;
+
+   if (queue->host)
+      return VK_SUCCESS;
 
    uint32_t state = agx_command_queue_state(&dev->dev, queue->drm.id);
 
@@ -2647,6 +2662,31 @@ translate_priority(VkQueueGlobalPriorityKHR prio)
    }
 }
 
+/* The sparse family's queue: the binds and their signals. The runtime has
+ * waited for the batch's semaphores (vk_queue::host_submits)
+ */
+static VkResult
+hk_sparse_queue_submit(struct vk_queue *vk_queue,
+                       struct vk_queue_submit *submit)
+{
+   struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
+   struct hk_device *dev = hk_queue_device(queue);
+
+   if (vk_queue_is_lost(&queue->vk))
+      return VK_ERROR_DEVICE_LOST;
+
+   assert(submit->command_buffer_count == 0);
+
+   if (hk_queue_submit_bind_sparse_memory(dev, submit) != VK_SUCCESS)
+      return vk_queue_set_lost(&queue->vk, "sparse: a bind failed");
+
+   if (vk_sync_signal_many(&dev->vk, submit->signal_count, submit->signals) !=
+       VK_SUCCESS)
+      return vk_queue_set_lost(&queue->vk, "sparse: a signal failed");
+
+   return VK_SUCCESS;
+}
+
 VkResult
 hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
               uint32_t index_in_family)
@@ -2668,9 +2708,11 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
       priority_info ? priority_info->globalPriority
                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
 
-   /* A decode queue runs on the CPU and the AVD: no GPU command queue */
-   if (pdev->video.present &&
-       pCreateInfo->queueFamilyIndex == pdev->video.queue_family) {
+   /* A decode queue runs on the CPU and the AVD, a sparse queue on the CPU: no
+    * GPU command queue */
+   const VkQueueFlags flags =
+      pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags;
+   if (!(flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))) {
       result =
          vk_queue_init(&queue->vk, &dev->vk, pCreateInfo, index_in_family);
       if (result != VK_SUCCESS) {
@@ -2678,7 +2720,13 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
          return result;
       }
 
-      queue->video = true;
+      queue->host = true;
+      if (flags & VK_QUEUE_SPARSE_BINDING_BIT) {
+         queue->vk.driver_submit = hk_sparse_queue_submit;
+         queue->vk.host_submits = true;
+         return VK_SUCCESS;
+      }
+
       queue->vk.driver_submit = hk_video_queue_submit;
 
       /* A decode waits for the AVD on the CPU */
@@ -2758,7 +2806,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
       vk_queue_stop_submit_thread(&queue->vk);
 
-   if (!queue->video) {
+   if (!queue->host) {
       drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
       drmSyncobjDestroy(dev->dev.fd, queue->drm.wait_syncobj);
       agx_destroy_command_queue(&dev->dev, queue->drm.id);

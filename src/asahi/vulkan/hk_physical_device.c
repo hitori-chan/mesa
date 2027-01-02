@@ -1815,6 +1815,19 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
          .queue_count = compute_queues,
       };
    }
+
+   /* A family for sparse binds alone, as RADV's. A bind signals after all that
+    * its queue signals before it, and holds up what follows it there until its
+    * waits are complete (vk_queue::host_binds): on the graphics queue, binds
+    * that have nothing to do with its work take its place in line.
+    * vkd3d-proton puts a reserved resource's first binds and its compute
+    * queues' UpdateTileMappings on such a family's queue. The graphics family
+    * keeps its bit, for the applications that bind there.
+    */
+   pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
+      .queue_flags = VK_QUEUE_SPARSE_BINDING_BIT,
+      .queue_count = 1,
+   };
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
 
    unsigned st_idx = 0;
@@ -1976,11 +1989,13 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
       {
          const bool video = queue_family->queue_flags &
                             VK_QUEUE_VIDEO_DECODE_BIT_KHR;
+         const bool gpu = queue_family->queue_flags &
+                          (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
 
          p->queueFamilyProperties.queueFlags = queue_family->queue_flags;
          p->queueFamilyProperties.queueCount = queue_family->queue_count;
-         /* The video queue runs on the CPU and writes no timestamp */
-         p->queueFamilyProperties.timestampValidBits = video ? 0 : 64;
+         /* A queue that runs on the CPU writes no timestamp */
+         p->queueFamilyProperties.timestampValidBits = gpu ? 64 : 0;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};
 
