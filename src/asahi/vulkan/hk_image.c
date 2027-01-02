@@ -1886,8 +1886,8 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
 
    VkOffset3D offset = info->imageOffset;
    VkExtent3D extent = info->imageExtent;
-   uint32_t src_width = info->memoryRowLength ?: extent.width;
-   uint32_t src_height = info->memoryImageHeight ?: extent.height;
+   uint64_t src_width = info->memoryRowLength ?: extent.width;
+   uint64_t src_height = info->memoryImageHeight ?: extent.height;
 
    uint32_t blocksize_B = util_format_get_blocksize(layout->format);
 
@@ -1897,7 +1897,7 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
    src_height =
       DIV_ROUND_UP(src_height, util_format_get_blockheight(layout->format));
 
-   uint32_t src_pitch = src_width * blocksize_B;
+   uint64_t src_pitch = src_width * blocksize_B;
 
    unsigned start_layer = (dst_image->vk.image_type == VK_IMAGE_TYPE_3D)
                              ? offset.z
@@ -1922,7 +1922,7 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
       if (copy_memcpy) {
          memcpy(dst, src, ail_get_level_size_B(layout, level));
       } else if (!tiled) {
-         uint32_t dst_pitch = ail_get_linear_stride_B(layout, level);
+         uint64_t dst_pitch = ail_get_linear_stride_B(layout, level);
          /*TODO:comp*/
          for (unsigned y = 0; y < extent.height; y++) {
             memcpy(dst + dst_pitch * (y + offset.y) + offset.x * blocksize_B,
@@ -1960,8 +1960,8 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
 
    VkOffset3D offset = info->imageOffset;
    VkExtent3D extent = info->imageExtent;
-   uint32_t dst_width = info->memoryRowLength ?: extent.width;
-   uint32_t dst_height = info->memoryImageHeight ?: extent.height;
+   uint64_t dst_width = info->memoryRowLength ?: extent.width;
+   uint64_t dst_height = info->memoryImageHeight ?: extent.height;
 
 #if 0
    copy_compressed(src_image->vk.format, &offset, &extent, &dst_width,
@@ -1976,7 +1976,7 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
    dst_height =
       DIV_ROUND_UP(dst_height, util_format_get_blockheight(layout->format));
 
-   uint32_t dst_pitch = dst_width * blocksize_B;
+   uint64_t dst_pitch = dst_width * blocksize_B;
 
    unsigned start_layer = (src_image->vk.image_type == VK_IMAGE_TYPE_3D)
                              ? offset.z
@@ -2004,7 +2004,7 @@ hk_copy_image_to_memory(struct hk_device *device, struct hk_image *src_image,
          memcpy(dst, src, dst_layer_stride);
       } else if (!tiled) {
          /* TODO: comp */
-         uint32_t src_pitch = ail_get_linear_stride_B(layout, level);
+         uint64_t src_pitch = ail_get_linear_stride_B(layout, level);
          for (unsigned y = 0; y < extent.height; y++) {
             memcpy(dst + dst_pitch * y,
                    src + src_pitch * (y + offset.y) + offset.x * blocksize_B,
@@ -2103,10 +2103,10 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
          memcpy(dst, src, src_size);
       } else if (!src_tiled && !dst_tiled) {
          /* TODO comp */
-         uint32_t src_pitch =
+         uint64_t src_pitch =
             ail_get_linear_stride_B(src_layout, info->srcSubresource.mipLevel);
 
-         uint32_t dst_pitch =
+         uint64_t dst_pitch =
             ail_get_linear_stride_B(dst_layout, info->dstSubresource.mipLevel);
 
          for (unsigned y = 0; y < extent.height; y++) {
@@ -2147,13 +2147,17 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
             block_width = block_height = MIN2(block_width, 32);
          }
 
-         uint32_t temp_pitch = block_width * src_block_B;
-         size_t temp_tile_size = temp_pitch * (src_offset.y + extent.height);
-
          /* Work tile-by-tile, holding the unswizzled tile in a temporary
           * buffer.
           */
-         char *temp_tile = malloc(temp_tile_size);
+         uint64_t temp_tile[AIL_PAGESIZE / sizeof(uint64_t)];
+         uint32_t temp_pitch = block_width * src_block_B;
+         assert(temp_pitch * block_height <= sizeof(temp_tile));
+
+         /* The copy counts in pixels: whole blocks, for an ASTC block of 5 or
+          * 6 pixels too */
+         block_width *= util_format_get_blockwidth(src_layout->format);
+         block_height *= util_format_get_blockheight(src_layout->format);
 
          for (unsigned by = src_offset.y / block_height;
               by * block_height < src_offset.y + extent.height; by++) {
@@ -2176,8 +2180,6 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
                         dst_x_start, dst_y_start, width, height);
             }
          }
-
-         free(temp_tile);
       }
    }
 }

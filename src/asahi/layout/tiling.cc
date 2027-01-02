@@ -58,11 +58,11 @@ ail_space_mask(unsigned x)
 template <typename T, bool is_store>
 void
 memcpy_small(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
-             unsigned level, unsigned linear_pitch_B, unsigned sx_px,
+             unsigned level, size_t linear_pitch_B, unsigned sx_px,
              unsigned sy_px, unsigned swidth_px, unsigned sheight_px)
 {
    enum pipe_format format = tiled_layout->format;
-   unsigned linear_pitch_el = linear_pitch_B / sizeof(T);
+   size_t linear_pitch_el = linear_pitch_B / sizeof(T);
    unsigned stride_el = tiled_layout->stride_el[level];
    unsigned sx_el = util_format_get_nblocksx(format, sx_px);
    unsigned sy_el = util_format_get_nblocksy(format, sy_px);
@@ -140,7 +140,7 @@ memcpy_small(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
 
 void
 ail_detile(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
-           unsigned level, unsigned linear_pitch_B, unsigned sx_px,
+           unsigned level, size_t linear_pitch_B, unsigned sx_px,
            unsigned sy_px, unsigned swidth_px, unsigned sheight_px)
 {
    unsigned width_px = u_minify(tiled_layout->width_px, level);
@@ -158,8 +158,8 @@ ail_detile(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
 
 void
 ail_tile(void *_tiled, void *_linear, const struct ail_layout *tiled_layout,
-         unsigned level, unsigned linear_pitch_B, unsigned sx_px,
-         unsigned sy_px, unsigned swidth_px, unsigned sheight_px)
+         unsigned level, size_t linear_pitch_B, unsigned sx_px, unsigned sy_px,
+         unsigned swidth_px, unsigned sheight_px)
 {
    unsigned width_px = u_minify(tiled_layout->width_px, level);
    unsigned height_px = u_minify(tiled_layout->height_px, level);
