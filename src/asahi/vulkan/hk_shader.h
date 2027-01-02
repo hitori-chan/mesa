@@ -127,6 +127,9 @@ struct hk_mesh_hw_task_params {
 #define HK_MESH_HW_MAX_PRIMITIVES 512
 #define HK_MESH_HW_MAX_SHARED_B   32768
 
+/* A threadgroup's per-primitive data in dwords (the state's word 12) */
+#define HK_MESH_HW_MAX_PRIMDATA_DWORDS 0x1fff
+
 /* A pipeline's colour state where it is static: what a fragment shader with its
  * blending in it is compiled for (HK_FS_VARIANT_COLOURS), the epilog's key
  * without what the main shader gives it */

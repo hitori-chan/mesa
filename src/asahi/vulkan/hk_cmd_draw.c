@@ -4199,6 +4199,7 @@ hk_emit_mesh_hw_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t *out)
 
    unsigned slots = ms->info.uvs.size;
    unsigned max_prims = mi->max_primitives;
+   assert(max_prims * mi->prim_dwords <= HK_MESH_HW_MAX_PRIMDATA_DWORDS);
 
    uint32_t w[14] = {
       HK_MESH_HW_STATE,

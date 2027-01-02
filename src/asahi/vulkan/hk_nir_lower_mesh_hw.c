@@ -972,7 +972,11 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
    s.vtx_stride = align(info->max_vertices, 4);
    unsigned shared_B = s.vtx_base + uvs->size * s.vtx_stride * 4;
 
-   if (uvs->size > 128 || shared_B > HK_MESH_HW_MAX_SHARED_B)
+   /* Within Vulkan's limits the data may still be too much: an output reached
+    * by an index has four dwords in each slot here */
+   if (uvs->size > 128 || shared_B > HK_MESH_HW_MAX_SHARED_B ||
+       info->max_primitives * info->prim_dwords >
+          HK_MESH_HW_MAX_PRIMDATA_DWORDS)
       return false;
 
    /* Every invocation reaches the epilogue's barrier */
