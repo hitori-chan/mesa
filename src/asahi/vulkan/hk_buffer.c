@@ -103,6 +103,34 @@ hk_bind_scratch(struct hk_device *dev, struct agx_va *va, unsigned offset_B,
    return VK_SUCCESS;
 }
 
+/* Whether an unbound page of a resource with sparse residency leaves its
+ * read-write alias unmapped, for a shader and the fixed-function units to read
+ * 0 there and drop their stores by soft faults (hk_buffer::unbound_unmapped) */
+bool
+hk_unbound_unmapped(struct hk_device *dev)
+{
+   return dev->dev.params.gpu_generation >= 15 && agx_has_soft_fault(&dev->dev);
+}
+
+/* Every page of such a resource starts unbound: only the read-only alias is
+ * mapped. A freed BO's VA comes back to the heap before the kernel drops its
+ * mappings (agx_bo_free, deferred while jobs run), so unmap the read-write
+ * range explicitly.
+ */
+VkResult
+hk_bind_unbound(struct hk_device *dev, struct agx_va *va, size_t size_B)
+{
+   int ret = agx_bo_bind(&dev->dev, NULL, va->addr, size_B, 0,
+                         DRM_ASAHI_BIND_UNBIND);
+   if (ret)
+      return VK_ERROR_UNKNOWN;
+
+   ret = agx_bo_bind(&dev->dev, dev->dev.zero_bo,
+                     agx_rw_addr_to_ro(&dev->dev, va->addr), size_B, 0,
+                     DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_SINGLE_PAGE);
+   return ret ? VK_ERROR_UNKNOWN : VK_SUCCESS;
+}
+
 static int
 hk_sparse_buffer_cmp(const struct rb_node *a, const struct rb_node *b)
 {
@@ -220,22 +248,16 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       hk_va_alias_on(dev);
 
       buffer->unbound_unmapped =
-         dev->dev.params.gpu_generation >= 15 &&
-         agx_has_soft_fault(&dev->dev) &&
+         hk_unbound_unmapped(dev) &&
          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
 
       if (buffer->unbound_unmapped) {
-         /* Every page starts unbound: only the read-only alias is mapped. A
-          * freed BO's VA comes back to the heap before the kernel drops its
-          * mappings (agx_bo_free, deferred while jobs run), so unmap the
-          * read-write range explicitly.
-          */
-         agx_bo_bind(&dev->dev, NULL, buffer->va->addr, vma_size_B, 0,
-                     DRM_ASAHI_BIND_UNBIND);
-         agx_bo_bind(&dev->dev, dev->dev.zero_bo,
-                     agx_rw_addr_to_ro(&dev->dev, buffer->va->addr),
-                     vma_size_B, 0,
-                     DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_SINGLE_PAGE);
+         VkResult result = hk_bind_unbound(dev, buffer->va, vma_size_B);
+         if (result != VK_SUCCESS) {
+            agx_va_free(&dev->dev, buffer->va, true);
+            vk_buffer_destroy(&dev->vk, pAllocator, &buffer->vk);
+            return vk_error(dev, result);
+         }
       } else {
          /* Bind scratch pages to make read/write across the VA valid */
          hk_bind_scratch(

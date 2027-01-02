@@ -102,5 +102,10 @@ struct hk_sparse_range {
 struct hk_sparse_range hk_find_sparse_range(struct hk_device *dev,
                                             uint64_t addr);
 
+bool hk_unbound_unmapped(struct hk_device *dev);
+
+VkResult hk_bind_unbound(struct hk_device *dev, struct agx_va *va,
+                         size_t size_B);
+
 VkResult hk_bind_scratch(struct hk_device *dev, struct agx_va *va,
                          unsigned offs_B, size_t size_B, bool is_sparse);
