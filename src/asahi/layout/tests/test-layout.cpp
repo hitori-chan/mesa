@@ -199,3 +199,22 @@ TEST(Miptree, LayerPast4GiB)
    EXPECT_EQ(ail_get_layer_offset_B(&layout, 1), layout.layer_stride_B);
    EXPECT_EQ(layout.size_B, 2 * layout.layer_stride_B);
 }
+
+/* The metadata follows the pixels, 4 GiB of them or more too */
+TEST(Miptree, MetadataPast4GiB)
+{
+   struct ail_layout layout = {
+      .width_px = 8192,
+      .height_px = 8192,
+      .depth_px = 5,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+   };
+
+   ail_make_miptree(&layout);
+   EXPECT_EQ(layout.metadata_offset_B, 5ull << 30);
+   EXPECT_GT(layout.size_B, layout.metadata_offset_B);
+}
