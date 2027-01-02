@@ -1066,7 +1066,7 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
                               &miny[i], &maxx[i], &maxy[i]);
 
       float minz, maxz;
-      util_viewport_zmin_zmax(vp, clip_halfz, &minz, &maxz);
+      util_viewport_zmin_zmax(&vp[i], clip_halfz, &minz, &maxz);
 
       agx_pack(scissors + i, SCISSOR, cfg) {
          cfg.min_x = minx[i];
