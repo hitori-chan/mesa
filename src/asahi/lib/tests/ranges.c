@@ -72,6 +72,37 @@ query_first_report(uint32_t query, uint32_t reports_per_query)
    return libagx_query_first_report(query, reports_per_query);
 }
 
+unsigned
+copy_parts(uint32_t width_el, uint32_t height_el, uint32_t layers,
+           uint32_t row_stride_el, uint64_t layer_stride_el)
+{
+   uint32_t layer = 0, row = 0;
+   unsigned i = 0;
+
+   struct agx_copy_part p;
+   for (; (p = agx_copy_part(width_el, height_el, layers, row_stride_el,
+                             layer_stride_el, i))
+             .layers;
+        ++i) {
+      uint64_t last = (uint64_t)(p.layers - 1) * layer_stride_el +
+                      (uint64_t)(p.rows - 1) * row_stride_el + width_el - 1;
+
+      if (p.layer != layer || p.row != row || last > UINT32_MAX ||
+          p.offset_el != layer * layer_stride_el + (uint64_t)row * row_stride_el)
+         return 0;
+
+      row += p.rows;
+      if (row == height_el) {
+         row = 0;
+         layer += p.layers;
+      } else if (p.layers != 1) {
+         return 0;
+      }
+   }
+
+   return layer == layers && row == 0 ? i : 0;
+}
+
 uint32_t
 vbo_clamp(uint64_t size_B, uint32_t elsize_B, uint32_t stride_B,
           uint32_t offset_B, bool *zeros)

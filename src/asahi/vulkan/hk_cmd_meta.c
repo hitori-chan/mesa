@@ -8,6 +8,7 @@
 #include "asahi/libagx/compression.h"
 #include "util/format/u_format.h"
 #include "util/format/u_formats.h"
+#include "util/u_dynarray.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
 #include "agx_helpers.h"
@@ -1660,6 +1661,78 @@ hk_bind_point(bool gfx)
               : VK_PIPELINE_BIND_POINT_COMPUTE;
 }
 
+/* The regions of a copy between a buffer and an image, those that reach further
+ * than the shaders count in parts (agx_copy_part), which are then in split
+ */
+static const VkBufferImageCopy2 *
+hk_split_far_regions(const struct vk_image *image,
+                     const VkBufferImageCopy2 *regions, uint32_t *count,
+                     struct util_dynarray *split)
+{
+   bool far = false;
+
+   for (uint32_t r = 0; r < *count; ++r) {
+      const VkBufferImageCopy2 *region = &regions[r];
+      const VkExtent3D extent = region->imageExtent;
+      enum pipe_format format = hk_format_to_pipe_format(
+         aspect_format(image->format, region->imageSubresource.aspectMask));
+
+      const uint32_t height = MAX2(region->bufferImageHeight, extent.height);
+      const uint32_t row_el = util_format_get_nblocksx(
+         format, MAX2(region->bufferRowLength, extent.width));
+      const uint64_t layer_el =
+         (uint64_t)row_el * util_format_get_nblocksy(format, height);
+      const uint32_t block_h = util_format_get_blockheight(format);
+      const uint32_t layers = MAX2(
+         extent.depth,
+         vk_image_subresource_layer_count(image, &region->imageSubresource));
+
+      struct agx_copy_part p;
+      for (uint32_t i = 0;
+           (p = agx_copy_part(util_format_get_nblocksx(format, extent.width),
+                              util_format_get_nblocksy(format, extent.height),
+                              layers, row_el, layer_el, i))
+              .layers;
+           ++i) {
+
+         /* Nearly every copy: as they are */
+         if (!far && p.layers == layers && p.row == 0 &&
+             p.rows == util_format_get_nblocksy(format, extent.height))
+            break;
+
+         if (!far) {
+            far = true;
+            for (uint32_t done = 0; done < r; ++done)
+               util_dynarray_append(split, regions[done]);
+         }
+
+         VkBufferImageCopy2 part = *region;
+         part.bufferOffset +=
+            p.offset_el * util_format_get_blocksize(format);
+         part.bufferImageHeight = height;
+         part.imageOffset.y += p.row * block_h;
+         part.imageExtent.height =
+            MIN2(p.rows * block_h, extent.height - p.row * block_h);
+
+         if (image->image_type == VK_IMAGE_TYPE_3D) {
+            part.imageOffset.z += p.layer;
+            part.imageExtent.depth = p.layers;
+         } else {
+            part.imageSubresource.baseArrayLayer += p.layer;
+            part.imageSubresource.layerCount = p.layers;
+         }
+
+         util_dynarray_append(split, part);
+      }
+   }
+
+   if (!far)
+      return regions;
+
+   *count = util_dynarray_num_elements(split, VkBufferImageCopy2);
+   return split->data;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
                          const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
@@ -1667,6 +1740,11 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   struct util_dynarray split = UTIL_DYNARRAY_INIT;
+   VkCopyBufferToImageInfo2 info = *pCopyBufferToImageInfo;
+   info.pRegions = hk_split_far_regions(&dst_image->vk, info.pRegions,
+                                        &info.regionCount, &split);
 
    bool gfx = hk_copy_requires_gfx(dst_image);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
@@ -1680,14 +1758,14 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
       struct vk_meta_copy_image_properties dst_props =
          hk_meta_copy_get_image_properties(dst_image);
 
-      vk_meta_copy_buffer_to_image(&cmd->vk, &dev->meta, pCopyBufferToImageInfo,
-                                   &dst_props, bind_point);
+      vk_meta_copy_buffer_to_image(&cmd->vk, &dev->meta, &info, &dst_props,
+                                   bind_point);
    } else {
-      hk_meta_copy_buffer_to_image2(&cmd->vk, &dev->meta,
-                                    pCopyBufferToImageInfo);
+      hk_meta_copy_buffer_to_image2(&cmd->vk, &dev->meta, &info);
    }
 
    hk_meta_end(cmd, &save, bind_point);
+   util_dynarray_fini(&split);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1695,12 +1773,19 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
                          const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(hk_image, src_image, pCopyImageToBufferInfo->srcImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   struct util_dynarray split = UTIL_DYNARRAY_INIT;
+   VkCopyImageToBufferInfo2 info = *pCopyImageToBufferInfo;
+   info.pRegions = hk_split_far_regions(&src_image->vk, info.pRegions,
+                                        &info.regionCount, &split);
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
-   hk_meta_copy_image_to_buffer2(&cmd->vk, &dev->meta, pCopyImageToBufferInfo);
+   hk_meta_copy_image_to_buffer2(&cmd->vk, &dev->meta, &info);
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   util_dynarray_fini(&split);
 }
 
 VKAPI_ATTR void VKAPI_CALL

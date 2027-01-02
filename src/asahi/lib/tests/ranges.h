@@ -36,6 +36,11 @@ uint32_t robust_strip(uint32_t count, uint32_t valid);
 
 uint64_t query_first_report(uint32_t query, uint32_t reports_per_query);
 
+/* Whether a copy's parts cover its rows once and each fits 32 bits, and how many
+ * there are */
+unsigned copy_parts(uint32_t width_el, uint32_t height_el, uint32_t layers,
+                    uint32_t row_stride_el, uint64_t layer_stride_el);
+
 uint32_t vbo_clamp(uint64_t size_B, uint32_t elsize_B, uint32_t stride_B,
                    uint32_t offset_B, bool *zeros);
 
