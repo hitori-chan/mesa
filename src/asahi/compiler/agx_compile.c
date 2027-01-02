@@ -3504,14 +3504,26 @@ agx_lower_g15_tex_base(agx_context *ctx)
    free(done);
 }
 
-/* G15: a preload inside the reserved pairs (a vertex shader's IDs, r4 to r6
- * from its prolog) moves out of them, after the other preloads and before
- * anything writes a register. The pairs are written before each texture
- * instruction that names them, past register allocation, which keeps them free.
+/* A preload of a register that is held throughout moves out of it, after the
+ * other preloads and before anything writes a register:
+ *
+ * - r0's halves, the nesting counter's and the zero of divergent shuffles: a
+ *   main fragment shader without control flow may leave a colour there
+ *   (agx_shader_info::colour_src), and its epilog may have some, around the
+ *   store of a target that is not in the tile.
+ * - G15: the reserved pairs of the table bases (a vertex shader's IDs, r4 to r6
+ *   from its prolog), which are written before each texture instruction that
+ *   names them, past register allocation, which keeps them free.
+ *
+ * r0 first: its upper half may be held by nothing, and free for what moves.
  */
 static void
-agx_move_preloads_off_tex_base(agx_context *ctx)
+agx_move_preloads_off_held(agx_context *ctx)
 {
+   unsigned low = ctx->any_quad_divergent_shuffle ? 2 : ctx->any_cf ? 1 : 0;
+   unsigned base = ctx->g15_tex_base ? AGX_G15_TEX_BASE_REG : 0;
+   unsigned base_end = ctx->g15_tex_base ? AGX_G15_TEX_BASE_REG + 8 : 0;
+
    agx_block *block = agx_start_block(ctx);
    agx_instr *first = NULL;
 
@@ -3525,16 +3537,18 @@ agx_move_preloads_off_tex_base(agx_context *ctx)
    agx_builder b = agx_init_builder(
       ctx, first ? agx_before_instr(first) : agx_after_block(block));
 
-   agx_foreach_instr_in_block_safe(block, I) {
-      if (I->op != AGX_OPCODE_PRELOAD)
-         break;
+   for (unsigned bases = 0; bases < 2; ++bases) {
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (I->op != AGX_OPCODE_PRELOAD)
+            break;
 
-      unsigned reg = I->src[0].value;
-      unsigned end = reg + agx_size_align_16(I->src[0].size);
+         unsigned reg = I->src[0].value;
+         unsigned end = reg + agx_size_align_16(I->src[0].size);
 
-      if (reg < AGX_G15_TEX_BASE_REG + 8 && end > AGX_G15_TEX_BASE_REG) {
-         agx_mov_to(&b, I->dest[0], I->src[0]);
-         agx_remove_instruction(I);
+         if (bases ? (reg < base_end && end > base) : reg < low) {
+            agx_mov_to(&b, I->dest[0], I->src[0]);
+            agx_remove_instruction(I);
+         }
       }
    }
 }
@@ -8207,8 +8221,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
       agx_print_shader(ctx, stdout);
 
-   if (ctx->g15_tex_base)
-      agx_move_preloads_off_tex_base(ctx);
+   agx_move_preloads_off_held(ctx);
 
    /* After scheduling, which would move the uses it splits off */
    if (likely(!(agx_compiler_debug & AGX_DBG_NOOPT)))
