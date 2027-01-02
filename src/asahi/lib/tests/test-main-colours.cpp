@@ -1113,3 +1113,32 @@ TEST_F(MainColours, FullTile)
    check(key);
    EXPECT_EQ(loads, 8);
 }
+
+/* A main shader without control flow may leave a colour in r0. An epilog that
+ * has some holds r0's lower half throughout, for the nesting counter.
+ */
+TEST_F(MainColours, AColourInR0WithABranchInTheEpilog)
+{
+   for (unsigned size = 16; size <= 32; size += 16) {
+      for (int half = 0; half < 32 / (int)size; ++half) {
+         nir_builder e = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, NULL);
+
+         nir_def *colour = nir_load_exported_agx(&e, 1, size, .base = half);
+         nir_def *other = nir_load_exported_agx(&e, 1, 32, .base = 8);
+         nir_def *address = nir_pack_64_2x32_split(
+            &e, nir_load_exported_agx(&e, 1, 32, .base = 10),
+            nir_load_exported_agx(&e, 1, 32, .base = 12));
+
+         nir_push_if(&e, nir_ine_imm(&e, other, 0));
+         {
+            nir_store_agx(&e, nir_u2u32(&e, colour), address, nir_imm_int(&e, 0),
+                          .format = PIPE_FORMAT_R32_UINT);
+         }
+         nir_pop_if(&e, NULL);
+
+         agx_preprocess_nir(e.shader);
+         compile(e.shader, true);
+      }
+   }
+}
