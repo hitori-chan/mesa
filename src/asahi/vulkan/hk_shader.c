@@ -3937,6 +3937,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
             nir_load_exported_agx(&b, 1, 16, .base = AGX_ABI_FIN_SAMPLE_MASK);
 
          nir_export_agx(&b, mask, .base = AGX_ABI_FOUT_SAMPLE_MASK);
+         nir_progress(true, b.impl, nir_metadata_control_flow);
 
          NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
       }
@@ -4732,6 +4733,7 @@ hk_compile_shader_any(struct hk_device *dev,
          nir_builder b =
             nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
          nir_discard_if(&b, nir_imm_false(&b));
+         nir_progress(true, b.impl, nir_metadata_control_flow);
          nir->info.fs.uses_discard = true;
       }
 
