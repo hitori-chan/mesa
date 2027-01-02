@@ -34,3 +34,14 @@ libagx_fill_uint4(global uint4 *address, uint layer_stride_uint4, uint a,
    uint offs = cl_global_id.x + cl_global_id.y * layer_stride_uint4;
    address[offs] = (uint4)(a, b, c, d);
 }
+
+/* The same, 64 bytes a thread: a quarter of the workgroups to launch */
+KERNEL(32)
+libagx_fill_uint4x4(global uint4 *address, uint layer_stride_uint4, uint a,
+                    uint b, uint c, uint d)
+{
+   uint offs = (cl_global_id.x * 4) + cl_global_id.y * layer_stride_uint4;
+
+   for (uint i = 0; i < 4; ++i)
+      address[offs + i] = (uint4)(a, b, c, d);
+}

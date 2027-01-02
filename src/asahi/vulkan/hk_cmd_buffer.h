@@ -1818,6 +1818,10 @@ void hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
  */
 void hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src,
                  size_t size, enum agx_barrier barrier);
+void hk_fill_uint4(struct hk_cmd_buffer *cmd, uint64_t size_B, uint32_t layers,
+                   enum agx_barrier barrier, uint64_t addr,
+                   uint32_t layer_stride_uint4, const uint32_t value[4]);
+
 void hk_cmd_fill(struct hk_cmd_buffer *cmd, uint64_t addr, size_t range,
                  uint32_t data, enum agx_barrier barrier);
 void hk_image_transitions(struct hk_cmd_buffer *cmd,

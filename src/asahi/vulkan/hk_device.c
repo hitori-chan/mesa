@@ -97,6 +97,7 @@ static const struct debug_named_value hk_perf_options[] = {
    {"noprebatch", HK_PERF_NOPREBATCH, "G15: each draw with a tessellation control or geometry shader launches it and its vertex shader behind barriers of its own"},
    {"noprepack", HK_PERF_NOPREPACK, "G15: the compute ahead of a tessellated or geometry shader draw runs a workgroup a patch or 64 vertices, a workgroup of its own for each instance"},
    {"notessmerge", HK_PERF_NOTESSMERGE, "G15: a tessellated draw's vertex and control shaders run as two launches, and no program holds both"},
+   {"nofillwide", HK_PERF_NOFILLWIDE, "G15: a fill writes 16 bytes a thread, not 64 (libagx_fill_uint4x4)"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */

@@ -1725,13 +1725,42 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    hk_meta_end(cmd, &save, bind_point);
 }
 
+/* layers times size_B bytes of a 16-byte value. G15: 64 bytes a thread where
+ * the size allows, as the workgroups' launches take half the time of a fill of
+ * 16.
+ */
+void
+hk_fill_uint4(struct hk_cmd_buffer *cmd, uint64_t size_B, uint32_t layers,
+              enum agx_barrier barrier, uint64_t addr,
+              uint32_t layer_stride_uint4, const uint32_t value[4])
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   assert(addr % 16 == 0 && size_B % 16 == 0);
+
+   if (dev->dev.params.gpu_generation >= 15 && size_B % 64 == 0 &&
+       !HK_PERF(dev, NOFILLWIDE)) {
+      perf_debug(cmd, "Wide fill: %" PRIu64 " bytes, %u layers", size_B,
+                 layers);
+
+      libagx_fill_uint4x4(cmd, agx_2d(size_B / 64, layers), barrier, addr,
+                          layer_stride_uint4, value[0], value[1], value[2],
+                          value[3]);
+   } else {
+      libagx_fill_uint4(cmd, agx_2d(size_B / 16, layers), barrier, addr,
+                        layer_stride_uint4, value[0], value[1], value[2],
+                        value[3]);
+   }
+}
+
 void
 hk_cmd_fill(struct hk_cmd_buffer *cmd, uint64_t addr, size_t range,
             uint32_t data, enum agx_barrier barrier)
 {
    if (util_is_aligned(addr, 16) && util_is_aligned(range, 16)) {
-      libagx_fill_uint4(cmd, agx_2d(range / 16, 1), barrier, addr, 0, data,
-                        data, data, data);
+      const uint32_t value[4] = {data, data, data, data};
+
+      hk_fill_uint4(cmd, range, 1, barrier, addr, 0, value);
    } else {
       libagx_fill(cmd, agx_1d(range / 4), barrier, addr, data);
    }

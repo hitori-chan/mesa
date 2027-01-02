@@ -125,9 +125,8 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                               util_logbase2(layout->sample_count_sa), c[0],
                               c[1], c[2], c[3], word);
          } else {
-            libagx_fill_uint4(cmd, agx_2d(DIV_ROUND_UP(size, 16), layer_count),
-                              AGX_BARRIER_ALL, address, layer_stride_uint4,
-                              c[0], c[1], c[2], c[3]);
+            hk_fill_uint4(cmd, align(size, 16), layer_count, AGX_BARRIER_ALL,
+                          address, layer_stride_uint4, c);
          }
       }
    }
@@ -224,9 +223,9 @@ hk_fill_metadata(struct hk_cmd_buffer *cmd, struct hk_image *image,
                          layout->level_offsets_compressed_B[l];
 
          assert(addr % 16 == 0 && size_B % 16 == 0 && stride_B % 16 == 0);
-         libagx_fill_uint4(cmd, agx_2d(size_B / 16, layer_count),
-                           AGX_BARRIER_ALL, addr, stride_B / 16, mode, mode,
-                           mode, mode);
+         const uint32_t modes[4] = {mode, mode, mode, mode};
+         hk_fill_uint4(cmd, size_B, layer_count, AGX_BARRIER_ALL, addr,
+                       stride_B / 16, modes);
          filled = true;
       }
    }
