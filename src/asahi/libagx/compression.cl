@@ -273,7 +273,12 @@ libagx_fast_clear(global uint2 *meta, global uint4 *body, uint width_tl,
     * TODO: Check that this is actually right? Passes CTS at least.
     */
    blocksize_B *= samples;
-   uint body_offs = (twiddled * blocksize_B) / sizeof(uint4);
+
+   /* A tile's first texel is a multiple of 16, and a level of 4 GiB or more has
+    * no 32-bit offset in bytes.
+    */
+   assert((twiddled & 15) == 0);
+   uint body_offs = (twiddled / 16) * blocksize_B;
    body_offs += cl_global_id.z * body_layer_stride_uint4;
 
    /* Write 8 copies of the clear colour. We vectorize with 128-bit writes,

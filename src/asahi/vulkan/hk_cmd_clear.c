@@ -95,7 +95,8 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
             image->planes[plane].addr +
             ail_get_layer_level_B(layout, base_array_layer, level);
 
-         uint32_t size = ail_get_level_size_B(layout, level);
+         /* 4 GiB, a level of 16384x16384 and 16 B */
+         uint64_t size = ail_get_level_size_B(layout, level);
 
          assert((layout->layer_stride_B % 16) == 0 && "aligned");
          uint32_t layer_stride_uint4 = layout->layer_stride_B / 16;
@@ -125,7 +126,7 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                               util_logbase2(layout->sample_count_sa), c[0],
                               c[1], c[2], c[3], word);
          } else {
-            hk_fill_uint4(cmd, align(size, 16), layer_count, AGX_BARRIER_ALL,
+            hk_fill_uint4(cmd, align64(size, 16), layer_count, AGX_BARRIER_ALL,
                           address, layer_stride_uint4, c);
          }
       }

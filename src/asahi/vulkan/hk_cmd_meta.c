@@ -1542,23 +1542,34 @@ void
 hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size,
             enum agx_barrier barrier)
 {
+   /* A launch counts its threads in 32 bits */
+   const uint32_t max_threads = 1u << 31;
+
    /* Use vectorized copies for as much of the buffer as possible. This requires
     * that dst, src, and size are all properly aligned. Failing to check for
     * alignment on the buffers causes subtle and hard-to-debug issues!
     */
-   if (size >= 16 && (dst & 0xf) == 0 && (src & 0xf) == 0) {
-      unsigned uint4s = size / 16;
-      unsigned bytes = uint4s * 16;
+   if ((dst & 0xf) == 0 && (src & 0xf) == 0) {
+      while (size >= 16) {
+         uint32_t uint4s = MIN2(size / 16, max_threads);
+         uint64_t bytes = (uint64_t)uint4s * 16;
 
-      libagx_copy_uint4(cmd, agx_1d(uint4s), barrier, dst, src);
+         libagx_copy_uint4(cmd, agx_1d(uint4s), barrier, dst, src);
+
+         dst += bytes;
+         src += bytes;
+         size -= bytes;
+      }
+   }
+
+   while (size) {
+      uint32_t bytes = MIN2(size, max_threads);
+
+      libagx_copy_uchar(cmd, agx_1d(bytes), barrier, dst, src);
 
       dst += bytes;
       src += bytes;
       size -= bytes;
-   }
-
-   if (size) {
-      libagx_copy_uchar(cmd, agx_1d(size), barrier, dst, src);
    }
 }
 
