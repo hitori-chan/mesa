@@ -85,6 +85,7 @@ bool agx_nir_lower_dot8(struct nir_shader *s);
 bool agx_nir_lower_sad(struct nir_shader *s);
 bool agx_nir_hoist_join_reads(struct nir_shader *s);
 bool agx_nir_hoist_tested_reads(struct nir_shader *s, unsigned *reads);
+bool agx_nir_hoist_lane_reads(struct nir_shader *s);
 bool agx_nir_scale_linear(struct nir_shader *s);
 bool agx_nir_lower_fminmax(struct nir_shader *s);
 bool agx_nir_lower_tile_raw(struct nir_shader *s, unsigned nr_samples);

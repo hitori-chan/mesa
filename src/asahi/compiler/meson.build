@@ -130,6 +130,7 @@ if with_tests
          'test/test-branch-selects.cpp',
          'test/test-compact-constants.cpp',
          'test/test-hoist-join-reads.cpp',
+         'test/test-hoist-lane-reads.cpp',
          'test/test-join-compares.cpp',
          'test/test-lower-address.cpp',
          'test/test-lower-dot8.cpp',
