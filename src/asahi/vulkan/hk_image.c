@@ -1313,14 +1313,22 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
       plane->addr = plane->va->addr;
       hk_va_alias_on(dev);
 
-      /* Bind scratch pages to discard writes, including from lowered software
-       * texture atomics. Reads will use the hardware texture unit sparse
-       * handling to properly handle residency queries.
+      /* Reads use the hardware texture unit's sparse handling, which gives
+       * residency queries too, but for the mip tail, which no sparse map
+       * covers, and for software texture atomics, which take the texel's
+       * address. On G15 an unbound page of an image with sparse residency is
+       * unmapped: both read 0 there, and the PBE's stores are dropped. No
+       * depth or stencil image has sparse residency, so no other unit reaches
+       * one.
        *
-       * In the future we could optimize this out using the PBE sparse support
-       * but that needs more reverse-engineering.
+       * Otherwise bind scratch pages to discard writes. An atomic or a read of
+       * an unbound mip tail then returns what was last written to them.
        */
-      hk_bind_scratch(dev, plane->va, 0, size, true);
+      VkResult result = sparse_resident && hk_unbound_unmapped(dev)
+                           ? hk_bind_unbound(dev, plane->va, size)
+                           : hk_bind_scratch(dev, plane->va, 0, size, true);
+      if (result != VK_SUCCESS)
+         return vk_errorf(dev, result, "Sparse binding failed");
    }
 
    if (sparse_resident) {

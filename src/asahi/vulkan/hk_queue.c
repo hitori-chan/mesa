@@ -640,7 +640,7 @@ struct hk_bind_builder {
    struct agx_bo *residency;
 
    /* An unbound page's read-write alias stays unmapped
-    * (hk_buffer::unbound_unmapped) */
+    * (hk_buffer::unbound_unmapped, hk_image_plane_alloc_vma) */
    bool unbound_unmapped;
 
    /* State */
@@ -663,6 +663,10 @@ hk_bind_builder(struct hk_device *dev, struct vk_object_base *obj_base,
       .obj_base = obj_base,
       .va = va,
       .image = image,
+      .unbound_unmapped =
+         image &&
+         (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
+         hk_unbound_unmapped(dev),
    };
 
    b.binds = UTIL_DYNARRAY_INIT;
@@ -742,7 +746,7 @@ hk_flush_bind(struct hk_bind_builder *b)
          BITSET_SET_RANGE(map, first, last - 1);
    }
 
-   /* An unbind of a buffer whose unbound pages read 0 through soft faults:
+   /* An unbind of a resource whose unbound pages read 0 through soft faults:
     * unmap the read-write alias, the read-only one maps the zero page.
     */
    if (!b->mem && b->unbound_unmapped) {
