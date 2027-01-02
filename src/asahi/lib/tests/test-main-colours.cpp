@@ -391,7 +391,7 @@ class MainColours : public testing::Test {
       NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
       NIR_PASS(_, s, nir_lower_load_const_to_scalar);
       agx_optimize_nir(s, true, NULL, NULL, NULL, true, false, false, &ahead,
-                       &records);
+                       &records, NULL);
    }
 
    static bool near(float x, float y, float step)

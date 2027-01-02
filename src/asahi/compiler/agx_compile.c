@@ -338,6 +338,7 @@ static const struct debug_named_value agx_g15_lat_options[] = {
    {"raylat", AGX_G15_LAT_RAYLAT, "G15: the ray unit's programs ordered by every instruction's latency (agx_pressure_schedule)"},
    {"raylive", AGX_G15_LAT_RAYLIVE, "G15: a value held over a ray is made again behind it where constants, uniforms, the invocation's place and what is held anyway make it (agx_nir_remake_past_rays)"},
    {"records", AGX_G15_LAT_RECORDS, "G15: a loop whose records lie in their buffer whole or not at all asks once a record, behind one test before it (agx_nir_opt_records)"},
+   {"memoff", AGX_G15_LAT_MEMOFF, "G15: a constant in a load's or a store's address is the instruction's byte offset, as Apple's, not an addition before it (agx_nir_lower_address)"},
    {"check",  AGX_G15_LAT_CHECK,  "G15, debug builds: check every load's and texture's wait over every path (agx_check_waits), whichever arms are on"},
    DEBUG_NAMED_VALUE_END
 };
@@ -1993,9 +1994,11 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
    agx_index addr = agx_src_index(&instr->src[0]);
    agx_index offset = agx_src_index(&instr->src[1]);
    enum agx_format fmt = agx_format_for_pipe(nir_intrinsic_format(instr));
-   unsigned shift = nir_intrinsic_base(instr);
+   unsigned shift = AGX_MEM_SHIFT_OF(nir_intrinsic_base(instr));
+   unsigned imm = AGX_MEM_OFFSET_OF(nir_intrinsic_base(instr));
 
    assert(shift <= 3 || (shift & AGX_MEM_BYTE_SHIFT));
+   assert(!imm || b->shader->key->dev.gpu_generation >= 15);
 
    unsigned nr = instr->def.num_components;
    bool sign_extend = nir_intrinsic_sign_extend(instr);
@@ -2019,7 +2022,8 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
 
          agx_device_load_to(b, packed, addr,
                             sign_extend ? offset : agx_abs(offset), fmt,
-                            BITFIELD_MASK(nr), shift, nir_is_coherent(instr));
+                            BITFIELD_MASK(nr), shift, nir_is_coherent(instr))
+            ->imm = imm;
          agx_emit_split(b, halves, packed, n);
 
          for (unsigned c = 0; c < nr; ++c) {
@@ -2054,7 +2058,8 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
 
          agx_index tmp = agx_temp(b->shader, dest.size);
          agx_device_load_to(b, tmp, addr, sign_extend ? idx : agx_abs(idx), fmt,
-                            0x1, idx_shift, nir_is_coherent(instr));
+                            0x1, idx_shift, nir_is_coherent(instr))
+            ->imm = imm;
          comps[c] = agx_and(b, tmp, agx_immediate(mask));
       }
 
@@ -2078,7 +2083,8 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
 
       assert(nr <= 4);
       agx_device_load_to(b, halves, addr, offset, fmt, BITFIELD_MASK(nr), shift,
-                         nir_is_coherent(instr));
+                         nir_is_coherent(instr))
+         ->imm = imm;
       agx_emit_split(b, comps, halves, nr);
 
       for (unsigned c = 0; c < nr; ++c) {
@@ -2093,7 +2099,8 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
    }
 
    agx_device_load_to(b, dest, addr, offset, fmt, BITFIELD_MASK(nr), shift,
-                      nir_is_coherent(instr));
+                      nir_is_coherent(instr))
+      ->imm = imm;
    agx_emit_cached_split(b, dest, nr);
 }
 
@@ -2103,9 +2110,11 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
    agx_index addr = agx_src_index(&instr->src[1]);
    agx_index offset = agx_src_index(&instr->src[2]);
    enum agx_format fmt = agx_format_for_pipe(nir_intrinsic_format(instr));
-   unsigned shift = nir_intrinsic_base(instr);
+   unsigned shift = AGX_MEM_SHIFT_OF(nir_intrinsic_base(instr));
+   unsigned imm = AGX_MEM_OFFSET_OF(nir_intrinsic_base(instr));
 
    assert(shift <= 3 || (shift & AGX_MEM_BYTE_SHIFT));
+   assert(!imm || b->shader->key->dev.gpu_generation >= 15);
 
    /* Zero-extend offset if we're not sign-extending */
    if (!nir_intrinsic_sign_extend(instr))
@@ -2113,7 +2122,8 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
 
    agx_device_store(b, agx_recollect_vector(b, instr->src[0]), addr, offset,
                     fmt, BITFIELD_MASK(nir_src_num_components(instr->src[0])),
-                    shift, nir_is_coherent(instr));
+                    shift, nir_is_coherent(instr))
+      ->imm = imm;
 }
 
 /*
@@ -7096,7 +7106,8 @@ agx_agrees_on_position(const nir_shader *nir, const struct agx_shader_key *key)
 void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                  uint8_t *ts_count, uint8_t *ss_count, bool g15, bool agrees,
-                 bool rt_kernel, bool *ahead, unsigned *records)
+                 bool rt_kernel, bool *ahead, unsigned *records,
+                 unsigned *mem_offsets)
 {
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -7212,7 +7223,8 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     * how to handle our loads. Likewise for uniform atomic optimization.
     */
    NIR_PASS(_, nir, agx_nir_lower_address,
-            g15 && (agx_g15_latency() & AGX_G15_LAT_ADDR));
+            g15 && (agx_g15_latency() & AGX_G15_LAT_ADDR),
+            g15 && (agx_g15_latency() & AGX_G15_LAT_MEMOFF), mem_offsets);
 
    NIR_PASS(progress, nir, nir_opt_uniform_subgroup, &subgroups_options);
    if (progress) {
@@ -9094,13 +9106,15 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    info->helpers_end_grad = false;
    info->helpers_end_pop = false;
    bool preamble = !key->secondary && !no_preamble;
+   unsigned mem_offsets = 0;
    agx_optimize_nir(
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,
       (!preamble || !key->promote_textures) ? NULL : &info->texture_state_count,
       (!preamble || !key->promote_textures) ? NULL : &info->sampler_state_count,
       key->dev.gpu_generation >= 15, agx_agrees_on_position(nir, key),
-      key->rt_kernel, ahead, records);
+      key->rt_kernel, ahead, records, &mem_offsets);
 
+   info->mem_offsets = MIN2(mem_offsets, UINT8_MAX);
    if (*records)
       info->record_loops = agx_nir_count_cold(nir);
 

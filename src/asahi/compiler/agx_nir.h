@@ -20,7 +20,14 @@ struct nir_cf_node;
  * (G15's, 0 to 4), without it in elements */
 #define AGX_MEM_BYTE_SHIFT 8
 
-bool agx_nir_lower_address(struct nir_shader *shader, bool byte_index);
+/* and above its low four bits a constant offset in bytes, which G15 adds to the
+ * base and the shifted index */
+#define AGX_MEM_OFFSET(bytes)   ((bytes) << 4)
+#define AGX_MEM_SHIFT_OF(base)  ((base) & 15)
+#define AGX_MEM_OFFSET_OF(base) ((unsigned)(base) >> 4)
+
+bool agx_nir_lower_address(struct nir_shader *shader, bool byte_index,
+                           bool offsets, unsigned *nr_offsets);
 bool agx_nir_lower_algebraic_late(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
 bool agx_nir_fuse_lea(struct nir_shader *shader);
@@ -80,7 +87,7 @@ bool agx_nir_lower_tile_raw(struct nir_shader *s, unsigned nr_samples);
 void agx_optimize_nir(struct nir_shader *nir, bool soft_fault,
                       uint16_t *preamble_size, uint8_t *ts_count,
                       uint8_t *ss_count, bool g15, bool agrees, bool rt_kernel,
-                      bool *ahead, unsigned *records);
+                      bool *ahead, unsigned *records, unsigned *mem_offsets);
 struct nir_def *agx_nir_unpack_isa_format(struct nir_builder *b,
                                           struct nir_def *raw,
                                           enum ail_isa_format format,

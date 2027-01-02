@@ -985,8 +985,9 @@ hk_g15_robust(void)
 }
 
 /* The base an out-of-bounds load takes: 256 GiB (high word 0x40, low word
- * 0). With its 32-bit offset, which the address mode shifts by up to 4
- * (agx_nir_lower_address), it lands in [256 GiB, 256 GiB + 64 GiB + its size).
+ * 0). With its 32-bit offset, which the address mode shifts by up to 4 and
+ * adds a constant under 8 KiB to (agx_nir_lower_address), it lands in [256 GiB,
+ * 256 GiB + 64 GiB + that constant + its size).
  * On G15 user memory ends at 256 GiB (the read-only alias of the sparse heap,
  * agx_device.c) and the kernel's range starts at 512 GiB, so nothing is mapped
  * there; checked on the device (hk_g15_oob_free). A soft fault reads zeros
@@ -4016,6 +4017,12 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       perf_debug_dev(&dev->dev, "Bounds once a record: %u loops of a %s shader",
                      shader->b.info.record_loops,
                      _mesa_shader_stage_to_string(sw_stage));
+   }
+
+   if (shader->b.info.mem_offsets) {
+      perf_debug_dev(
+         &dev->dev, "Constant offsets in loads and stores: %u of a %s shader",
+         shader->b.info.mem_offsets, _mesa_shader_stage_to_string(sw_stage));
    }
 
    if (shader->b.info.loop_bases) {

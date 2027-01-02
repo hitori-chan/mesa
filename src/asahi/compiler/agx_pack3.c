@@ -2008,7 +2008,9 @@ a3_mem(struct a3 *a, const agx_instr *I, struct util_dynarray *emission)
           a3_memshift(a, (I->shift & AGX_MEM_BYTE_SHIFT)
                             ? I->shift & ~AGX_MEM_BYTE_SHIFT
                             : I->shift + a3_format_shift(I->format)));
-   a3_set(a, MEM_OFFSET, 0);
+   if (I->imm > INT16_MAX)
+      a3_fail(a, "memory offset out of range");
+   a3_set(a, MEM_OFFSET, I->imm);
    if (!store) {
       /* q0 (bit 20): another load follows, set once it does
        * (agx3_mark_run), 1 without; q1 (bit 74): the base's last use, the

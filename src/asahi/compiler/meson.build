@@ -130,6 +130,7 @@ if with_tests
          'test/test-compact-constants.cpp',
          'test/test-hoist-join-reads.cpp',
          'test/test-join-compares.cpp',
+         'test/test-lower-address.cpp',
          'test/test-lower-dot8.cpp',
          'test/test-minifloat.cpp',
          'test/test-opt-preamble.cpp',

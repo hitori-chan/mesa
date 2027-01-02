@@ -13,6 +13,10 @@
 #include "agx_debug.h"
 #include "agx_test.h"
 
+extern "C" {
+#include "agx_nir.h"
+}
+
 #include <functional>
 #include <gtest/gtest.h>
 
@@ -401,6 +405,67 @@ TEST_F(Pack3, BasesToTheLastPair)
    EXPECT_EQ(bytes(508), "670044007f000000110000400600 "
                          "e70054007f000000110000900100 "
                          "67015400007f0000000000006000");
+}
+
+/* A load's and a store's constant offset in bytes, above the index's shift:
+ * three of Apple's own (D3DMetal's shader cache, macOS 27.2.1), but for what
+ * ours leaves: bit 20 of a load, which agx3_mark_run sets, and of a store the
+ * marks of its index's last use (bit 48) and of its data's (bit 70). */
+TEST_F(Pack3, MemoryOffsets)
+{
+   auto at = [&](agx_instr *I, unsigned offset, unsigned group = 0) {
+      I->imm = offset;
+      I->scoreboard = group;
+      return pack(I);
+   };
+   auto words = [&](unsigned reg, unsigned n) {
+      agx_index i = r32(reg);
+      i.channels_m1 = n - 1;
+      return i;
+   };
+
+   EXPECT_EQ(at(agx_device_load_to(b, words(0, 4), agx_uniform(20, AGX_SIZE_64),
+                                   agx_abs(r32(11)), AGX_FORMAT_I32, 0xf,
+                                   AGX_MEM_BYTE_SHIFT | 0, false),
+                80, 5),
+             "67004400050b200057010a404200");
+   EXPECT_EQ(at(agx_device_load_to(
+                   b, r32(12), agx_register(2 * 15, AGX_SIZE_64), r32(41),
+                   AGX_FORMAT_I32, 0x1, AGX_MEM_BYTE_SHIFT | 0, false),
+                48, 5),
+             "670044180f292000510906406200");
+   EXPECT_EQ(at(agx_device_store(b, words(12, 2), agx_uniform(8, AGX_SIZE_64),
+                                 agx_abs(r32(5)), AGX_FORMAT_I32, 0x3,
+                                 AGX_MEM_BYTE_SHIFT | 0, false),
+                24),
+             "e70054180205200019c000901000");
+
+   /* Every bit of it, and nothing else */
+   auto load = [&](unsigned offset) {
+      return at(agx_device_load_to(b, r32(0), agx_uniform(8, AGX_SIZE_64),
+                                   r32(4), AGX_FORMAT_I32, 1, 0, false),
+                offset);
+   };
+   auto store = [&](unsigned offset) {
+      return at(agx_device_store(b, r32(0), agx_uniform(8, AGX_SIZE_64), r32(4),
+                                 AGX_FORMAT_I32, 1, 0, false),
+                offset);
+   };
+   auto bits = [](const std::string &x, const std::string &y) {
+      std::vector<unsigned> set;
+      for (unsigned i = 0; i < x.size() / 2; ++i) {
+         unsigned d = std::stoul(x.substr(2 * i, 2), NULL, 16) ^
+                      std::stoul(y.substr(2 * i, 2), NULL, 16);
+         u_foreach_bit(c, d)
+            set.push_back(8 * i + c);
+      }
+      return set;
+   };
+
+   for (unsigned i = 0; i < 15; ++i) {
+      EXPECT_EQ(bits(load(0), load(1u << i)), std::vector<unsigned>{77 + i});
+      EXPECT_EQ(bits(store(0), store(1u << i)), std::vector<unsigned>{75 + i});
+   }
 }
 
 /* agx3_mov_imm_bits, which the entry programs' templates write a draw's

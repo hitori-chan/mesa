@@ -296,6 +296,10 @@ struct agx_shader_info {
     * the preamble wrote (agx_lower_uniform_sources; 255 at most) */
    uint8_t bases_in_place;
 
+   /* G15: the loads and stores that add a constant to their index themselves
+    * (agx_nir_lower_address; 255 at most) */
+   uint8_t mem_offsets;
+
    /* G15: dot products of bytes made in floats (agx_nir_lower_dot8) */
    bool byte_dots;
 
