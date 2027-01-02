@@ -3333,6 +3333,17 @@ hk_guard_band(const struct vk_dynamic_graphics_state *dyn)
    return band;
 }
 
+/* A draw names its scissors and depth bias in the stream's arrays by 16-bit
+ * indices. Whether the next draw's may not fit: the pass then goes on in
+ * another stream. */
+static bool
+hk_vp_indices_full(const struct hk_cs *cs)
+{
+   return cs->scissor.size / AGX_SCISSOR_LENGTH >
+             (1 << 16) - HK_MAX_VIEWPORTS ||
+          cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH >= (1 << 16);
+}
+
 static void
 hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 {
@@ -5751,6 +5762,15 @@ hk_flush_gfx_state(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
    if (!cs)
       return NULL;
+
+   if (unlikely(hk_vp_indices_full(cs))) {
+      perf_debug(cmd, "Splitting control stream, out of scissor indices");
+
+      hk_cmd_buffer_end_graphics(cmd);
+      cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
+      if (!cs)
+         return NULL;
+   }
 
    gfx->render.zs_access |= hk_zs_access(cmd);
    hk_zls_draw(cmd, cs);
