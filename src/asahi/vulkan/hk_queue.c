@@ -1887,6 +1887,15 @@ hk_chain_eot(struct hk_cs **all, const struct hk_chain_span *span)
                                                     : &last->cr.eot.main;
 }
 
+/* The stream whose end-of-tile program a chain's render runs at the end of a
+ * part, if the firmware splits it: the last one's where it resolves, else the
+ * first's, which has all the render's targets (rpsubset) */
+static unsigned
+hk_chain_partial(struct hk_cs **all, const struct hk_chain_span *span)
+{
+   return all[span->last]->resolves ? span->last : span->first;
+}
+
 static void
 hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
                struct hk_cs *merged)
@@ -1895,6 +1904,7 @@ hk_merge_chain(struct hk_cs **all, const struct hk_chain_span *span,
 
    *merged = *first;
    merged->cr.eot.main = *hk_chain_eot(all, span);
+   merged->cr.eot.partial = all[hk_chain_partial(all, span)]->cr.eot.partial;
    hk_chain_zls(&merged->cr.zls_control, all, span);
 
    /* G15: depth-only (bit 0) only if each of its passes' streams is */
@@ -2009,7 +2019,8 @@ hk_write_marked_eots(struct hk_device *dev, struct hk_queue *queue,
          continue;
 
       const struct hk_marked_eot *eot = hk_chain_eot(all, span)->marked;
-      const struct hk_marked_eot *partial = first->cr.eot.partial.marked;
+      const unsigned part = hk_chain_partial(all, span);
+      const struct hk_marked_eot *partial = all[part]->cr.eot.partial.marked;
 
       ok = hk_append_marked_eot(dev, &code, eot, marks, bases[span->last],
                                 &span->eot);
@@ -2018,7 +2029,7 @@ hk_write_marked_eots(struct hk_device *dev, struct hk_queue *queue,
          span->partial_eot = span->eot;
       else if (ok)
          ok = hk_append_marked_eot(dev, &code, partial, marks,
-                                   bases[span->first], &span->partial_eot);
+                                   bases[part], &span->partial_eot);
 
       /* A partial render's compressed store under the last one's plain texels:
        * only work between the two could ask for that, and it ends a chain */
@@ -2027,7 +2038,7 @@ hk_write_marked_eots(struct hk_device *dev, struct hk_queue *queue,
             assert(eot->stores[i].start != partial->stores[j].start ||
                    !hk_marks_plain_store(marks, bases[span->last],
                                          &eot->stores[i]) ||
-                   hk_marks_plain_store(marks, bases[span->first],
+                   hk_marks_plain_store(marks, bases[part],
                                         &partial->stores[j]));
          }
       }

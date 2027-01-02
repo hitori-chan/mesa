@@ -425,7 +425,13 @@ struct hk_render_registers {
 
    struct {
       struct hk_bg_eot main;
+
+      /* A part's of a render that the firmware splits: it resolves too, as the
+       * render's last part runs main on the tiles drawn in that part alone */
       struct hk_bg_eot partial;
+
+      /* A stream's that the pass goes on after, and its parts' */
+      struct hk_bg_eot store;
    } eot;
 
    /* G15: the attachments, sent as DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS: the
@@ -931,6 +937,9 @@ struct hk_cs {
     * resuming one after it run as one render (hk_queue.c)
     */
    bool suspends, resumes;
+
+   /* VDM: its render's end-of-tile programs resolve (eot_resolve) */
+   bool resolves;
 
    /* VDM: the stream's render pass instance goes on in another one: the pass
     * is split (a barrier, the depth bias' kind), or suspended and resumed. All

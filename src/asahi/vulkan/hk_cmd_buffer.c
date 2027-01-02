@@ -3070,7 +3070,8 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    }
    cmd->vertex_dep = cmd->vertex_dep_image = cmd->vertex_dep_exec = false;
    cs->cr.bg.main = render->cr.bg.partial;
-   cs->cr.eot.main = render->cr.eot.partial;
+   cs->cr.eot.main = render->cr.eot.store;
+   cs->cr.eot.partial = render->cr.eot.store;
    cs->cr.zls_control = render->cr.zls_control_partial;
    cs->zls_full = render->cr.zls_control_partial;
    cs->zs_use = HK_ZS_ALL;

@@ -453,8 +453,8 @@ hk_keep_marked_eot(struct hk_cmd_buffer *cmd, const struct hk_marked_eot *marked
  * (rpsubset), which stores the others too. */
 static struct hk_bg_eot
 hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                bool store, bool partial_render, bool incomplete_render_area,
-                bool joined)
+                bool store, bool partial_render, bool resolves,
+                bool incomplete_render_area, bool joined)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
@@ -498,7 +498,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 
          /* Resolved here, the samples are stored only for their own sake or
           * for the render pass resuming this one */
-         if (!partial_render && (render->eot_resolve & BITFIELD_BIT(i))) {
+         if (resolves && (render->eot_resolve & BITFIELD_BIT(i))) {
             assert(rt == i && "a pass that resolves joins no other's tiles");
             key.resolve |= BITFIELD_BIT(rt);
             should_store = att_info->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
@@ -826,7 +826,7 @@ hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    return ret;
 }
 
-/* The pass's four programs, for its tilebuffer's layout */
+/* The pass's programs, for its tilebuffer's layout */
 static void
 hk_build_programs(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                   bool incomplete_render_area)
@@ -834,10 +834,14 @@ hk_build_programs(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    struct hk_render_registers *cr = &cmd->state.gfx.render.cr;
    const bool part = incomplete_render_area;
 
-   cr->bg.main = hk_build_bg_eot(cmd, info, false, false, part, false);
-   cr->eot.main = hk_build_bg_eot(cmd, info, true, false, part, false);
-   cr->bg.partial = hk_build_bg_eot(cmd, info, false, true, part, false);
-   cr->eot.partial = hk_build_bg_eot(cmd, info, true, true, part, false);
+   cr->bg.main = hk_build_bg_eot(cmd, info, false, false, false, part, false);
+   cr->eot.main = hk_build_bg_eot(cmd, info, true, false, true, part, false);
+   cr->bg.partial = hk_build_bg_eot(cmd, info, false, true, false, part, false);
+   cr->eot.store = hk_build_bg_eot(cmd, info, true, true, false, part, false);
+   cr->eot.partial =
+      cmd->state.gfx.render.eot_resolve
+         ? hk_build_bg_eot(cmd, info, true, true, true, part, false)
+         : cr->eot.store;
 }
 
 /* Whether a colour attachment's memory is laid out as a buffer over it sees it
@@ -1579,7 +1583,7 @@ hk_build_joined_eot(struct hk_cmd_buffer *cmd, bool goes_on)
    struct hk_pass_info pass;
    hk_pass_info_init(&pass, render);
 
-   return hk_build_bg_eot(cmd, &pass.info, true, goes_on,
+   return hk_build_bg_eot(cmd, &pass.info, true, goes_on, !goes_on,
                           hk_incomplete_render_area(render), true);
 }
 
@@ -1622,8 +1626,11 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
     * drawn or not: with no control stream (a resumed pass with no draws),
     * the resolve pass does */
    uint8_t eot_resolve = cs ? render->eot_resolve : 0;
-   if (eot_resolve)
+   if (eot_resolve) {
       cs->cr.process_empty_tiles = true;
+      cs->cr.eot.partial = render->cr.eot.partial;
+      cs->resolves = true;
+   }
 
    perf_debug(cmd, "End rendering");
    hk_cmd_buffer_end_graphics(cmd);
@@ -5603,9 +5610,9 @@ hk_relayout_pass(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cs) {
       cs->tib = render->tilebuffer;
       cs->cr.bg.main = first ? render->cr.bg.main : render->cr.bg.partial;
-      cs->cr.eot.main = render->cr.eot.partial;
+      cs->cr.eot.main = render->cr.eot.store;
       cs->cr.bg.partial = render->cr.bg.partial;
-      cs->cr.eot.partial = render->cr.eot.partial;
+      cs->cr.eot.partial = render->cr.eot.store;
    }
 
    /* The parts and their entry programs hold the tilebuffer's layout */
