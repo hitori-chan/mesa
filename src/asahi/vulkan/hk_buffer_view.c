@@ -28,7 +28,10 @@ hk_get_buffer_format_features(struct hk_physical_device *pdev,
    VkFormatFeatureFlags2 features = 0;
    enum pipe_format p_format = hk_format_to_pipe_format(vk_format);
 
-   if (p_format == PIPE_FORMAT_NONE)
+   /* VkFormatProperties: "If format is block-compressed [...] then
+    * bufferFeatures must not support any features for the format."
+    */
+   if (p_format == PIPE_FORMAT_NONE || util_format_is_compressed(p_format))
       return 0;
 
    if (agx_vbo_supports_format(p_format) ||
