@@ -30,9 +30,6 @@
 #include "util/u_dynarray.h"
 #include "agx_nir.h"
 
-/* The most instructions a loop may hold to be made twice */
-#define MAX_INSTRS 1024
-
 /* A pass of an inner loop counts as this many of the loop around it */
 #define PASSES 4
 
@@ -355,10 +352,12 @@ keeps_whole(const nir_instr *instr)
    }
 }
 
-/* Whether a loop may be made two, neither it nor one in it or around it having
- * been; what the copy adds and what one pass runs */
+/* Whether a loop of most instructions at most may be made two, neither it nor
+ * one in it or around it having been; what the copy adds and what one pass
+ * runs */
 bool
-agx_nir_can_version_loop(nir_loop *loop, unsigned *size, unsigned *pass)
+agx_nir_can_version_loop(nir_loop *loop, unsigned most, unsigned *size,
+                         unsigned *pass)
 {
    nir_block *after = nir_cf_node_as_block(nir_cf_node_next(&loop->cf_node));
    *size = *pass = 0;
@@ -388,7 +387,7 @@ agx_nir_can_version_loop(nir_loop *loop, unsigned *size, unsigned *pass)
       }
    }
 
-   return *size <= MAX_INSTRS;
+   return *size <= most;
 }
 
 static void
@@ -520,7 +519,7 @@ find_flag(nir_function_impl *impl, nir_loop *loop, struct state *s,
 
    util_dynarray_init(flags, NULL);
    *gain = 0;
-   if (!agx_nir_can_version_loop(loop, &size, &pass))
+   if (!agx_nir_can_version_loop(loop, AGX_MAX_VERSIONED_INSTRS, &size, &pass))
       return NULL;
 
    nir_metadata_require(impl,

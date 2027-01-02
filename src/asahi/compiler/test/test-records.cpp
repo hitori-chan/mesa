@@ -158,11 +158,11 @@ class Records : public testing::Test {
          out(load(nir_iadd_imm(b, s, c), 2));
    }
 
-   /* A record of eight words, beside two instructions for each of a number */
-   void long_loop(unsigned more)
+   /* A record of some words, beside two instructions for each of a number */
+   void long_loop(unsigned more, unsigned log2_words = 3)
    {
       loop([&](nir_def *i) {
-         record(nir_ishl_imm(b, index(i), 3));
+         record(nir_ishl_imm(b, index(i), log2_words), 1u << log2_words);
 
          nir_def *x = own();
          for (unsigned n = 0; n < more; ++n)
@@ -840,6 +840,162 @@ TEST_F(Records, InALoopOfSomeLength)
    long_loop(30);
    EXPECT_TRUE(run());
    EXPECT_EQ(gain, 10u);
+}
+
+/* A compute program's loop past the greatest length of others, with a whole
+ * light's checks to take off */
+TEST_F(Records, InALongLoopOfLights)
+{
+   lengths = {0, 7, 32, 50, 96, 5040};
+   long_loop(460, 5);
+   EXPECT_TRUE(run());
+   EXPECT_EQ(gain, 46u);
+   EXPECT_EQ(nr_loops(true), 1u);
+
+   nir_foreach_block(block, b->impl) {
+      nir_cf_node *next = nir_cf_node_next(&block->cf_node);
+      if (next && next->type == nir_cf_node_loop) {
+         unsigned n = 0;
+         nir_foreach_block_in_cf_node(in, next)
+            n += exec_list_length(&in->instr_list);
+         EXPECT_GT(n, (unsigned)AGX_MAX_VERSIONED_INSTRS);
+      }
+   }
+}
+
+/* A game has thousands of fragment programs */
+TEST_F(Records, NotInAFragmentProgramsLongLoop)
+{
+   lengths = {5040};
+   long_loop(460, 5);
+   b->shader->info.stage = MESA_SHADER_FRAGMENT;
+   EXPECT_FALSE(run());
+}
+
+/* Nor past the greatest length of all */
+TEST_F(Records, NotInTheLongestLoop)
+{
+   lengths = {5040};
+   long_loop(800, 5);
+   EXPECT_FALSE(run());
+}
+
+/* agx_nir_remake_cold in the loop that runs: a record's checked base again in
+ * each block further down that reads by it */
+class RecordBases : public Records {
+ protected:
+   /* A loop that reads a record at its top and, twice, on a branch */
+   void build(nir_def *limit, nir_def *other_limit, bool versioned = true)
+   {
+      nir_variable *v =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "i");
+      nir_store_var(b, v, nir_imm_int(b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(b);
+      loop->versioned = versioned;
+      nir_def *i = nir_load_var(b, v);
+      nir_break_if(b, nir_uge_imm(b, i, 5));
+
+      nir_def *at = nir_ishl_imm(b, index(i), 3);
+      nir_def *lo = nir_bcsel(b, nir_ult(b, at, limit), nir_imm_int(b, 0x10000),
+                              nir_imm_int(b, 0));
+      nir_def *hi = nir_bcsel(b, nir_ult(b, at, other_limit),
+                              nir_imm_int(b, 0x20), nir_imm_int(b, 0x40));
+      base = nir_pack_64_2x32_split(b, lo, hi);
+
+      read(at, 0);
+      nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, i, 1), 0));
+      branch[0] = read(at, 16);
+      branch[1] = read(at, 28);
+      nir_pop_if(b, NULL);
+
+      nir_store_var(b, v, nir_iadd_imm(b, i, 1), 1);
+      nir_pop_loop(b, loop);
+      NIR_PASS(_, b->shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b->shader, nir_opt_dce);
+   }
+
+   nir_intrinsic_instr *read(nir_def *at, unsigned bytes)
+   {
+      nir_def *v =
+         nir_load_agx(b, 1, 32, base, at, .base = (int)AGX_MEM_OFFSET(bytes),
+                      .format = PIPE_FORMAT_R32_UINT);
+      out(v);
+      return nir_def_as_intrinsic(v);
+   }
+
+   std::vector<std::vector<uint32_t>> all()
+   {
+      std::vector<std::vector<uint32_t>> list;
+      for (uint32_t words : {0, 7, 8, 41, 96, 5040}) {
+         for (uint32_t own : {0u, 1u, 5u, 12u, 0x1fffffffu, 0xffffffffu}) {
+            auto load = [](nir_intrinsic_instr *intr,
+                           const std::vector<NirRun::value> &src,
+                           NirRun::value &dst) {
+               if (intr->intrinsic != nir_intrinsic_load_agx)
+                  return false;
+
+               uint64_t at = src[0][0].u64 + 4ull * src[1][0].u32 +
+                             AGX_MEM_OFFSET_OF(nir_intrinsic_base(intr));
+               bool hole = at >> 32 >= 0x40;
+               dst = NirRun::value(
+                  1, nir_const_value_for_uint(
+                        hole ? 0 : (at * 0x9e3779b97f4a7c15ull) >> 32 | 1, 32));
+               return true;
+            };
+            list.push_back(
+               NirRun::run(b->impl, words, own, ~0, 0, false, load).outputs);
+         }
+      }
+      return list;
+   }
+
+   /* Whether the branch's reads have a base of their own, one for both */
+   bool remade()
+   {
+      auto want = all();
+      bool progress = agx_nir_remake_cold(b->shader);
+      nir_validate_shader(b->shader, "after agx_nir_remake_cold");
+      EXPECT_EQ(all(), want);
+      EXPECT_EQ(branch[0]->src[0].ssa, branch[1]->src[0].ssa);
+      EXPECT_EQ(branch[0]->src[0].ssa != base, progress);
+      EXPECT_EQ(nir_def_block(branch[0]->src[0].ssa) == branch[0]->instr.block,
+                progress);
+      EXPECT_FALSE(agx_nir_remake_cold(b->shader));
+      return progress;
+   }
+
+   nir_def *base;
+   nir_intrinsic_instr *branch[2];
+};
+
+TEST_F(RecordBases, OnABranch)
+{
+   nir_def *limit = nir_load_preamble(b, 1, 32, .base = 0);
+   build(limit, limit);
+   EXPECT_TRUE(remade());
+}
+
+/* Nor by a limit that would itself be held in a register */
+TEST_F(RecordBases, NotByALimitInARegister)
+{
+   build(length, length);
+   EXPECT_FALSE(remade());
+}
+
+/* One compare serves both words: it has to be that of both */
+TEST_F(RecordBases, NotByTwoLimits)
+{
+   build(nir_load_preamble(b, 1, 32, .base = 0),
+         nir_load_preamble(b, 1, 32, .base = 1));
+   EXPECT_FALSE(remade());
+}
+
+TEST_F(RecordBases, NotInALoopThatIsOne)
+{
+   nir_def *limit = nir_load_preamble(b, 1, 32, .base = 0);
+   build(limit, limit, false);
+   EXPECT_FALSE(remade());
 }
 
 TEST_F(Records, NotRoundABarrier)

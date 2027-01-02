@@ -68,8 +68,10 @@ bool agx_nir_unswitch_loops(struct nir_shader *s);
 struct nir_function_impl;
 struct nir_loop;
 struct hash_table;
-bool agx_nir_can_version_loop(struct nir_loop *loop, unsigned *size,
-                              unsigned *pass);
+/* The most instructions a loop may hold to be made two */
+#define AGX_MAX_VERSIONED_INSTRS 1024
+bool agx_nir_can_version_loop(struct nir_loop *loop, unsigned most,
+                              unsigned *size, unsigned *pass);
 struct nir_loop *agx_nir_version_loop(struct nir_function_impl *impl,
                                       struct nir_loop *loop,
                                       struct nir_def *flag,

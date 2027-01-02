@@ -57,6 +57,17 @@
  */
 #define MAX_COPY 14
 
+/* A compute program's loop with this many to take off may be longer: a light's
+ * whole record asked for each pass, whose branches are then mostly left out, so
+ * that the checks are a greater part of what runs than of the code. Of Cyberpunk
+ * 2077's 685 compute programs 40 have one, 32 to 36 of some 1,090 instructions,
+ * the three that light a raster frame among them. They are 1.6 times as long
+ * with it, and the game's whole set takes 2.9 % more instructions to compile.
+ */
+#define LIGHTS_GAIN 32
+#define LIGHTS_COPY 32
+#define LIGHTS_SIZE 1536
+
 /* The greatest index worth a test: past a constant buffer's 64 KiB in words, a
  * buffer hardly holds what a field could name */
 #define MAX_INDEX 0x3fff
@@ -912,11 +923,24 @@ is_asked(struct util_dynarray *records, const struct record *r)
    return below < MIN_GAIN;
 }
 
+/* Whether what a pass has less is worth the loop's copy */
+static bool
+is_worth(unsigned gain, unsigned size, bool compute)
+{
+   if (gain >= MIN_GAIN && gain * MAX_COPY >= size)
+      return true;
+
+   return compute && gain >= LIGHTS_GAIN && gain * LIGHTS_COPY >= size;
+}
+
 static bool
 try_loop(nir_function_impl *impl, nir_loop *loop, unsigned *total)
 {
    unsigned size, pass;
-   if (!agx_nir_can_version_loop(loop, &size, &pass))
+   bool compute = impl->function->shader->info.stage == MESA_SHADER_COMPUTE;
+
+   if (!agx_nir_can_version_loop(
+          loop, compute ? LIGHTS_SIZE : AGX_MAX_VERSIONED_INSTRS, &size, &pass))
       return false;
 
    nir_metadata_require(impl,
@@ -964,8 +988,8 @@ try_loop(nir_function_impl *impl, nir_loop *loop, unsigned *total)
       }
    }
 
-   bool progress = gain >= MIN_GAIN && gain * MAX_COPY >= size &&
-                   gain > agx_nir_unswitch_gain(impl, loop);
+   bool progress =
+      is_worth(gain, size, compute) && gain > agx_nir_unswitch_gain(impl, loop);
    if (progress) {
       nir_metadata_require(impl, nir_metadata_block_index);
       version(impl, &st, &good);
@@ -1257,6 +1281,95 @@ remake_in(nir_function_impl *impl, nir_loop *loop)
    return progress;
 }
 
+/* pack(in ? buffer.x : hole.x, in ? buffer.y : hole.y), in = index < limit,
+ * with all but the index in no register */
+static bool
+is_checked_base(nir_def *base, nir_def *index)
+{
+   nir_alu_instr *pack = nir_def_as_alu_or_null(base), *first = NULL;
+   if (!pack || pack->op != nir_op_pack_64_2x32_split)
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_alu_instr *sel = nir_src_as_alu(pack->src[i].src);
+      nir_alu_instr *cmp = sel && sel->op == nir_op_bcsel
+                              ? nir_src_as_alu(sel->src[0].src)
+                              : NULL;
+
+      if (!cmp || cmp->op != nir_op_ult || cmp->src[0].src.ssa != index ||
+          !is_free(cmp->src[1].src.ssa) || !is_free(sel->src[1].src.ssa) ||
+          !is_free(sel->src[2].src.ssa))
+         return false;
+
+      /* One compare for both words, or two of the same */
+      if (first && !nir_alu_srcs_equal(first, cmp, 1, 1))
+         return false;
+
+      first = cmp;
+   }
+
+   return true;
+}
+
+/* A record's base is now one for all its words, so a read on a branch further
+ * down would hold its two registers over the loop's body, for which the loop as
+ * it was held nothing: the branch selects it again, by the index that it needs
+ * anyway. */
+static bool
+remake_bases(nir_function_impl *impl, nir_loop *loop)
+{
+   bool progress = false;
+
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
+
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_agx &&
+             intr->intrinsic != nir_intrinsic_load_constant_agx)
+            continue;
+
+         nir_def *base = intr->src[0].ssa;
+         if (nir_def_block(base) == block ||
+             !is_checked_base(base, intr->src[1].ssa))
+            continue;
+
+         struct hash_entry *had = _mesa_hash_table_search(map, base);
+         nir_def *made = had ? had->data : NULL;
+         if (!made) {
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_alu_instr *pack = nir_def_as_alu(base);
+            nir_def *in = NULL, *words[2];
+
+            for (unsigned i = 0; i < 2; ++i) {
+               nir_alu_instr *sel = nir_src_as_alu(pack->src[i].src);
+               if (!in) {
+                  nir_alu_instr *cmp = nir_src_as_alu(sel->src[0].src);
+                  in = nir_ult(&b, nir_ssa_for_alu_src(&b, cmp, 0),
+                               nir_ssa_for_alu_src(&b, cmp, 1));
+               }
+
+               words[i] = nir_bcsel(&b, in, nir_ssa_for_alu_src(&b, sel, 1),
+                                    nir_ssa_for_alu_src(&b, sel, 2));
+            }
+
+            made = nir_pack_64_2x32_split(&b, words[0], words[1]);
+            _mesa_hash_table_insert(map, base, made);
+         }
+
+         nir_src_rewrite(&intr->src[0], made);
+         progress = true;
+      }
+
+      _mesa_hash_table_destroy(map, NULL);
+   }
+
+   return progress;
+}
+
 /*
  * What the constant program has no room for lies in registers from where it is
  * made to the last loop that reads it: the loop that hardly ever runs makes
@@ -1280,9 +1393,14 @@ agx_nir_remake_cold(nir_shader *shader)
       nir_foreach_block(block, impl) {
          nir_cf_node *next = nir_cf_node_next(&block->cf_node);
 
-         if (next && next->type == nir_cf_node_loop &&
-             nir_cf_node_as_loop(next)->cold)
-            progress |= remake_in(impl, nir_cf_node_as_loop(next));
+         if (!next || next->type != nir_cf_node_loop)
+            continue;
+
+         nir_loop *loop = nir_cf_node_as_loop(next);
+         if (loop->cold)
+            progress |= remake_in(impl, loop);
+         else if (loop->versioned)
+            progress |= remake_bases(impl, loop);
       }
 
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
