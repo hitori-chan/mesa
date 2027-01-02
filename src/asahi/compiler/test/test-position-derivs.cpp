@@ -163,6 +163,22 @@ TEST_F(PositionDerivs, NotLinear)
       EXPECT_TRUE(is_derivative(i)) << i;
 }
 
+/* A factor of Inf or NaN makes the lanes' difference NaN */
+TEST_F(PositionDerivs, KeepsInfNan)
+{
+   b.fp_math_ctrl = nir_fp_preserve_inf;
+   use(nir_ddx(&b, nir_fmul(&b, x, uniform)));
+   b.fp_math_ctrl = nir_fp_preserve_nan;
+   use(nir_ddy(&b, nir_fadd(&b, x, uniform)));
+   b.fp_math_ctrl = nir_fp_preserve_signed_zero;
+   use(nir_ddx(&b, nir_fadd(&b, x, uniform)));
+   run();
+
+   EXPECT_TRUE(is_derivative(0));
+   EXPECT_TRUE(is_derivative(1));
+   expect(2, {1.0});
+}
+
 /* In the loop, a turn's factor is the lanes' own; after it each lane has the
  * factor of the turn it left at */
 TEST_F(PositionDerivs, Loop)

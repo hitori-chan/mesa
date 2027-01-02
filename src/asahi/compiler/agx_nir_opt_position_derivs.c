@@ -13,6 +13,11 @@
  * lanes, of two triangles, still are four neighbours. What a triangle sets (a
  * flat input, Z, W) may differ in such a quad and is left alone; so is the
  * sample's place in its pixel under sample shading, which the sample ID gives.
+ *
+ * Where a factor or a term is Inf or NaN the lanes' difference is NaN, and this
+ * would give the factor, or 0. So arithmetic that must keep them is not walked.
+ * The derivative itself does not say (nir_builder leaves its controls out): that
+ * of a value the lanes share is 0, an Inf's too.
  */
 
 #include "compiler/nir/nir.h"
@@ -130,6 +135,10 @@ slope_of(struct walk *w, nir_scalar s)
    s = nir_scalar_chase_movs(s);
 
    if (!nir_scalar_is_alu(s) || left_a_loop(nir_def_block(s.def), w->use))
+      return unknown;
+
+   if (nir_def_as_alu(s.def)->fp_math_ctrl &
+       (nir_fp_preserve_inf | nir_fp_preserve_nan))
       return unknown;
 
    nir_scalar src[3];
