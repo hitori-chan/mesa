@@ -5063,6 +5063,9 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    gfx->descriptors.root_dirty = false;
 }
 
+/* The most draws of one launch */
+#define HK_ROBUST_BATCH_DRAWS (1u << 20)
+
 /* A multi-draw's robust index draws, for one kernel launch after the last
  * (in the pre-graphics stream, before the pass's draws run). The draws of one
  * launch share the index buffer, restart, topology and index size. */
@@ -5136,11 +5139,14 @@ hk_robust_batch_add(struct hk_cmd_buffer *cmd, uint64_t target,
 {
    struct hk_robust_batch *b = cmd->state.gfx.robust;
 
-   if (util_dynarray_num_elements(&b->draws, struct libagx_robust_index) &&
-       (b->index_buffer != draw.index_buffer ||
-        b->index_buffer_range_B != draw.index_buffer_range_B ||
-        b->restart != draw.restart || b->topology != topology ||
-        b->index_size != draw.index_size))
+   unsigned n = util_dynarray_num_elements(&b->draws, struct libagx_robust_index);
+
+   /* Nor more draws than a launch counts, at 32 threads each, in 32 bits */
+   if (n && (n >= HK_ROBUST_BATCH_DRAWS ||
+             b->index_buffer != draw.index_buffer ||
+             b->index_buffer_range_B != draw.index_buffer_range_B ||
+             b->restart != draw.restart || b->topology != topology ||
+             b->index_size != draw.index_size))
       hk_robust_batch_flush(cmd);
 
    b->index_buffer = draw.index_buffer;
@@ -6874,8 +6880,16 @@ hk_g15_mdi(struct hk_cmd_buffer *cmd, uint64_t args, uint32_t stride_B,
    uint64_t params = hk_pool_upload(cmd, &p, sizeof(p), 8);
 
    if (robust) {
-      libagx_mdi_g15_robust(cmd, agx_1d(32 * slots),
-                            AGX_BARRIER_ALL | AGX_PREGFX, params, hk_heap(cmd));
+      /* 32 threads a slot, which a launch counts in 32 bits */
+      const uint32_t max_slots = 1u << 26;
+
+      for (uint64_t first = 0; first < slots; first += max_slots) {
+         uint32_t n = MIN2(slots - first, max_slots);
+
+         libagx_mdi_g15_robust(cmd, agx_1d(32 * n),
+                               AGX_BARRIER_ALL | AGX_PREGFX, params,
+                               hk_heap(cmd), first);
+      }
    } else {
       libagx_mdi_g15(cmd, agx_1d(slots), AGX_BARRIER_ALL | AGX_PREGFX, params);
    }
@@ -6918,7 +6932,8 @@ hk_draw_indirect_inner(VkCommandBuffer commandBuffer, uint64_t base,
       hk_ia_update_multi(cmd, base, stride, 0, drawCount, false, false);
 
    for (unsigned draw_id = 0; draw_id < drawCount; ++draw_id) {
-      struct agx_draw draw = agx_draw_indirect(base + stride * draw_id);
+      struct agx_draw draw =
+         agx_draw_indirect(base + (uint64_t)stride * draw_id);
 
       hk_draw(cmd, draw_id, &draw);
    }
@@ -6978,7 +6993,7 @@ hk_draw_indexed_indirect_inner(VkCommandBuffer commandBuffer, uint64_t buffer,
       hk_ia_update_multi(cmd, buffer, stride, 0, drawCount, true, false);
 
    for (unsigned draw_id = 0; draw_id < drawCount; ++draw_id) {
-      uint64_t addr = buffer + stride * draw_id;
+      uint64_t addr = buffer + (uint64_t)stride * draw_id;
       struct hk_addr_range buf = cmd->state.gfx.index.buffer;
 
       struct agx_draw draw =
@@ -7011,6 +7026,23 @@ hk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    hk_draw_indexed_indirect_inner(commandBuffer, addr, drawCount, stride);
 }
 
+/* What bounds an indirect count draw: maxDrawCount may be any number, as the
+ * count the GPU reads may not run past the buffer
+ * (VUID-vkCmdDrawIndirectCount-countBuffer-02717), and memory is set aside for
+ * each draw that may run */
+static uint32_t
+hk_max_draws(const struct hk_buffer *buffer, uint64_t offset, uint32_t stride_B,
+             uint32_t args_B, uint32_t max_draws)
+{
+   if (offset + args_B > buffer->vk.size)
+      return 0;
+
+   uint64_t fit =
+      (buffer->vk.size - offset - args_B) / MAX2(stride_B, args_B) + 1;
+
+   return MIN2(max_draws, fit);
+}
+
 /*
  * To implement drawIndirectCount generically, we dispatch a compute kernel to
  * patch the indirect buffer and then we dispatch the predicated maxDrawCount
@@ -7030,14 +7062,23 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, VkBuffer _buffer,
 
    assert((stride % 4) == 0 && "aligned");
 
+   size_t out_stride = sizeof(uint32_t) * (indexed ? 5 : 4);
+   maxDrawCount =
+      hk_max_draws(buffer, offset, stride, out_stride, maxDrawCount);
+   if (maxDrawCount == 0)
+      return;
+
    uint64_t in = hk_buffer_address_ro(buffer, offset);
    uint64_t count_addr = hk_buffer_address_ro(count_buffer, countBufferOffset);
 
    if (hk_g15_mdi(cmd, in, stride, count_addr, maxDrawCount, indexed))
       return;
 
-   size_t out_stride = sizeof(uint32_t) * (indexed ? 5 : 4);
    uint64_t patched = hk_pool_alloc(cmd, out_stride * maxDrawCount, 4).gpu;
+
+   /* Out of memory: the command buffer has its error */
+   if (!patched)
+      return;
 
    libagx_predicate_indirect(
       cmd, agx_1d(maxDrawCount), AGX_BARRIER_ALL | AGX_PREGFX, patched, in,
@@ -7301,7 +7342,8 @@ hk_CmdDrawMeshTasksIndirectEXT(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    }
 
    for (unsigned draw_id = 0; draw_id < drawCount; ++draw_id) {
-      hk_draw_mesh(cmd, draw_id, agx_grid_indirect(base + stride * draw_id));
+      hk_draw_mesh(cmd, draw_id,
+                   agx_grid_indirect(base + (uint64_t)stride * draw_id));
    }
 }
 
@@ -7318,12 +7360,19 @@ hk_CmdDrawMeshTasksIndirectCountEXT(VkCommandBuffer commandBuffer,
 
    perf_debug(cmd, "Draw mesh tasks indirect count");
 
+   /* As hk_draw_indirect_count */
+   size_t out_stride = sizeof(VkDrawMeshTasksIndirectCommandEXT);
+   maxDrawCount =
+      hk_max_draws(buffer, offset, stride, out_stride, maxDrawCount);
    if (maxDrawCount == 0)
       return;
 
-   /* As hk_draw_indirect_count */
-   size_t out_stride = sizeof(VkDrawMeshTasksIndirectCommandEXT);
    uint64_t patched = hk_pool_alloc(cmd, out_stride * maxDrawCount, 4).gpu;
+
+   /* Out of memory: the command buffer has its error */
+   if (!patched)
+      return;
+
    uint64_t in = hk_buffer_address_ro(buffer, offset);
    uint64_t count_addr = hk_buffer_address_ro(count_buffer, countBufferOffset);
 

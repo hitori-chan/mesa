@@ -164,7 +164,7 @@ libagx_increment_ia_multi(global uint64_t *ia_vertices,
 
    /* The step stops at n rather than wrap past 2^32 */
    for (uint i = cl_global_id.x; i < n; i += min(threads, n - i)) {
-      constant uint32_t *draw = draws + (i * stride_el);
+      constant uint32_t *draw = draws + ((uint64_t)i * stride_el);
 
       verts += (uint64_t)draw[0] * draw[1];
       prims += (uint64_t)poly_decomposed_prims_for_vertices_with_tess(
@@ -204,7 +204,7 @@ libagx_increment_ia_restart_multi(
       n = min(n, *count);
 
    for (uint d = cl_group_id.x; d < n; d += min(groups, n - d)) {
-      constant uint32_t *draw = draws + (d * stride_el);
+      constant uint32_t *draw = draws + ((uint64_t)d * stride_el);
       uint index_count = draw[0], instances = draw[1], start = draw[2];
 
       if (index_count == 0 || instances == 0)

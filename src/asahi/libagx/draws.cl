@@ -495,12 +495,12 @@ libagx_mdi_g15(constant struct libagx_mdi *p)
 }
 
 /* The robust index form: a subgroup each (libagx_robust_index_draw), over
- * draw_count + 1 subgroups */
+ * draw_count + 1 subgroups, a launch's from first on */
 KERNEL(32)
 libagx_mdi_g15_robust(constant struct libagx_mdi *p,
-                      global struct poly_heap *heap)
+                      global struct poly_heap *heap, uint32_t first_draw)
 {
-   uint i = cl_group_id.x;
+   uint i = first_draw + cl_group_id.x;
    bool first = get_sub_group_local_id() == 0;
    uint n =
       libagx_mdi_count(p, (constant uint *)p->count, (constant uint *)p->cond);
