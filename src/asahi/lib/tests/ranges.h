@@ -29,6 +29,8 @@ uint32_t index_range_el(struct range_draw d);
 /* The same of a whole buffer, as the statistics of many draws take it */
 uint32_t buffer_range_el(uint64_t range_B, unsigned index_size_B);
 
+uint64_t query_first_report(uint32_t query, uint32_t reports_per_query);
+
 uint32_t vbo_clamp(uint64_t size_B, uint32_t elsize_B, uint32_t stride_B,
                    uint32_t offset_B, bool *zeros);
 

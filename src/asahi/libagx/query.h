@@ -24,3 +24,10 @@ struct libagx_imm_write {
 static_assert(sizeof(struct libagx_imm_write) == 16);
 
 #define LIBAGX_QUERY_UNAVAILABLE (uint64_t)((int64_t)-1)
+
+/* A query's first report. A pool may hold more of them than 32 bits count */
+static inline uint64_t
+libagx_query_first_report(uint32_t query, uint32_t reports_per_query)
+{
+   return (uint64_t)query * reports_per_query;
+}
