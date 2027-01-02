@@ -1002,6 +1002,10 @@ struct hk_cs {
    bool fs_input_attachments;
    bool fs_images;
 
+   /* VDM: a draw of the application's, whose shaders and vertex fetch may read
+    * any memory (meta's in a pass, its clears, read their own alone) */
+   bool app_draws;
+
    /* VDM: the ZLS word before hk_trim_zls, and the depth and stencil
     * accesses of its pass's draws (HK_ZS_*; all of its attachments' for a
     * stream that is not its pass's last): a render chain that joins passes

@@ -1294,6 +1294,29 @@ hk_chain_reads_attachments(const struct hk_cs *cs)
    return false;
 }
 
+/* Whether cs resolves in its end-of-tile program what the passes before its own
+ * in the chain, the streams all[first..end - 1], may read. One render resolves a
+ * tile before their fragments on another have read it, and in parts (the
+ * parameter buffer full) before their vertices have: cs has to start a render
+ * of its own, which follows them as the barriers between ask. Those do not
+ * tell: one on the attachments alone orders every earlier stage before the
+ * resolve. Nor do the shaders' images: a buffer may lie over the resolve's
+ * image, or share its memory in turn. */
+static bool
+hk_chain_resolve_read(struct hk_cs **all, unsigned first, unsigned end,
+                      const struct hk_cs *cs)
+{
+   if (likely(!cs->resolves))
+      return false;
+
+   for (unsigned j = first; j < end; ++j) {
+      if (all[j]->type == HK_CS_VDM && all[j]->app_draws)
+         return true;
+   }
+
+   return false;
+}
+
 /* Whether cs resumes the render pass instance whose chain starts at first, of
  * which dbias is the depth bias kind so far. Vulkan has the resuming instance
  * take the suspended one's attachments; they are checked all the same.
@@ -1406,6 +1429,11 @@ hk_chain_merges(struct hk_device *dev, struct hk_cs **all, unsigned n,
       return false;
    }
 
+   if (hk_chain_resolve_read(all, first, next, cs)) {
+      hk_rp_merge_count(dev, HK_RPM_RESOLVES);
+      return false;
+   }
+
    /* rpsubset: what the render stores after the pass and not before it, the
     * pass's shaders may not reach (hk_rp_subset_offer) */
    if (cs->subset &&
@@ -1460,6 +1488,11 @@ hk_chain_xmerges(struct hk_device *dev, struct hk_cs **all, unsigned n,
       return false;
    }
 
+   if (hk_chain_resolve_read(all, first, next, b)) {
+      hk_rp_merge_count(dev, HK_RPM_RESOLVES);
+      return false;
+   }
+
    hk_rp_merge_count(dev, HK_RPM_XJOINED);
    return true;
 }
@@ -1490,6 +1523,9 @@ hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
    for (unsigned i = 0; i < n;) {
       unsigned last = i;
 
+      /* The first stream of the pass that last is of */
+      unsigned pass = i;
+
       if (hk_chain_starts(dev, all[i])) {
          struct hk_cs *first = all[i];
          size_t scissors = first->scissor.size / AGX_SCISSOR_LENGTH;
@@ -1518,7 +1554,8 @@ hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
                      ++k;
 
                   resumed = k < n && hk_chain_resumes(first, all[k], dbias) &&
-                            !hk_chain_apart(cmds, cbi[last], cbi[k]);
+                            !hk_chain_apart(cmds, cbi[last], cbi[k]) &&
+                            !hk_chain_resolve_read(all, i, pass, all[k]);
                }
 
                /* Else the next command buffer's first pass may continue
@@ -1550,6 +1587,7 @@ hk_plan_chains(struct hk_device *dev, struct hk_cs **all, unsigned n,
                hk_rp_merge_count(dev, HK_RPM_SUBJOINED);
 
             joins |= merge;
+            pass = merge ? k : pass;
             scissors = s;
             zbias = z;
             if (dbias == U_TRISTATE_UNSET)

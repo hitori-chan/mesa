@@ -960,7 +960,7 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
            " after a suspension); refused: barrier %" PRIu64 " event %" PRIu64
            " pass %" PRIu64 " targets %" PRIu64 " clear %" PRIu64
            " store-none %" PRIu64 " stream %" PRIu64 " stores %" PRIu64
-           " inputs %" PRIu64 " release %" PRIu64
+           " inputs %" PRIu64 " resolves %" PRIu64 " release %" PRIu64
            "; across command buffers joined %" PRIu64 " of %" PRIu64
            " candidates; refused: head %" PRIu64 " barrier %" PRIu64
            " pass %" PRIu64 " render %" PRIu64 " release %" PRIu64
@@ -970,10 +970,10 @@ hk_rp_merge_report(struct hk_device *dev, bool final)
            c[HK_RPM_BARRIER], c[HK_RPM_EVENT], c[HK_RPM_PASS],
            c[HK_RPM_TARGETS], c[HK_RPM_CLEAR], c[HK_RPM_STORE_NONE],
            c[HK_RPM_STREAM], c[HK_RPM_STORES], c[HK_RPM_INPUTS],
-           c[HK_RPM_RELEASE], c[HK_RPM_XJOINED], c[HK_RPM_XCANDIDATE],
-           c[HK_RPM_XHEAD], c[HK_RPM_XBARRIER], c[HK_RPM_XPASS],
-           c[HK_RPM_XSTREAM], c[HK_RPM_XRELEASE], c[HK_RPM_SUBJOINED],
-           c[HK_RPM_SUBSET], c[HK_RPM_SUBREADS], final ? " (end)" : "");
+           c[HK_RPM_RESOLVES], c[HK_RPM_RELEASE], c[HK_RPM_XJOINED],
+           c[HK_RPM_XCANDIDATE], c[HK_RPM_XHEAD], c[HK_RPM_XBARRIER],
+           c[HK_RPM_XPASS], c[HK_RPM_XSTREAM], c[HK_RPM_XRELEASE],
+           c[HK_RPM_SUBJOINED], c[HK_RPM_SUBSET], c[HK_RPM_SUBREADS], final ? " (end)" : "");
 }
 
 /* The pass that ended last is not continued by the next one */
