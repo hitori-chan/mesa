@@ -483,23 +483,6 @@ hk_bvh_fill_barrier(const struct hk_cmd_buffer *cmd)
    return cmd->bvh_conc ? AGX_BARRIER_NONE : AGX_BARRIER_ALL;
 }
 
-/* The levels a tree of n leaves can take (encode_g15.comp): a node opens the
- * binary tree until it has eight children or only leaves, so one over at most
- * eight leaves holds them all, and one over more has eight children, each
- * over a leaf at least (the common builder's inner nodes have two children
- * over its active leaves), the largest over n - 7 at most: 24 from 169
- * leaves. A build past HK_G15_GROUP_BOUND takes a dispatch and a barrier a
- * level, each barrier kept in the compute stream as a CDM barrier
- * (hk_bvh_barrier_in_stream); the smaller ones take one workgroup each of one
- * dispatch (hk_encode_g15_group).
- */
-static uint32_t
-hk_g15_levels(uint32_t leaves)
-{
-   uint32_t n = MAX2(leaves, 8);
-   return MIN2(HK_G15_MAX_LEVELS, 1 + DIV_ROUND_UP(n - 8, HK_G15_FANOUT - 1));
-}
-
 static struct hk_encode_g15_args
 hk_encode_g15_args(struct hk_device *dev,
                    const struct vk_acceleration_structure_build_state *state,
@@ -537,14 +520,16 @@ hk_g15_one_group(const struct vk_acceleration_structure_build_state *state)
    return state->leaf_node_count <= HK_G15_GROUP_BOUND;
 }
 
-/* The small builds, one workgroup each in one dispatch: each clears its
+/* One workgroup a build. The small builds in one dispatch: each clears its
  * state, encodes its levels between the workgroup's barriers and writes
- * block 1 and the headers (encode_g15.comp, HK_G15_ONE_GROUP)
+ * block 1 and the headers (encode_g15.comp, HK_G15_ONE_GROUP). Or the large
+ * builds' tails: what each has under the levels dispatched, nothing for most,
+ * so a dispatch each, whose size the last of those levels left.
  */
 static void
 hk_encode_g15_group(VkCommandBuffer commandBuffer,
                     struct vk_acceleration_structure_build_state *states,
-                    uint32_t build_count, uint32_t small)
+                    uint32_t build_count, uint32_t count, bool tails)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -562,7 +547,7 @@ hk_encode_g15_group(VkCommandBuffer commandBuffer,
    }
 
    struct hk_encode_g15_args *builds =
-      malloc(small * sizeof(struct hk_encode_g15_args));
+      malloc(count * sizeof(struct hk_encode_g15_args));
    if (!builds) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
@@ -570,21 +555,32 @@ hk_encode_g15_group(VkCommandBuffer commandBuffer,
 
    uint32_t n = 0;
    for (uint32_t i = 0; i < build_count; i++) {
-      if (hk_g15_one_group(&states[i]))
-         builds[n++] = hk_encode_g15_args(dev, &states[i], 0);
+      if (hk_g15_one_group(&states[i]) != tails)
+         builds[n++] =
+            hk_encode_g15_args(dev, &states[i], tails ? HK_G15_TAIL : 0);
    }
-   assert(n == small);
+   assert(n == count);
 
-   const struct hk_encode_g15_group_args push = {
+   struct hk_encode_g15_group_args push = {
       .builds = hk_pool_upload(cmd, builds, n * sizeof(*builds), 16),
    };
-   free(builds);
 
    disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                          pipeline);
-   disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                          0, sizeof(push), &push);
-   disp->CmdDispatch(commandBuffer, n, 1, 1);
+   for (uint32_t i = 0; i < (tails ? n : 1); i++) {
+      disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                             0, sizeof(push), &push);
+      if (tails) {
+         hk_cmd_dispatch_indirect_addr(
+            commandBuffer, builds[i].state +
+                              offsetof(struct hk_g15_encode_state,
+                                       dispatch[HK_G15_TAIL]));
+      } else {
+         disp->CmdDispatch(commandBuffer, n, 1, 1);
+      }
+      push.builds += sizeof(*builds);
+   }
+   free(builds);
 }
 
 static void
@@ -606,7 +602,7 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
    vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
 
    if (small)
-      hk_encode_g15_group(commandBuffer, states, build_count, small);
+      hk_encode_g15_group(commandBuffer, states, build_count, small, false);
    if (small == build_count)
       return;
 
@@ -627,21 +623,24 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
       return;
    }
 
-   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                         pipeline);
-
-   /* Every large build's level, then a barrier: a level's tasks and its
-    * indirect dispatch are the previous level's writes; the levels the
-    * largest build can take, then the last pass (level HK_G15_MAX_LEVELS)
+   /* Every large build's level, then a barrier, kept in the compute stream
+    * as a CDM barrier (hk_bvh_barrier_in_stream): a level's tasks and its
+    * indirect dispatch are the previous level's writes. Under the last level
+    * the tails, then the last pass.
     */
-   uint32_t levels = 1;
-   for (uint32_t i = 0; i < build_count; i++) {
-      if (!hk_g15_one_group(&states[i]))
-         levels = MAX2(levels, hk_g15_levels(states[i].leaf_node_count));
-   }
+   for (uint32_t level = 0; level <= HK_G15_LAST; level++) {
+      if (level == HK_G15_TAIL) {
+         hk_encode_g15_group(commandBuffer, states, build_count,
+                             build_count - small, true);
+         vk_bvh_build_barrier_compute_to_compute(commandBuffer, true);
+         continue;
+      }
 
-   for (uint32_t l = 0; l <= levels; l++) {
-      uint32_t level = l == levels ? HK_G15_MAX_LEVELS : l;
+      if (level == 0 || level == HK_G15_LAST) {
+         disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                               pipeline);
+      }
+
       for (uint32_t i = 0; i < build_count; i++) {
          if (hk_g15_one_group(&states[i]))
             continue;
@@ -655,7 +654,7 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
 
          if (level == 0) {
             hk_cmd_dispatch_unaligned(commandBuffer, 1, 1, 1);
-         } else if (level == HK_G15_MAX_LEVELS) {
+         } else if (level == HK_G15_LAST) {
             /* an invocation a leaf entry, the headers the first one's */
             hk_cmd_dispatch_unaligned(
                commandBuffer, MAX2(states[i].leaf_node_count, 1), 1, 1);

@@ -66,10 +66,14 @@ struct hk_g15_unit {
 
 /* G15's ray-unit SCS in Metal's layout (spec agx-g15c/ray-tracing.md, SCS
  * memory): 96 cliques of 32 rays; the traversal stacks from 0x58000, 8 bytes
- * a level a ray, then the driver payload, the per-ray record (DriverData).
- * 232 levels are Metal's with one instance level, as the replays ran (Run 1,
- * #706); the record is Metal's 92 bytes, the candidates' segment of our
- * own (HK_RAY_HITS), then the payload's (HK_RAY_PAYLOAD), 892 bytes a ray.
+ * an entry, then the driver payload, the per-ray record (DriverData). 232
+ * entries are Metal's with one instance level, as the replays ran (Run 1,
+ * #706): 112 a tree, 2 the instance, rounded up to 8. An inner child still to
+ * visit takes one and a leaf none: a walk of a bottom level that keeps more
+ * than 230 loses hits, with no sign of it (Metal's 112 are 16 levels of 7,
+ * inferred; no builder here keeps to that). The record is Metal's 92 bytes,
+ * the candidates' segment of our own (HK_RAY_HITS), then the payload's
+ * (HK_RAY_PAYLOAD), 892 bytes a ray.
  */
 #define HK_RAY_CLIQUES     96
 #define HK_RAY_DEPTH       232
@@ -155,11 +159,19 @@ struct hk_g15_unit {
 #define HK_RAY_PRIM_LO     0x700
 #define HK_RAY_PRIM_HI     0x380
 
-/* Levels the encoder dispatches: one a level of the 8-wide tree, which
- * opens at least three of the binary tree's levels a node unless the
- * binary tree runs out of inner nodes under it.
+/* The levels of the 8-wide tree that take a dispatch each in a large build;
+ * one workgroup encodes those under them, however many (HK_G15_TAIL). There is
+ * no bound to dispatch: a node opens its largest child, so beside boxes each
+ * smaller than the last it takes one level of the binary tree, of which an
+ * LBVH over 64-bit Morton codes has up to 63 + log2(n) and H-PLOC any number.
  */
-#define HK_G15_MAX_LEVELS 24
+#define HK_G15_LEVELS 24
+
+/* hk_encode_g15_args::level past the dispatched levels: those under them, and
+ * the pass that writes the leaves, block 1 and the headers
+ */
+#define HK_G15_TAIL HK_G15_LEVELS
+#define HK_G15_LAST (HK_G15_LEVELS + 1)
 
 /* An instance structure of n leaves keeps the object-to-world transforms
  * (48 bytes an instance, by columns) and the instance map (16 bytes an
@@ -223,16 +235,18 @@ struct hk_g15_bottom {
 
 /* The encoder's state, in the build's encode scratch: the next free block,
  * the inner nodes written, the deepest level reached, the leaf entries
- * recorded (a top level's hk_g15_bottoms), then each level's task count and
- * indirect dispatch; the tasks and the records follow (HK_G15_TASK_SCRATCH).
+ * recorded (a top level's hk_g15_bottoms), then each level's task count
+ * (level l's at l % HK_G15_LEVELS, cleared before the level above it runs)
+ * and a large build's indirect dispatches, the tail's the last; the tasks and
+ * the records follow (HK_G15_TASK_SCRATCH).
  */
 struct hk_g15_encode_state {
    uint32_t blocks;
    uint32_t nodes;
    uint32_t depth;
    uint32_t leaves;
-   uint32_t count[HK_G15_MAX_LEVELS];
-   uint32_t dispatch[HK_G15_MAX_LEVELS][3];
+   uint32_t count[HK_G15_LEVELS];
+   uint32_t dispatch[HK_G15_TAIL + 1][3];
 };
 
 /* An inner node to write: the block it goes to, its parent link
@@ -270,9 +284,7 @@ struct hk_encode_g15_args {
    VOID_REF tasks;
    uint32_t leaf_node_count;
    uint32_t geometry_type;
-   /* the level, or HK_G15_MAX_LEVELS for the pass writing block 1 and the
-    * headers
-    */
+   /* the level, HK_G15_TAIL or HK_G15_LAST */
    uint32_t level;
    /* the builder's VK_BUILD_FLAG_*: with HAS_QUADS each IR leaf is followed
     * by its pair (vk_ir_triangle_node_quad)

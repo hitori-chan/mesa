@@ -10,14 +10,16 @@
  * blocks from a counter, writes the node, records its leaf entries and
  * appends its inner children to the next level's tasks, whose count is the
  * next dispatch's size. No invocation waits on another (G15 keeps no
- * workgroup running while another on its core spins). A last pass (level
- * HK_G15_MAX_LEVELS) writes the leaf entries, an invocation each, block 1 and
- * the headers.
+ * workgroup running while another on its core spins). A last pass
+ * (HK_G15_LAST) writes the leaf entries, an invocation each, block 1 and the
+ * headers.
  *
  * Under HK_G15_ONE_GROUP (encode_g15_group.spv) one workgroup encodes a
  * whole build, level after level between its own barriers, and the last
  * pass: a batch's small builds take one dispatch together, where each level
- * of each build is a dispatch after a pipeline barrier otherwise.
+ * of each build is a dispatch after a pipeline barrier otherwise. Another
+ * encodes what a large build has under the levels dispatched (HK_G15_TAIL),
+ * so a tree of any depth is whole.
  *
  * A child's box is quantized as Metal's builder does (spec/agx-g15c/
  * bvh.md, tools/re/riaenc.py): the origin the node's minimum rounded
@@ -573,15 +575,14 @@ encode_node(uint32_t block, uint32_t level, uint32_t parent, uvec2 rc)
    [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++)
       kword[j] = j < n ? DEREF(INDEX(uint64_t, dst, j)) : 0;
    uint32_t es = entry_size();
-   bool push = inner > 0 && level + 1 < HK_G15_MAX_LEVELS;
    uint32_t base = HK_G15_FIRST_BLOCK +
                    atomicAdd(DEREF(state).blocks,
                              inner + (leaves * es + HK_G15_BLOCK - 1) /
                                         HK_G15_BLOCK);
    uint32_t index = atomicAdd(DEREF(state).nodes, 1);
    uint32_t first = 0;
-   if (push)
-      first = atomicAdd(DEREF(state).count[level + 1], inner);
+   if (inner > 0)
+      first = atomicAdd(DEREF(state).count[(level + 1) % HK_G15_LEVELS], inner);
    uint32_t lfirst = atomicAdd(DEREF(state).leaves, leaves);
 
    bool tris = !instances() && !aabbs();
@@ -616,14 +617,12 @@ encode_node(uint32_t block, uint32_t level, uint32_t parent, uvec2 rc)
       if (j >= n)
          continue;
       if (dest[j] < inner) {
-         if (push) {
-            hk_g15_task t;
-            t.block = base + dest[j];
-            t.parent = (index << 3) | dest[j];
-            t.child[0] = kch[j].x;
-            t.child[1] = kch[j].y;
-            DEREF(INDEX(hk_g15_task, next, first + dest[j])) = t;
-         }
+         hk_g15_task t;
+         t.block = base + dest[j];
+         t.parent = (index << 3) | dest[j];
+         t.child[0] = kch[j].x;
+         t.child[1] = kch[j].y;
+         DEREF(INDEX(hk_g15_task, next, first + dest[j])) = t;
       } else {
          hk_g15_leaf_record r;
          r.at = (base + inner) * HK_G15_BLOCK + (dest[j] - inner) * es;
@@ -674,9 +673,12 @@ encode_node(uint32_t block, uint32_t level, uint32_t parent, uvec2 rc)
       DEREF(INDEX(uint64_t, dst, d)) = w | uint64_t(h);
    }
 
-   if (push) {
+   if (inner > 0) {
+#ifndef HK_G15_ONE_GROUP
+      /* the tail's one workgroup takes all its level's tasks */
       atomicMax(DEREF(state).dispatch[level + 1][0],
-                (first + inner - 1) / 64 + 1);
+                level + 1 == HK_G15_TAIL ? 1 : (first + inner - 1) / 64 + 1);
+#endif
       atomicMax(DEREF(state).depth, level + 2);
    }
 }
@@ -783,9 +785,8 @@ root_task(out hk_g15_task t)
 {
    REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
 
-   DEREF(state).count[0] = 1;
    DEREF(state).depth = 1;
-   for (uint32_t l = 1; l < HK_G15_MAX_LEVELS; l++) {
+   for (uint32_t l = 1; l <= HK_G15_TAIL; l++) {
       DEREF(state).dispatch[l][1] = 1;
       DEREF(state).dispatch[l][2] = 1;
    }
@@ -832,17 +833,23 @@ main()
    args = DEREF(INDEX(hk_encode_g15_args, group.builds, gl_WorkGroupID.x));
    REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
    uint32_t lid = gl_LocalInvocationIndex;
+   bool whole = args.level == 0;
 
    /* the state, which the larger builds have the host's fill clear */
-   for (uint32_t w = lid; w < SIZEOF(hk_g15_encode_state) / 4;
-        w += HK_G15_GROUP_SIZE)
-      DEREF(INDEX(uint32_t, args.state, w)) = 0;
+   if (whole) {
+      for (uint32_t w = lid; w < SIZEOF(hk_g15_encode_state) / 4;
+           w += HK_G15_GROUP_SIZE)
+         DEREF(INDEX(uint32_t, args.state, w)) = 0;
+   }
 
    /* Level 0 is the root's task, invocation 0's; then each level's count, the
     * same in every invocation after the barrier, read beside the
-    * invocation's first task
+    * invocation's first task. The next level's count is cleared while the
+    * level before this one may still run, which adds to this one's.
     */
-   for (uint32_t level = 0; level < HK_G15_MAX_LEVELS; level++) {
+   for (uint32_t level = args.level;; level++) {
+      if (lid == 0)
+         DEREF(state).count[(level + 1) % HK_G15_LEVELS] = 0;
       group_barrier();
       uint32_t n = 0;
       hk_g15_task t;
@@ -850,7 +857,7 @@ main()
          if (lid == 0 && root_task(t))
             n = 1;
       } else {
-         n = DEREF(state).count[level];
+         n = DEREF(state).count[level % HK_G15_LEVELS];
          t = load_task(level, lid);
          if (n == 0)
             break;
@@ -862,6 +869,10 @@ main()
          encode_node(t.block, level, t.parent, uvec2(t.child[0], t.child[1]));
       }
    }
+
+   /* a large build's last pass is a dispatch of its own */
+   if (!whole)
+      return;
 
    /* The leaf entries, every invocation's share, and block 1 and the
     * headers
@@ -881,7 +892,7 @@ main()
    REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
 
    /* The last pass, an invocation a leaf */
-   if (args.level == HK_G15_MAX_LEVELS) {
+   if (args.level == HK_G15_LAST) {
       if (i < DEREF(state).leaves)
          write_record(i);
       if (i == 0)
