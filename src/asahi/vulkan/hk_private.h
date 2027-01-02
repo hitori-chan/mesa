@@ -22,8 +22,8 @@
 #define HK_MIN_UBO_ALIGNMENT             64
 #define HK_MAX_VIEWPORTS                 16
 
-/* G15's guard band: how many times the viewport the hardware clips at
- * (hk_shader.c)
+/* G15's guard band: how many times the viewport the clip volume is, at most
+ * (hk_shader.c, hk_guard_band)
  */
 #define HK_GUARD_BAND                    4
 #define HK_MAX_DESCRIPTOR_SIZE           128

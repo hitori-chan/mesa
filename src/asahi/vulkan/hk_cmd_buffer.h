@@ -110,10 +110,12 @@ struct hk_root_descriptor_table {
           * should not contribute to pipeline statistics.
           */
          uint16_t api_gs;
-         uint16_t _pad5;
 
-         uint16_t rasterization_stream;
-         uint16_t _pad6;
+         /* 1 / hk_graphics_state::guard_band, a half float */
+         uint16_t inv_guard_band;
+
+         /* Loaded as a whole word */
+         uint32_t rasterization_stream;
 
          /* Conservative rasterization's extra overestimation size, while a
           * draw is widened (FullyCoveredEXT)
@@ -675,6 +677,11 @@ struct hk_graphics_state {
 
    /* G15: the viewports last emitted were a mesh line draw's (hk_vp_lines) */
    bool vp_lines;
+
+   /* G15: how many times the viewports the hardware clips at (hk_guard_band),
+    * 0 before the first draw
+    */
+   uint8_t guard_band;
 
    /* G15: the occlusion query 2 word last emitted */
    uint32_t tib_written;

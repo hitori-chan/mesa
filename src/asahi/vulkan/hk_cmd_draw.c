@@ -42,6 +42,7 @@
 #include "util/blend.h"
 #include "util/format/format_utils.h"
 #include "util/format/u_formats.h"
+#include "util/half_float.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/u_prim.h"
@@ -3291,6 +3292,42 @@ hk_vp_lines(struct hk_cmd_buffer *cmd)
           gfx->shaders[MESA_SHADER_MESH] != NULL;
 }
 
+/* G15 clips at 1.5 times the clip volume, then moves each vertex into these
+ * bounds, in pixels, and drops a primitive that reaches past 28672 (measured).
+ * The clip of a 16384 wide viewport ends at them.
+ */
+#define HK_RASTER_MIN (-4096.0f)
+#define HK_RASTER_MAX 20480.0f
+
+static bool
+hk_raster_holds(float origin, float size, unsigned band)
+{
+   float centre = origin + 0.5f * size, reach = 0.75f * band * fabsf(size);
+
+   return centre - reach >= HK_RASTER_MIN && centre + reach <= HK_RASTER_MAX;
+}
+
+/* G15's guard band for the draw's viewports (hk_shader.c, lower_guard_band): as
+ * wide as HK_GUARD_BAND, or as the rasterizer's bounds leave. A vertex between
+ * them and the clip would be moved, its edges and its inputs with it. By the
+ * viewports alone, so that two passes cover the same pixels.
+ */
+static unsigned
+hk_guard_band(const struct vk_dynamic_graphics_state *dyn)
+{
+   unsigned band = HK_GUARD_BAND;
+
+   for (uint32_t i = 0; i < dyn->vp.viewport_count; ++i) {
+      const VkViewport *vp = &dyn->vp.viewports[i];
+
+      while (band > 1 && !(hk_raster_holds(vp->x, vp->width, band) &&
+                           hk_raster_holds(vp->y, vp->height, band)))
+         band /= 2;
+   }
+
+   return band;
+}
+
 static void
 hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 {
@@ -3445,8 +3482,8 @@ hk_flush_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
 
          /* G15's guard band (hk_shader.c) */
          if (hk_cmd_buffer_device(cmd)->dev.params.gpu_generation >= 15) {
-            cfg.scale_x *= HK_GUARD_BAND;
-            cfg.scale_y *= HK_GUARD_BAND;
+            cfg.scale_x *= gfx->guard_band;
+            cfg.scale_y *= gfx->guard_band;
          }
       }
    }
@@ -4354,6 +4391,17 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (IS_DIRTY(CB_BLEND_EQUATIONS) || IS_DIRTY(CB_BLEND_ENABLES)) {
       gfx->uses_blend_constant = uses_blend_constant(&dyn->cb);
+   }
+
+   if (IS_DIRTY(VP_VIEWPORTS) || IS_DIRTY(VP_VIEWPORT_COUNT) ||
+       !gfx->guard_band) {
+      unsigned band = hk_guard_band(dyn);
+
+      if (band != gfx->guard_band) {
+         gfx->guard_band = band;
+         desc->root.draw.inv_guard_band = _mesa_float_to_half(1.0f / band);
+         desc->root_dirty = true;
+      }
    }
 
    if (IS_DIRTY(DS_DEPTH_BOUNDS_TEST_BOUNDS)) {

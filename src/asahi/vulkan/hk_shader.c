@@ -2867,14 +2867,15 @@ kill_psiz_write(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
-/* G15 clips at the viewport and gives the new vertices the provoking vertex's
- * flat values, so a clipped primitive's fragments read wrong barycentrics and
- * per-vertex inputs. Every draw gets a guard band: gl_Position.xy over
- * HK_GUARD_BAND here and the viewport's scale times it (hk_flush_vp_state), so
- * the hardware clips that much further out and the implicit scissor keeps the
- * viewport. Exact, the factor being a power of two. Every draw, not only those
- * that read their vertices: the same primitive must cover the same pixels
- * whatever its fragment shader.
+/* G15 clips at 1.5 times the clip volume and gives the new vertices the
+ * provoking vertex's flat values, so a clipped primitive's fragments read wrong
+ * barycentrics and per-vertex inputs. Every draw gets a guard band:
+ * gl_Position.xy over the draw's factor here and the viewport's scale times it
+ * (hk_flush_vp_state), so the hardware clips that much further out and the
+ * implicit scissor keeps the viewport. The factor is a power of two, and only as
+ * large as the rasterizer's bounds leave it (hk_guard_band): past them it moves
+ * vertices. Every draw, not only those that read their vertices: the same
+ * primitive must cover the same pixels whatever its fragment shader.
  */
 static bool
 lower_guard_band(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -2885,8 +2886,9 @@ lower_guard_band(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
-   nir_src_rewrite(&intr->src[0],
-                   nir_fmul_imm(b, intr->src[0].ssa, 1.0 / HK_GUARD_BAND));
+   nir_src_rewrite(
+      &intr->src[0],
+      nir_fmul(b, intr->src[0].ssa, hk_load_inv_guard_band(b)));
    return true;
 }
 
