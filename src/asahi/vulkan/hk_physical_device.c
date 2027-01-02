@@ -865,6 +865,14 @@ hk_get_device_properties(const struct agx_device *dev,
    const bool dot8 = dev->params.gpu_generation >= 15 &&
                      (agx_g15_unpack() & AGX_G15_UNPACK_DOT8);
 
+   /* A framebuffer's largest size and Direct3D's bounds on G15: the clip of a
+    * larger viewport is past the rasterizer's bounds (hk_guard_band), and its
+    * primitives are lost */
+   const bool g15 = dev->params.gpu_generation >= 15;
+   const uint32_t viewport_size = g15 ? 16384 : 32768;
+   const float viewport_min = g15 ? -32768.0f : -65536.0f;
+   const float viewport_max = g15 ? 32767.0f : 65536.0f;
+
    *properties = (struct vk_properties){
       .apiVersion = hk_get_vk_version(),
       .driverVersion = vk_get_driver_version(),
@@ -960,8 +968,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxSamplerLodBias = 15,
       .maxSamplerAnisotropy = 16,
       .maxViewports = HK_MAX_VIEWPORTS,
-      .maxViewportDimensions = {32768, 32768},
-      .viewportBoundsRange = {-65536, 65536},
+      .maxViewportDimensions = {viewport_size, viewport_size},
+      .viewportBoundsRange = {viewport_min, viewport_max},
       .viewportSubPixelBits = 8,
       .minMemoryMapAlignment = os_page_size,
       .minTexelBufferOffsetAlignment = HK_MIN_TEXEL_BUFFER_ALIGNMENT,
