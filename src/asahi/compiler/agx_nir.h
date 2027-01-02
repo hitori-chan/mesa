@@ -83,6 +83,7 @@ bool agx_nir_branch_selects(struct nir_shader *s);
 bool agx_nir_join_compares(struct nir_shader *s);
 bool agx_nir_lower_dot8(struct nir_shader *s);
 bool agx_nir_lower_sad(struct nir_shader *s);
+bool agx_nir_split_shared_bytes(struct nir_shader *s, unsigned max_size);
 bool agx_nir_hoist_join_reads(struct nir_shader *s);
 bool agx_nir_hoist_tested_reads(struct nir_shader *s, unsigned *reads);
 bool agx_nir_hoist_lane_reads(struct nir_shader *s);

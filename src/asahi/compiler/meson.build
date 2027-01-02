@@ -15,6 +15,7 @@ libasahi_agx_files = files(
   'agx_nir_lower_fminmax.c',
   'agx_nir_lower_frag_sidefx.c',
   'agx_nir_lower_sad.c',
+  'agx_nir_split_shared_bytes.c',
   'agx_nir_lower_sample_mask.c',
   'agx_nir_lower_discard_zs_emit.c',
   'agx_nir_lower_dot8.c',

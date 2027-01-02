@@ -18,6 +18,9 @@ extern "C" {
 
 /* agx_nir_lower_sad: a shader's sums are worked out as it was written and again
  * from what the pass leaves, and must be the same bits. */
+/* What the invocation reads */
+static constexpr uint32_t OWN = 0x5a3c96e1;
+
 class LowerSad : public testing::Test {
  protected:
    LowerSad()
@@ -164,8 +167,6 @@ class LowerSad : public testing::Test {
       }
       return n;
    }
-
-   static constexpr uint32_t OWN = 0x5a3c96e1;
 
    nir_builder _b;
    nir_builder *b;
@@ -794,4 +795,342 @@ TEST_F(RandomSad, Programs)
    /* Most have a sum to make a float of, and enough carry one round a loop */
    EXPECT_GT(lowered, 2000u);
    EXPECT_GT(carried, 200u);
+}
+
+static void
+size_align(const struct glsl_type *type, unsigned *size, unsigned *align)
+{
+   *size = 4 * glsl_get_vector_elements(type);
+   *align = 4;
+}
+
+/* What a shader gives, its threadgroup memory laid out as the driver does */
+static std::vector<uint32_t>
+run_shared(nir_shader *shader)
+{
+   nir_shader *s = nir_shader_clone(NULL, shader);
+   std::vector<uint32_t> memory(1024, 0xcccccccc);
+
+   nir_lower_vars_to_explicit_types(s, nir_var_mem_shared, size_align);
+   nir_lower_explicit_io(s, nir_var_mem_shared,
+                         nir_address_format_32bit_offset);
+
+   std::vector<uint32_t> out =
+      NirRun::run(
+         nir_shader_get_entrypoint(s), 0, OWN, ~0, 0, false,
+         [&](nir_intrinsic_instr *intr, const std::vector<NirRun::value> &src,
+             NirRun::value &dst) {
+            bool load = intr->intrinsic == nir_intrinsic_load_shared;
+            if (!load && intr->intrinsic != nir_intrinsic_store_shared)
+               return false;
+
+            unsigned first =
+               (src[load ? 0 : 1][0].u32 + nir_intrinsic_base(intr)) / 4;
+            for (unsigned i = 0; i < intr->num_components; ++i) {
+               uint32_t *m = &memory.at(first + i);
+               if (load)
+                  dst.push_back(nir_const_value_for_uint(*m, 32));
+               else
+                  *m = src[0][i].u32;
+            }
+            return true;
+         })
+         .outputs;
+
+   ralloc_free(s);
+   return out;
+}
+
+/* A search of threadgroup memory: agx_nir_split_shared_bytes */
+class SplitShared : public LowerSad {
+ protected:
+   nir_variable *words(unsigned n, unsigned m = 0)
+   {
+      const struct glsl_type *type = glsl_array_type(glsl_uint_type(), n, 0);
+      if (m)
+         type = glsl_array_type(type, m, 0);
+
+      return nir_variable_create(b->shader, nir_var_mem_shared, type, NULL);
+   }
+
+   nir_deref_instr *at(nir_variable *var, nir_def *i, nir_def *j = NULL)
+   {
+      nir_deref_instr *deref =
+         nir_build_deref_array(b, nir_build_deref_var(b, var), i);
+
+      return j ? nir_build_deref_array(b, deref, j) : deref;
+   }
+
+   void fill(nir_variable *var, unsigned n)
+   {
+      for (unsigned i = 0; i < n; ++i)
+         nir_store_deref(b, at(var, nir_imm_int(b, i)), word(rng()), 1);
+   }
+
+   std::vector<uint32_t> outputs()
+   {
+      return run_shared(b->shader);
+   }
+
+   /* Whether the pass splits, and that it changes no result */
+   bool splits(unsigned max_size = 32768)
+   {
+      nir_validate_shader(b->shader, "before");
+      std::vector<uint32_t> before = outputs();
+
+      EXPECT_TRUE(agx_nir_lower_sad(b->shader));
+      nir_opt_dce(b->shader);
+      bool split = agx_nir_split_shared_bytes(b->shader, max_size);
+      nir_validate_shader(b->shader, "after");
+      EXPECT_EQ(outputs(), before);
+
+      nir_opt_dce(b->shader);
+      cleanup();
+      nir_validate_shader(b->shader, "cleaned up");
+      EXPECT_EQ(outputs(), before);
+      EXPECT_FALSE(before.empty());
+      return split;
+   }
+
+   /* Eight times eight rows of one word against the four places of two */
+   void search(nir_variable *window, nir_variable *block, nir_def *more = NULL)
+   {
+      nir_variable *i =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "i");
+      nir_variable *sum[4];
+      for (unsigned k = 0; k < 4; ++k) {
+         sum[k] = nir_local_variable_create(b->impl, glsl_uint_type(), "sum");
+         nir_store_var(b, sum[k], nir_imm_int(b, 0), 1);
+      }
+
+      nir_store_var(b, i, nir_imm_int(b, 0), 1);
+      nir_push_loop(b);
+      {
+         nir_def *pass = nir_load_var(b, i);
+         nir_def *row = nir_iand_imm(b, pass, 7);
+         nir_break_if(b, nir_uge_imm(b, pass, 64));
+
+         nir_def *w = nir_load_deref(b, at(block, row));
+         nir_def *lo = nir_load_deref(b, at(window, nir_imul_imm(b, row, 2)));
+         nir_def *hi = nir_load_deref(
+            b, at(window, nir_iadd_imm(b, nir_imul_imm(b, row, 2), 1)));
+
+         for (unsigned k = 0; k < 4; ++k) {
+            nir_store_var(
+               b, sum[k],
+               sad(w, funnel(lo, hi, k), nir_load_var(b, sum[k]), false, k), 1);
+         }
+
+         nir_store_var(b, i, nir_iadd_imm(b, pass, 1), 1);
+      }
+      nir_pop_loop(b, NULL);
+
+      for (unsigned k = 0; k < 4; ++k)
+         nir_unit_test_output(b, nir_load_var(b, sum[k]));
+
+      if (more)
+         nir_unit_test_output(b, more);
+
+      nir_lower_vars_to_ssa(b->shader);
+      nir_opt_copy_prop(b->shader);
+      nir_opt_dce(b->shader);
+   }
+
+   bool is_split(nir_variable *var)
+   {
+      return glsl_get_vector_elements(glsl_without_array(var->type)) == 2;
+   }
+
+   std::mt19937 rng{1};
+};
+
+/* Both arrays, and no split is left in the loop */
+TEST_F(SplitShared, Search)
+{
+   nir_variable *window = words(16), *block = words(8);
+   fill(window, 16);
+   fill(block, 8);
+   search(window, block);
+
+   EXPECT_TRUE(splits());
+   EXPECT_TRUE(is_split(window) && is_split(block));
+
+   nir_foreach_block(block, b->impl) {
+      nir_foreach_instr(instr, block) {
+         if (block->cf_node.parent->type == nir_cf_node_loop &&
+             instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+
+            EXPECT_NE(alu->op, nir_op_ushr);
+            EXPECT_TRUE(alu->op != nir_op_iand ||
+                        nir_alu_src_as_uint(alu->src[1]) == 7);
+         }
+      }
+   }
+}
+
+/* An array that something else reads stays, the other does not */
+TEST_F(SplitShared, ReadWhole)
+{
+   nir_variable *window = words(16), *block = words(8);
+   fill(window, 16);
+   fill(block, 8);
+   search(window, block, nir_load_deref(b, at(window, nir_imm_int(b, 3))));
+
+   EXPECT_TRUE(splits());
+   EXPECT_TRUE(!is_split(window) && is_split(block));
+}
+
+/* So does one an atomic writes */
+TEST_F(SplitShared, Atomic)
+{
+   nir_variable *window = words(16), *block = words(8);
+   fill(window, 16);
+   fill(block, 8);
+   nir_deref_atomic(b, 32, &at(window, nir_imm_int(b, 0))->def,
+                    nir_imm_int(b, 1), .atomic_op = nir_atomic_op_iadd);
+   search(window, block);
+
+   EXPECT_TRUE(agx_nir_lower_sad(b->shader));
+   nir_opt_dce(b->shader);
+   EXPECT_TRUE(agx_nir_split_shared_bytes(b->shader, 32768));
+   nir_validate_shader(b->shader, "after");
+   EXPECT_TRUE(!is_split(window) && is_split(block));
+}
+
+/* One written as often as it is read */
+TEST_F(SplitShared, ReadOnce)
+{
+   nir_variable *var = words(4);
+   fill(var, 4);
+   nir_def *x[4];
+   for (unsigned i = 0; i < 4; ++i)
+      x[i] = nir_load_deref(b, at(var, nir_imm_int(b, i)));
+
+   nir_unit_test_output(b, sad(x[0], x[1], nir_imm_int(b, 0)));
+   nir_unit_test_output(b, sad(x[2], x[3], nir_imm_int(b, 0)));
+   EXPECT_FALSE(splits());
+   EXPECT_FALSE(is_split(var));
+}
+
+/* And one there is no room for */
+TEST_F(SplitShared, Room)
+{
+   for (unsigned room : {95, 96, 127, 128, 159, 160, 191, 192}) {
+      again();
+      nir_variable *window = words(16), *block = words(8);
+      fill(window, 16);
+      fill(block, 8);
+      search(window, block);
+
+      /* 96 bytes as they are, 64 more for the one and 32 for the other */
+      EXPECT_EQ(splits(room), room >= 128);
+      EXPECT_LE((is_split(window) ? 128u : 64) + (is_split(block) ? 64 : 32),
+                MAX2(room, 96u));
+      EXPECT_EQ(is_split(window) && is_split(block), room >= 192);
+   }
+}
+
+/* Arrays of arrays, constants, whole words of one byte */
+TEST_F(SplitShared, Nested)
+{
+   nir_variable *var = words(4, 4);
+   for (unsigned i = 0; i < 16; ++i) {
+      nir_def *x = i == 5 ? nir_imm_int(b, 0xff01fe02) : word(rng());
+      nir_store_deref(b, at(var, nir_imm_int(b, i / 4), nir_imm_int(b, i % 4)),
+                      x, 1);
+   }
+
+   nir_def *sum = nir_imm_int(b, 7);
+   for (unsigned n = 0; n < 64; ++n) {
+      nir_def *x[2];
+      for (unsigned k = 0; k < 2; ++k) {
+         unsigned i = rng() % 16;
+         x[k] = nir_load_deref(
+            b, at(var, nir_imm_int(b, i / 4), nir_imm_int(b, i % 4)));
+      }
+      sum = sad(x[0], x[1], sum, n & 1, n);
+   }
+   nir_unit_test_output(b, sum);
+   EXPECT_TRUE(splits());
+   EXPECT_TRUE(is_split(var));
+}
+
+/* The random programs, most of their words from threadgroup memory, which
+ * they write here and there too */
+class RandomShared : public RandomSad {
+ protected:
+   nir_def *source(const scope &in) override
+   {
+      nir_variable *var = any(arrays);
+      unsigned n = glsl_get_length(var->type);
+      nir_def *i = nir_iadd_imm(b, any(in.words), rng() % n);
+      nir_def *at =
+         one_in(4) ? nir_imm_int(b, rng() % n) : nir_iand_imm(b, i, n - 1);
+      nir_deref_instr *deref =
+         nir_build_deref_array(b, nir_build_deref_var(b, var), at);
+
+      if (one_in(40))
+         nir_store_deref(b, deref, any(in.words), 1);
+      if (one_in(400))
+         nir_unit_test_output(b, nir_load_deref(b, deref));
+
+      return one_in(8) ? any(in.words) : nir_load_deref(b, deref);
+   }
+
+   std::vector<nir_variable *> arrays;
+};
+
+TEST_F(RandomShared, Programs)
+{
+   unsigned split = 0, some = 0;
+
+   for (unsigned n = 0; n < 2000; ++n) {
+      again();
+      rng.seed(n);
+      arrays.clear();
+      for (unsigned i = 0; i < 3; ++i) {
+         const struct glsl_type *type =
+            glsl_array_type(glsl_uint_type(), 4 << i, 0);
+         arrays.push_back(
+            nir_variable_create(b->shader, nir_var_mem_shared, type, NULL));
+
+         for (unsigned k = 0; k < 4u << i; ++k) {
+            nir_deref_instr *deref = nir_build_deref_array_imm(
+               b, nir_build_deref_var(b, arrays[i]), k);
+            nir_store_deref(b, deref, word(rng()), 1);
+         }
+      }
+
+      random_program();
+      nir_validate_shader(b->shader, "before");
+      std::vector<uint32_t> before = run_shared(b->shader);
+
+      if (!agx_nir_lower_sad(b->shader))
+         continue;
+
+      nir_opt_dce(b->shader);
+      bool progress =
+         agx_nir_split_shared_bytes(b->shader, one_in(4) ? 160 : 32768);
+      nir_validate_shader(b->shader, "after");
+      ASSERT_EQ(run_shared(b->shader), before) << "program " << n;
+
+      nir_opt_dce(b->shader);
+      cleanup();
+      nir_validate_shader(b->shader, "cleaned up");
+      ASSERT_EQ(run_shared(b->shader), before)
+         << "program " << n << ", cleaned up";
+
+      unsigned pairs = 0;
+      for (nir_variable *var : arrays)
+         pairs += glsl_get_vector_elements(glsl_without_array(var->type)) == 2;
+
+      EXPECT_EQ(progress, pairs > 0);
+      split += pairs == arrays.size();
+      some += pairs > 0 && pairs < arrays.size();
+   }
+
+   /* All three arrays, and some of them */
+   EXPECT_GT(split, 50u);
+   EXPECT_GT(some, 500u);
 }

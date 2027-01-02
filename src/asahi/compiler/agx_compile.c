@@ -266,6 +266,7 @@ static const struct debug_named_value agx_g15_unpack_options[] = {
    {"vtx", AGX_G15_UNPACK_VTX, "G15: a 16-bit normalized load (a vertex attribute's) as halves and one hardware unpack a pair (unpack rg16snorm, rg16unorm), as Apple's vertex code, not a conversion, multiply and clamp a channel; unpackSnorm2x16 and unpackUnorm2x16 the same"},
    {"dot8", AGX_G15_UNPACK_DOT8, "G15: a packed dot product of bytes (SPIR-V's OpSDot, D3D's dot4add) in floats, its bytes as half floats, not eight extracts and four integer multiplies (agx_nir_lower_dot8)"},
    {"sad", AGX_G15_UNPACK_SAD, "G15: a sum of absolute differences of bytes (D3D's msad4, a motion search) in floats, its bytes as half floats of the words they came from, not an extract a byte and four integer operations a difference (agx_nir_lower_sad)"},
+   {"sadtg", AGX_G15_UNPACK_SADTG, "G15: threadgroup memory that only such sums read holds each word's even and odd bytes apart, split as it is written, not at each read (agx_nir_split_shared_bytes)"},
    DEBUG_NAMED_VALUE_END
 };
 

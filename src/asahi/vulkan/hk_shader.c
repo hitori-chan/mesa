@@ -122,6 +122,10 @@ union hk_key {
    struct hk_fs_key fs;
 };
 
+/* A core's threadgroup memory: how many workgroups it holds
+ * (hk_residency_pad) */
+#define HK_G15_SHARED_A_CORE (80 * 1024)
+
 static void
 shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
 {
@@ -2379,6 +2383,45 @@ lower_2d_as_array(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/* What sums of differences of bytes read of threadgroup memory is kept there
+ * split, while the variables still say what reads it. The sums are made floats
+ * here for that, rather than by the compiler. A core keeps its 1,024 threads. */
+static void
+hk_split_shared_bytes(struct hk_device *dev, nir_shader *nir)
+{
+   const uint32_t want = AGX_G15_UNPACK_SAD | AGX_G15_UNPACK_SADTG;
+   const unsigned threads = nir->info.workgroup_size[0] *
+                            nir->info.workgroup_size[1] *
+                            nir->info.workgroup_size[2];
+
+   bool shared = false, sums = false, split = false;
+
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_shared)
+      shared = true;
+
+   if (!shared || nir->info.workgroup_size_variable ||
+       (agx_g15_unpack() & want) != want)
+      return;
+
+   NIR_PASS(sums, nir, agx_nir_lower_sad);
+   if (!sums)
+      return;
+
+   perf_debug_dev(&dev->dev, "Differences of bytes in floats: a %s shader",
+                  _mesa_shader_stage_to_string(nir->info.stage));
+
+   unsigned most = HK_G15_SHARED_A_CORE / 1024 * align(threads, 32);
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(split, nir, agx_nir_split_shared_bytes,
+            MIN2(most, HK_MAX_SHARED_SIZE));
+   if (split) {
+      NIR_PASS(_, nir, nir_opt_dce);
+      perf_debug_dev(&dev->dev,
+                     "Bytes kept apart in threadgroup memory: a %s shader",
+                     _mesa_shader_stage_to_string(nir->info.stage));
+   }
+}
+
 /* info: what binds the shader's resources (sets or descriptor heaps) and its
  * robustness */
 static void
@@ -2624,6 +2667,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    util_dynarray_fini(&ubo.granules);
 
    assert(nir->info.shared_size == 0);
+   if (g15 && nir->info.stage == MESA_SHADER_COMPUTE)
+      hk_split_shared_bytes(dev, nir);
 
    NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
             shared_var_info);
@@ -6580,8 +6625,7 @@ const struct vk_device_shader_ops hk_device_shader_ops = {
  * 0.34 and 0.54; uncapped 7.2 and 10.9 ms at 2^20, the shader walk 1.73 and
  * 3.66.
  */
-#define HK_G15_SHARED_A_CORE (80 * 1024)
-#define HK_HWRT_CAP          1024
+#define HK_HWRT_CAP 1024
 
 /* The threads a core keeps of a kernel that issues the unit's walk, 0 for
  * no cap */
