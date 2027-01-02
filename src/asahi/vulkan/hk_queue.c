@@ -2590,14 +2590,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
    struct hk_device *dev = hk_queue_device(queue);
 
-   if (vk_queue_is_lost(&queue->vk))
-      return VK_ERROR_DEVICE_LOST;
+   /* Before the kernel has the job, as the runtime signals on the host what a
+    * failed submission owes
+    */
+   VkResult result = hk_queue_check_status(dev, queue);
+   if (result != VK_SUCCESS)
+      return result;
 
-   VkResult result = queue_submit(dev, queue, submit);
+   result = queue_submit(dev, queue, submit);
    if (result != VK_SUCCESS)
       result = vk_queue_set_lost(&queue->vk, "Submit failed");
-   else
-      result = hk_queue_check_status(dev, queue);
 
    hk_clear_fast_report(dev, false);
 
