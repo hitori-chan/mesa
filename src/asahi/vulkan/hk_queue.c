@@ -179,36 +179,25 @@ hk_queue_hold_scratch(struct hk_device *dev, struct hk_queue *queue,
 }
 
 /*
- * The compute scratch for a command of queue. The helper program hands out a
- * core's spill blocks with plain loads and stores (libagx/helper.cl): one job
- * at a time per buffer, as the render's stages each have one. The kernel runs
- * a compute-family queue's jobs beside the graphics queue's
- * (asahi/g15_cl_order 2), whose helpers could then give out the same
- * blocks. So such a queue has its own, as each of Asahi's GL contexts does,
- * grown to the device's need.
+ * The scratch of a stage for a command of queue: the device's (s), or the
+ * queue's (own). The helper program hands out a core's spill blocks with plain
+ * loads and stores (libagx/helper.cl): one job at a time per buffer, as the
+ * render's stages each have one. The kernel runs a queue's jobs beside another
+ * queue's (asahi/g15_cl_order 2), whose helpers could then give out the same
+ * blocks. So each queue but the first graphics one has its own, as each of
+ * Asahi's GL contexts does, grown to the device's need.
  */
 static uint64_t
-hk_queue_scratch_cs(struct hk_device *dev, struct hk_queue *queue)
+hk_queue_scratch(struct hk_device *dev, struct hk_queue *queue,
+                 struct agx_scratch *s, struct agx_scratch *own)
 {
    simple_mtx_lock(&dev->scratch.lock);
 
-   struct agx_scratch *s = &dev->scratch.cs;
    if (queue->own_scratch) {
-      agx_scratch_alloc(&queue->scratch_cs, s->size_dwords, s->subgroups);
-      s = &queue->scratch_cs;
+      agx_scratch_alloc(own, s->size_dwords, s->subgroups);
+      s = own;
    }
 
-   uint64_t va = hk_queue_hold_scratch(dev, queue, s);
-   simple_mtx_unlock(&dev->scratch.lock);
-   return va;
-}
-
-/* The device's scratch s for a render of queue */
-static uint64_t
-hk_queue_scratch(struct hk_device *dev, struct hk_queue *queue,
-                 struct agx_scratch *s)
-{
-   simple_mtx_lock(&dev->scratch.lock);
    uint64_t va = hk_queue_hold_scratch(dev, queue, s);
    simple_mtx_unlock(&dev->scratch.lock);
    return va;
@@ -234,7 +223,8 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_queue *queue,
    }
 
    if (cs->scratch.cs.main || cs->scratch.cs.preamble) {
-      cmd->helper.data = hk_queue_scratch_cs(dev, queue);
+      cmd->helper.data = hk_queue_scratch(dev, queue, &dev->scratch.cs,
+                                          &queue->scratch.cs);
       cmd->helper.cfg = cs->scratch.cs.preamble ? (1 << 16) : 0;
       cmd->helper.binary = agx_helper_program(&dev->bg_eot);
    }
@@ -434,13 +424,15 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_queue *queue,
 
    if (cs->scratch.vs.main || cs->scratch.vs.preamble) {
       c->flags |= DRM_ASAHI_RENDER_VERTEX_SCRATCH;
-      c->vertex_helper.data = hk_queue_scratch(dev, queue, &dev->scratch.vs);
+      c->vertex_helper.data = hk_queue_scratch(
+         dev, queue, &dev->scratch.vs, &queue->scratch.vs);
       c->vertex_helper.cfg = cs->scratch.vs.preamble ? (1 << 16) : 0;
       c->vertex_helper.binary = agx_helper_program(&dev->bg_eot);
    }
 
    if (cs->scratch.fs.main || cs->scratch.fs.preamble) {
-      c->fragment_helper.data = hk_queue_scratch(dev, queue, &dev->scratch.fs);
+      c->fragment_helper.data = hk_queue_scratch(
+         dev, queue, &dev->scratch.fs, &queue->scratch.fs);
       c->fragment_helper.cfg = cs->scratch.fs.preamble ? (1 << 16) : 0;
       c->fragment_helper.binary = agx_helper_program(&dev->bg_eot);
    }
@@ -2237,9 +2229,11 @@ hk_marks_keeps(const struct hk_marks_taken *taken, unsigned base,
           taken->steps[base + cs->marks_step - 1] == cs->marks_work;
 }
 
+/* turn: a wait of the driver's own beside the submission's, or NULL */
 static VkResult
-queue_submit(struct hk_device *dev, struct hk_queue *queue,
-             struct vk_queue_submit *submit)
+queue_submit_after(struct hk_device *dev, struct hk_queue *queue,
+                   struct vk_queue_submit *submit,
+                   const struct drm_asahi_sync *turn)
 {
    hk_geometry_heap_trim(dev);
 
@@ -2287,14 +2281,19 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                                            struct hk_cmd_buffer, vk));
       }
 
+      /* Draws that take turns have a stream (hk_submit_takes_turn) */
+      assert(!turn);
       free(marks.steps);
       return queue_submit_empty(dev, queue, submit);
    }
 
    unsigned wait_count = 0;
    struct drm_asahi_sync *syncs =
-      alloca((submit->wait_count + submit->signal_count + 2) *
+      alloca((submit->wait_count + submit->signal_count + 3) *
              sizeof(struct drm_asahi_sync));
+
+   if (turn)
+      syncs[wait_count++] = *turn;
 
    /* The waits of the submissions with no command before this one */
    if (queue->drm.wait_value != queue->drm.wait_taken) {
@@ -2495,6 +2494,57 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    }
 
    util_dynarray_fini(&payload);
+   return result;
+}
+
+/* Whether a submission's draws take the geometry heap, or make records in
+ * memory that the same command buffer, pending on another queue, makes too */
+static bool
+hk_submit_takes_turn(const struct vk_queue_submit *submit)
+{
+   for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
+      const struct hk_cmd_buffer *cmd =
+         container_of(submit->command_buffers[i], struct hk_cmd_buffer, vk);
+
+      if (cmd->heap || (cmd->simultaneous && cmd->draw_records))
+         return true;
+   }
+
+   return false;
+}
+
+/*
+ * The submissions whose draws take the geometry heap run in the order they are
+ * made, whichever queue they are made on: what one's render took is free when
+ * the next one's starts (hk_heap). So do those of a command buffer that may be
+ * pending on two queues, if its draws have records. Only what was submitted is
+ * waited for, so no two queues wait for each other.
+ */
+static VkResult
+queue_submit(struct hk_device *dev, struct hk_queue *queue,
+             struct vk_queue_submit *submit)
+{
+   if (!hk_submit_takes_turn(submit))
+      return queue_submit_after(dev, queue, submit, NULL);
+
+   simple_mtx_lock(&dev->heap.turn_lock);
+
+   const struct hk_queue *last = dev->heap.turn_queue;
+   struct drm_asahi_sync turn = {
+      .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+      .handle = last ? last->drm.syncobj : 0,
+      .timeline_value = dev->heap.turn_point,
+   };
+
+   VkResult result = queue_submit_after(
+      dev, queue, submit, last && last != queue ? &turn : NULL);
+
+   if (result == VK_SUCCESS) {
+      dev->heap.turn_queue = queue;
+      dev->heap.turn_point = queue->drm.timeline_value;
+   }
+
+   simple_mtx_unlock(&dev->heap.turn_lock);
    return result;
 }
 
@@ -2702,9 +2752,12 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
    queue->drm.virt_ring_idx = drm_priority + 1;
 
    queue->own_scratch =
+      index_in_family ||
       !(pdev->queue_families[pCreateInfo->queueFamilyIndex].queue_flags &
         VK_QUEUE_GRAPHICS_BIT);
-   agx_scratch_init(&dev->dev, &queue->scratch_cs);
+   agx_scratch_init(&dev->dev, &queue->scratch.vs);
+   agx_scratch_init(&dev->dev, &queue->scratch.fs);
+   agx_scratch_init(&dev->dev, &queue->scratch.cs);
 
    /* hk_queue_finish frees the queue: a syncobj not made is 0, which
     * drmSyncobjDestroy refuses */
@@ -2741,7 +2794,9 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
       drmSyncobjDestroy(dev->dev.fd, queue->drm.wait_syncobj);
       agx_destroy_command_queue(&dev->dev, queue->drm.id);
       hk_queue_free_held(dev, queue);
-      agx_scratch_fini(&queue->scratch_cs);
+      agx_scratch_fini(&queue->scratch.vs);
+      agx_scratch_fini(&queue->scratch.fs);
+      agx_scratch_fini(&queue->scratch.cs);
    }
    vk_queue_finish(&queue->vk);
    vk_free(&dev->vk.alloc, queue);

@@ -27,6 +27,9 @@ struct hk_queue_family {
 /* The compute family's queues: as many as vkd3d-proton takes of a family */
 #define HK_COMPUTE_QUEUES 4
 
+/* The most graphics queues (HK_GRAPHICS_QUEUES) */
+#define HK_GRAPHICS_QUEUES 2
+
 struct hk_memory_heap {
    uint64_t size;
    uint64_t used;

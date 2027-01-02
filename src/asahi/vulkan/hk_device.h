@@ -199,8 +199,8 @@ struct hk_device {
    /* Heap used for GPU-side memory allocation for geometry/tessellation.
     *
     * Control streams accessing the heap must be serialized: only draws take
-    * it, and the graphics family has one queue (hk_physical_device.c), whose
-    * commands run in order.
+    * it. A graphics queue's commands run in order; a submission with such
+    * draws waits for the last one with them of another queue (queue_submit).
     *
     * Made at its first use; it grows and shrinks (hk_geometry_heap.c).
     */
@@ -219,6 +219,12 @@ struct hk_device {
       /* It shrank since it grew last, to be made this large at its next use */
       bool shrunk;
       uint64_t shrunk_B;
+
+      /* The queue that submitted draws with the heap last, and its timeline's
+       * point after them; the lock is held over such a submission */
+      simple_mtx_t turn_lock;
+      struct hk_queue *turn_queue;
+      uint64_t turn_point;
    } heap;
 
    struct {

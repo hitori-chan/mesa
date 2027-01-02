@@ -241,6 +241,7 @@ void
 hk_geometry_heap_init(struct hk_device *dev)
 {
    simple_mtx_init(&dev->heap.lock, mtx_plain);
+   simple_mtx_init(&dev->heap.turn_lock, mtx_plain);
    dev->heap.window_ns = HK_HEAP_WINDOW_NS;
 }
 
@@ -255,4 +256,5 @@ hk_geometry_heap_finish(struct hk_device *dev)
 
    hk_geometry_heap_unref(dev, heap);
    simple_mtx_destroy(&dev->heap.lock);
+   simple_mtx_destroy(&dev->heap.turn_lock);
 }

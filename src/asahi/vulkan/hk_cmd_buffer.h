@@ -1310,6 +1310,10 @@ struct hk_cmd_buffer {
    struct hk_geometry_heap *heap;
    bool uses_heap;
 
+   /* A geometry, tessellation or mesh draw was recorded, whose records in the
+    * command buffer's own memory the GPU makes in place */
+   bool draw_records;
+
    /* Owned large BOs */
    struct util_dynarray large_bos;
 

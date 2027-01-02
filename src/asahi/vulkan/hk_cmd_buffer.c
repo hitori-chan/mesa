@@ -234,6 +234,7 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->geom_index_count = 0;
    cmd->geom_instance_count = 0;
    cmd->uses_heap = false;
+   cmd->draw_records = false;
 
    memset(&cmd->state, 0, sizeof(cmd->state));
 }

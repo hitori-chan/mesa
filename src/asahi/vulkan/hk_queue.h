@@ -50,10 +50,12 @@ struct hk_queue {
       uint64_t wait_value, wait_taken;
    } drm;
 
-   /* A compute-family queue's compute scratch, its own (hk_queue_scratch_cs);
-    * the graphics queue takes the device's */
+   /* A queue's own scratch, but for the first graphics queue, which takes the
+    * device's (hk_queue_scratch) */
    bool own_scratch;
-   struct agx_scratch scratch_cs;
+   struct {
+      struct agx_scratch vs, fs, cs;
+   } scratch;
 
    /* G15: the queue's last render stored from its vertex stage, and no compute
     * command has waited for those stores yet */

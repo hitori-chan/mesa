@@ -1776,15 +1776,21 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    assert(pdev->mem_heap_count <= ARRAY_SIZE(pdev->mem_heaps));
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 
-   /* One graphics queue: the draws that take the geometry heap run in order on
-    * it alone (hk_device::heap). It keeps the sparse binds, which hk makes at
-    * submission (hk_queue_submit_bind_sparse_memory).
+   /* The graphics family keeps the sparse binds, which hk makes at submission
+    * (hk_queue_submit_bind_sparse_memory). One queue by default
+    * (HK_GRAPHICS_QUEUES, at most 2). With a second one, a swapchain that
+    * composes its pictures on a queue of its own, as FSR 3's frame generation
+    * does, does not wait there for the next frame's renders. Each has its own
+    * scratch (hk_queue::own_scratch), and the submissions whose draws take the
+    * geometry heap wait for one another (hk_device::heap).
     */
+   unsigned graphics_queues = CLAMP(
+      debug_get_num_option("HK_GRAPHICS_QUEUES", 1), 1, HK_GRAPHICS_QUEUES);
    pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
       .queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
                      VK_QUEUE_TRANSFER_BIT | VK_QUEUE_SPARSE_BINDING_BIT,
 
-      .queue_count = 1,
+      .queue_count = graphics_queues,
    };
 
    if (pdev->video.present) {

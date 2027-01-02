@@ -1726,7 +1726,7 @@ hk_heap(struct hk_cmd_buffer *cmd)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   /* The heap's users run on the one graphics queue (hk_device::heap) */
+   /* The heap's users run on graphics queues, in turn (hk_device::heap) */
    assert(hk_device_physical(dev)
              ->queue_families[cmd->vk.pool->queue_family_index]
              .queue_flags &
@@ -1941,6 +1941,8 @@ hk_conservative_params(struct hk_cmd_buffer *cmd,
 static uint64_t
 hk_upload_geometry_params(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
+   cmd->draw_records = true;
+
    struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_api_shader *gs = gfx->shaders[MESA_SHADER_GEOMETRY];
@@ -2053,6 +2055,8 @@ static void
 hk_upload_tess_params(struct hk_cmd_buffer *cmd, struct poly_tess_params *out,
                       struct agx_draw draw)
 {
+   cmd->draw_records = true;
+
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -2185,6 +2189,8 @@ static uint64_t
 hk_upload_mesh_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                       struct agx_grid grid)
 {
+   cmd->draw_records = true;
+
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
    struct hk_shader *mesh =
@@ -2253,6 +2259,8 @@ static uint64_t
 hk_upload_mesh_hw_params(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                          struct agx_grid grid)
 {
+   cmd->draw_records = true;
+
    struct hk_mesh_hw_params params = {
       .grid = agx_is_indirect(grid)
                  ? grid.ptr
