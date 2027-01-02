@@ -2745,6 +2745,12 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
 void
 hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
+   /* The application may be idle by a signal of the last submission while the
+    * thread still asks the kernel for the queue's state
+    */
+   if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+      vk_queue_stop_submit_thread(&queue->vk);
+
    if (!queue->video) {
       drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
       drmSyncobjDestroy(dev->dev.fd, queue->drm.wait_syncobj);
