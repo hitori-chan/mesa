@@ -214,16 +214,20 @@ libagx_txf_in_bounds_g15(constant struct agx_texture_packed *ptr,
 
 /*
  * Whether a store to this layer may reach the hardware, by the image's PBE. It
- * drops a store past the layers of an image in tiles itself; a linear or
- * interchange image has its stride where others count their layers.
+ * drops a store past the layers of an image in tiles itself, but not by the
+ * whole layer: 32768 and 65536 are layer 0. No image has over 2048. A linear or
+ * interchange image has its stride where others count their layers, and one
+ * layer.
  */
 bool
 libagx_store_to_layer_g15(constant struct agx_pbe_packed *ptr, uint layer)
 {
    agx_unpack(NULL, ptr, PBE_G15, d);
 
-   return layer == 0 || (d.layout != AGX_LAYOUT_LINEAR &&
-                         d.layout != AGX_LAYOUT_INTERCHANGE);
+   bool one =
+      d.layout == AGX_LAYOUT_LINEAR || d.layout == AGX_LAYOUT_INTERCHANGE;
+
+   return layer < (one ? 1 : 2048);
 }
 
 uint32_t

@@ -238,26 +238,59 @@ has_nonzero_lod(nir_tex_instr *tex)
    return !(nir_src_is_const(src) && nir_src_as_uint(src) == 0);
 }
 
-/* A fetch's LOD as the application gave it, for the check of its range: the
- * hardware's 16 bits make level 0 of 65536 */
+/* A fetch's LOD or sample as the application gave it, for the check of its
+ * range: the hardware's 16 bits make level 0 of 65536 */
 static nir_def *
-whole_lod(nir_builder *b, nir_tex_instr *tex)
+whole_index(nir_builder *b, nir_def *def)
 {
-   int idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
-   if (idx < 0)
-      return nir_undef(b, 1, 32);
+   nir_scalar index = nir_get_scalar(def, 0);
 
-   nir_scalar lod = nir_get_scalar(tex->src[idx].src.ssa, 0);
-
-   if (nir_scalar_is_alu(lod) && (nir_scalar_alu_op(lod) == nir_op_u2u16 ||
-                                  nir_scalar_alu_op(lod) == nir_op_i2i16)) {
-      nir_scalar whole = nir_scalar_chase_alu_src(lod, 0);
+   if (nir_scalar_is_alu(index) && (nir_scalar_alu_op(index) == nir_op_u2u16 ||
+                                    nir_scalar_alu_op(index) == nir_op_i2i16)) {
+      nir_scalar whole = nir_scalar_chase_alu_src(index, 0);
 
       if (whole.def->bit_size == 32)
          return nir_mov_scalar(b, whole);
    }
 
-   return nir_u2u32(b, nir_mov_scalar(b, lod));
+   return nir_u2u32(b, nir_mov_scalar(b, index));
+}
+
+static nir_def *
+whole_lod(nir_builder *b, nir_tex_instr *tex)
+{
+   int idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+
+   return idx < 0 ? nir_undef(b, 1, 32) : whole_index(b, tex->src[idx].src.ssa);
+}
+
+/*
+ * G15 reads two bits of a multisampled fetch's sample index. A sample that is
+ * not there is out of bounds, as a texel is: it gets an x that no image has,
+ * also with an offset of up to 15. samples is the descriptor's count, 0 of a
+ * null one; every other image has 2 samples at least.
+ */
+static nir_def *
+check_sample_g15(nir_builder *b, nir_def *coord, nir_def *sample,
+                 nir_def *descriptor)
+{
+   nir_scalar s = nir_get_scalar(sample, 0);
+
+   if (nir_scalar_is_const(s)) {
+      uint32_t index = nir_scalar_as_uint(s);
+      if (index < 2)
+         return coord;
+
+      /* 2 and 3 are there together */
+      sample = nir_imm_int(b, index & ~1);
+   }
+
+   nir_def *samples = libagx_texture_samples(b, descriptor, nir_imm_true(b));
+   nir_def *x = nir_channel(b, coord, 0);
+   nir_def *safe = nir_bcsel(b, nir_ult(b, sample, samples), x,
+                             nir_imm_intN_t(b, 0xFFF0, x->bit_size));
+
+   return nir_vector_insert_imm(b, coord, safe, 0);
 }
 
 static bool
@@ -458,6 +491,12 @@ lower_regular_texture(nir_builder *b, nir_tex_instr *tex, void *data)
          tex->op == nir_texop_txf) &&
         nir_tex_instr_src_index(tex, nir_tex_src_offset) < 0));
    nir_def *txf_valid = NULL;
+
+   if (g15 && tex->op == nir_texop_txf_ms &&
+       !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
+      coord = check_sample_g15(b, coord, whole_index(b, ms_idx),
+                               texture_descriptor_ptr(b, tex));
+   }
 
    if (is_txf &&
        (has_nonzero_lod(tex) || check_layer ||
@@ -881,35 +920,38 @@ lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr, bool g15)
 }
 
 /*
- * G15 drops a store past the last layer of an image in tiles. A linear image's
- * descriptor has its stride where another has its layers, and the hardware
- * takes any layer and stores into other memory. So a store to a layer that is
- * not there gets an x that no image has. A multisampled store goes by the
- * sample's address, which its own lowering makes of these coordinates.
+ * G15 drops a store past the last layer of an image in tiles, but reads 15 bits
+ * of the layer at most. A linear image's descriptor has its stride where
+ * another has its layers, and the hardware takes any layer and stores into
+ * other memory. So a store to a layer that is not there gets an x that no image
+ * has. A multisampled store goes by the sample's address, which its own
+ * lowering makes of these coordinates.
  */
 static void
 lower_image_store_robustness_g15(nir_builder *b, nir_intrinsic_instr *intr)
 {
    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   bool cube = dim == GLSL_SAMPLER_DIM_CUBE;
 
-   /* A cube's images are never linear */
    if ((nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) ||
-       !nir_intrinsic_image_array(intr) || dim == GLSL_SAMPLER_DIM_CUBE ||
-       dim == GLSL_SAMPLER_DIM_MS)
+       !(nir_intrinsic_image_array(intr) || cube) || dim == GLSL_SAMPLER_DIM_MS)
       return;
 
+   /* A cube's faces are in its last coordinate, with an array's layers */
    nir_def *coord = intr->src[1].ssa;
-   unsigned lidx = glsl_get_sampler_dim_coordinate_components(dim);
+   unsigned lidx = glsl_get_sampler_dim_coordinate_components(dim) - cube;
    nir_scalar layer = nir_scalar_resolved(coord, lidx);
 
    /* Every image has a layer 0 */
    if (nir_scalar_is_const(layer) && nir_scalar_as_uint(layer) == 0)
       return;
 
-   /* A store's handle names the PBE, not the texture */
-   nir_def *valid = libagx_store_to_layer_g15(
-      b, nir_load_from_texture_handle_agx(b, intr->src[0].ssa),
-      nir_channel(b, coord, lidx));
+   /* A cube is never linear. A store's handle names the PBE, not the texture. */
+   nir_def *valid =
+      cube ? nir_ult_imm(b, nir_channel(b, coord, lidx), 2048)
+           : libagx_store_to_layer_g15(
+                b, nir_load_from_texture_handle_agx(b, intr->src[0].ssa),
+                nir_channel(b, coord, lidx));
 
    nir_def *x = nir_bcsel(b, valid, nir_channel(b, coord, 0),
                           nir_imm_intN_t(b, -1, coord->bit_size));
@@ -929,6 +971,16 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_bindless_image_load:
    case nir_intrinsic_bindless_image_sparse_load:
    case nir_intrinsic_bindless_image_store: {
+      if (*g15 && intr->intrinsic == nir_intrinsic_bindless_image_load &&
+          nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_MS &&
+          !(nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)) {
+         nir_src_rewrite(
+            &intr->src[1],
+            check_sample_g15(
+               b, intr->src[1].ssa, whole_index(b, intr->src[2].ssa),
+               nir_load_from_texture_handle_agx(b, intr->src[0].ssa)));
+      }
+
       /* Legalize MSAA index */
       nir_src_rewrite(&intr->src[2], nir_u2u16(b, intr->src[2].ssa));
 
