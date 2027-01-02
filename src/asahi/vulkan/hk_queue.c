@@ -770,6 +770,11 @@ hk_flush_bind(struct hk_bind_builder *b)
       return VK_SUCCESS;
    }
 
+   /* The last bind of a buffer may end with the buffer, inside a page, and the
+    * kernel takes whole pages. The VA's and the memory's are.
+    */
+   uint64_t range_B = align64(b->size, AIL_PAGESIZE);
+
    /* When the app wants to unbind, replace the bound pages with scratch pages
     * so we don't leave a gap.
     */
@@ -780,7 +785,7 @@ hk_flush_bind(struct hk_bind_builder *b)
          .flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
                   DRM_ASAHI_BIND_SINGLE_PAGE,
          .addr = b->va->addr + b->resourceOffset,
-         .range = b->size,
+         .range = range_B,
       };
    } else {
       op = (struct drm_asahi_gem_bind_op){
@@ -788,7 +793,7 @@ hk_flush_bind(struct hk_bind_builder *b)
          .flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
          .addr = va_addr,
          .offset = b->memoryOffset,
-         .range = b->size,
+         .range = range_B,
       };
    }
 
