@@ -1050,13 +1050,177 @@ lower_robustness(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
    return true;
 }
 
+/* An implicit-LOD read with its gradients given: a bias scales them */
+static void
+tex_with_gradients(nir_builder *b, nir_tex_instr *tex, nir_def *dx, nir_def *dy)
+{
+   b->cursor = nir_before_instr(&tex->instr);
+
+   nir_def *bias = nir_steal_tex_src(tex, nir_tex_src_bias);
+   if (bias) {
+      nir_def *scale = nir_fexp2(b, nir_f2fN(b, bias, dx->bit_size));
+      dx = nir_fmul(b, dx, scale);
+      dy = nir_fmul(b, dy, scale);
+   }
+
+   nir_tex_instr_add_src(tex, nir_tex_src_ddx, dx);
+   nir_tex_instr_add_src(tex, nir_tex_src_ddy, dy);
+   tex->op = nir_texop_txd;
+}
+
+static bool
+cf_holds_block(const nir_cf_node *cf, const nir_block *block)
+{
+   for (const nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n == cf)
+         return true;
+   }
+
+   return false;
+}
+
+/* Whether def's value is there before cf, for every lane that gets to cf: not
+ * computed inside, but for what Direct3D takes as from outside anyway (an
+ * input, a constant) and a vector of such. lift: and move that before cf. */
+static bool
+def_outside_cf(nir_def *def, nir_cf_node *cf, bool lift)
+{
+   nir_instr *instr = nir_def_instr(def);
+
+   if (!cf_holds_block(cf, instr->block))
+      return true;
+
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      break;
+
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+
+      if (alu->op != nir_op_mov && !nir_op_is_vec(alu->op))
+         return false;
+
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (!def_outside_cf(alu->src[i].src.ssa, cf, lift))
+            return false;
+      }
+      break;
+   }
+
+   case nir_instr_type_deref: {
+      nir_deref_instr *deref = nir_instr_as_deref(instr);
+
+      if (!nir_deref_mode_is(deref, nir_var_shader_in))
+         return false;
+
+      if (deref->deref_type != nir_deref_type_var &&
+          !def_outside_cf(deref->parent.ssa, cf, lift))
+         return false;
+
+      if (deref->deref_type == nir_deref_type_array &&
+          !def_outside_cf(deref->arr.index.ssa, cf, lift))
+         return false;
+      break;
+   }
+
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+      if (intr->intrinsic == nir_intrinsic_load_frag_coord)
+         break;
+
+      if (intr->intrinsic != nir_intrinsic_load_deref ||
+          !def_outside_cf(intr->src[0].ssa, cf, lift))
+         return false;
+      break;
+   }
+
+   default:
+      return false;
+   }
+
+   if (lift)
+      nir_instr_move(nir_before_cf_node(cf), instr);
+
+   return true;
+}
+
 /*
- * Early texture lowering passes, called by the driver before lowering
- * descriptor bindings. That means these passes operate on texture derefs. The
- * purpose is to make descriptor crawls explicit in the NIR, so that the driver
- * can accurately lower descriptors after this pass but before calling
- * the full agx_nir_lower_texture.
+ * G15 takes an implicit LOD from the coordinate registers of the quad's four
+ * lanes, whatever lanes run, and a lane a branch disabled has not written its
+ * own there: each sample in a branch that divides the quad read the last level.
+ * Direct3D defines that LOD for a coordinate from outside the branch
+ * (D3D11.3 16.8.2), so such a sample gets its gradients from above the branch.
+ * A coordinate computed in the branch is as undefined as on any GPU and keeps
+ * its implicit LOD. Before nir_opt_sink, which takes coordinates into branches.
+ * A cube's becomes an explicit LOD later (lower_txd_cube_map): the right level,
+ * without anisotropy.
+ * A LOD query is made of derivatives (lower_tex_lod_g15), which
+ * agx_nir_hoist_lane_reads moves.
  */
+static bool
+branch_lod_to_txd(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if (tex->op != nir_texop_tex && tex->op != nir_texop_txb)
+      return false;
+
+   nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
+   nir_def *proj = nir_get_tex_src(tex, nir_tex_src_projector);
+   if (!coord)
+      return false;
+
+   nir_cf_node *top = NULL;
+
+   /* The outermost the coordinate is outside of */
+   for (nir_cf_node *n = tex->instr.block->cf_node.parent;
+        n->type != nir_cf_node_function; n = n->parent) {
+      bool divides =
+         n->type == nir_cf_node_loop
+            ? nir_loop_is_divergent(nir_cf_node_as_loop(n))
+            : nir_src_is_divergent(&nir_cf_node_as_if(n)->condition);
+
+      if (!def_outside_cf(coord, n, false) ||
+          (proj && !def_outside_cf(proj, n, false)))
+         break;
+
+      if (divides)
+         top = n;
+   }
+
+   if (!top)
+      return false;
+
+   def_outside_cf(coord, top, true);
+
+   b->cursor = nir_before_cf_node(top);
+   nir_def *p =
+      nir_trim_vector(b, coord, tex->coord_components - tex->is_array);
+
+   /* The gradients are the projected coordinate's; lower_txp, which comes
+    * later, divides the coordinate */
+   if (proj) {
+      def_outside_cf(proj, top, true);
+      p = nir_fmul(b, p, nir_frcp(b, proj));
+   }
+
+   nir_def *dx = nir_ddx(b, p), *dy = nir_ddy(b, p);
+
+   tex_with_gradients(b, tex, dx, dy);
+   return true;
+}
+
+bool
+agx_nir_lower_branch_lod_g15(nir_shader *s)
+{
+   if (s->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   nir_divergence_analysis(s);
+   return nir_shader_tex_pass(s, branch_lod_to_txd, nir_metadata_control_flow,
+                              NULL);
+}
+
 /*
  * A compute shader with derivative groups samples with an implicit LOD from
  * its quads' gradients, which lower_derivatives_g15 takes across the lanes:
@@ -1077,19 +1241,17 @@ compute_implicit_lod_to_txd(nir_builder *b, nir_tex_instr *tex,
                                 tex->coord_components - tex->is_array);
    nir_def *dx = nir_ddx(b, p), *dy = nir_ddy(b, p);
 
-   nir_def *bias = nir_steal_tex_src(tex, nir_tex_src_bias);
-   if (bias) {
-      nir_def *scale = nir_fexp2(b, nir_f2fN(b, bias, p->bit_size));
-      dx = nir_fmul(b, dx, scale);
-      dy = nir_fmul(b, dy, scale);
-   }
-
-   nir_tex_instr_add_src(tex, nir_tex_src_ddx, dx);
-   nir_tex_instr_add_src(tex, nir_tex_src_ddy, dy);
-   tex->op = nir_texop_txd;
+   tex_with_gradients(b, tex, dx, dy);
    return true;
 }
 
+/*
+ * Early texture lowering passes, called by the driver before lowering
+ * descriptor bindings. That means these passes operate on texture derefs. The
+ * purpose is to make descriptor crawls explicit in the NIR, so that the driver
+ * can accurately lower descriptors after this pass but before calling
+ * the full agx_nir_lower_texture.
+ */
 bool
 agx_nir_lower_texture_early(nir_shader *s, bool support_lod_bias)
 {
@@ -1239,16 +1401,7 @@ cube_min_lod_to_txd(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
       nir_trim_vector(b, nir_get_tex_src(tex, nir_tex_src_coord), 3);
    nir_def *dx = nir_ddx(b, dir), *dy = nir_ddy(b, dir);
 
-   nir_def *bias = nir_steal_tex_src(tex, nir_tex_src_bias);
-   if (bias) {
-      nir_def *scale = nir_fexp2(b, nir_f2fN(b, bias, dir->bit_size));
-      dx = nir_fmul(b, dx, scale);
-      dy = nir_fmul(b, dy, scale);
-   }
-
-   nir_tex_instr_add_src(tex, nir_tex_src_ddx, dx);
-   nir_tex_instr_add_src(tex, nir_tex_src_ddy, dy);
-   tex->op = nir_texop_txd;
+   tex_with_gradients(b, tex, dx, dy);
    return true;
 }
 
