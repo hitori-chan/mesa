@@ -145,7 +145,7 @@ libagx_texture_samples(constant struct agx_texture_packed *ptr, bool g15)
  */
 uint
 libagx_lower_txf_robustness(constant struct agx_texture_packed *ptr,
-                            bool check_lod, ushort lod, bool check_min_lod,
+                            bool check_lod, uint lod, bool check_min_lod,
                             ushort min_lod, bool check_layer, uint layer,
                             uint x)
 {
@@ -189,7 +189,7 @@ libagx_txf_out_of_bounds_ones_g15(constant struct agx_texture_packed *ptr)
  */
 bool
 libagx_txf_in_bounds_g15(constant struct agx_texture_packed *ptr,
-                         bool check_lod, ushort lod, bool check_min_lod,
+                         bool check_lod, uint lod, bool check_min_lod,
                          ushort min_lod, bool check_layer, uint layer)
 {
    agx_unpack(NULL, ptr, TEXTURE_G15, d);

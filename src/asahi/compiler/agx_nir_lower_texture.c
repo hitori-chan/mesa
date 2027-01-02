@@ -238,6 +238,28 @@ has_nonzero_lod(nir_tex_instr *tex)
    return !(nir_src_is_const(src) && nir_src_as_uint(src) == 0);
 }
 
+/* A fetch's LOD as the application gave it, for the check of its range: the
+ * hardware's 16 bits make level 0 of 65536 */
+static nir_def *
+whole_lod(nir_builder *b, nir_tex_instr *tex)
+{
+   int idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   if (idx < 0)
+      return nir_undef(b, 1, 32);
+
+   nir_scalar lod = nir_get_scalar(tex->src[idx].src.ssa, 0);
+
+   if (nir_scalar_is_alu(lod) && (nir_scalar_alu_op(lod) == nir_op_u2u16 ||
+                                  nir_scalar_alu_op(lod) == nir_op_i2i16)) {
+      nir_scalar whole = nir_scalar_chase_alu_src(lod, 0);
+
+      if (whole.def->bit_size == 32)
+         return nir_mov_scalar(b, whole);
+   }
+
+   return nir_u2u32(b, nir_mov_scalar(b, lod));
+}
+
 static bool
 lower_tex_crawl(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -454,7 +476,7 @@ lower_regular_texture(nir_builder *b, nir_tex_instr *tex, void *data)
       if (!g15) {
          nir_def *replaced = libagx_lower_txf_robustness(
             b, texture_descriptor_ptr(b, tex),
-            nir_imm_bool(b, has_nonzero_lod(tex)), lod,
+            nir_imm_bool(b, has_nonzero_lod(tex)), whole_lod(b, tex),
             nir_imm_bool(b, min_lod != NULL), min_lod ?: nir_undef(b, 1, 16),
             nir_imm_bool(b, check_layer), layer, nir_channel(b, coord, 0));
 
@@ -476,7 +498,7 @@ lower_regular_texture(nir_builder *b, nir_tex_instr *tex, void *data)
       } else if (!tex->is_sparse) {
          nir_def *valid = libagx_txf_in_bounds_g15(
             b, texture_descriptor_ptr(b, tex),
-            nir_imm_bool(b, has_nonzero_lod(tex)), lod,
+            nir_imm_bool(b, has_nonzero_lod(tex)), whole_lod(b, tex),
             nir_imm_bool(b, min_lod != NULL), min_lod ?: nir_undef(b, 1, 16),
             nir_imm_bool(b, check_layer), layer);
 
@@ -823,7 +845,6 @@ lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr, bool g15)
       lidx--;
 
    nir_def *coord = intr->src[1].ssa;
-   nir_def *lod = nir_undef(b, 1, 16);
    nir_def *layer = nir_channel(b, coord, lidx);
 
    /* image_load is effectively the same as txf, reuse the txf lower */
@@ -833,8 +854,8 @@ lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr, bool g15)
 
       nir_def *valid = libagx_txf_in_bounds_g15(
          b, nir_load_from_texture_handle_agx(b, intr->src[0].ssa),
-         nir_imm_bool(b, false /* lower LOD */), lod,
-         nir_imm_bool(b, false /* lower min LOD */), lod,
+         nir_imm_bool(b, false /* lower LOD */), nir_undef(b, 1, 32),
+         nir_imm_bool(b, false /* lower min LOD */), nir_undef(b, 1, 16),
          nir_imm_bool(b, true /* lower layer */), layer);
 
       nir_def *safe =
@@ -855,8 +876,8 @@ lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr, bool g15)
 
    nir_def *replaced = libagx_lower_txf_robustness(
       b, nir_load_from_texture_handle_agx(b, intr->src[0].ssa),
-      nir_imm_bool(b, false /* lower LOD */), lod,
-      nir_imm_bool(b, false /* lower min LOD */), lod,
+      nir_imm_bool(b, false /* lower LOD */), nir_undef(b, 1, 32),
+      nir_imm_bool(b, false /* lower min LOD */), nir_undef(b, 1, 16),
       nir_imm_bool(b, true /* lower layer */), layer, nir_channel(b, coord, 0));
 
    nir_src_rewrite(&intr->src[1], nir_vector_insert_imm(b, coord, replaced, 0));
