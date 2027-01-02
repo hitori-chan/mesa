@@ -670,10 +670,11 @@ build_image_copy_shader(const struct vk_meta_image_copy_key *key)
             load_store_formatted(b, get_push(b, buffer), dst_coord, value1,
                                  key->dst_format, key->g15);
          } else if (!key->block_based) {
-            nir_image_deref_store(b, image_deref, nir_pad_vec4(b, dst_coord),
-                                  ms_index, value1, nir_imm_int(b, 0),
-                                  .image_dim = dim_dst,
-                                  .image_array = !dst_is_buf);
+            /* A copy's region lies in the image */
+            nir_image_deref_store(
+               b, image_deref, nir_pad_vec4(b, dst_coord), ms_index, value1,
+               nir_imm_int(b, 0), .image_dim = dim_dst,
+               .image_array = !dst_is_buf, .access = ACCESS_IN_BOUNDS);
          }
       }
       nir_push_else(b, NULL);

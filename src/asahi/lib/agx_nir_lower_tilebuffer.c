@@ -225,11 +225,12 @@ store_memory(nir_builder *b, unsigned bindless_base, unsigned nr_samples,
       cond = nir_iand(b, cond, nir_ine_imm(b, samples, 0));
    }
 
+   /* The layer is the tile's own: always there */
    nir_push_if(b, cond);
    {
       nir_bindless_image_store(b, image, coords, sample, value, lod,
                                .image_dim = dim, .image_array = true,
-                               .format = format);
+                               .format = format, .access = ACCESS_IN_BOUNDS);
    }
    nir_pop_if(b, NULL);
 }

@@ -81,6 +81,7 @@ if with_tests
         'tests/ranges.c',
         'tests/test-packing.cpp',
         'tests/test-ranges.cpp',
+        'tests/test-spilled-targets.cpp',
         'tests/test-tilebuffer.cpp',
         'tests/test-vertex-input.cpp',
       ),

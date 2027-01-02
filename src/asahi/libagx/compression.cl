@@ -134,7 +134,8 @@ decompress_tile(uint compressed_h, uint uncompressed_h,
       if (samples == 1) {
          nir_bindless_image_store(uncompressed, c_sa, 0, texels[i], 0,
                                   GLSL_SAMPLER_DIM_2D, true, 0,
-                                  ACCESS_NON_READABLE, nir_type_uint32);
+                                  ACCESS_NON_READABLE | ACCESS_IN_BOUNDS,
+                                  nir_type_uint32);
       } else if (g15) {
          uint4 c = libagx_ms_store_coord_g15(
             pbe_g15, as_uint4(decompose_px(c_sa, samples)),
@@ -142,7 +143,8 @@ decompress_tile(uint compressed_h, uint uncompressed_h,
 
          nir_bindless_image_store(uncompressed, as_int4(c), 0, texels[i], 0,
                                   GLSL_SAMPLER_DIM_2D, true, 0,
-                                  ACCESS_NON_READABLE, nir_type_uint32);
+                                  ACCESS_NON_READABLE | ACCESS_IN_BOUNDS,
+                                  nir_type_uint32);
       } else {
          int4 dec_px = decompose_px(c_sa, samples);
 
