@@ -187,21 +187,34 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
           rq_knobs;
 }
 
-/* agx_nir_options keeping unpack_unorm_4x8, unpack_snorm_2x16 and
- * unpack_unorm_2x16 for G15's hardware unpack (AGX_G15_UNPACK's f32 and vtx;
- * agx_emit_alu, which lowers them as NIR would on G13) */
-static nir_shader_compiler_options hk_unpack_options;
+/* What G15 has instructions or a lowering of its own for (AGX_G15_UNPACK's f32,
+ * vtx and dot8): agx_emit_alu and agx_compile_shader_nir take the ops. They
+ * lower the unpacks as NIR would before G15, where the packed dot products are
+ * left to NIR */
+static void
+keep_for_g15(nir_shader_compiler_options *options, bool g15)
+{
+   const uint32_t unpack =
+      agx_g15_unpack() & (g15 ? ~0u : ~(uint32_t)AGX_G15_UNPACK_DOT8);
+
+   options->lower_unpack_unorm_4x8 = !(unpack & AGX_G15_UNPACK_F32);
+   options->lower_unpack_snorm_2x16 = !(unpack & AGX_G15_UNPACK_VTX);
+   options->lower_unpack_unorm_2x16 = !(unpack & AGX_G15_UNPACK_VTX);
+   options->has_sdot_4x8 = unpack & AGX_G15_UNPACK_DOT8;
+   options->has_udot_4x8 = unpack & AGX_G15_UNPACK_DOT8;
+   options->has_sudot_4x8 = unpack & AGX_G15_UNPACK_DOT8;
+}
+
+/* Before G15 and from it on */
+static nir_shader_compiler_options hk_unpack_options[2];
 
 static void
 hk_unpack_options_init(void)
 {
-   hk_unpack_options = agx_nir_options;
-   hk_unpack_options.lower_unpack_unorm_4x8 =
-      !(agx_g15_unpack() & AGX_G15_UNPACK_F32);
-   hk_unpack_options.lower_unpack_snorm_2x16 =
-      !(agx_g15_unpack() & AGX_G15_UNPACK_VTX);
-   hk_unpack_options.lower_unpack_unorm_2x16 =
-      !(agx_g15_unpack() & AGX_G15_UNPACK_VTX);
+   for (unsigned g15 = 0; g15 < ARRAY_SIZE(hk_unpack_options); ++g15) {
+      hk_unpack_options[g15] = agx_nir_options;
+      keep_for_g15(&hk_unpack_options[g15], g15);
+   }
 }
 
 const nir_shader_compiler_options *
@@ -214,7 +227,10 @@ hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
       return &agx_nir_options;
 
    util_call_once(&once, hk_unpack_options_init);
-   return &hk_unpack_options;
+
+   const struct hk_physical_device *pdev =
+      container_of(vk_pdev, struct hk_physical_device, vk);
+   return &hk_unpack_options[pdev->dev.params.gpu_generation >= 15];
 }
 
 static struct spirv_to_nir_options
@@ -1594,12 +1610,7 @@ hk_rob_options_init(void)
 {
    hk_rob_options = agx_nir_options;
    hk_rob_options.has_load_global_bounded_vectors = true;
-   hk_rob_options.lower_unpack_unorm_4x8 =
-      !(agx_g15_unpack() & AGX_G15_UNPACK_F32);
-   hk_rob_options.lower_unpack_snorm_2x16 =
-      !(agx_g15_unpack() & AGX_G15_UNPACK_VTX);
-   hk_rob_options.lower_unpack_unorm_2x16 =
-      !(agx_g15_unpack() & AGX_G15_UNPACK_VTX);
+   keep_for_g15(&hk_rob_options, true);
 }
 
 static const nir_shader_compiler_options *
@@ -4029,6 +4040,11 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
    if (shader->b.info.helpers_end_grad) {
       perf_debug_dev(&dev->dev,
                      "Helper lanes end before a sample with gradients: a %s shader",
+                     _mesa_shader_stage_to_string(sw_stage));
+   }
+
+   if (shader->b.info.byte_dots) {
+      perf_debug_dev(&dev->dev, "Dot products of bytes in floats: a %s shader",
                      _mesa_shader_stage_to_string(sw_stage));
    }
 

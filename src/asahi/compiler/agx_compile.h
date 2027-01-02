@@ -296,6 +296,9 @@ struct agx_shader_info {
     * the preamble wrote (agx_lower_uniform_sources; 255 at most) */
    uint8_t bases_in_place;
 
+   /* G15: dot products of bytes made in floats (agx_nir_lower_dot8) */
+   bool byte_dots;
+
    /* G15: a fragment program reads sr4 after its helper lanes' end
     * (agx3_end_helpers) */
    bool helpers_end_active;

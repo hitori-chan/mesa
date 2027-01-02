@@ -860,6 +860,11 @@ hk_get_device_properties(const struct agx_device *dev,
     */
    unsigned max_vgt_output_components = 116;
 
+   /* A packed dot product of bytes costs G15 a third of its extracts and
+    * integer multiplies (agx_nir_lower_dot8) */
+   const bool dot8 = dev->params.gpu_generation >= 15 &&
+                     (agx_g15_unpack() & AGX_G15_UNPACK_DOT8);
+
    *properties = (struct vk_properties){
       .apiVersion = hk_get_vk_version(),
       .driverVersion = vk_get_driver_version(),
@@ -1118,9 +1123,9 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxDescriptorSetInlineUniformBlocks = 6 * 32,
       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 6 * 32,
       .maxInlineUniformTotalSize = 1 << 16,
-      .integerDotProduct4x8BitPackedUnsignedAccelerated = false,
-      .integerDotProduct4x8BitPackedSignedAccelerated = false,
-      .integerDotProduct4x8BitPackedMixedSignednessAccelerated = false,
+      .integerDotProduct4x8BitPackedUnsignedAccelerated = dot8,
+      .integerDotProduct4x8BitPackedSignedAccelerated = dot8,
+      .integerDotProduct4x8BitPackedMixedSignednessAccelerated = dot8,
       .storageTexelBufferOffsetAlignmentBytes = HK_MIN_TEXEL_BUFFER_ALIGNMENT,
       .storageTexelBufferOffsetSingleTexelAlignment = true,
       .uniformTexelBufferOffsetAlignmentBytes = HK_MIN_TEXEL_BUFFER_ALIGNMENT,

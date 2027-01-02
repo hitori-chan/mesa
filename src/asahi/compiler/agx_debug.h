@@ -403,17 +403,20 @@ uint64_t agx_g15_parse_switches(const char *name, const char *str,
  * pack_float, one instruction a word as Apple's, not a field's extract,
  * conversion and scale each (agx_nir_unpack_isa_format, lower_store);
  * fields, a shader's own unpacking of such a word or of bytes by the same
- * instructions (opt_unpack_fields) */
+ * instructions (opt_unpack_fields); dot8, a packed dot product of bytes
+ * (SPIR-V's OpSDot, D3D's dot4add) in floats, not NIR's eight extracts and
+ * four integer multiplies (agx_nir_lower_dot8) */
 enum agx_g15_unpack {
    AGX_G15_UNPACK_F32 = BITFIELD_BIT(0),
    AGX_G15_UNPACK_VTX = BITFIELD_BIT(1),
    AGX_G15_UNPACK_PKF = BITFIELD_BIT(2),
    AGX_G15_UNPACK_FIELDS = BITFIELD_BIT(3),
+   AGX_G15_UNPACK_DOT8 = BITFIELD_BIT(4),
 };
 
 #define AGX_G15_UNPACK_DEFAULT                                                 \
    (AGX_G15_UNPACK_F32 | AGX_G15_UNPACK_VTX | AGX_G15_UNPACK_PKF |            \
-    AGX_G15_UNPACK_FIELDS)
+    AGX_G15_UNPACK_FIELDS | AGX_G15_UNPACK_DOT8)
 
 uint32_t agx_g15_unpack(void);
 
