@@ -2137,19 +2137,14 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
       } else {
          unsigned src_level = info->srcSubresource.mipLevel;
          unsigned dst_level = info->dstSubresource.mipLevel;
-         uint32_t block_width = src_layout->tilesize_el[src_level].width_el;
-         uint32_t block_height = src_layout->tilesize_el[src_level].height_el;
 
-         /* Twiddled images have a single "tile" sized to the entire image, so
-          * break it up so we'll fit.
+         /* Work by the largest tile of the format, which is a page, holding it
+          * unswizzled in a temporary buffer. The level's own may be larger: a
+          * small level has a square one, of two pages where the largest is
+          * wider than high. A twiddled image's is the whole image.
           */
-         if (src_layout->tiling == AIL_TILING_TWIDDLED) {
-            block_width = block_height = MIN2(block_width, 32);
-         }
-
-         /* Work tile-by-tile, holding the unswizzled tile in a temporary
-          * buffer.
-          */
+         struct ail_tile tile = ail_get_max_tile_size(src_block_B);
+         uint32_t block_width = tile.width_el, block_height = tile.height_el;
          uint64_t temp_tile[AIL_PAGESIZE / sizeof(uint64_t)];
          uint32_t temp_pitch = block_width * src_block_B;
          assert(temp_pitch * block_height <= sizeof(temp_tile));
