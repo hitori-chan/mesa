@@ -78,6 +78,69 @@ class UnswitchLoops : public testing::Test {
       return x;
    }
 
+   /* The handle of entry i of a table at a 64-bit base */
+   nir_def *handle(nir_def *i)
+   {
+      nir_def *base = nir_iadd_imm(b, nir_ishl_imm(b, nir_u2u64(b, i), 21),
+                                   0x1000000000ull);
+      return nir_bindless_image_base_agx(b, i, base);
+   }
+
+   /* A texel of the texture a handle names */
+   nir_def *read(nir_def *x, nir_def *handle)
+   {
+      nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
+
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_uint32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_vec2(b, x, nir_imm_int(b, 1)));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(b, &tex->instr);
+      return nir_channel(b, &tex->def, 0);
+   }
+
+   /* The translation reads what a handle is made of: each read must find the
+    * handle itself, not a phi or a select of two */
+   void expect_handles(const char *when)
+   {
+      nir_foreach_block(block, b->impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+
+            int i = nir_tex_instr_src_index(nir_instr_as_tex(instr),
+                                            nir_tex_src_texture_handle);
+            if (i >= 0) {
+               EXPECT_NE(nir_src_as_intrinsic(
+                            nir_instr_as_tex(instr)->src[i].src),
+                         nullptr)
+                  << when;
+            }
+         }
+      }
+   }
+
+   /* A loop left at its end, so that what it makes may be read behind it */
+   void loop_once_and(unsigned more, std::function<void()> body)
+   {
+      nir_variable *i =
+         nir_local_variable_create(b->impl, glsl_uint_type(), "i");
+      nir_store_var(b, i, nir_imm_int(b, 0), 1);
+      nir_push_loop(b);
+      {
+         body();
+         nir_def *n = nir_load_var(b, i);
+         nir_store_var(b, i, nir_iadd_imm(b, n, 1), 1);
+         nir_break_if(b, nir_uge_imm(b, n, more));
+      }
+      nir_pop_loop(b, NULL);
+   }
+
    void loop(unsigned passes, std::function<void()> body)
    {
       nir_variable *i =
@@ -127,6 +190,7 @@ class UnswitchLoops : public testing::Test {
       unsigned loops_before = loops();
       bool progress = agx_nir_unswitch_loops(b->shader);
       nir_validate_shader(b->shader, "unswitched");
+      expect_handles("unswitched");
       EXPECT_EQ(progress, loops() > loops_before);
       compare(before, shared, own, true, false);
 
@@ -142,6 +206,7 @@ class UnswitchLoops : public testing::Test {
       } while (more);
 
       nir_validate_shader(b->shader, "cleaned");
+      expect_handles("cleaned");
       compare(before, shared, own, false, progress && !random);
       return progress;
    }
@@ -344,6 +409,59 @@ TEST_F(UnswitchLoops, LeftDivergently)
    loop(9, [&] { set(0, nir_bcsel(b, flag, work(get(0), 4), get(0))); });
    outputs();
    EXPECT_FALSE(run());
+}
+
+/* A texture's handle made in the loop, which a read behind it shares
+ * (nir_opt_cse) */
+TEST_F(UnswitchLoops, Handle)
+{
+   nir_def *flag = nir_ine_imm(b, uniform(), 0);
+   nir_def *h = NULL;
+   loop_once_and(6, [&] {
+      h = handle(nir_iand_imm(b, get(1), 0xfffff));
+      nir_def *x = nir_iadd(b, get(0), read(get(0), h));
+      set(0, nir_bcsel(b, flag, work(x, 3), x));
+      set(1, nir_iadd_imm(b, get(1), 5));
+   });
+   set(2, read(get(0), h));
+   outputs();
+   EXPECT_TRUE(run());
+}
+
+/* The same of a loop unrolled, left in two places */
+TEST_F(UnswitchLoops, HandleUnrolled)
+{
+   nir_def *own = varying();
+   nir_def *h = NULL;
+   loop_once_and(2, [&] {
+      h = handle(nir_iand_imm(b, get(1), 0xfffff));
+      set(0, nir_iadd(b, get(0), read(get(0), h)));
+      nir_break_if(b, nir_ieq(b, nir_iand_imm(b, get(0), 3), own));
+      set(1, nir_iadd_imm(b, get(1), 5));
+   });
+   set(2, read(get(0), h));
+   outputs();
+
+   nir_lower_vars_to_ssa(b->shader);
+   nir_opt_copy_prop(b->shader);
+   nir_opt_dce(b->shader);
+
+   std::vector<result> before;
+   for (uint32_t d = 0; d < 4; ++d)
+      before.push_back(NirRun::run(b->impl, 0, d));
+
+   EXPECT_TRUE(nir_opt_loop_unroll(b->shader));
+   nir_validate_shader(b->shader, "unrolled");
+   EXPECT_EQ(loops(), 0u);
+   expect_handles("unrolled");
+
+   nir_opt_copy_prop(b->shader);
+   nir_opt_remove_phis(b->shader);
+   nir_opt_cse(b->shader);
+   expect_handles("cleaned");
+
+   for (uint32_t d = 0; d < 4; ++d)
+      EXPECT_EQ(before[d].outputs, NirRun::run(b->impl, 0, d).outputs) << d;
 }
 
 /* Too little of the loop */

@@ -189,6 +189,19 @@ instr_is_invariant(nir_instr *instr, nir_loop *loop)
    return invariant;
 }
 
+/* AGX's bindless handles: no values but names of what the texture instruction
+ * takes, which the backend reads off the handle's own instruction
+ */
+static bool
+def_is_handle(nir_def *def)
+{
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(def);
+
+   return intr && (intr->intrinsic == nir_intrinsic_bindless_image_agx ||
+                   intr->intrinsic == nir_intrinsic_bindless_image_base_agx ||
+                   intr->intrinsic == nir_intrinsic_bindless_sampler_agx);
+}
+
 static bool
 convert_loop_exit_for_ssa(nir_def *def, void *void_state)
 {
@@ -238,6 +251,19 @@ convert_loop_exit_for_ssa(nir_def *def, void *void_state)
       nir_block *before_loop = nir_cf_node_as_block(nir_cf_node_prev(&state->loop->cf_node));
       nir_cursor cursor = nir_after_block(before_loop);
       nir_instr_move(cursor, nir_def_instr(def));
+      return true;
+   } else if (def_is_handle(def)) {
+      /* Made again at each reader behind the loop, as a deref is. What it is
+       * made of comes before it, so the phis of that are still to come.
+       */
+      nir_foreach_use_safe(use, def) {
+         if (is_use_inside_loop(use, state->loop))
+            continue;
+
+         nir_instr *copy = nir_instr_clone(state->shader, nir_def_instr(def));
+         nir_instr_insert(nir_before_src(use), copy);
+         nir_src_rewrite(use, nir_instr_def(copy));
+      }
       return true;
    }
 
