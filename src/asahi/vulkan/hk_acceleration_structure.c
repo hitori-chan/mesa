@@ -9,8 +9,8 @@
  * G15 by default with the kernel's ray-unit features, agx_open_device;
  * ASAHI_MESA_DEBUG=nohwrt keeps Honeykrisp's), encode_g15.comp writes G15's
  * ray-intersection format instead (bvh/hk_bvh_g15.h), which the ray unit
- * walks; refit_g15.comp updates it, copy_g15.comp copies it, and its
- * serialization is not done.
+ * walks; refit_g15.comp updates it, and copy_g15.comp copies, serializes and
+ * deserializes it.
  * Under hwrt each structure takes a slot in the device's BVH heap when it is
  * made (hk_ray_heap_bind).
  */
@@ -147,7 +147,7 @@ hk_hwrt(const struct hk_device *dev)
  * walked). 131072 slots, 2 MiB: a structure and its 65536 bottom levels, as
  * dEQP-VK's largest builds make; ours, not Metal's limit (not known).
  */
-#define HK_RAY_HEAP_SLOTS 131072
+#define HK_RAY_HEAP_SLOTS HK_G15_HEAP_SLOTS
 
 struct hk_acceleration_structure {
    struct vk_acceleration_structure vk;
@@ -165,8 +165,24 @@ hk_ray_heap_va(const struct hk_device *dev)
    return dev->ray_unit.heap ? dev->ray_unit.heap->va->addr : 0;
 }
 
+/* The structure's entry, once its address is known: a top level deserialized
+ * before the bottom levels are finds their slots by it (copy_g15.comp's
+ * find_slot). Vulkan asks only that they are made and their addresses queried.
+ */
+static void
+hk_ray_heap_entry(struct hk_device *dev,
+                  const struct hk_acceleration_structure *as)
+{
+   if (!as->slot)
+      return;
+
+   uint64_t *entry = (uint64_t *)agx_bo_map(dev->ray_unit.heap) + 2 * as->slot;
+   p_atomic_set(entry, hk_g15_tree(vk_acceleration_structure_get_va(&as->vk)));
+}
+
 /* A slot for the structure. Its memory may be bound after it is made, so the
- * build and the copies write its entry (encode_g15.comp, copy_g15.comp).
+ * build and the copies write its entry (encode_g15.comp, copy_g15.comp), and
+ * the query of its address.
  */
 static VkResult
 hk_ray_heap_bind(struct hk_device *dev, struct hk_acceleration_structure *as)
@@ -183,6 +199,8 @@ hk_ray_heap_bind(struct hk_device *dev, struct hk_acceleration_structure *as)
                        "the BVH heap's %u slots are taken", HK_RAY_HEAP_SLOTS);
    }
    dev->ray_unit.live++;
+   uint32_t *top = (uint32_t *)agx_bo_map(dev->ray_unit.heap) + 4 * HK_RAY_HEAP_SLOTS;
+   p_atomic_set(top, MAX2(p_atomic_read(top), slot + 1));
    simple_mtx_unlock(&dev->ray_unit.lock);
 
    as->slot = slot;
@@ -265,8 +283,20 @@ hk_CreateAccelerationStructure2KHR(
       return result;
    }
 
+   hk_ray_heap_entry(dev, as);
    *pAccelerationStructure = hk_acceleration_structure_to_handle(as);
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+hk_GetAccelerationStructureDeviceAddressKHR(
+   VkDevice device, const VkAccelerationStructureDeviceAddressInfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VK_FROM_HANDLE(hk_acceleration_structure, as, pInfo->accelerationStructure);
+
+   hk_ray_heap_entry(dev, as);
+   return vk_acceleration_structure_get_va(&as->vk);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -296,10 +326,10 @@ hk_as_size_g15(VkGeometryTypeKHR type, uint32_t leaf_count, bool updatable)
    uint64_t n = MAX2(leaf_count, 1);
 
    if (type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
-      return HK_G15_PAD + HK_G15_INST_HEADER(n) + HK_G15_HEADER_SIZE;
+      return HK_G15_PAD + HK_G15_INST_BOTTOMS(n) + n * sizeof(struct hk_g15_bottom);
 
    uint64_t blocks = 2 * n + 3 + (updatable ? HK_G15_REFIT_BLOCKS(n) : 0);
-   return HK_G15_PAD + blocks * HK_G15_BLOCK + HK_G15_HEADER_SIZE;
+   return HK_G15_PAD + blocks * HK_G15_BLOCK + HK_G15_HEADER_ROOM;
 }
 
 static VkDeviceSize
@@ -1503,8 +1533,9 @@ hk_ray_unit_init(struct hk_device *dev)
     */
    assert(dev->ray_unit.state.scs_pages == 2150);
 
-   dev->ray_unit.heap = agx_bo_create(&dev->dev, HK_RAY_HEAP_SLOTS * 16, 0, 0,
-                                      "BVH heap");
+   /* and the slots ever taken, after the last */
+   const size_t heap_B = (HK_RAY_HEAP_SLOTS + 1) * 16;
+   dev->ray_unit.heap = agx_bo_create(&dev->dev, heap_B, 0, 0, "BVH heap");
    if (!dev->ray_unit.heap) {
       agx_bo_unreference(&dev->dev, dev->ray_unit.table);
       agx_bo_unreference(&dev->dev, dev->ray_unit.programs);
@@ -1513,7 +1544,7 @@ hk_ray_unit_init(struct hk_device *dev)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
-   memset(agx_bo_map(dev->ray_unit.heap), 0, HK_RAY_HEAP_SLOTS * 16);
+   memset(agx_bo_map(dev->ray_unit.heap), 0, heap_B);
    simple_mtx_init(&dev->ray_unit.lock, mtx_plain);
    util_idalloc_init(&dev->ray_unit.slots, 1024);
    util_idalloc_reserve(&dev->ray_unit.slots, 0);
@@ -1567,14 +1598,27 @@ hk_CmdBuildAccelerationStructuresKHR(
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 }
 
-/* G15's tree moves to the destination's 16 KiB boundary (copy_g15.comp):
- * 16 bytes an invocation, up to the destination's room for a tree
+/* A serialized structure's UUIDs, the driver's and the format's: the second
+ * covers the build and the debug flags, so the two trees' too
  */
 static void
-hk_cmd_copy_g15(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *src,
-                struct vk_acceleration_structure *dst)
+hk_bvh_uuids(const struct hk_physical_device *pdev, uint32_t uuid[8])
+{
+   memcpy(uuid, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
+   memcpy(uuid + VK_UUID_SIZE / 4, pdev->vk.properties.pipelineCacheUUID,
+          VK_UUID_SIZE);
+}
+
+/* G15's tree moves between the structures' 16 KiB boundaries or a serialized
+ * one (copy_g15.comp): 16 bytes an invocation, up to the room for a tree in the
+ * structure `as`, the destination, or the source of a serialization
+ */
+static void
+hk_cmd_copy_g15(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
+                struct vk_acceleration_structure *as, uint32_t mode)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_physical_device *pdev = hk_device_physical(dev);
    VkCommandBuffer commandBuffer = hk_cmd_buffer_to_handle(cmd);
    const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
    struct hk_meta_save save;
@@ -1589,13 +1633,15 @@ hk_cmd_copy_g15(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *src
       return;
    }
 
-   const struct hk_copy_g15_args push = {
-      .src = vk_acceleration_structure_get_va(src),
-      .dst = vk_acceleration_structure_get_va(dst),
+   struct hk_copy_g15_args push = {
+      .src = src,
+      .dst = dst,
       .heap = hk_ray_heap_va(dev),
-      .slot = container_of(dst, struct hk_acceleration_structure, vk)->slot,
+      .slot = container_of(as, struct hk_acceleration_structure, vk)->slot,
+      .mode = mode,
    };
-   uint64_t room = dst->size > HK_G15_PAD ? dst->size - HK_G15_PAD : 0;
+   hk_bvh_uuids(pdev, push.uuid);
+   uint64_t room = as->size > HK_G15_PAD ? as->size - HK_G15_PAD : 0;
 
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1603,6 +1649,15 @@ hk_cmd_copy_g15(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *src
    disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
                           0, sizeof(push), &push);
    hk_cmd_dispatch_unaligned(commandBuffer, MAX2(room / 16, 1), 1, 1);
+
+   if (mode == HK_COPY_G15_DESERIALIZE) {
+      push.mode = HK_COPY_G15_BOTTOMS;
+      vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+      disp->CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                             0, sizeof(push), &push);
+      hk_cmd_dispatch_unaligned(commandBuffer, room / HK_G15_INST_BYTES + 1, 1, 1);
+   }
+
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 }
 
@@ -1630,9 +1685,7 @@ hk_cmd_bvh_copy(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
    }
 
    struct hk_copy_args push = {.src = src, .dst = dst, .mode = mode};
-   memcpy(push.uuid, pdev->vk.properties.driverUUID, VK_UUID_SIZE);
-   memcpy(push.uuid + VK_UUID_SIZE / 4, pdev->vk.properties.pipelineCacheUUID,
-          VK_UUID_SIZE);
+   hk_bvh_uuids(pdev, push.uuid);
 
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1663,7 +1716,8 @@ hk_CmdCopyAccelerationStructureKHR(
    uint64_t src_va = vk_acceleration_structure_get_va(src);
 
    if (hk_hwrt(hk_cmd_buffer_device(cmd))) {
-      hk_cmd_copy_g15(cmd, src, dst);
+      hk_cmd_copy_g15(cmd, src_va, vk_acceleration_structure_get_va(dst), dst,
+                      HK_COPY_G15_CLONE);
       return;
    }
 
@@ -1689,6 +1743,12 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(vk_acceleration_structure, src, pInfo->src);
 
+   if (hk_hwrt(hk_cmd_buffer_device(cmd))) {
+      hk_cmd_copy_g15(cmd, vk_acceleration_structure_get_va(src),
+                      pInfo->dst.deviceAddress, src, HK_COPY_G15_SERIALIZE);
+      return;
+   }
+
    hk_cmd_bvh_copy(cmd, vk_acceleration_structure_get_va(src),
                    pInfo->dst.deviceAddress, hk_max_serialized_size(src->size),
                    0, HK_COPY_MODE_SERIALIZE);
@@ -1701,6 +1761,13 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(vk_acceleration_structure, dst, pInfo->dst);
+
+   if (hk_hwrt(hk_cmd_buffer_device(cmd))) {
+      hk_cmd_copy_g15(cmd, pInfo->src.deviceAddress,
+                      vk_acceleration_structure_get_va(dst), dst,
+                      HK_COPY_G15_DESERIALIZE);
+      return;
+   }
 
    hk_cmd_bvh_copy(cmd, pInfo->src.deviceAddress,
                    vk_acceleration_structure_get_va(dst), dst->size, 0,

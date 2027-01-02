@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: GPL-2.0-only
  */
 
-/* A G15 structure's copy (a clone or a compaction): Honeykrisp's header to
- * the destination's address, the tree from the source's 16 KiB boundary to
- * the destination's, up to the source's used end, 16 bytes an invocation.
- * The tree's offsets are relative to its start; its own address (block 1's
- * 0x90) and the header's offset to the tree are rewritten. An instance
- * leaf's bottom-level address is the bottom level's, which a copy keeps.
+/* A G15 structure's copies, 16 bytes of the tree an invocation, up to the
+ * source's used end. A clone or a compaction: Honeykrisp's header to the
+ * destination's address, the tree from the source's 16 KiB boundary to the
+ * destination's. The tree's offsets are relative to its start; its own address
+ * (block 1's 0x90) and the header's offset to the tree are rewritten. An
+ * instance leaf's bottom-level address is the bottom level's, which a clone
+ * keeps, and a deserialized structure takes from the serialized list
+ * (HK_COPY_G15_BOTTOMS, an instance an invocation, after the bytes).
  */
 
 #version 460
@@ -34,34 +36,137 @@ layout(push_constant) uniform CONSTS {
    hk_copy_g15_args args;
 };
 
+/* The serialized header's fields (vk_accel_struct_serialization_header) */
+#define SERIAL_SIZE   32
+#define SERIAL_DESER  40
+#define SERIAL_COUNT  48
+#define SERIAL_HEADER 56
+
+uint64_t
+load_u64(VOID_REF base, uint64_t offset)
+{
+   return DEREF(REF(uint64_t)(OFFSET(base, offset)));
+}
+
+void
+store_u64(VOID_REF base, uint64_t offset, uint64_t v)
+{
+   DEREF(REF(uint64_t)(OFFSET(base, offset))) = v;
+}
+
+/* The destination's header, its words for the unit and its heap entry */
+void
+place(hk_bvh_header h)
+{
+   VOID_REF tree = hk_g15_tree(args.dst);
+   h.leaf_nodes_offset = uint32_t(tree - args.dst);
+   DEREF(REF(hk_bvh_header)(args.dst)) = h;
+
+   hk_g15_unit u;
+   u.slot = args.slot;
+   u.pad = 0;
+   u.heap = args.heap;
+   DEREF(REF(hk_g15_unit)(OFFSET(args.dst, HK_G15_UNIT))) = u;
+   if (args.slot != 0)
+      DEREF(REF(uvec4)(OFFSET(args.heap, args.slot * 16))) =
+         uvec4(unpackUint2x32(uint64_t(tree)), 0, 0);
+}
+
+/* The slot of the structure at va, which may not be built yet: the one its
+ * words name if the heap agrees, else the one whose entry has its tree
+ */
+uint32_t
+find_slot(VOID_REF va)
+{
+   if (va == 0)
+      return 0;
+
+   uint64_t tree = hk_g15_tree(va);
+   uint32_t top = DEREF(INDEX(uvec4, args.heap, HK_G15_HEAP_SLOTS)).x;
+   uint32_t s = DEREF(REF(hk_g15_unit)(OFFSET(va, HK_G15_UNIT))).slot;
+   if (s != 0 && s < top && load_u64(args.heap, uint64_t(s) * 16) == tree)
+      return s;
+
+   for (s = 1; s < top; s++) {
+      if (load_u64(args.heap, uint64_t(s) * 16) == tree)
+         return s;
+   }
+   return 0;
+}
+
+void
+bottom(uint32_t i)
+{
+   if (i >= DEREF(REF(hk_bvh_header)(args.dst)).instance_count)
+      return;
+
+   VOID_REF tree = hk_g15_tree(args.dst);
+   VOID_REF list = OFFSET(tree, load_u64(tree, HK_G15_B1_HEADER) + HK_G15_HEADER_ROOM);
+   REF(hk_g15_bottom) b = INDEX(hk_g15_bottom, list, i);
+   VOID_REF leaf = OFFSET(tree, DEREF(b).leaf);
+   uint64_t va = load_u64(args.src, SERIAL_HEADER + uint64_t(i) * 8);
+
+   DEREF(b).structure = va;
+   DEREF(INDEX(uint32_t, leaf, 1)) = find_slot(va);
+   store_u64(leaf, HK_G15_INST_TREE, hk_g15_tree(va));
+}
+
 void
 main()
 {
    uint32_t i = gl_GlobalInvocationID.x;
-   VOID_REF src = hk_g15_tree(args.src);
-   VOID_REF dst = hk_g15_tree(args.dst);
-   uint64_t end = DEREF(REF(uint64_t)(OFFSET(src, HK_G15_B1_END)));
+   uint64_t o = uint64_t(i) * 16;
 
-   if (i == 0) {
+   if (args.mode == HK_COPY_G15_BOTTOMS) {
+      bottom(i);
+   } else if (args.mode == HK_COPY_G15_SERIALIZE) {
       hk_bvh_header h = DEREF(REF(hk_bvh_header)(args.src));
-      h.leaf_nodes_offset = uint32_t(dst - args.dst);
-      DEREF(REF(hk_bvh_header)(args.dst)) = h;
+      VOID_REF src = hk_g15_tree(args.src);
+      uint64_t body = SERIAL_HEADER + h.instance_count * 8;
 
-      hk_g15_unit u;
-      u.slot = args.slot;
-      u.pad = 0;
-      u.heap = args.heap;
-      DEREF(REF(hk_g15_unit)(OFFSET(args.dst, HK_G15_UNIT))) = u;
-      if (args.slot != 0)
-         DEREF(REF(uvec4)(OFFSET(args.heap, args.slot * 16))) =
-            uvec4(unpackUint2x32(uint64_t(dst)), 0, 0);
+      if (i == 0) {
+         for (uint32_t w = 0; w < 8; w++)
+            DEREF(INDEX(uint32_t, args.dst, w)) = args.uuid[w];
+         store_u64(args.dst, SERIAL_SIZE, h.serialization_size);
+         store_u64(args.dst, SERIAL_DESER, h.compacted_size);
+         store_u64(args.dst, SERIAL_COUNT, h.instance_count);
+         DEREF(REF(hk_bvh_header)(OFFSET(args.dst, body))) = h;
+      }
+
+      if (i < h.instance_count) {
+         VOID_REF list = OFFSET(src, load_u64(src, HK_G15_B1_HEADER) + HK_G15_HEADER_ROOM);
+         store_u64(args.dst, SERIAL_HEADER + uint64_t(i) * 8,
+                   DEREF(INDEX(hk_g15_bottom, list, i)).structure);
+      }
+
+      if (o >= h.compacted_size - HK_G15_PAD)
+         return;
+
+      uvec4 v = DEREF(REF(uvec4)(OFFSET(src, o)));
+      body += SIZEOF(hk_bvh_header) + o;
+      store_u64(args.dst, body, packUint2x32(v.xy));
+      store_u64(args.dst, body + 8, packUint2x32(v.zw));
+   } else {
+      bool serial = args.mode == HK_COPY_G15_DESERIALIZE;
+      VOID_REF from = serial ? OFFSET(args.src, SERIAL_HEADER +
+                                      load_u64(args.src, SERIAL_COUNT) * 8)
+                             : args.src;
+      hk_bvh_header h = DEREF(REF(hk_bvh_header)(from));
+      VOID_REF src = serial ? OFFSET(from, SIZEOF(hk_bvh_header)) : hk_g15_tree(from);
+      VOID_REF dst = hk_g15_tree(args.dst);
+
+      if (i == 0)
+         place(h);
+
+      if (o >= h.compacted_size - HK_G15_PAD)
+         return;
+
+      /* a serialized tree is 8-byte aligned */
+      uvec4 v = serial ? uvec4(unpackUint2x32(load_u64(src, o)),
+                               unpackUint2x32(load_u64(src, o + 8)))
+                       : DEREF(REF(uvec4)(OFFSET(src, o)));
+      if (i == HK_G15_B1_VA / 16)
+         v.xy = unpackUint2x32(uint64_t(dst));
+      DEREF(REF(uvec4)(OFFSET(dst, o))) = v;
    }
-
-   if (uint64_t(i) * 16 >= end)
-      return;
-
-   uvec4 v = DEREF(REF(uvec4)(OFFSET(src, i * 16)));
-   if (i == HK_G15_B1_VA / 16)
-      v.xy = unpackUint2x32(uint64_t(dst));
-   DEREF(REF(uvec4)(OFFSET(dst, i * 16))) = v;
 }

@@ -227,12 +227,12 @@ leaf_count_bound()
    return max(args.leaf_node_count, 1);
 }
 
-/* An instance leaf (two blocks), its transform and its map entry. The
- * flags are VkGeometryInstanceFlagsKHR, whose bits are Metal's instance
- * options'.
+/* An instance leaf (two blocks), its transform, its map entry and its bottom
+ * level (the k-th hk_g15_bottom). The flags are VkGeometryInstanceFlagsKHR,
+ * whose bits are Metal's instance options'.
  */
 uint32_t
-write_instance_leaf(uint32_t block, uint32_t offset)
+write_instance_leaf(uint32_t block, uint32_t offset, uint32_t k)
 {
    VOID_REF dst = OFFSET(args.output_bvh, block * HK_G15_BLOCK);
    vk_ir_instance_node src =
@@ -266,7 +266,8 @@ write_instance_leaf(uint32_t block, uint32_t offset)
    }
    DEREF(REF(vk_aabb)(OFFSET(dst, 0x40))) =
       DEREF(REF(vk_aabb)(src.base_ptr));
-   DEREF(REF(uint64_t)(OFFSET(dst, 0x58))) = hk_g15_tree(src.base_ptr);
+   DEREF(REF(uint64_t)(OFFSET(dst, HK_G15_INST_TREE))) =
+      hk_g15_tree(src.base_ptr);
    DEREF(INDEX(uint32_t, dst, 0x60 / 4)) = src.instance_id;
    DEREF(INDEX(uint32_t, dst, 0x64 / 4)) =
       src.custom_instance_and_mask & 0xffffffu;
@@ -278,6 +279,13 @@ write_instance_leaf(uint32_t block, uint32_t offset)
    DEREF(INDEX(uint32_t, map, 1)) = 0;
    DEREF(INDEX(uint32_t, map, 2)) = 1;
    DEREF(INDEX(uint32_t, map, 3)) = 0;
+
+   hk_g15_bottom bottom;
+   bottom.structure = src.base_ptr;
+   bottom.leaf = entry;
+   bottom.pad = 0;
+   DEREF(INDEX(hk_g15_bottom,
+               OFFSET(args.output_bvh, HK_G15_INST_BOTTOMS(n)), k)) = bottom;
    return HK_G15_LEAF_INSTANCE;
 }
 
@@ -561,9 +569,13 @@ encode_node(uint32_t ir_offset, uint32_t block, uint32_t level,
                      : leaves == 8 ? (7u | (7u << 3))
                                    : (inner | (leaves << 3));
    uint32_t type = HK_G15_LEAF_NONE;
+   uint32_t bottom = 0;
+   if (instances() && leaves > 0)
+      bottom = atomicAdd(DEREF(state).bottoms, leaves);
    for (uint32_t i = inner; i < n; i++) {
       uint32_t at = (base + inner) * HK_G15_BLOCK + (i - inner) * es;
-      uint32_t t = instances() ? write_instance_leaf(at / HK_G15_BLOCK, sorted[i])
+      uint32_t t = instances() ? write_instance_leaf(at / HK_G15_BLOCK, sorted[i],
+                                                       bottom + i - inner)
                    : aabbs()   ? write_box_leaf(at, sorted[i])
                                : write_leaf(at / HK_G15_BLOCK, sorted[i]);
       type = type == HK_G15_LEAF_NONE ? t : type == t ? t : HK_G15_LEAF_MIXED;
@@ -664,7 +676,7 @@ finish()
     * geometries) 0, which the unit does not read
     */
    VOID_REF h = OFFSET(args.output_bvh, hdr);
-   for (uint32_t i = 0; i < HK_G15_HEADER_SIZE / 4; i++)
+   for (uint32_t i = 0; i < HK_G15_HEADER_ROOM / 4; i++)
       DEREF(INDEX(uint32_t, h, i)) = 0;
    /* with pairs, the builder's count before the pairing is the triangles' */
    uint32_t leaves = DEREF(args.header).active_leaf_count;
@@ -678,13 +690,16 @@ finish()
    /* Honeykrisp's header: a copy places the tree at the next 16 KiB
     * boundary of its destination, so a compacted structure keeps the pad
     */
-   uint64_t size = HK_G15_PAD + hdr + HK_G15_HEADER_SIZE;
+   uint32_t bottoms = inst ? DEREF(state).bottoms : 0;
+   uint64_t size = HK_G15_PAD + hdr + HK_G15_HEADER_ROOM +
+                   uint64_t(bottoms) * SIZEOF(hk_g15_bottom);
    hk_bvh_header hk;
    hk.bounds = bounds;
    hk.compacted_size = size;
-   hk.instance_count = inst ? args.leaf_node_count : 0;
+   hk.instance_count = bottoms;
    hk.serialization_size = SIZEOF(vk_accel_struct_serialization_header) +
-                           hk.instance_count * 8 + size;
+                           hk.instance_count * 8 + SIZEOF(hk_bvh_header) +
+                           (size - HK_G15_PAD);
    hk.leaf_nodes_offset =
       uint32_t(args.output_bvh - uint64_t(args.output_header));
    hk.copy_dispatch_size[0] =

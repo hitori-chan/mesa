@@ -31,14 +31,21 @@
 #define HK_G15_FIRST_BLOCK 3
 #define HK_G15_FANOUT      8
 #define HK_G15_HEADER_SIZE 0xb8
+/* its room in a structure, whose size is a multiple of a copy's 16 bytes */
+#define HK_G15_HEADER_ROOM 0xc0
 #define HK_G15_ALIGN       16384
 
 /* After Honeykrisp's header, the ray unit's words: the structure's slot in
  * the device's BVH heap, 0 for none (intersect_ray's and update_bvh's B), and
  * the heap's address (their A). The build and the copies write them and the
  * slot's entry in the heap, {the tree's address, 0}; a query reads them, and
- * an instance leaf holds its bottom level's slot.
+ * an instance leaf holds its bottom level's slot. The entry is there before
+ * the build too, from when the application has the structure's address
+ * (hk_ray_heap_entry): a top level may be deserialized before its bottom
+ * levels, which it finds by their trees' addresses in the heap. After the
+ * slots' entries the heap holds the slots ever taken, the search's bound.
  */
+#define HK_G15_HEAP_SLOTS 131072
 struct hk_g15_unit {
    uint32_t slot;
    uint32_t pad;
@@ -157,13 +164,28 @@ struct hk_g15_unit {
 /* An instance structure of n leaves keeps the object-to-world transforms
  * (48 bytes an instance, by columns) and the instance map (16 bytes an
  * instance) after the most blocks its tree can take (every leaf entry two
- * blocks), then Metal's header
+ * blocks), then Metal's header, then our own list of the instances' bottom
+ * levels (hk_g15_bottom), past the end that block 1 gives, for serialization
  */
 #define HK_G15_INST_TRANSFORMS(n) ((3 * (n) + 4) * HK_G15_BLOCK)
 #define HK_G15_INST_MAP(n)        (HK_G15_INST_TRANSFORMS(n) + 48 * (n))
 #define HK_G15_INST_HEADER(n)                                                  \
    ((HK_G15_INST_MAP(n) + 16 * (n) + HK_G15_BLOCK - 1) / HK_G15_BLOCK *        \
     HK_G15_BLOCK)
+#define HK_G15_INST_BOTTOMS(n) (HK_G15_INST_HEADER(n) + HK_G15_HEADER_ROOM)
+
+/* An instance with a leaf, in the order the encoder wrote the leaves: its
+ * bottom level's address as the application knows it (the leaf has the tree's
+ * alone, 16 KiB aligned) and its leaf's offset in the tree
+ */
+struct hk_g15_bottom {
+   uint64_t structure;
+   uint32_t leaf;
+   uint32_t pad;
+};
+
+/* The least of a tree an instance takes */
+#define HK_G15_INST_BYTES (3 * HK_G15_BLOCK + 48 + 16 + 16)
 
 /* Leaf entry types (the entry's first byte, also the node's word 7 bits
  * 15-8 when all its leaf entries share it)
@@ -174,6 +196,11 @@ struct hk_g15_unit {
 #define HK_G15_LEAF_MIXED       0x5f
 #define HK_G15_LEAF_BOX         0x18
 #define HK_G15_LEAF_INSTANCE    0x1a
+
+/* An instance leaf's bottom-level tree, its address (the leaf's word 1 is the
+ * bottom level's slot)
+ */
+#define HK_G15_INST_TREE 0x58
 
 /* Block 1 (0x40 to 0xbf) */
 /* 0x0100f032 | leaves << 28 (generation 1; 0 boxes, 2 quads, 8 instances),
@@ -203,7 +230,7 @@ struct hk_g15_encode_state {
    uint32_t blocks;
    uint32_t nodes;
    uint32_t depth;
-   uint32_t pad;
+   uint32_t bottoms; /* the hk_g15_bottoms written */
    uint32_t count[HK_G15_MAX_LEVELS];
    uint32_t dispatch[HK_G15_MAX_LEVELS][3];
 };
@@ -264,14 +291,25 @@ struct hk_encode_g15_group_args {
 };
 
 /* A copy: the structures' addresses, Honeykrisp's headers, and the
- * destination's hk_g15_unit
+ * destination's hk_g15_unit. A serialized structure is the common header
+ * (vk_accel_struct_serialization_header), the bottom levels' addresses, then
+ * Honeykrisp's header and the tree without the alignment before it. To
+ * deserialize one takes two passes, the bytes and then the instance leaves,
+ * which point at the bottom levels in the serialized list.
  */
+#define HK_COPY_G15_CLONE       0
+#define HK_COPY_G15_SERIALIZE   1
+#define HK_COPY_G15_DESERIALIZE 2
+#define HK_COPY_G15_BOTTOMS     3
+
 struct hk_copy_g15_args {
    VOID_REF src;
    VOID_REF dst;
    uint64_t heap;
    uint32_t slot;
-   uint32_t pad;
+   uint32_t mode;
+   /* the serialized header's two UUIDs */
+   uint32_t uuid[8];
 };
 
 /* An updatable bottom level's refit (refit_g15.comp). The build keeps a
@@ -323,6 +361,7 @@ TYPE(hk_g15_refit_node, 4);
 TYPE(hk_refit_g15, 8);
 TYPE(hk_g15_unit, 8);
 TYPE(hk_encode_g15_args, 8);
+TYPE(hk_g15_bottom, 8);
 #endif
 
 #endif
