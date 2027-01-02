@@ -170,6 +170,10 @@ struct hk_device {
     * API, was ever made (hk_queue_check_status) */
    uint32_t shows;
 
+   /* When a queue was first told that work of its own was lost to another's
+    * fault, which the device outlived (os_time_get_nano), 0 if none was */
+   int64_t lost_other_ns;
+
    struct agxdecode_ctx *decode_ctx;
 
    struct hk_descriptor_table occlusion_queries;

@@ -31,6 +31,7 @@
 #include "compiler/nir/nir_builder.h"
 
 #include "drm-uapi/asahi_drm.h"
+#include "util/log.h"
 #include "util/os_time.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
@@ -773,24 +774,45 @@ hk_query_is_available(struct hk_device *dev, struct hk_query_pool *pool,
    }
 }
 
-#define HK_QUERY_TIMEOUT 2000000000ull
+/* How long a wait goes on for a query that may be lost */
+#define HK_QUERY_TIMEOUT_NS 10000000000ll
 
 static VkResult
 hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
                             uint32_t query)
 {
-   uint64_t abs_timeout_ns = os_time_get_absolute_timeout(HK_QUERY_TIMEOUT);
+   const int64_t start_ns = os_time_get_nano();
 
-   while (os_time_get_nano() < abs_timeout_ns) {
-      if (hk_query_is_available(dev, pool, query))
-         return VK_SUCCESS;
-
+   /* A query may take any time, behind a long job or a semaphore that the
+    * application signals later: only a lost device ends the wait.
+    */
+   while (!hk_query_is_available(dev, pool, query)) {
       VkResult status = vk_device_check_status(&dev->vk);
       if (status != VK_SUCCESS)
          return status;
+
+      const int64_t now_ns = os_time_get_nano();
+      const int64_t lost_ns = p_atomic_read(&dev->lost_other_ns);
+
+      /* But on a device that outlived a loss (hk_queue_check_status), or whose
+       * kernel can't tell of one, the query may never come.
+       */
+      if ((lost_ns || !agx_tells_lost_work(&dev->dev)) &&
+          now_ns - MAX2(start_ns, lost_ns) >= HK_QUERY_TIMEOUT_NS) {
+         const char *why =
+            lost_ns ? "a query did not come in 10 s, after a GPU reset lost work"
+                    : "a query did not come in 10 s";
+
+         /* A release build's vk_log reaches debug messengers alone */
+         mesa_loge("hk: %s: the device is lost", why);
+         return vk_device_set_lost(&dev->vk, "%s", why);
+      }
+
+      /* An eighth of the time so far, which a short wait does not notice */
+      os_time_sleep(MIN2((now_ns - start_ns) / 8000, 1000));
    }
 
-   return vk_device_set_lost(&dev->vk, "query timeout");
+   return VK_SUCCESS;
 }
 
 static void

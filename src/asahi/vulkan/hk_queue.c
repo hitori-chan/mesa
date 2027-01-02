@@ -2564,6 +2564,8 @@ hk_queue_check_status(struct hk_device *dev, struct hk_queue *queue)
    bool shows = p_atomic_read(&dev->shows);
 
    if (!p_atomic_xchg(&queue->lost_other_logged, 1)) {
+      p_atomic_set(&dev->lost_other_ns, os_time_get_nano());
+
       if (shows)
          mesa_logw("hk: the GPU was reset: work was lost");
       else
