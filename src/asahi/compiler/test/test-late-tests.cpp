@@ -8,6 +8,7 @@
 #include "compiler/nir/nir_builder.h"
 extern "C" {
 #include "agx_compile.h"
+bool agx_nir_lower_frag_sidefx(nir_shader *s);
 }
 
 #include <gtest/gtest.h>
@@ -237,4 +238,32 @@ TEST_F(LateTests, WritesDepth)
    kill();
    read();
    EXPECT_EQ(lowered(), "rkr");
+}
+
+/* A shader with side effects writes its depth, by whether the draw's depth
+ * test is NEVER. The divergence analysis, which passes run before the value
+ * becomes a load of the root table, aborts on an intrinsic it does not know. */
+TEST_F(LateTests, TheDrawsDepthTestIsUniform)
+{
+   nir_store_global(&b, nir_imm_int(&b, 1), nir_imm_int64(&b, 0x1000));
+   b.shader->info.writes_memory = true;
+
+   ASSERT_TRUE(agx_nir_lower_frag_sidefx(b.shader));
+   nir_divergence_analysis(b.shader);
+
+   unsigned found = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+            if (intr->intrinsic == nir_intrinsic_load_depth_never_agx) {
+               EXPECT_FALSE(intr->def.divergent);
+               ++found;
+            }
+         }
+      }
+   }
+
+   EXPECT_EQ(found, 1u);
 }
