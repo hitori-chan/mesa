@@ -3055,11 +3055,29 @@ load_primdata(nir_builder *b, struct hk_primdata data, nir_def *offset,
       .align_mul = 4);
 }
 
-/* The user's per-primitive inputs a shader reads, by slot from VAR0 on */
+/* The per-primitive inputs a shader reads that a hardware mesh draw has in
+ * memory: the user's, by slot from VAR0 on, then the primitive's ID */
+#define HK_PRIMDATA_ID    32
+#define HK_PRIMDATA_SLOTS 33
+
 struct hk_primitive_inputs {
-   uint8_t components[32];
-   nir_def *value[32];
+   uint8_t components[HK_PRIMDATA_SLOTS];
+   nir_def *value[HK_PRIMDATA_SLOTS];
 };
+
+static unsigned
+primdata_slot(gl_varying_slot location)
+{
+   return location == VARYING_SLOT_PRIMITIVE_ID ? HK_PRIMDATA_ID
+                                                : location - VARYING_SLOT_VAR0;
+}
+
+static gl_varying_slot
+primdata_location(unsigned slot)
+{
+   return slot == HK_PRIMDATA_ID ? VARYING_SLOT_PRIMITIVE_ID
+                                 : VARYING_SLOT_VAR0 + slot;
+}
 
 static bool
 is_primdata_input(nir_intrinsic_instr *intr)
@@ -3069,8 +3087,9 @@ is_primdata_input(nir_intrinsic_instr *intr)
       return false;
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-   return sem.location >= VARYING_SLOT_VAR0 &&
-          sem.location + sem.num_slots <= VARYING_SLOT_VAR0 + 32;
+   return sem.location == VARYING_SLOT_PRIMITIVE_ID ||
+          (sem.location >= VARYING_SLOT_VAR0 &&
+           sem.location + sem.num_slots <= VARYING_SLOT_VAR0 + 32);
 }
 
 static bool
@@ -3080,8 +3099,8 @@ gather_per_primitive_input(nir_builder *b, nir_intrinsic_instr *intr,
    struct hk_primitive_inputs *in = data;
 
    if (is_primdata_input(intr) && nir_src_is_const(intr->src[0])) {
-      unsigned slot = nir_intrinsic_io_semantics(intr).location -
-                      VARYING_SLOT_VAR0 + nir_src_as_uint(intr->src[0]);
+      unsigned slot = primdata_slot(nir_intrinsic_io_semantics(intr).location) +
+                      nir_src_as_uint(intr->src[0]);
 
       in->components[slot] =
          MAX2(in->components[slot],
@@ -3107,7 +3126,7 @@ lower_per_primitive_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (in && is_primdata_input(intr)) {
       if (nir_src_is_const(intr->src[0])) {
          unsigned slot =
-            sem.location - VARYING_SLOT_VAR0 + nir_src_as_uint(intr->src[0]);
+            primdata_slot(sem.location) + nir_src_as_uint(intr->src[0]);
 
          nir_def_replace(&intr->def, nir_channels(b, in->value[slot],
                                                   nir_component_mask(n) << c));
@@ -3145,11 +3164,22 @@ lower_per_primitive_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static bool
+find_flat_primitive_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic == nir_intrinsic_load_input &&
+       nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_PRIMITIVE_ID)
+      *(bool *)data = true;
+
+   return false;
+}
+
 /*
  * A mesh shader's per-primitive outputs reach the rasterizer on every corner
  * (poly_nir_lower_mesh.c), so they read as flat inputs. Where the draw runs in
- * G15's mesh hardware the user's are in memory instead: this shader may meet
- * either, and finds out once, at its start, where it takes all it reads.
+ * G15's mesh hardware the user's and the primitive's ID are in memory instead:
+ * this shader may meet either, and finds out once, at its start, where it takes
+ * all it reads.
  */
 static bool
 hk_lower_per_primitive_inputs(nir_shader *nir, bool g15)
@@ -3180,7 +3210,7 @@ hk_lower_per_primitive_inputs(nir_shader *nir, bool g15)
       }
 
       in.value[i] = load_primdata(
-         b, data, load_uvs_index(b, VARYING_SLOT_VAR0 + i), in.components[i]);
+         b, data, load_uvs_index(b, primdata_location(i)), in.components[i]);
    }
 
    if (nif) {
@@ -3189,11 +3219,11 @@ hk_lower_per_primitive_inputs(nir_shader *nir, bool g15)
 
       for (unsigned i = 0; i < ARRAY_SIZE(in.components); ++i) {
          if (in.components[i]) {
-            flat[i] = nir_load_input(
-               b, in.components[i], 32, nir_imm_int(b, 0),
-               .dest_type = nir_type_uint32,
-               .io_semantics = {.location = VARYING_SLOT_VAR0 + i,
-                                .num_slots = 1});
+            flat[i] =
+               nir_load_input(b, in.components[i], 32, nir_imm_int(b, 0),
+                              .dest_type = nir_type_uint32,
+                              .io_semantics = {.location = primdata_location(i),
+                                               .num_slots = 1});
          }
       }
 
@@ -3831,6 +3861,8 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
       shader->info.vs.accesses_images = hk_accesses_images(nir);
    } else if (sw_stage == MESA_SHADER_FRAGMENT) {
       bool g15 = dev->dev.params.gpu_generation >= 15;
+      nir_shader_intrinsics_pass(nir, find_flat_primitive_id, nir_metadata_all,
+                                 &shader->info.fs.flat_primitive_id);
       NIR_PASS(_, nir, hk_lower_per_primitive_inputs, g15);
 
       shader->info.fs.writes_memory = nir->info.writes_memory;

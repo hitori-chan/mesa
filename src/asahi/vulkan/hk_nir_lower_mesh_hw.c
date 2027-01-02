@@ -48,9 +48,12 @@
  * (emit_task_workgroup). The hardware's own object stage is not taken: mesh
  * workgroups read zeros for its payload in passes rendered in parts.
  *
- * Not covered, so drawn as compute: the primitive's ID, layer, viewport and
- * culling, cull distances, outputs other than 32-bit, more than Metal's 256
- * vertices or 512 primitives, threadgroup memory past 32 KiB.
+ * A triangle that the shader culls, or whose vertices are all behind one of its
+ * cull distances, keeps its place with three equal indices: it has no area.
+ *
+ * Not covered, so drawn as compute: the primitive's layer and viewport, culled
+ * points and lines, outputs other than 32-bit, more than Metal's 256 vertices
+ * or 512 primitives, threadgroup memory past 32 KiB.
  */
 
 static nir_def *
@@ -164,6 +167,11 @@ struct mesh_hw_state {
    unsigned vpp;
    unsigned idx_base, vtx_base;
 
+   /* A byte per primitive, not 0 for a culled one: the shader's own flags
+    * (user_cull), the cull distances' too */
+   unsigned cull_base, cull_distances;
+   bool user_cull;
+
    /* A slot's array in vertices: max_vertices, 16 B aligned */
    unsigned vtx_stride;
    bool points, single_vary, psiz_written, unsupported;
@@ -171,6 +179,7 @@ struct mesh_hw_state {
    /* The user's per-primitive outputs, whose dwords lie at info->prim_offset of
     * a primitive's in the memory the hardware allocates */
    uint32_t prim_outputs;
+   bool prim_id;
    nir_variable *vertex_count, *primitive_count;
 
    /* The workgroup's ID in its grid (emit_workgroup_id), with a task shader
@@ -197,9 +206,10 @@ gather_components(struct mesh_hw_state *s, nir_intrinsic_instr *intr,
    }
 }
 
-/* The user's 32-bit per-primitive outputs. The layer, the viewport, the
- * primitive's ID and its culling are the rasterizer's or the primitive's own:
- * how the hardware takes them is not known. */
+/* The user's 32-bit per-primitive outputs, the primitive's ID, which only the
+ * fragment shader reads, and its culling. The layer and the viewport are the
+ * rasterizer's: Metal's compiler has a uvst kind for them that no capture shows
+ * (mesh.md). */
 static void
 gather_primitive_output(struct mesh_hw_state *s, nir_intrinsic_instr *intr)
 {
@@ -210,6 +220,16 @@ gather_primitive_output(struct mesh_hw_state *s, nir_intrinsic_instr *intr)
 
    if (sem.location == VARYING_SLOT_PRIMITIVE_INDICES)
       return;
+
+   if (sem.location == VARYING_SLOT_CULL_PRIMITIVE && bit_size == 32) {
+      s->user_cull = true;
+      return;
+   }
+
+   if (sem.location == VARYING_SLOT_PRIMITIVE_ID && bit_size == 32) {
+      s->prim_id = true;
+      return;
+   }
 
    if (bit_size != 32 || sem.location < VARYING_SLOT_VAR0 ||
        sem.location + sem.num_slots > 64) {
@@ -290,6 +310,7 @@ layout_primitives(struct mesh_hw_state *s)
       s->components[VARYING_SLOT_VAR0 + i] = 0;
    }
 
+   s->info->prim_id_offset = s->prim_id ? n++ : HK_MESH_HW_NO_PRIM_OUTPUT;
    s->info->prim_dwords = n;
    s->components[AGX_VARYING_SLOT_PRIMDATA] = n ? 1 : 0;
 }
@@ -470,7 +491,9 @@ lower_primitive_output(nir_builder *b, nir_intrinsic_instr *intr,
    }
 
    dw = nir_iadd_imm(b, dw,
-                     info->prim_offset[loc - VARYING_SLOT_VAR0] +
+                     (loc == VARYING_SLOT_PRIMITIVE_ID
+                         ? info->prim_id_offset
+                         : info->prim_offset[loc - VARYING_SLOT_VAR0]) +
                         nir_intrinsic_component(intr));
 
    nir_def *addr =
@@ -521,6 +544,39 @@ lower_indices(nir_builder *b, nir_intrinsic_instr *intr,
    }
 }
 
+static nir_def *
+load_culled(nir_builder *b, struct mesh_hw_state *s, nir_def *primitive)
+{
+   return nir_ine_imm(
+      b,
+      nir_load_shared(b, 1, 8, nir_iadd_imm(b, primitive, s->cull_base),
+                      .align_mul = 1),
+      0);
+}
+
+static void
+store_culled(nir_builder *b, struct mesh_hw_state *s, nir_def *primitive,
+             nir_def *culled)
+{
+   nir_store_shared(b, nir_b2i8(b, culled),
+                    nir_iadd_imm(b, primitive, s->cull_base), .align_mul = 1);
+}
+
+static void
+lower_cull_primitive(nir_builder *b, nir_intrinsic_instr *intr,
+                     struct mesh_hw_state *s)
+{
+   bool store = intr->intrinsic == nir_intrinsic_store_per_primitive_output;
+   nir_def *primitive = nir_u2u32(b, intr->src[store ? 1 : 0].ssa);
+
+   if (store) {
+      store_culled(b, s, primitive, nir_ine_imm(b, intr->src[0].ssa, 0));
+   } else {
+      nir_def_rewrite_uses(&intr->def,
+                           nir_b2b32(b, load_culled(b, s, primitive)));
+   }
+}
+
 static bool
 lower_mesh(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -537,11 +593,17 @@ lower_mesh(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
    case nir_intrinsic_store_per_primitive_output:
    case nir_intrinsic_load_per_primitive_output:
-      if (nir_intrinsic_io_semantics(intr).location ==
-          VARYING_SLOT_PRIMITIVE_INDICES)
+      switch (nir_intrinsic_io_semantics(intr).location) {
+      case VARYING_SLOT_PRIMITIVE_INDICES:
          lower_indices(b, intr, s);
-      else
+         break;
+      case VARYING_SLOT_CULL_PRIMITIVE:
+         lower_cull_primitive(b, intr, s);
+         break;
+      default:
          lower_primitive_output(b, intr, s);
+         break;
+      }
 
       nir_instr_remove(&intr->instr);
       return true;
@@ -771,6 +833,82 @@ emit_workgroup_id(nir_function_impl *impl, struct mesh_hw_state *s)
    nir_index_ssa_defs(impl);
 }
 
+static void
+shared_barrier(nir_builder *b)
+{
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+}
+
+/*
+ * The triangles that a cull distance culls, a triangle a thread: all three
+ * vertices' are negative or NaN (agx_nir_lower_cull_distance_vs's test). Those
+ * past the count are undefined and not read again, so the indices are clamped
+ * to the memory alone. The distances follow the clip distances in their
+ * varyings.
+ */
+static void
+emit_cull_distances(nir_builder *b, struct mesh_hw_state *s)
+{
+   const uint16_t *wg = b->shader->info.workgroup_size;
+   nir_variable *var =
+      nir_local_variable_create(b->impl, glsl_uint_type(), NULL);
+
+   nir_store_var(b, var, nir_load_local_invocation_index(b), 1);
+   nir_push_loop(b);
+   {
+      nir_def *primitive = nir_load_var(b, var);
+      nir_break_if(b, nir_uge_imm(b, primitive, s->info->max_primitives));
+
+      nir_def *vertex[3];
+      for (unsigned k = 0; k < 3; ++k) {
+         nir_def *addr =
+            nir_iadd_imm(b, nir_imul_imm(b, primitive, 3), s->idx_base + k);
+
+         vertex[k] = nir_umin_imm(
+            b, nir_u2u32(b, nir_load_shared(b, 1, 8, addr, .align_mul = 1)),
+            s->info->max_vertices - 1);
+      }
+
+      nir_def *culled =
+         s->user_cull ? load_culled(b, s, primitive) : nir_imm_false(b);
+
+      for (unsigned i = 0; i < s->cull_distances; ++i) {
+         unsigned c = b->shader->info.clip_distance_array_size + i;
+         nir_io_semantics sem = {
+            .location = VARYING_SLOT_CLIP_DIST0 + c / 4,
+            .num_slots = 1,
+         };
+
+         /* One that the shader never writes has no place */
+         if (c % 4 >= s->components[sem.location])
+            continue;
+
+         nir_def *index = uvs_index(b, s, sem, c % 4, nir_imm_intN_t(b, 0, 16));
+         nir_def *behind = nir_imm_true(b);
+
+         for (unsigned k = 0; k < 3; ++k) {
+            nir_def *d =
+               nir_load_shared(b, 1, 32, vertex_address(b, s, index, vertex[k]),
+                               .align_mul = 4);
+
+            behind = nir_iand(b, behind, nir_inot(b, nir_fge_imm(b, d, 0.0)));
+         }
+
+         culled = nir_ior(b, culled, behind);
+      }
+
+      store_culled(b, s, primitive, culled);
+      nir_store_var(b, var, nir_iadd_imm(b, primitive, wg[0] * wg[1] * wg[2]),
+                    1);
+   }
+   nir_pop_loop(b, NULL);
+
+   shared_barrier(b);
+}
+
 /* Apple's agc.mesh.write_uvb (mesh.md), on SIMD group 0 */
 static void
 emit_epilogue(nir_builder *b, struct mesh_hw_state *s)
@@ -778,10 +916,10 @@ emit_epilogue(nir_builder *b, struct mesh_hw_state *s)
    const struct hk_mesh_hw_info *info = s->info;
    const struct agx_unlinked_uvs_layout *uvs = s->uvs;
 
-   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
-               .memory_scope = SCOPE_WORKGROUP,
-               .memory_semantics = NIR_MEMORY_ACQ_REL,
-               .memory_modes = nir_var_mem_shared);
+   shared_barrier(b);
+
+   if (s->cull_distances)
+      emit_cull_distances(b, s);
 
    nir_push_if(b, nir_ieq_imm(b, nir_load_subgroup_id(b), 0));
    {
@@ -812,7 +950,8 @@ emit_epilogue(nir_builder *b, struct mesh_hw_state *s)
       unsigned vtx_chunks = DIV_ROUND_UP(info->max_vertices, lanes);
 
       /* Each lane's dword of indices: clamped to the vertices, the bytes past
-       * the count zeroed, as Apple's epilogue */
+       * the count zeroed, as Apple's epilogue, and those of a culled triangle,
+       * of which a dword meets two */
       for (unsigned c = 0; c < idx_chunks; ++c) {
          nir_def *d = nir_iadd_imm(b, lane, lanes * c);
 
@@ -821,10 +960,27 @@ emit_epilogue(nir_builder *b, struct mesh_hw_state *s)
             nir_def *addr = nir_iadd_imm(b, nir_imul_imm(b, d, 4), s->idx_base);
             nir_def *w = nir_load_shared(b, 1, 32, addr, .align_mul = 4);
             nir_def *out = nir_imm_int(b, 0);
+            nir_def *first = NULL, *culled[2];
+
+            if (info->culls) {
+               first = nir_udiv_imm(b, nir_imul_imm(b, d, 4), 3);
+
+               for (unsigned i = 0; i < 2; ++i)
+                  culled[i] = load_culled(b, s, nir_iadd_imm(b, first, i));
+            }
 
             for (unsigned k = 0; k < 4; ++k) {
                nir_def *index = nir_ubitfield_extract_imm(b, w, 8 * k, 8);
                nir_def *corner = nir_iadd_imm(b, nir_imul_imm(b, d, 4), k);
+
+               if (info->culls) {
+                  nir_def *in_first = nir_ult(
+                     b, corner, nir_iadd_imm(b, nir_imul_imm(b, first, 3), 3));
+
+                  index =
+                     nir_bcsel(b, nir_bcsel(b, in_first, culled[0], culled[1]),
+                               nir_imm_int(b, 0), index);
+               }
 
                index = nir_bcsel(b, nir_ult(b, corner, nidx),
                                  nir_umin(b, index, last), nir_imm_int(b, 0));
@@ -957,18 +1113,22 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
    if (!info->max_vertices || !info->max_primitives ||
        info->max_vertices > HK_MESH_HW_MAX_VERTICES ||
        info->max_primitives > HK_MESH_HW_MAX_PRIMITIVES ||
-       nir->info.cull_distance_array_size || nir->info.workgroup_size_variable)
+       nir->info.workgroup_size_variable)
       return false;
 
    nir_shader_intrinsics_pass(nir, gather, nir_metadata_all, &s);
-   if (s.unsupported)
+   s.cull_distances = nir->info.cull_distance_array_size;
+   info->culls = s.user_cull || s.cull_distances;
+   if (s.unsupported || (info->culls && prim != MESA_PRIM_TRIANGLES))
       return false;
 
    layout_primitives(&s);
    layout_uvs(nir, &s);
 
    s.idx_base = align(nir->info.shared_size, 16);
-   s.vtx_base = s.idx_base + align(info->max_primitives * s.vpp, 16);
+   s.cull_base = s.idx_base + align(info->max_primitives * s.vpp, 16);
+   s.vtx_base =
+      s.cull_base + (info->culls ? align(info->max_primitives + 1, 16) : 0);
    s.vtx_stride = align(info->max_vertices, 4);
    unsigned shared_B = s.vtx_base + uvs->size * s.vtx_stride * 4;
 
@@ -1000,6 +1160,9 @@ hk_nir_lower_mesh_hw(nir_shader *nir, bool task, struct hk_mesh_hw_info *info,
    emit_epilogue(&b, &s);
 
    nir->info.shared_size = shared_B;
+
+   /* Culled above: no fragment shader discards for them */
+   nir->info.cull_distance_array_size = 0;
 
    /* A compute-form program */
    nir->info.stage = MESA_SHADER_COMPUTE;

@@ -2816,12 +2816,17 @@ hk_flush_shaders(struct hk_cmd_buffer *cmd)
    }
 
    if (gfx->shaders[MESA_SHADER_MESH] && gfx->mesh_hw) {
-      const uint8_t *offset = hk_mesh_hw_info(gfx)->prim_offset;
+      const struct hk_mesh_hw_info *mi = hk_mesh_hw_info(gfx);
 
       for (unsigned i = 0; i < 32; ++i) {
-         if (offset[i] != HK_MESH_HW_NO_PRIM_OUTPUT)
-            desc->root.draw.uvs_index[VARYING_SLOT_VAR0 + i] = offset[i];
+         if (mi->prim_offset[i] != HK_MESH_HW_NO_PRIM_OUTPUT)
+            desc->root.draw.uvs_index[VARYING_SLOT_VAR0 + i] =
+               mi->prim_offset[i];
       }
+
+      if (mi->prim_id_offset != HK_MESH_HW_NO_PRIM_OUTPUT)
+         desc->root.draw.uvs_index[VARYING_SLOT_PRIMITIVE_ID] =
+            mi->prim_id_offset;
    }
 }
 
@@ -5188,9 +5193,10 @@ hk_mesh_conservative(struct hk_cmd_buffer *cmd)
  * its variants compiled (a mesh shader the path covers, unless
  * HK_PERFTEST=swmesh), and none of what it does not cover:
  * conservative rasterization (the compute path's rasterization shader widens
- * the triangles), multiview (the view count is presumably the state's third
- * word, not verified) and the queries the compute path counts after its mesh
- * stage (hk_mesh_queries).
+ * the triangles), culled triangles drawn as lines or points, a primitive's ID
+ * read by a fragment shader compiled apart, multiview (the view count is
+ * presumably the state's third word, not verified) and the queries the compute
+ * path counts after its mesh stage (hk_mesh_queries).
  */
 static bool
 hk_mesh_hw_usable(struct hk_cmd_buffer *cmd)
@@ -5206,6 +5212,24 @@ hk_mesh_hw_usable(struct hk_cmd_buffer *cmd)
       return false;
 
    if (hk_mesh_conservative(cmd) || gfx->render.view_mask)
+      return false;
+
+   const struct hk_mesh_hw_info *mi =
+      &mesh->variants[HK_MESH_VARIANT_HW].info.mesh_hw;
+
+   /* A culled triangle still has its edges and corners */
+   if (mi->culls &&
+       cmd->vk.dynamic_graphics_state.rs.polygon_mode != VK_POLYGON_MODE_FILL)
+      return false;
+
+   /* The hardware's ID of a primitive is where its data is, the shader's one in
+    * that data. A shader object or a pipeline library's fragment shader reads
+    * the first, which serves every other stage in front of it: testing for the
+    * data would cost those draws. */
+   const struct hk_shader *fs =
+      hk_main_fs_variant(gfx->shaders[MESA_SHADER_FRAGMENT]);
+   if (mi->prim_id_offset != HK_MESH_HW_NO_PRIM_OUTPUT && fs &&
+       fs->info.fs.flat_primitive_id)
       return false;
 
    const VkQueryPipelineStatisticFlags counted =
@@ -7087,13 +7111,14 @@ hk_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_grid grid)
        (grid.count[0] == 0 || grid.count[1] == 0 || grid.count[2] == 0))
       return;
 
-   perf_debug(cmd, "Mesh shader");
-
    hk_foreach_view(cmd) {
       struct hk_cs *cs =
          hk_flush_gfx_state(cmd, draw_id, &(struct agx_draw){.b = grid});
       if (!cs)
          return;
+
+      perf_debug(
+         cmd, gfx->mesh_hw ? "Mesh draw in hardware" : "Mesh draw as compute");
 
       struct hk_api_shader *task = gfx->shaders[MESA_SHADER_TASK];
       struct hk_shader *ts = task ? hk_only_variant(task) : NULL;

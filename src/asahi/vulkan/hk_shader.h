@@ -87,7 +87,12 @@ struct hk_mesh_hw_info {
     * each user location that is a per-primitive output, else
     * HK_MESH_HW_NO_PRIM_OUTPUT */
    uint16_t prim_dwords;
-   uint16_t _pad2;
+
+   /* The same for the primitive's ID */
+   uint8_t prim_id_offset;
+
+   /* Culled triangles lose their area (cull_triangles): filled ones only */
+   uint8_t culls;
    uint8_t prim_offset[32];
 };
 static_assert(sizeof(struct hk_mesh_hw_info) == 48, "packed");
@@ -179,7 +184,11 @@ struct hk_shader_info {
 
          /* HK_FS_VARIANT_COLOURS: colours is the colour state in the code */
          bool in_main;
-         uint8_t _pad[3];
+
+         /* Reads the primitive's ID as a vertex or geometry shader gives it: not
+          * compiled behind a mesh shader, where it is a per-primitive input */
+         bool flat_primitive_id;
+         uint8_t _pad[2];
          struct hk_fs_colours colours;
       } fs;
 
