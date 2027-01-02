@@ -32,6 +32,11 @@ uint32_t buffer_range_el(uint64_t range_B, unsigned index_size_B);
 uint32_t vbo_clamp(uint64_t size_B, uint32_t elsize_B, uint32_t stride_B,
                    uint32_t offset_B, bool *zeros);
 
+/* The rows of the linear view that image stores to a multisampled image of
+ * RGBA8 go through */
+unsigned ms_view_rows(unsigned width, unsigned height, unsigned layers,
+                      unsigned samples, unsigned layer);
+
 #ifdef __cplusplus
 }
 #endif

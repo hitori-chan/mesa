@@ -78,3 +78,13 @@ TEST(Ranges, VertexClamp)
    EXPECT_EQ(vbo_clamp(8, 16, 16, 0, &zeros), 0);
    EXPECT_TRUE(zeros);
 }
+
+/* The descriptor's height is 14 bits: more rows spilt into its other fields */
+TEST(Ranges, MultisampledView)
+{
+   EXPECT_EQ(ms_view_rows(256, 256, 1, 4, 0), 16);
+   EXPECT_EQ(ms_view_rows(8192, 8192, 1, 4, 0), 16384);
+   EXPECT_EQ(ms_view_rows(8192, 8192, 2, 4, 0), 16384);
+   EXPECT_EQ(ms_view_rows(8192, 8192, 2, 4, 1), 16384);
+   EXPECT_EQ(ms_view_rows(16384, 16384, 16, 4, 0), 16384);
+}

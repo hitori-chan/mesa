@@ -58,3 +58,24 @@ vbo_clamp(uint64_t size_B, uint32_t elsize_B, uint32_t stride_B,
    *zeros = base == AGX_ZERO_PAGE_ADDRESS;
    return clamp;
 }
+
+unsigned
+ms_view_rows(unsigned width, unsigned height, unsigned layers, unsigned samples,
+             unsigned layer)
+{
+   struct ail_layout layout = {
+      .width_px = width,
+      .height_px = height,
+      .depth_px = layers,
+      .sample_count_sa = samples,
+      .levels = 1,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .writeable_image = true,
+   };
+   ail_make_miptree(&layout);
+
+   struct AGX_PBE_G15 pbe = {0};
+   agx_pbe_g15_ms_view(&pbe, &layout, layer, 0, layout.format);
+   return pbe.height;
+}

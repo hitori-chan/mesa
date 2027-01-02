@@ -221,16 +221,27 @@ agx_pack_buffer_pbe_g15(void *out, enum pipe_format format, uint64_t address,
    ((uint32_t *)out)[4] = offset_el;
 }
 
+/* The samples a linear 2D view counts, the layers past the first included */
+static inline uint64_t
+agx_ms_view_size(const struct ail_layout *layout, unsigned layer,
+                 unsigned blocksize_B)
+{
+   return (layout->size_B - layout->layer_stride_B * layer) / blocksize_B;
+}
+
 /* G15: an image store or atomic reaches a multisampled image through a linear
  * 2D view of its samples from the layer on, as on G13: G15 has no
- * multisampled image write */
+ * multisampled image write. The view holds AGX_TEXTURE_BUFFER_MAX_SIZE samples
+ * (8192 x 8192 at 4 samples), and a store past them is dropped: a copy to an
+ * image of more is drawn (hk_copy_requires_gfx).
+ */
 static inline void
 agx_pbe_g15_ms_view(struct AGX_PBE_G15 *cfg, const struct ail_layout *layout,
                     unsigned layer, unsigned level, enum pipe_format format)
 {
    unsigned blocksize_B = util_format_get_blocksize(format);
-   unsigned size_px =
-      (layout->size_B - layout->layer_stride_B * layer) / blocksize_B;
+   unsigned size_px = MIN2(agx_ms_view_size(layout, layer, blocksize_B),
+                           AGX_TEXTURE_BUFFER_MAX_SIZE);
 
    cfg->dimension = AGX_TEXTURE_DIMENSION_2D;
    cfg->layout = AGX_LAYOUT_LINEAR;
