@@ -222,27 +222,42 @@ struct hk_g15_bottom {
 #define HK_G15_B1_OFFSET_98       0x98
 
 /* The encoder's state, in the build's encode scratch: the next free block,
- * the inner nodes written, the deepest level reached, then each level's
- * task count and indirect dispatch, then the tasks (a level's after the
- * levels before it).
+ * the inner nodes written, the deepest level reached, the leaf entries
+ * recorded (a top level's hk_g15_bottoms), then each level's task count and
+ * indirect dispatch; the tasks and the records follow (HK_G15_TASK_SCRATCH).
  */
 struct hk_g15_encode_state {
    uint32_t blocks;
    uint32_t nodes;
    uint32_t depth;
-   uint32_t bottoms; /* the hk_g15_bottoms written */
+   uint32_t leaves;
    uint32_t count[HK_G15_MAX_LEVELS];
    uint32_t dispatch[HK_G15_MAX_LEVELS][3];
 };
 
-/* An inner node to write: the IR node, the block it goes to and its parent
- * link (hk_g15_refit_node)
+/* An inner node to write: the block it goes to, its parent link
+ * (hk_g15_refit_node) and its IR node's two children, which its parent read
+ * while opening
  */
 struct hk_g15_task {
-   uint32_t ir_offset;
    uint32_t block;
    uint32_t parent;
+   uint32_t child[2];
 };
+
+/* A leaf entry to write: its byte in the tree, its IR leaf */
+struct hk_g15_leaf_record {
+   uint32_t at;
+   uint32_t ir_offset;
+};
+
+/* A level's tasks are in one of two regions, by the level's parity, so that a
+ * task is read beside the level's count and not after the counts before it;
+ * each holds the most inner nodes that n leaves take. The leaf records follow.
+ */
+#define HK_G15_TASK_NODES(n)   HK_G15_REFIT_NODES(n)
+#define HK_G15_TASK_RECORDS(n) (2 * HK_G15_TASK_NODES(n) * 16)
+#define HK_G15_TASK_SCRATCH(n) (HK_G15_TASK_RECORDS(n) + (n) * 8)
 
 struct hk_encode_g15_args {
    VOID_REF intermediate_bvh;
@@ -357,6 +372,7 @@ struct hk_refit_g15 {
 #ifdef VULKAN
 TYPE(hk_g15_encode_state, 4);
 TYPE(hk_g15_task, 4);
+TYPE(hk_g15_leaf_record, 4);
 TYPE(hk_g15_refit_node, 4);
 TYPE(hk_refit_g15, 8);
 TYPE(hk_g15_unit, 8);

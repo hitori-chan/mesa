@@ -369,7 +369,7 @@ hk_is_update(const struct vk_acceleration_structure_build_state *state)
    return state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE;
 }
 
-/* The G15 encoder's state and tasks: a task an inner node */
+/* The G15 encoder's state, tasks and leaf records */
 static uint64_t
 hk_g15_state_offset(const struct vk_acceleration_structure_build_state *state)
 {
@@ -387,7 +387,7 @@ hk_get_encode_scratch_size(
       return 0;
 
    return 8 + sizeof(struct hk_g15_encode_state) +
-          MAX2(state->leaf_node_count, 2) * sizeof(struct hk_g15_task);
+          HK_G15_TASK_SCRATCH((uint64_t)MAX2(state->leaf_node_count, 1));
 }
 
 /* H-PLOC where the common builder takes PLOC for a bottom level (one built to
@@ -653,8 +653,12 @@ hk_encode_g15(VkCommandBuffer commandBuffer,
                                 VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push),
                                 &push);
 
-         if (level == 0 || level == HK_G15_MAX_LEVELS) {
+         if (level == 0) {
             hk_cmd_dispatch_unaligned(commandBuffer, 1, 1, 1);
+         } else if (level == HK_G15_MAX_LEVELS) {
+            /* an invocation a leaf entry, the headers the first one's */
+            hk_cmd_dispatch_unaligned(
+               commandBuffer, MAX2(states[i].leaf_node_count, 1), 1, 1);
          } else {
             hk_cmd_dispatch_indirect_addr(
                commandBuffer, push.state + offsetof(struct hk_g15_encode_state,
