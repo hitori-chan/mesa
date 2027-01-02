@@ -36,6 +36,7 @@
 #include "vk_device.h"
 #include "vk_log.h"
 #include "vk_physical_device.h"
+#include "vk_queue.h"
 #include "vk_util.h"
 
 static VkExternalSemaphoreHandleTypeFlags
@@ -245,6 +246,8 @@ vk_common_DestroySemaphore(VkDevice _device,
 
    if (semaphore == NULL)
       return;
+
+   vk_device_drain_lost_queues(device);
 
    vk_semaphore_reset_temporary(device, semaphore);
    vk_sync_finish(device, &semaphore->permanent);

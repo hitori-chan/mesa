@@ -382,7 +382,16 @@ vk_sync_timeline_point_install(struct vk_device *device,
 
    mtx_lock(&state->mutex);
 
-   assert(point->value > state->highest_pending);
+   /* The queues of a lost device hand back what they have in no order: a later
+    * point says this one's value too
+    */
+   if (unlikely(point->value <= state->highest_pending)) {
+      mtx_unlock(&state->mutex);
+      assert(vk_device_is_lost_no_report(device));
+      vk_sync_timeline_point_unref(device, point);
+      return VK_SUCCESS;
+   }
+
    state->highest_pending = point->value;
 
    /* Adding to the pending list implicitly takes a reference but also this

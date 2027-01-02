@@ -239,6 +239,13 @@ vk_queue_unlock(struct vk_queue *queue)
 
 void vk_queue_stop_submit_thread(struct vk_queue *queue);
 
+/** Waits until no submission of a lost device is left in a submit thread
+ *
+ * For whoever destroys what a submission may signal; not from a submit thread.
+ * Does nothing unless the device is lost.
+ */
+void vk_device_drain_lost_queues(struct vk_device *device);
+
 /** Enables threaded submit on this queue
  *
  * This should be called by the driver if it wants to be able to block inside

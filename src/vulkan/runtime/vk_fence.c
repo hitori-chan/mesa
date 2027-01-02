@@ -34,6 +34,7 @@
 #include "vk_device.h"
 #include "vk_log.h"
 #include "vk_physical_device.h"
+#include "vk_queue.h"
 #include "vk_util.h"
 
 static VkExternalFenceHandleTypeFlags
@@ -179,6 +180,8 @@ vk_fence_destroy(struct vk_device *device,
                  struct vk_fence *fence,
                  const VkAllocationCallbacks *pAllocator)
 {
+   vk_device_drain_lost_queues(device);
+
    vk_fence_reset_temporary(device, fence);
    vk_sync_finish(device, &fence->permanent);
 
