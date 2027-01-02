@@ -105,6 +105,7 @@ bool agx_nir_lower_texture(struct nir_shader *s);
 bool agx_nir_lower_texture_gen(struct nir_shader *s, bool g15);
 bool agx_nir_lower_cube_g15(struct nir_shader *s);
 bool agx_nir_lower_branch_lod_g15(struct nir_shader *s);
+bool agx_nir_opt_position_derivs(struct nir_shader *s);
 struct nir_def *agx_nir_table_entry_g15(struct nir_builder *b,
                                         struct nir_def *offset_B, unsigned add);
 void agx_nir_lower_image_load_g15(struct nir_builder *b,

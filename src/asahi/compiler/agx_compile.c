@@ -9005,6 +9005,10 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_lod_g15,
                nir_metadata_control_flow, NULL);
 
+   /* The application's derivatives and those of the passes above */
+   if (key->dev.gpu_generation >= 15)
+      NIR_PASS(_, nir, agx_nir_opt_position_derivs);
+
    if (key->dev.gpu_generation >= 15 &&
        (nir->info.stage != MESA_SHADER_FRAGMENT ||
         (agx_compiler_debug & AGX_DBG_NODFDX)))
