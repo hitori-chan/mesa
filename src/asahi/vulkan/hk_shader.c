@@ -341,6 +341,9 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    }
    NIR_PASS(_, nir, hk_nir_lower_ray_queries, rq);
 
+   if (pdev->dev.params.gpu_generation >= 15)
+      NIR_PASS(_, nir, agx_nir_lower_branch_lod_g15);
+
    /* Optimize but allow copies because we haven't lowered them yet */
    preprocess_nir(&pdev->dev, nir);
 
