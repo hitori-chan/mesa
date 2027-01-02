@@ -61,6 +61,14 @@ TEST(Ranges, IndexCount)
    EXPECT_EQ(buffer_range_el(4 * GiB, 2), 1u << 31);
 }
 
+/* Transform feedback has two reports a query, the statistics eleven */
+TEST(Ranges, QueryReports)
+{
+   EXPECT_EQ(query_first_report(3, 2), 6);
+   EXPECT_EQ(query_first_report(1u << 31, 2), 1ull << 32);
+   EXPECT_EQ(query_first_report(UINT32_MAX, 11), UINT32_MAX * 11ull);
+}
+
 TEST(Ranges, VertexClamp)
 {
    bool zeros;

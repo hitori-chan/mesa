@@ -110,7 +110,7 @@ static uint64_t
 hk_query_offset(struct hk_query_pool *pool, uint32_t query)
 {
    assert(query < pool->vk.query_count);
-   return pool->query_start + query * pool->query_stride;
+   return pool->query_start + (uint64_t)query * pool->query_stride;
 }
 
 static uint64_t
@@ -358,21 +358,30 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    /* We place the availability first and then data */
    pool->query_start = 0;
    if (hk_has_available(pool)) {
-      pool->query_start = align(pool->vk.query_count * sizeof(uint32_t),
-                                sizeof(struct hk_query_report));
+      pool->query_start =
+         align64((uint64_t)pool->vk.query_count * sizeof(uint32_t),
+                 sizeof(struct hk_query_report));
    }
 
    uint32_t reports_per_query = hk_reports_per_query(pool);
    pool->query_stride = reports_per_query * sizeof(struct hk_query_report);
 
    if (pool->vk.query_count > 0) {
-      uint32_t bo_size = pool->query_start;
+      uint64_t bo_size = pool->query_start;
 
       /* For occlusion queries, we stick the query index remapping here */
       if (occlusion_queries)
          bo_size += sizeof(uint16_t) * pool->vk.query_count;
       else
-         bo_size += pool->query_stride * pool->vk.query_count;
+         bo_size += (uint64_t)pool->query_stride * pool->vk.query_count;
+
+      /* The kernel takes a timestamp's place in its buffer, and its end, in 32
+       * bits (struct drm_asahi_timestamp). The buffer is whole pages.
+       */
+      if (timestamp && align64(bo_size, AIL_PAGESIZE) > UINT32_MAX) {
+         hk_DestroyQueryPool(device, hk_query_pool_to_handle(pool), pAllocator);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
 
       /* The kernel requires that timestamp buffers are SHARED */
       enum agx_bo_flags flags = AGX_BO_WRITEBACK;
@@ -437,10 +446,10 @@ hk_DestroyQueryPool(VkDevice device, VkQueryPool queryPool,
    if (!pool)
       return;
 
-   uint16_t *oq_index = hk_pool_oq_index_ptr(pool);
-
+   /* A pool that was not created whole may have no buffer */
    for (unsigned i = 0; i < pool->oq_queries; ++i) {
-      hk_descriptor_table_remove(dev, &dev->occlusion_queries, oq_index[i]);
+      hk_descriptor_table_remove(dev, &dev->occlusion_queries,
+                                 hk_pool_oq_index_ptr(pool)[i]);
    }
 
    if (pool->handle)

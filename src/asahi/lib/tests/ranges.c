@@ -4,6 +4,7 @@
 
 #include "ranges.h"
 #include "asahi/lib/agx_helpers.h"
+#include "asahi/libagx/query.h"
 
 static struct agx_draw
 draw_of(struct range_draw d)
@@ -45,6 +46,12 @@ uint32_t
 buffer_range_el(uint64_t range_B, unsigned index_size_B)
 {
    return agx_index_range_el(range_B, agx_translate_index_size(index_size_B));
+}
+
+uint64_t
+query_first_report(uint32_t query, uint32_t reports_per_query)
+{
+   return libagx_query_first_report(query, reports_per_query);
 }
 
 uint32_t

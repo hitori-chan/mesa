@@ -17,7 +17,7 @@ query_report(global uint64_t *results, global uint16_t *oq_index,
     */
    uint result_index = oq_index ? oq_index[query] : query;
 
-   return results + (result_index * reports_per_query);
+   return results + libagx_query_first_report(result_index, reports_per_query);
 }
 
 KERNEL(32)
