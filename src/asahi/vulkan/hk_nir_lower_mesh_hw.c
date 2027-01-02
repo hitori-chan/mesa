@@ -1006,8 +1006,8 @@ emit_epilogue(nir_builder *b, struct mesh_hw_state *s)
                nir_def *addr = vertex_address(b, s, nir_imm_int(b, k), v);
                nir_def *x = nir_load_shared(b, 1, 32, addr, .align_mul = 4);
 
-               nir_store_shared(b, nir_fmul_imm(b, x, 1.0 / HK_GUARD_BAND), addr,
-                                .align_mul = 4);
+               x = nir_fmul(b, x, hk_load_inv_guard_band(b));
+               nir_store_shared(b, x, addr, .align_mul = 4);
             }
 
             if (s->points) {

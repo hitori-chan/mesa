@@ -686,6 +686,8 @@ hk_buffer_addr_format(VkPipelineRobustnessBufferBehaviorEXT robustness)
    }
 }
 
+nir_def *hk_load_inv_guard_band(nir_builder *b);
+
 bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
                         unsigned nr_vbos, bool g15);
 

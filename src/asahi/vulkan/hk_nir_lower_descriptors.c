@@ -109,6 +109,15 @@ load_root(nir_builder *b, unsigned num_components, unsigned bit_size,
    return load_speculatable(b, num_components, bit_size, addr, align);
 }
 
+/* What the hardware vertex shader scales gl_Position.xy by (lower_guard_band) */
+nir_def *
+hk_load_inv_guard_band(nir_builder *b)
+{
+   unsigned offset = hk_root_descriptor_offset(draw.inv_guard_band);
+
+   return nir_f2f32(b, load_root(b, 1, 16, nir_imm_int(b, offset), 2));
+}
+
 static bool
 lower_load_constant(nir_builder *b, nir_intrinsic_instr *load,
                     const struct lower_descriptors_ctx *ctx)
@@ -315,8 +324,14 @@ _lower_sysval_to_root_table(nir_builder *b, nir_intrinsic_instr *intrin,
    return true;
 }
 
+/* A member that moves off the alignment its load promises does not build */
 #define lower_sysval_to_root_table(b, intrin, member)                          \
-   _lower_sysval_to_root_table(b, intrin, hk_root_descriptor_offset(member))
+   ({                                                                          \
+      static_assert(hk_root_descriptor_offset(member) % 4 == 0,                \
+                    #member " is loaded as a word");                           \
+      _lower_sysval_to_root_table(b, intrin,                                   \
+                                  hk_root_descriptor_offset(member));          \
+   })
 
 static bool
 lower_load_push_constant(nir_builder *b, nir_intrinsic_instr *load,
