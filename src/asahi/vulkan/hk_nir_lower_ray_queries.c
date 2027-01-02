@@ -13,6 +13,7 @@
 #include "spirv/spirv.h"
 
 #include "util/hash_table.h"
+#include "util/set.h"
 
 typedef struct {
    nir_variable *variable;
@@ -175,11 +176,16 @@ struct ray_query_vars {
    rq_variable *unit_epoch;
    rq_variable *hb_last;
    rq_variable *resumes;
-   /* the buffer of candidates (lower_rq_proceed_unit_cand): buf_size
-    * entries of two uvec4 (t, u, v, the primitive ID; the geometry ID with
-    * front facing in bit 31, the low words of the primitive's address, the
-    * triangle in bit 0, and of the instance leaf's, their bits 47:32), their
-    * count and the next to hand on
+   /* Another query's walk may start between two of this one's proceeds
+    * (rq_is_interleaved): no walk of it waits in the unit, each runs to its
+    * end (lower_rq_proceed_unit_near)
+    */
+   bool interleaved;
+   /* its buffer of candidates: buf_size entries, the nearest first, of two
+    * uvec4 (t, u, v, the primitive ID; the geometry ID with front facing in
+    * bit 31, the low words of the primitive's address, the triangle in bit 0,
+    * and of the instance leaf's, their bits 47:32), their count and the next
+    * to hand on
     */
    unsigned buf_size;
    /* a pipeline's trace that meets no box (HK_RT_TRACE_QUERY_TRI_NAME) */
@@ -271,7 +277,7 @@ static void
 init_ray_query_vars(nir_shader *shader, unsigned array_length,
                     unsigned stack_size, struct ray_query_vars *dst,
                     const char *base_name, nir_variable *epoch,
-                    unsigned buf_size)
+                    bool interleaved, unsigned buf_size)
 {
    void *ctx = dst;
    const struct glsl_type *vec3_type = glsl_vector_type(GLSL_TYPE_FLOAT, 3);
@@ -303,6 +309,7 @@ init_ray_query_vars(nir_shader *shader, unsigned array_length,
 
    dst->cand = epoch != NULL;
    dst->epoch = epoch;
+   dst->interleaved = interleaved;
    if (dst->cand) {
       const struct glsl_type *u = glsl_uint_type();
       dst->unit_state = rq_variable_create(dst, shader, array_length, u,
@@ -362,11 +369,10 @@ ray_query_stack_size(unsigned queries)
    return MIN2((per_query_B - 200) / 4, HK_BVH_STACK_SIZE);
 }
 
-/* The candidate path's buffer (lower_rq_proceed_unit_cand), 32 B an entry
+/* An interleaved query's buffer (lower_rq_proceed_unit_near), 32 B an entry
  * in the same 12 KiB as the queries' state (the unit walks, so the software
- * walk's stack goes unused): 8 entries, fewer with many queries (one with
- * the CTS's 48). A ray with more candidates waits in the unit, where another
- * query of the invocation may take its slot.
+ * walk's stack goes unused): 8 entries, fewer with many such queries (one with
+ * the CTS's 48). A ray with more candidates is walked again for the next ones.
  */
 static unsigned
 ray_query_buf_size(unsigned queries)
@@ -379,46 +385,136 @@ ray_query_buf_size(unsigned queries)
    return MIN2((per_query_B - 216) / 32, 8);
 }
 
-/* One entry when the query is the invocation's only one, a ray-tracing
- * pipeline's trace (HK_RT_TRACE_QUERY_NAME) included: each candidate goes
- * to its any-hit shader, or back to the shader's proceed loop, while the
- * walk waits in the unit, in the walk's order, so an accepted one commits in
- * the record before the walk resumes and the unit culls past it, as the
- * shader walk does and as Metal's intersection functions, which the unit
- * starts at each leaf, commit at once (AGCLLVMUserIntersectionShader's
- * serial loop). Eight entries defer every candidate to the walk's end or a
- * full buffer, with no accept to prune by meanwhile, and put the buffer
- * (272 B) in the thread's stack: the samples' kernels on the unit ran 1.2-4.6
- * times as fast with one entry, their stacks 0-172 B against 272-416, also
- * where no leaf is handed back (raytracingshadows 4.6, raytracingbasic 1.6:
- * hwrt-pipe2-q, #771). A stack of 1 KiB took rqbench's query on the unit
- * from 1.3-2.6 ms to 11-18 at 2^20 rays, the walk's unmoved (hwrt-cp77-q,
- * #773). With another query in the shader (an any-hit's or an intersection
- * shader's own, under a trace; several of the shader's, interleaved), that
- * one would issue on the slot while this walk waits there, and the walk
- * would be lost: such shaders keep the buffer, so their walks wait in the
- * unit only when it is full (at one entry for every query, dEQP-VK.ray_query's
- * 14 builtin.rayqueryterminate cases, eight queries proceeding in turn, fail,
- * the passing query's walk lost by inference: the 448 terminated walks are
- * drained, none left; hwrt-cp77-q, #773). A terminate drains the walk
- * (rq_unit_abandon).
- */
-static unsigned
-ray_query_var_buf_size(unsigned queries, unsigned buf_size)
+static nir_variable *
+rq_var(nir_instr *instr, nir_intrinsic_op op)
 {
-   return queries == 1 ? 1 : buf_size;
+   if (instr->type != nir_instr_type_intrinsic)
+      return NULL;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (intr->intrinsic != op)
+      return NULL;
+
+   return nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
 }
 
+/* From each of the instructions in from, on to where the query starts anew:
+ * every proceed met, this query's or the others'
+ */
+static void
+rq_proceeds_after(nir_function_impl *impl, nir_variable *query,
+                  struct util_dynarray *from, struct util_dynarray *met)
+{
+   unsigned words = BITSET_WORDS(impl->num_blocks);
+   BITSET_WORD *seen = rzalloc_array(NULL, BITSET_WORD, words);
+   struct util_dynarray todo;
+   util_dynarray_init(&todo, seen);
+
+   util_dynarray_foreach(from, nir_instr *, start) {
+      nir_block *block = (*start)->block;
+      nir_instr *instr = nir_instr_next(*start);
+
+      for (;;) {
+         for (; instr; instr = nir_instr_next(instr)) {
+            if (rq_var(instr, nir_intrinsic_rq_initialize) == query)
+               break;
+            if (rq_var(instr, nir_intrinsic_rq_proceed))
+               util_dynarray_append(met, instr);
+         }
+
+         if (!instr) {
+            for (unsigned i = 0; i < ARRAY_SIZE(block->successors); ++i) {
+               nir_block *next = block->successors[i];
+               if (next && next != impl->end_block &&
+                   !BITSET_TEST(seen, next->index)) {
+                  BITSET_SET(seen, next->index);
+                  util_dynarray_append(&todo, next);
+               }
+            }
+         }
+
+         if (!util_dynarray_num_elements(&todo, nir_block *))
+            break;
+         block = util_dynarray_pop(&todo, nir_block *);
+         instr = nir_block_first_instr(block);
+      }
+   }
+
+   ralloc_free(seen);
+}
+
+/* Whether another query may proceed between two proceeds of this one, which
+ * goes on with the walk of the first. An invocation has one ray in the unit:
+ * the other's intersect_ray takes it, and a walk that waits there on a
+ * hand-back is gone with what it had not met yet. An array's queries count as
+ * interleaved, their indices unknown.
+ *
+ * Most shaders with several queries run one after another, and a pipeline's
+ * any-hit or intersection shader that has a query of its own starts it anew at
+ * each candidate: only the trace around it is interleaved.
+ */
+static bool
+rq_is_interleaved(nir_function_impl *impl, nir_variable *query)
+{
+   if (ray_query_count(query) > 1)
+      return true;
+
+   nir_metadata_require(impl, nir_metadata_block_index);
+
+   struct util_dynarray own, after, others, again;
+   void *ctx = ralloc_context(NULL);
+   util_dynarray_init(&own, ctx);
+   util_dynarray_init(&after, ctx);
+   util_dynarray_init(&others, ctx);
+   util_dynarray_init(&again, ctx);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (rq_var(instr, nir_intrinsic_rq_proceed) == query)
+            util_dynarray_append(&own, instr);
+      }
+   }
+
+   rq_proceeds_after(impl, query, &own, &after);
+   util_dynarray_foreach(&after, nir_instr *, instr) {
+      if (rq_var(*instr, nir_intrinsic_rq_proceed) != query)
+         util_dynarray_append(&others, *instr);
+   }
+
+   rq_proceeds_after(impl, query, &others, &again);
+   bool interleaved = false;
+   util_dynarray_foreach(&again, nir_instr *, instr)
+      interleaved |= rq_var(*instr, nir_intrinsic_rq_proceed) == query;
+
+   ralloc_free(ctx);
+   return interleaved;
+}
+
+/* A query alone with its walk (a ray-tracing pipeline's trace,
+ * HK_RT_TRACE_QUERY_NAME, included) has no buffer: each candidate goes to its
+ * any-hit shader, or back to the shader's proceed loop, while the walk waits in
+ * the unit, in the walk's order, so an accepted one commits in the record
+ * before the walk resumes and the unit culls past it, as the shader walk does
+ * and as Metal's intersection functions, which the unit starts at each leaf,
+ * commit at once (AGCLLVMUserIntersectionShader's serial loop). Eight entries
+ * defer every candidate to the walk's end, with no accept to prune by
+ * meanwhile, and put the buffer (272 B) in the thread's stack: the samples'
+ * kernels on the unit ran 1.2-4.6 times as fast without, their stacks 0-172 B
+ * against 272-416, also where no leaf is handed back (raytracingshadows 4.6,
+ * raytracingbasic 1.6: hwrt-pipe2-q, #771). A stack of 1 KiB took rqbench's
+ * query on the unit from 1.3-2.6 ms to 11-18 at 2^20 rays, the walk's unmoved
+ * (hwrt-cp77-q, #773).
+ */
 static void
 lower_ray_query(nir_shader *shader, nir_variable *ray_query,
                 unsigned stack_size, struct hash_table *ht,
-                nir_variable *epoch, unsigned buf_size)
+                nir_variable *epoch, bool interleaved, unsigned buf_size)
 {
    struct ray_query_vars *vars = ralloc(ht, struct ray_query_vars);
 
    init_ray_query_vars(shader, ray_query_count(ray_query), stack_size, vars,
                        ray_query->name == NULL ? "" : ray_query->name, epoch,
-                       buf_size);
+                       interleaved, interleaved ? buf_size : 0);
    vars->no_boxes = ray_query->name &&
                     !strcmp(ray_query->name, HK_RT_TRACE_QUERY_TRI_NAME);
    vars->user = ray_query->name &&
@@ -1300,11 +1396,12 @@ lower_rq_proceed_unit(nir_builder *b, nir_def *index,
  * more SCS pages than the kernel's pool allows at 96 cliques.
  *
  * One slot an invocation: a walk left in the unit (a proceed loop left early)
- * is lost when another query starts (the epoch), and released only at the
- * entry point's end (Metal's abort does nothing either). A hand-back whose
- * first hit is the last one's (its leaf and instance leaf) would mean the
- * unit restarts a group after code 3: the query then ends (not verified
- * that it does not).
+ * goes when another query starts, and is released only at the entry point's end
+ * (Metal's abort does nothing either). A query that could go on after another's
+ * start leaves none there (lower_rq_proceed_unit_near). A hand-back whose first
+ * hit is the last one's (its leaf and instance leaf) would mean the unit
+ * restarts a group after code 3: the query then ends (not verified that it does
+ * not).
  */
 enum rq_unit_state {
    RQ_IDLE,
@@ -1316,6 +1413,8 @@ enum rq_unit_state {
     * keep 5 for a walk the shader left)
     */
    RQ_PENDING = 6,
+   /* an interleaved query's walk over, its buffer full and hits past it */
+   RQ_MORE,
 };
 
 /* The issuing thread's SCS addresses (rq_unit_query's) */
@@ -1602,6 +1701,10 @@ static void
 rq_unit_commit(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
                nir_def *t, bool box)
 {
+   /* an interleaved query's next walk has the committed t as its tmax */
+   if (vars->interleaved)
+      return;
+
    /* another query's record is not ours to write */
    nir_push_if(b, rq_unit_ours(b, index, vars));
    struct rq_unit_at u = rq_unit_at(b);
@@ -1773,6 +1876,9 @@ rq_unit_resume(nir_builder *b, const struct rq_unit_at *u)
 static void
 rq_unit_abandon(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 {
+   if (vars->interleaved)
+      return;
+
    nir_push_if(b, rq_unit_ours(b, index, vars));
    {
       struct rq_unit_at u = rq_unit_at(b);
@@ -1782,31 +1888,353 @@ rq_unit_abandon(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
    rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_DONE), 0x1);
 }
 
-/* rayQueryProceedEXT on the candidate path (above). The walk runs on in the
- * unit while the buffer has room: each leaf handed back is tested at once
- * and its hits kept in the query's buffer, then the walk resumes; the
- * buffer is handed to the shader one candidate a proceed once the walk has
- * ended, or when it is full (the walk then waits in the unit, as Metal's
- * query waits when its RayQueryCandidates segment is full); with one entry
- * each hit is handed on as it is found. A candidate
- * whose t is no longer below the committed t (a nearer opaque hit or a
- * confirm since) is dropped, and with terminate-on-first-hit none is handed
- * on once a hit is committed.
+/* A hit the ray's programs kept in the record (hk_bvh_g15.h, HK_RAY_HITS), in
+ * the words of an interleaved query's buffer (struct ray_query_vars): a
+ * triangle's t and barycentrics, a box's entry t; bit 31 of the geometry word a
+ * triangle's front facing or a box's opacity, bit 1 of the leaf's address a box
+ */
+struct rq_hit {
+   nir_def *w0, *w1;
+};
+
+static struct rq_hit
+rq_unit_load_hit(nir_builder *b, const struct rq_unit_at *u, nir_def *k)
+{
+   nir_def *at = nir_iadd(b, u->rec8, nir_imul_imm(b, k, HK_RAY_HIT_STRIDE));
+   nir_def *row[4];
+   for (unsigned r = 0; r < ARRAY_SIZE(row); ++r)
+      row[r] = rq_scs_load(b, at, HK_RAY_HITS + r * HK_RAY_HIT_ROW, 2);
+
+   return (struct rq_hit){
+      .w0 = nir_vec4(b, nir_channel(b, row[0], 0), nir_channel(b, row[0], 1),
+                     nir_channel(b, row[1], 0), nir_channel(b, row[1], 1)),
+      .w1 = nir_vec4(b, nir_channel(b, row[2], 0), nir_channel(b, row[2], 1),
+                     nir_channel(b, row[3], 0), nir_channel(b, row[3], 1)),
+   };
+}
+
+static nir_def *
+rq_hit_is_box(nir_builder *b, const struct ray_query_vars *vars,
+              const struct rq_hit *hit)
+{
+   return vars->no_boxes ? nir_imm_false(b)
+                         : nir_test_mask(b, nir_channel(b, hit->w1, 1), 2);
+}
+
+/* With terminate-on-first-hit none is handed on once a hit is committed */
+static nir_def *
+rq_first_hit_done(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
+{
+   return nir_iand(
+      b,
+      nir_test_mask(b, rq_load_var(b, index, vars->flags),
+                    SpvRayFlagsTerminateOnFirstHitKHRMask),
+      nir_ine_imm(b, rq_load_var(b, index, vars->closest.intersection_type),
+                  intersection_type_none));
+}
+
+/* A hit goes to the shader if it is still nearer than the nearest committed t,
+ * which starts as the ray's tmax: a triangle strictly (the walk's,
+ * hk_nir_ray_tracing.c), a box while its entry is not past it, Vulkan's closed
+ * interval as the box test's (hk_g15_box_test), so that a ray with tmin = tmax
+ * inside a box still meets it
+ */
+static nir_def *
+rq_hit_counts(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
+              const struct rq_hit *hit)
+{
+   nir_def *t = nir_channel(b, hit->w0, 0);
+   nir_def *ct = rq_load_var(b, index, vars->closest.t);
+   nir_def *nearer = nir_bcsel(b, rq_hit_is_box(b, vars, hit), nir_fge(b, ct, t),
+                               nir_flt(b, t, ct));
+
+   return nir_iand(b, nearer, nir_inot(b, rq_first_hit_done(b, index, vars)));
+}
+
+static void
+rq_hand_on(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
+           const struct rq_hit *hit)
+{
+   nir_def *box = rq_hit_is_box(b, vars, hit);
+   nir_def *geom = nir_channel(b, hit->w1, 0);
+   nir_def *b31 = nir_test_mask(b, geom, 1u << 31);
+   nir_def *his = nir_channel(b, hit->w1, 3);
+   nir_def *inst = nir_pack_64_2x32_split(b, nir_channel(b, hit->w1, 2),
+                                          nir_ushr_imm(b, his, 16));
+
+   rq_store_var(b, index, vars->candidate.t, nir_channel(b, hit->w0, 0), 0x1);
+   rq_store_var(b, index, vars->candidate.barycentrics,
+                nir_channels(b, hit->w0, 0x6), 0x3);
+   rq_store_var(b, index, vars->candidate.primitive_id,
+                nir_channel(b, hit->w0, 3), 0x1);
+   rq_store_var(b, index, vars->candidate.geometry_id_and_flags,
+                nir_iand_imm(b, geom, 0x3FFFFFFF), 0x1);
+   rq_store_var(b, index, vars->candidate.frontface,
+                nir_iand(b, b31, nir_inot(b, box)), 0x1);
+   rq_store_var(b, index, vars->candidate.opaque, nir_iand(b, b31, box), 0x1);
+   rq_store_var(b, index, vars->candidate.intersection_type,
+                nir_bcsel(b, box, nir_imm_int(b, intersection_type_aabb),
+                          nir_imm_int(b, intersection_type_triangle)),
+                0x1);
+   rq_store_var(b, index, vars->candidate.primitive_addr,
+                nir_pack_64_2x32_split(b, nir_channel(b, hit->w1, 1),
+                                       nir_iand_imm(b, his, 0xffff)),
+                0x1);
+   rq_store_var(b, index, vars->candidate.instance_addr, inst, 0x1);
+   rq_store_var(b, index, vars->candidate.sbt_offset_and_flags,
+                nir_ushr_imm(b, nir_load_global(b, 1, 32, nir_iadd_imm(b, inst, 8)),
+                             4),
+                0x1);
+}
+
+/* The walk goes on after a hand-back: the record's hits taken, bit 62 cleared.
+ * Returns CommittedCommon's high word, read right after (rq_unit_start).
+ */
+static nir_def *
+rq_unit_continue(nir_builder *b, const struct rq_unit_at *u)
+{
+   rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u->rec8, HK_RAY_HB_META);
+   nir_def *w = rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
+   rq_scs_store(b, nir_iand_imm(b, w, ~(1u << 30)), u->rec8,
+                HK_RAY_COMMITTED + 4);
+   nir_continue_ray_agx(b, u->slot);
+   return rq_scs_load(b, u->rec8, HK_RAY_COMMITTED + 4, 1);
+}
+
+static nir_def *
+rq_unit_hits(nir_builder *b, const struct rq_unit_at *u)
+{
+   return nir_iand_imm(b, rq_scs_load(b, u->rec8, HK_RAY_HB_META, 1), 0x1f);
+}
+
+static nir_def *
+rq_unit_start_counted(nir_builder *b, nir_def *index,
+                      struct ray_query_vars *vars, const struct rq_unit_at *u)
+{
+   nir_def *answer = rq_unit_start(b, index, vars, u);
+   nir_def *e = nir_iadd_imm(b, nir_load_var(b, vars->epoch), 1);
+   nir_store_var(b, vars->epoch, e, 1);
+   rq_store_var(b, index, vars->unit_epoch, e, 0x1);
+   return answer;
+}
+
+/* The order an interleaved query hands its hits on in: by t, then by the leaf
+ * and the instance leaf. No two hits of a ray have the same place in it, and a
+ * hit has the same one in each walk of the ray: the same leaf and the same ray
+ * give the same t.
+ */
+static nir_def *
+rq_hit_before(nir_builder *b, const struct rq_hit *x, const struct rq_hit *y)
+{
+   nir_def *less = nir_imm_false(b);
+   for (unsigned i = 3; i >= 1; --i) {
+      nir_def *xi = nir_channel(b, x->w1, i), *yi = nir_channel(b, y->w1, i);
+      less = nir_ior(b, nir_ult(b, xi, yi), nir_iand(b, nir_ieq(b, xi, yi), less));
+   }
+
+   nir_def *xt = nir_channel(b, x->w0, 0), *yt = nir_channel(b, y->w0, 0);
+   return nir_ior(b, nir_flt(b, xt, yt), nir_iand(b, nir_feq(b, xt, yt), less));
+}
+
+static struct rq_hit
+rq_load_hit(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
+            nir_def *i)
+{
+   nir_def *e = nir_imul_imm(b, i, 2);
+   return (struct rq_hit){
+      .w0 = rq_load_array(b, index, vars->buf, e),
+      .w1 = rq_load_array(b, index, vars->buf, nir_iadd_imm(b, e, 1)),
+   };
+}
+
+static void
+rq_store_hit(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
+             nir_def *i, const struct rq_hit *hit)
+{
+   nir_def *e = nir_imul_imm(b, i, 2);
+   rq_store_array(b, index, vars->buf, e, hit->w0, 0xf);
+   rq_store_array(b, index, vars->buf, nir_iadd_imm(b, e, 1), hit->w1, 0xf);
+}
+
+/* A hit to its place in the buffer, the nearest first; with the buffer full the
+ * farthest goes, and the query is left with more to hand on (RQ_MORE)
+ */
+static void
+rq_keep_near(nir_builder *b, nir_def *index, struct ray_query_vars *vars,
+             const struct rq_hit *hit)
+{
+   nir_def *n = rq_load_var(b, index, vars->buf_count);
+   nir_def *full = nir_uge_imm(b, n, vars->buf_size);
+   nir_push_if(b, full);
+   {
+      rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_MORE), 0x1);
+   }
+   nir_push_else(b, NULL);
+   {
+      rq_store_var(b, index, vars->buf_count, nir_iadd_imm(b, n, 1), 0x1);
+   }
+   nir_pop_if(b, NULL);
+
+   /* the entries behind it move on by one */
+   nir_variable *at =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_at");
+   nir_store_var(b, at, n, 1);
+   nir_push_loop(b);
+   {
+      nir_def *i = nir_load_var(b, at);
+      nir_break_if(b, nir_ieq_imm(b, i, 0));
+      nir_def *before = nir_iadd_imm(b, i, -1);
+      struct rq_hit prev = rq_load_hit(b, index, vars, before);
+      nir_break_if(b, nir_inot(b, rq_hit_before(b, hit, &prev)));
+      nir_push_if(b, nir_ult_imm(b, i, vars->buf_size));
+      {
+         rq_store_hit(b, index, vars, i, &prev);
+      }
+      nir_pop_if(b, NULL);
+      nir_store_var(b, at, before, 1);
+   }
+   nir_pop_loop(b, NULL);
+
+   nir_def *i = nir_load_var(b, at);
+   nir_push_if(b, nir_ult_imm(b, i, vars->buf_size));
+   {
+      rq_store_hit(b, index, vars, i, hit);
+   }
+   nir_pop_if(b, NULL);
+}
+
+/* A walk of an interleaved query, from its start to its end: the hits nearest
+ * to the ray's origin in the buffer, past the last one handed on
+ */
+static void
+rq_unit_walk_near(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
+{
+   struct rq_unit_at u = rq_unit_at(b);
+   nir_def *again =
+      nir_ieq_imm(b, rq_load_var(b, index, vars->unit_state), RQ_MORE);
+   struct rq_hit last =
+      rq_load_hit(b, index, vars, nir_imm_int(b, vars->buf_size - 1));
+
+   rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_DONE), 0x1);
+   rq_store_var(b, index, vars->buf_count, nir_imm_int(b, 0), 0x1);
+   rq_store_var(b, index, vars->buf_next, nir_imm_int(b, 0), 0x1);
+
+   nir_variable *answer =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_answer");
+   nir_variable *next =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_next");
+   nir_store_var(b, answer, rq_unit_start_counted(b, index, vars, &u), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *n = rq_unit_hits(b, &u);
+      nir_store_var(b, next, nir_imm_int(b, 0), 1);
+      nir_push_loop(b);
+      {
+         nir_def *k = nir_load_var(b, next);
+         nir_break_if(b, nir_uge(b, k, n));
+         nir_store_var(b, next, nir_iadd_imm(b, k, 1), 1);
+
+         struct rq_hit hit = rq_unit_load_hit(b, &u, k);
+         nir_push_if(b, nir_ior(b, nir_inot(b, again),
+                                rq_hit_before(b, &last, &hit)));
+         {
+            rq_keep_near(b, index, vars, &hit);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_loop(b, NULL);
+
+      nir_break_if(b, nir_inot(b, nir_test_mask(b, nir_load_var(b, answer),
+                                                1u << 30)));
+      nir_store_var(b, answer, rq_unit_continue(b, &u), 1);
+   }
+   nir_pop_loop(b, NULL);
+
+   rq_unit_read_committed(b, index, vars, &u);
+}
+
+/* rayQueryProceedEXT of a query whose proceeds another query's walk may come
+ * between (rq_is_interleaved). Metal's query has its mark in the record; one
+ * that finds another's there issues its ray anew and drops as many candidates
+ * as it has taken (agx.intersection_query.next: RayQueryMetadata's bits 20:1,
+ * the count at the query's +76). That needs walks that meet the same hits in
+ * the same order, so Metal never lets a commit shorten one, and ours depend on
+ * how the unit groups a ray's leaves (rp_quad_cand4).
+ *
+ * Here no walk waits for the shader: each runs to its end and leaves the
+ * nearest hits, which are handed on one a proceed. Only a ray with more than
+ * the buffer holds is walked again, no farther than the nearest committed hit,
+ * for those past the last one handed on.
+ */
+static nir_def *
+lower_rq_proceed_unit_near(nir_builder *b, nir_def *index,
+                           struct ray_query_vars *vars)
+{
+   nir_variable *found =
+      nir_local_variable_create(b->impl, glsl_bool_type(), "rq_found");
+   nir_store_var(b, found, nir_imm_false(b), 1);
+   rq_unit_init_candidate(b, index, vars);
+
+   nir_push_if(b, rq_load_var(b, index, vars->incomplete));
+   {
+      nir_push_loop(b);
+      {
+         nir_def *i = rq_load_var(b, index, vars->buf_next);
+         nir_push_if(b, nir_ult(b, i, rq_load_var(b, index, vars->buf_count)));
+         {
+            rq_store_var(b, index, vars->buf_next, nir_iadd_imm(b, i, 1), 0x1);
+            struct rq_hit hit = rq_load_hit(b, index, vars, i);
+            nir_push_if(b, rq_hit_counts(b, index, vars, &hit));
+            {
+               rq_hand_on(b, index, vars, &hit);
+               nir_store_var(b, found, nir_imm_true(b), 1);
+               nir_jump(b, nir_jump_break);
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_push_else(b, NULL);
+         {
+            nir_def *over = nir_ior(
+               b,
+               nir_ieq_imm(b, rq_load_var(b, index, vars->unit_state), RQ_DONE),
+               rq_first_hit_done(b, index, vars));
+            nir_push_if(b, over);
+            {
+               rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
+               nir_jump(b, nir_jump_break);
+            }
+            nir_pop_if(b, NULL);
+
+            rq_unit_walk_near(b, index, vars);
+         }
+         nir_pop_if(b, NULL);
+      }
+      nir_pop_loop(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+
+   return nir_load_var(b, found);
+}
+
+/* rayQueryProceedEXT on the candidate path (above) of a query alone with its
+ * walk: each hit goes to the shader as it is found, the walk waiting in the
+ * unit on the leaves still handed back. A hit whose t is no longer below the
+ * committed t (a nearer opaque hit or a confirm since) is dropped.
  */
 static nir_def *
 lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
                            struct ray_query_vars *vars)
 {
    /* a pipeline trace with a user slot: no candidate, the walk ends within
-    * the first call; its epoch marks another query's waiting walk lost
+    * the first call; its epoch tells another query that the record is not its
+    * own
     */
    if (vars->user) {
       nir_push_if(b, rq_load_var(b, index, vars->incomplete));
       {
          struct rq_unit_at u = rq_unit_at(b);
-         rq_unit_start(b, index, vars, &u);
-         nir_store_var(b, vars->epoch,
-                       nir_iadd_imm(b, nir_load_var(b, vars->epoch), 1), 1);
+         rq_unit_start_counted(b, index, vars, &u);
          rq_unit_resume(b, &u);
          rq_unit_read_committed(b, index, vars, &u);
          rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
@@ -1814,6 +2242,9 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
       nir_pop_if(b, NULL);
       return nir_imm_false(b);
    }
+
+   if (vars->interleaved)
+      return lower_rq_proceed_unit_near(b, index, vars);
 
    nir_variable *found =
       nir_local_variable_create(b->impl, glsl_bool_type(), "rq_found");
@@ -1825,9 +2256,9 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
       nir_local_variable_create(b->impl, glsl_uint_type(), "rq_answer");
    nir_store_var(b, answer, nir_imm_int(b, 0), 1);
 
-   /* The candidate is this proceed's (the buffer's next, below) or none: the
-    * last one's fields are not carried around the shader's proceed loop,
-    * across its any-hit shaders (rq_unit_init_state)
+   /* The candidate is this proceed's or none: the last one's fields are not
+    * carried around the shader's proceed loop, across its any-hit shaders
+    * (rq_unit_init_state)
     */
    rq_unit_init_candidate(b, index, vars);
 
@@ -1838,17 +2269,12 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
       nir_push_if(b, nir_ieq_imm(b, rq_load_var(b, index, vars->unit_state),
                                  RQ_IDLE));
       {
-         nir_store_var(b, answer, rq_unit_start(b, index, vars, &u), 1);
-         nir_def *e = nir_iadd_imm(b, nir_load_var(b, vars->epoch), 1);
-         nir_store_var(b, vars->epoch, e, 1);
-         rq_store_var(b, index, vars->unit_epoch, e, 0x1);
+         nir_store_var(b, answer, rq_unit_start_counted(b, index, vars, &u), 1);
          rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_ISSUED), 0x1);
          rq_store_var(b, index, vars->hb_next, nir_imm_int(b, 0), 0x1);
          rq_store_var(b, index, vars->hb_count, nir_imm_int(b, 0), 0x1);
          rq_store_var(b, index, vars->hb_last, nir_imm_int(b, ~0), 0x1);
          rq_store_var(b, index, vars->resumes, nir_imm_int(b, 0), 0x1);
-         rq_store_var(b, index, vars->buf_count, nir_imm_int(b, 0), 0x1);
-         rq_store_var(b, index, vars->buf_next, nir_imm_int(b, 0), 0x1);
       }
       nir_pop_if(b, NULL);
 
@@ -1856,21 +2282,6 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
       {
          /* a continue needs the construct (nir_validate) */
          nir_loop_add_continue_construct(loop);
-
-         /* Another query issued on the slot while this walk waited, or
-          * while its last hits waited in the record: the record is no
-          * longer this walk's (the hits, their count), so nothing of it is
-          * read; the buffer is still handed on
-          */
-         nir_def *st0 = rq_load_var(b, index, vars->unit_state);
-         nir_push_if(b, nir_iand(b, nir_ior(b, nir_ieq_imm(b, st0, RQ_SUSPENDED),
-                                            nir_ieq_imm(b, st0, RQ_PENDING)),
-                                 nir_ine(b, nir_load_var(b, vars->epoch),
-                                         rq_load_var(b, index, vars->unit_epoch))));
-         {
-            rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_LOST), 0x1);
-         }
-         nir_pop_if(b, NULL);
 
          /* The unit's answer after intersect_ray or continue_ray: bit 62 a
           * hand-back (leaves, or the unit's own request), else the end, its
@@ -1882,11 +2293,7 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
             nir_def *w = nir_load_var(b, answer);
             /* both answers read the committed hit: once, before the branch */
             rq_unit_read_committed(b, index, vars, &u);
-            /* the hits the programs left in the record (hk_bvh_g15.h,
-             * HK_RAY_HITS)
-             */
-            nir_def *n = nir_iand_imm(b, rq_scs_load(b, u.rec8, HK_RAY_HB_META, 1),
-                                      0x1f);
+            nir_def *n = rq_unit_hits(b, &u);
             rq_store_var(b, index, vars->hb_next, nir_imm_int(b, 0), 0x1);
             nir_push_if(b, nir_test_mask(b, w, 1u << 30));
             {
@@ -1922,110 +2329,30 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          }
          nir_pop_if(b, NULL);
 
-         /* One entry (the invocation's only query: a pipeline's trace): no
-          * buffer, a hit goes to the shader as it is found, the walk waiting
-          * in the unit on the leaves still handed back; the buffer's twelve
-          * words and their dynamic index are not carried around the loop
-          */
-         const bool direct = vars->buf_size == 1;
          nir_def *st = rq_load_var(b, index, vars->unit_state);
-         nir_def *bc = direct ? NULL : rq_load_var(b, index, vars->buf_count);
          nir_def *waits = nir_ieq_imm(b, st, RQ_SUSPENDED);
-         nir_def *room = nir_ior(b, waits, nir_ieq_imm(b, st, RQ_PENDING));
-         if (!direct)
-            room = nir_iand(b, room, nir_ult_imm(b, bc, vars->buf_size));
+         nir_def *has_hits = nir_ior(b, waits, nir_ieq_imm(b, st, RQ_PENDING));
 
-         /* The next hit the programs found, as they found it: a triangle's
-          * t and barycentrics, a box's entry t, its opacity in the geometry
-          * word's bit 31 and bit 1 of its leaf's address; to the buffer
-          * (with one entry, to the shader at once)
-          */
+         /* The next hit the programs found, as they found it */
          nir_def *k = rq_load_var(b, index, vars->hb_next);
-         nir_push_if(b, nir_iand(b, room,
+         nir_push_if(b, nir_iand(b, has_hits,
                                  nir_ult(b, k, rq_load_var(b, index, vars->hb_count))));
          {
             rq_store_var(b, index, vars->hb_next, nir_iadd_imm(b, k, 1), 0x1);
-            nir_def *at = nir_iadd(b, u.rec8, nir_imul_imm(b, k, HK_RAY_HIT_STRIDE));
-            nir_def *r0 = rq_scs_load(b, at, HK_RAY_HITS, 2);
-            nir_def *r1 = rq_scs_load(b, at, HK_RAY_HITS + HK_RAY_HIT_ROW, 2);
-            nir_def *r2 = rq_scs_load(b, at, HK_RAY_HITS + 2 * HK_RAY_HIT_ROW, 2);
-            nir_def *r3 = rq_scs_load(b, at, HK_RAY_HITS + 3 * HK_RAY_HIT_ROW, 2);
-            nir_def *gw = nir_channel(b, r2, 0);
-            nir_def *lw = nir_channel(b, r2, 1);
-            nir_def *his = nir_channel(b, r3, 1);
-            struct hk_g15_tri x = {
-               .t = nir_channel(b, r0, 0),
-               .u = nir_channel(b, r0, 1),
-               .v = nir_channel(b, r1, 0),
-               .prim = nir_channel(b, r1, 1),
-               .geom = nir_iand_imm(b, gw, 0x3fffffff),
-               .front = nir_test_mask(b, gw, 1u << 31),
-            };
-            nir_def *box =
-               vars->no_boxes ? nir_imm_false(b) : nir_test_mask(b, lw, 2);
-            nir_def *paddr =
-               nir_pack_64_2x32_split(b, lw, nir_iand_imm(b, his, 0xffff));
-            nir_def *inst =
-               nir_pack_64_2x32_split(b, nir_channel(b, r3, 0), nir_ushr_imm(b, his, 16));
+            struct rq_hit hit = rq_unit_load_hit(b, &u, k);
+            nir_push_if(b, rq_hit_counts(b, index, vars, &hit));
             {
-               if (direct) {
-                  /* the buffer's hand-on below, at once */
-                  nir_def *ct = rq_load_var(b, index, vars->closest.t);
-                  nir_def *nearer =
-                     nir_bcsel(b, box, nir_fge(b, ct, x.t), nir_flt(b, x.t, ct));
-                  nir_def *tofh = nir_iand(
-                     b,
-                     nir_test_mask(b, rq_load_var(b, index, vars->flags),
-                                   SpvRayFlagsTerminateOnFirstHitKHRMask),
-                     nir_ine_imm(b, rq_load_var(b, index, vars->closest.intersection_type),
-                                 intersection_type_none));
-                  nir_push_if(b, nir_iand(b, nearer, nir_inot(b, tofh)));
-                  {
-                     rq_store_var(b, index, vars->candidate.t, x.t, 0x1);
-                     rq_store_var(b, index, vars->candidate.primitive_id, x.prim, 0x1);
-                     rq_store_var(b, index, vars->candidate.geometry_id_and_flags,
-                                  x.geom, 0x1);
-                     rq_store_var(b, index, vars->candidate.frontface,
-                                  nir_iand(b, x.front, nir_inot(b, box)), 0x1);
-                     rq_store_var(b, index, vars->candidate.barycentrics,
-                                  nir_vec2(b, x.u, x.v), 0x3);
-                     rq_store_var(b, index, vars->candidate.opaque,
-                                  nir_iand(b, x.front, box), 0x1);
-                     rq_store_var(b, index, vars->candidate.intersection_type,
-                                  nir_bcsel(b, box, nir_imm_int(b, intersection_type_aabb),
-                                            nir_imm_int(b, intersection_type_triangle)),
-                                  0x1);
-                     rq_store_var(b, index, vars->candidate.primitive_addr, paddr, 0x1);
-                     rq_store_var(b, index, vars->candidate.instance_addr, inst, 0x1);
-                     rq_store_var(
-                        b, index, vars->candidate.sbt_offset_and_flags,
-                        nir_ushr_imm(b, nir_load_global(b, 1, 32, nir_iadd_imm(b, inst, 8)),
-                                     4),
-                        0x1);
-                     nir_store_var(b, found, nir_imm_true(b), 1);
-                     nir_jump(b, nir_jump_break);
-                  }
-                  nir_pop_if(b, NULL);
-               } else {
-                  /* bit 31: a triangle's front facing, a box's opacity */
-                  nir_def *geom = nir_ior(b, x.geom,
-                                          nir_bcsel(b, x.front, nir_imm_int(b, 1u << 31),
-                                                    nir_imm_int(b, 0)));
-                  nir_def *e = nir_imul_imm(b, bc, 2);
-                  rq_store_array(b, index, vars->buf, e,
-                                 nir_vec4(b, x.t, x.u, x.v, x.prim), 0xf);
-                  rq_store_array(b, index, vars->buf, nir_iadd_imm(b, e, 1),
-                                 nir_vec4(b, geom, lw, nir_channel(b, r3, 0), his),
-                                 0xf);
-                  rq_store_var(b, index, vars->buf_count, nir_iadd_imm(b, bc, 1), 0x1);
-               }
+               rq_hand_on(b, index, vars, &hit);
+               nir_store_var(b, found, nir_imm_true(b), 1);
+               nir_jump(b, nir_jump_break);
             }
+            nir_pop_if(b, NULL);
             nir_jump(b, nir_jump_continue);
          }
          nir_pop_if(b, NULL);
 
-         /* The hits done and room left, the walk waiting: it resumes */
-         nir_push_if(b, nir_iand(b, room, waits));
+         /* The hits done, the walk waiting: it resumes */
+         nir_push_if(b, waits);
          {
             nir_def *resumes = rq_load_var(b, index, vars->resumes);
             nir_push_if(b, nir_uge_imm(b, resumes, 1 << 16));
@@ -2035,13 +2362,7 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
             nir_push_else(b, NULL);
             {
                rq_store_var(b, index, vars->resumes, nir_iadd_imm(b, resumes, 1), 0x1);
-               rq_scs_store(b, nir_imm_ivec2(b, 0, 0), u.rec8, HK_RAY_HB_META);
-               nir_def *w = rq_scs_load(b, u.rec8, HK_RAY_COMMITTED + 4, 1);
-               rq_scs_store(b, nir_iand_imm(b, w, ~(1u << 30)), u.rec8,
-                            HK_RAY_COMMITTED + 4);
-               nir_continue_ray_agx(b, u.slot);
-               nir_store_var(b, answer,
-                             rq_scs_load(b, u.rec8, HK_RAY_COMMITTED + 4, 1), 1);
+               nir_store_var(b, answer, rq_unit_continue(b, &u), 1);
                rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_ISSUED),
                             0x1);
             }
@@ -2050,100 +2371,16 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          }
          nir_pop_if(b, NULL);
 
-         /* The buffer, one candidate a proceed: the walk is over (or lost),
-          * or it waits with the buffer full. A candidate still nearer than
-          * the nearest committed t, which starts as the ray's tmax: a
-          * triangle strictly (the walk's, hk_nir_ray_tracing.c), a box while
-          * its entry is not past it, Vulkan's closed interval as the box
-          * test's (hk_g15_box_test), so that a ray with tmin = tmax inside a
-          * box still meets it
-          */
-         if (!direct) {
-            nir_def *bn = rq_load_var(b, index, vars->buf_next);
-            nir_push_if(b, nir_ult(b, bn, bc));
-            {
-               rq_store_var(b, index, vars->buf_next, nir_iadd_imm(b, bn, 1), 0x1);
-               nir_def *e = nir_imul_imm(b, bn, 2);
-               nir_def *e0 = rq_load_array(b, index, vars->buf, e);
-               nir_def *e1 = rq_load_array(b, index, vars->buf, nir_iadd_imm(b, e, 1));
-               nir_def *t = nir_channel(b, e0, 0);
-               /* a box: bit 1 of its address, its opacity in bit 31 */
-               nir_def *box = nir_test_mask(b, nir_channel(b, e1, 1), 2);
-               nir_def *ct = rq_load_var(b, index, vars->closest.t);
-               nir_def *nearer = nir_bcsel(b, box, nir_fge(b, ct, t), nir_flt(b, t, ct));
-               nir_def *tofh = nir_iand(
-                  b,
-                  nir_test_mask(b, rq_load_var(b, index, vars->flags),
-                                SpvRayFlagsTerminateOnFirstHitKHRMask),
-                  nir_ine_imm(b, rq_load_var(b, index, vars->closest.intersection_type),
-                              intersection_type_none));
-               nir_push_if(b, nir_iand(b, nearer, nir_inot(b, tofh)));
-               {
-                  nir_def *geom = nir_channel(b, e1, 0);
-                  nir_def *his = nir_channel(b, e1, 3);
-                  nir_def *inst = nir_pack_64_2x32_split(b, nir_channel(b, e1, 2),
-                                                         nir_ushr_imm(b, his, 16));
-                  nir_def *b31 = nir_test_mask(b, geom, 1u << 31);
-                  rq_store_var(b, index, vars->candidate.t, t, 0x1);
-                  rq_store_var(b, index, vars->candidate.primitive_id,
-                               nir_channel(b, e0, 3), 0x1);
-                  rq_store_var(b, index, vars->candidate.geometry_id_and_flags,
-                               nir_iand_imm(b, geom, 0x3FFFFFFF), 0x1);
-                  rq_store_var(b, index, vars->candidate.frontface,
-                               nir_iand(b, b31, nir_inot(b, box)), 0x1);
-                  rq_store_var(b, index, vars->candidate.barycentrics,
-                               nir_channels(b, e0, 0x6), 0x3);
-                  rq_store_var(b, index, vars->candidate.opaque,
-                               nir_iand(b, b31, box), 0x1);
-                  rq_store_var(b, index, vars->candidate.intersection_type,
-                               nir_bcsel(b, box, nir_imm_int(b, intersection_type_aabb),
-                                         nir_imm_int(b, intersection_type_triangle)),
-                               0x1);
-                  rq_store_var(b, index, vars->candidate.primitive_addr,
-                               nir_pack_64_2x32_split(b, nir_channel(b, e1, 1),
-                                                      nir_iand_imm(b, his, 0xffff)),
-                               0x1);
-                  rq_store_var(b, index, vars->candidate.instance_addr, inst, 0x1);
-                  rq_store_var(
-                     b, index, vars->candidate.sbt_offset_and_flags,
-                     nir_ushr_imm(b, nir_load_global(b, 1, 32, nir_iadd_imm(b, inst, 8)),
-                                  4),
-                     0x1);
-                  nir_store_var(b, found, nir_imm_true(b), 1);
-                  nir_jump(b, nir_jump_break);
-               }
-               nir_pop_if(b, NULL);
-               nir_jump(b, nir_jump_continue);
-            }
-            nir_pop_if(b, NULL);
-         }
-
-         /* The buffer handed on: the walk goes on if it waits, and the
-          * query if the walk is over with hits still in the record (the
-          * buffer filled before they were all taken: the walk's last
-          * hand-on with the buffer partly full from the hand-backs before);
-          * else the query ends. No release here: each lane releases a share
-          * of its clique's rays and records, not its own, and the other
-          * lanes' walks may still wait on a hand-back (#757: a lane done
-          * zeroed its neighbours' tmax and instance leaves). The entry
-          * point's end releases, as Metal's kernel does after its loop
+         /* The walk over and its hits handed on. No release here: each lane
+          * releases a share of its clique's rays and records, not its own,
+          * and the other lanes' walks may still wait on a hand-back (#757: a
+          * lane done zeroed its neighbours' tmax and instance leaves). The
+          * entry point's end releases, as Metal's kernel does after its loop
           * (hk_nir_lower_ray_queries)
           */
-         if (!direct) {
-            rq_store_var(b, index, vars->buf_count, nir_imm_int(b, 0), 0x1);
-            rq_store_var(b, index, vars->buf_next, nir_imm_int(b, 0), 0x1);
-         }
-         nir_def *left =
-            nir_iand(b, nir_ieq_imm(b, st, RQ_PENDING),
-                     nir_ult(b, rq_load_var(b, index, vars->hb_next),
-                             rq_load_var(b, index, vars->hb_count)));
-         nir_push_if(b, nir_inot(b, nir_ior(b, nir_ieq_imm(b, st, RQ_SUSPENDED), left)));
-         {
-            rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
-            rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_DONE), 0x1);
-            nir_jump(b, nir_jump_break);
-         }
-         nir_pop_if(b, NULL);
+         rq_store_var(b, index, vars->incomplete, nir_imm_false(b), 0x1);
+         rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_DONE), 0x1);
+         nir_jump(b, nir_jump_break);
       }
       nir_pop_loop(b, NULL);
    }
@@ -2181,7 +2418,6 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
    }
 
    unsigned stack_size = ray_query_stack_size(queries);
-   unsigned buf_size = ray_query_buf_size(queries);
 
    /* The candidate path: the invocation's epoch, 0 at the entry point's start */
    nir_variable *epoch = NULL;
@@ -2193,12 +2429,35 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
       nir_store_var(&eb, epoch, nir_imm_int(&eb, 0), 1);
    }
 
+   /* Which queries another's walk may come between, before any is lowered */
+   struct set *interleaved = _mesa_pointer_set_create(NULL);
+   unsigned nr_interleaved = 0;
+   if (epoch && queries > 1) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+
+      nir_foreach_variable_in_list(var, &shader->variables) {
+         if (var->data.ray_query && rq_is_interleaved(impl, var)) {
+            _mesa_set_add(interleaved, var);
+            nr_interleaved += ray_query_count(var);
+         }
+      }
+
+      nir_foreach_variable_in_list(var, &impl->locals) {
+         if (var->data.ray_query && rq_is_interleaved(impl, var)) {
+            _mesa_set_add(interleaved, var);
+            nr_interleaved += ray_query_count(var);
+         }
+      }
+   }
+
+   unsigned buf_size = ray_query_buf_size(nr_interleaved);
+
    nir_foreach_variable_in_list(var, &shader->variables) {
       if (!var->data.ray_query)
          continue;
 
       lower_ray_query(shader, var, stack_size, query_ht, epoch,
-                      ray_query_var_buf_size(queries, buf_size));
+                      _mesa_set_search(interleaved, var) != NULL, buf_size);
 
       progress = true;
    }
@@ -2214,7 +2473,7 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
             continue;
 
          lower_ray_query(shader, var, stack_size, query_ht, epoch,
-                         ray_query_var_buf_size(queries, buf_size));
+                         _mesa_set_search(interleaved, var) != NULL, buf_size);
 
          progress = true;
       }
@@ -2292,6 +2551,7 @@ hk_nir_lower_ray_queries(struct nir_shader *shader, enum hk_rq_mode mode)
    }
 
    ralloc_free(query_ht);
+   _mesa_set_destroy(interleaved, NULL);
 
    /* The candidate path's release, once every lane's walk is over */
    if (epoch) {
