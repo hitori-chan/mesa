@@ -2252,10 +2252,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 {
    hk_geometry_heap_trim(dev);
 
-   /* TODO: Support asynchronous sparse queue? */
-   if (submit->buffer_bind_count || submit->image_bind_count ||
-       submit->image_opaque_bind_count) {
-
+   /* The kernel's binds take effect in the ioctl and know no syncobj: the waits
+    * are complete by now (vk_queue::host_binds) */
+   if (vk_queue_submit_has_bind(submit)) {
       VkResult result = hk_queue_submit_bind_sparse_memory(dev, submit);
       if (result != VK_SUCCESS)
          return result;
@@ -2710,6 +2709,7 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
    }
 
    queue->vk.driver_submit = hk_queue_submit;
+   queue->vk.host_binds = true;
    queue->drm.virt_ring_idx = drm_priority + 1;
 
    queue->own_scratch =

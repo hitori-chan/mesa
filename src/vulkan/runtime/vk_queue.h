@@ -71,6 +71,16 @@ struct vk_queue {
    VkResult (*driver_submit)(struct vk_queue *queue,
                              struct vk_queue_submit *submit);
 
+   /** Driver makes sparse binds on the host, inside driver_submit
+    *
+    * Nothing in such a bind waits for the semaphores of its batch, so the
+    * runtime does: a batch with binds goes to driver_submit once its waits are
+    * complete, not only pending.  When they are not at vkQueueBindSparse(), a
+    * submit thread waits for them, which takes a device that supports threaded
+    * submit.  Set by the driver after vk_queue_init().
+    */
+   bool host_binds;
+
    struct {
       /** Current submit mode
        *
