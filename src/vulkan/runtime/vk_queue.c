@@ -23,6 +23,7 @@
 
 #include "vk_queue.h"
 
+#include "util/os_time.h"
 #include "util/perf/cpu_trace.h"
 #include "util/u_debug.h"
 #include "util/u_thread.h"
@@ -597,11 +598,7 @@ vk_queue_drain(struct vk_queue *queue)
 
    mtx_lock(&queue->submit.mutex);
    while (!list_is_empty(&queue->submit.submits)) {
-      if (vk_device_is_lost(queue->base.device)) {
-         result = VK_ERROR_DEVICE_LOST;
-         break;
-      }
-
+      /* On a lost device too: the thread hands each submission back */
       int ret = cnd_wait(&queue->submit.pop, &queue->submit.mutex);
       if (ret == thrd_error) {
          result = vk_queue_set_lost(queue, "cnd_wait failed");
@@ -611,6 +608,21 @@ vk_queue_drain(struct vk_queue *queue)
    mtx_unlock(&queue->submit.mutex);
 
    return result;
+}
+
+/* On a lost device an application may destroy what a submission that waits in a
+ * queue's thread signals: each thread hands its own back first.
+ */
+void
+vk_device_drain_lost_queues(struct vk_device *device)
+{
+   if (likely(!vk_device_is_lost_no_report(device)))
+      return;
+
+   vk_foreach_queue(queue, device) {
+      if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+         vk_queue_drain(queue);
+   }
 }
 
 static VkResult
@@ -766,6 +778,71 @@ done:
    return result;
 }
 
+/* Signals on the host what a submission owes that a lost device does not run.
+ * Another queue's thread may wait for it, and the application without a timeout:
+ * it learns of the loss once its wait ends.
+ */
+static void
+vk_queue_submit_abandon(struct vk_queue *queue, struct vk_queue_submit *submit)
+{
+   struct vk_device *device = queue->base.device;
+
+   for (uint32_t i = 0; i < submit->signal_count; i++) {
+      struct vk_sync_signal *signal = &submit->signals[i];
+      struct vk_sync_timeline_point *point = NULL;
+
+      /* An emulated timeline is signalled by a point, as by a submission */
+      if (submit->_signal_points != NULL) {
+         point = submit->_signal_points[i];
+         submit->_signal_points[i] = NULL;
+         if (point == NULL &&
+             vk_sync_signal_unwrap(device, signal, &point) != VK_SUCCESS)
+            continue;
+      }
+
+      if (signal->sync->type->signal) {
+         /* If this fails, nothing else could end the wait either. The loss is
+          * told already, and the rest is signalled all the same.
+          */
+         UNUSED VkResult result =
+            vk_sync_signal(device, signal->sync, signal->signal_value);
+      }
+
+      if (point != NULL)
+         vk_sync_timeline_point_install(device, point);
+   }
+}
+
+/* How long a submit thread waits before it looks for a loss of the device */
+#define SUBMIT_THREAD_LOST_NS 1000000000ull
+
+/* A lost device ends the wait: what it is for may not be submitted any more, and
+ * vkDestroyDevice() joins the thread.
+ */
+static VkResult
+vk_queue_submit_thread_wait(struct vk_queue *queue,
+                            struct vk_queue_submit *submit)
+{
+   struct vk_device *device = queue->base.device;
+   VkResult result;
+
+   do {
+      if (unlikely(vk_device_is_lost_no_report(device)))
+         return VK_ERROR_DEVICE_LOST;
+
+      result = vk_sync_wait_many(
+         device, submit->wait_count, submit->waits, VK_SYNC_WAIT_PENDING,
+         os_time_get_absolute_timeout(SUBMIT_THREAD_LOST_NS));
+   } while (result == VK_TIMEOUT);
+
+   if (unlikely(result != VK_SUCCESS))
+      return vk_queue_set_lost(queue, "Wait for time points failed");
+
+   /* The signal may be one that a lost queue handed back */
+   return unlikely(vk_device_is_lost_no_report(device)) ? VK_ERROR_DEVICE_LOST
+                                                        : VK_SUCCESS;
+}
+
 static int
 vk_queue_submit_thread_func(void *_data)
 {
@@ -776,8 +853,11 @@ vk_queue_submit_thread_func(void *_data)
 
    mtx_lock(&queue->submit.mutex);
 
-   while (queue->submit.thread_run) {
+   while (true) {
       if (list_is_empty(&queue->submit.submits)) {
+         if (!queue->submit.thread_run)
+            break;
+
          int ret = cnd_wait(&queue->submit.push, &queue->submit.mutex);
          if (ret == thrd_error) {
             mtx_unlock(&queue->submit.mutex);
@@ -794,19 +874,16 @@ vk_queue_submit_thread_func(void *_data)
       /* Drop the lock while we wait */
       mtx_unlock(&queue->submit.mutex);
 
-      result = vk_sync_wait_many(queue->base.device,
-                                 submit->wait_count, submit->waits,
-                                 VK_SYNC_WAIT_PENDING, UINT64_MAX);
-      if (unlikely(result != VK_SUCCESS)) {
-         vk_queue_set_lost(queue, "Wait for time points failed");
-         return 1;
+      result = vk_queue_submit_thread_wait(queue, submit);
+      if (likely(result == VK_SUCCESS)) {
+         result = vk_queue_submit_final(queue, submit);
+         if (unlikely(result != VK_SUCCESS))
+            vk_queue_set_lost(queue, "queue::driver_submit failed");
       }
 
-      result = vk_queue_submit_final(queue, submit);
-      if (unlikely(result != VK_SUCCESS)) {
-         vk_queue_set_lost(queue, "queue::driver_submit failed");
-         return 1;
-      }
+      /* The thread stays, to hand back those behind it and still to come */
+      if (unlikely(result != VK_SUCCESS))
+         vk_queue_submit_abandon(queue, submit);
 
       /* Do all our cleanup of individual fences etc. outside the lock.
        * We can't actually remove it from the list yet.  We have to do
@@ -1136,8 +1213,12 @@ vk_queue_submit(struct vk_queue *queue,
       }
 
       result = vk_queue_submit_final(queue, submit);
-      if (unlikely(result != VK_SUCCESS))
+      if (unlikely(result != VK_SUCCESS)) {
+         if (vk_device_is_lost_no_report(device) &&
+             vk_device_supports_threaded_submit(device))
+            vk_queue_submit_abandon(queue, submit);
          goto fail;
+      }
 
       /* If threaded submit is possible on this device, we need to ensure that
        * binary semaphore payloads get reset so that any other threads can
@@ -1513,8 +1594,10 @@ vk_common_QueueWaitIdle(VkQueue _queue)
    VK_FROM_HANDLE(vk_queue, queue, _queue);
    VkResult result;
 
-   if (vk_device_is_lost(queue->base.device))
+   if (vk_device_is_lost(queue->base.device)) {
+      vk_device_drain_lost_queues(queue->base.device);
       return VK_ERROR_DEVICE_LOST;
+   }
 
    const struct vk_sync_type *sync_type =
       get_cpu_wait_type(queue->base.device->physical);
@@ -1525,15 +1608,26 @@ vk_common_QueueWaitIdle(VkQueue _queue)
       return result;
 
    result = vk_queue_signal_sync(queue, sync, 0);
-   if (unlikely(result != VK_SUCCESS))
+   if (unlikely(result != VK_SUCCESS)) {
+      /* Often the first to hear of a loss */
+      vk_device_drain_lost_queues(queue->base.device);
+
+      /* A deferred submission stays in the queue's list, and names the sync */
+      if (queue->submit.mode != VK_QUEUE_SUBMIT_MODE_DEFERRED ||
+          result != VK_ERROR_DEVICE_LOST)
+         vk_sync_destroy(queue->base.device, sync);
+
       return result;
+   }
 
    result = vk_sync_wait(queue->base.device, sync, 0,
                          VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
 
+   VkResult device_status = vk_device_check_status(queue->base.device);
+
+   vk_device_drain_lost_queues(queue->base.device);
    vk_sync_destroy(queue->base.device, sync);
 
-   VkResult device_status = vk_device_check_status(queue->base.device);
    if (device_status != VK_SUCCESS)
       return device_status;
 
