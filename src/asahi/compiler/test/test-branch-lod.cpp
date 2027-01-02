@@ -232,8 +232,9 @@ TEST_F(BranchLod, Cube)
       nir_foreach_block(block, b.impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_tex &&
-                !nir_tex_instr_is_query(nir_instr_as_tex(instr)))
+                !nir_tex_instr_is_query(nir_instr_as_tex(instr))) {
                EXPECT_EQ(nir_instr_as_tex(instr)->op, nir_texop_txl);
+            }
          }
       }
    }
