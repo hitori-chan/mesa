@@ -879,7 +879,10 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxImageDimension3D = dev->params.gpu_generation >= 15 ? 2048 : 16384,
       .maxImageDimensionCube = 16384,
       .maxImageArrayLayers = 2048,
-      .maxTexelBufferElements = AGX_TEXTURE_BUFFER_MAX_SIZE,
+      /* The linear image G15 has a texel buffer as, 16384 rows of 16384 from a
+       * multiple of 16 B, begins up to 15 texels before the view */
+      .maxTexelBufferElements = AGX_TEXTURE_BUFFER_MAX_SIZE -
+                                (dev->params.gpu_generation >= 15 ? 16 : 0),
       .maxUniformBufferRange = 65536,
 
       /* From a hardware perspective, storage buffers are lowered to global
