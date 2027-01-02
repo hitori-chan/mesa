@@ -248,7 +248,12 @@ TEST_F(LateTests, TheDrawsDepthTestIsUniform)
    nir_store_global(&b, nir_imm_int(&b, 1), nir_imm_int64(&b, 0x1000));
    b.shader->info.writes_memory = true;
 
+   /* What was known of the shader does not cover the new instructions */
+   nir_metadata_require(b.impl, nir_metadata_divergence);
    ASSERT_TRUE(agx_nir_lower_frag_sidefx(b.shader));
+   EXPECT_FALSE(b.impl->valid_metadata & nir_metadata_divergence);
+   nir_validate_shader(b.shader, "after");
+
    nir_divergence_analysis(b.shader);
 
    unsigned found = 0;

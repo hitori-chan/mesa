@@ -173,6 +173,7 @@ agx_nir_lower_frag_sidefx(nir_shader *s)
       nir_builder b = nir_builder_at(nir_after_impl(impl));
 
       insert_z_write(&b);
+      nir_progress(true, impl, nir_metadata_control_flow);
    }
 
    return true;
