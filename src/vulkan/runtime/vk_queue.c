@@ -778,6 +778,16 @@ done:
    return result;
 }
 
+/* What a submission's waits must be before its driver_submit */
+static enum vk_sync_wait_flags
+vk_queue_submit_wait_flags(const struct vk_queue *queue,
+                           const struct vk_queue_submit *submit)
+{
+   return queue->host_binds && vk_queue_submit_has_bind(submit)
+             ? VK_SYNC_WAIT_COMPLETE
+             : VK_SYNC_WAIT_PENDING;
+}
+
 /* Signals on the host what a submission owes that a lost device does not run.
  * Another queue's thread may wait for it, and the application without a timeout:
  * it learns of the loss once its wait ends.
@@ -831,7 +841,8 @@ vk_queue_submit_thread_wait(struct vk_queue *queue,
          return VK_ERROR_DEVICE_LOST;
 
       result = vk_sync_wait_many(
-         device, submit->wait_count, submit->waits, VK_SYNC_WAIT_PENDING,
+         device, submit->wait_count, submit->waits,
+         vk_queue_submit_wait_flags(queue, submit),
          os_time_get_absolute_timeout(SUBMIT_THREAD_LOST_NS));
    } while (result == VK_TIMEOUT);
 
@@ -1174,12 +1185,18 @@ vk_queue_submit(struct vk_queue *queue,
    struct vk_device *device = queue->base.device;
    VkResult result;
 
+   assert((submit->wait_count == 0 ||
+           vk_queue_submit_wait_flags(queue, submit) == VK_SYNC_WAIT_PENDING ||
+           queue->submit.mode != VK_QUEUE_SUBMIT_MODE_DEFERRED) &&
+          "nothing waits for a bind's semaphores here");
+
    /* If this device supports threaded submit, we can't rely on the client
     * ordering requirements to ensure submits happen in the right order.  Even
     * if this queue doesn't have a submit thread, another queue (possibly in a
     * different process) may and that means we our dependencies may not have
     * been submitted to the kernel yet.  Do a quick zero-timeout WAIT_PENDING
     * on all the wait semaphores to see if we need to start up our own thread.
+    * Binds made on the host need it until their waits are complete.
     */
    if (device->submit_mode == VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND &&
        queue->submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED) {
@@ -1187,7 +1204,7 @@ vk_queue_submit(struct vk_queue *queue,
 
       result = vk_sync_wait_many(queue->base.device,
                                  submit->wait_count, submit->waits,
-                                 VK_SYNC_WAIT_PENDING, 0);
+                                 vk_queue_submit_wait_flags(queue, submit), 0);
       if (result == VK_TIMEOUT)
          result = vk_queue_enable_submit_thread(queue);
       if (unlikely(result != VK_SUCCESS))
@@ -1208,6 +1225,13 @@ vk_queue_submit(struct vk_queue *queue,
        */
       if (vk_device_supports_threaded_submit(device)) {
          result = vk_queue_submit_move_binary_waits_to_temps(device, submit, false);
+         if (unlikely(result != VK_SUCCESS))
+            goto fail;
+      } else if (vk_queue_submit_wait_flags(queue, submit) ==
+                 VK_SYNC_WAIT_COMPLETE) {
+         /* No thread can: the caller waits, for what was submitted before */
+         result = vk_sync_wait_many(device, submit->wait_count, submit->waits,
+                                    VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
          if (unlikely(result != VK_SUCCESS))
             goto fail;
       }
