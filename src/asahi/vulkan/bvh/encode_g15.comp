@@ -116,10 +116,13 @@ ir_aabb(uint32_t offset)
    return DEREF(REF(vk_ir_node)(OFFSET(args.intermediate_bvh, offset))).aabb;
 }
 
+/* Of a box no wider than 1e18 on an axis: an infinite one's area may be a NaN
+ * (a flat one's), and a leaf is told by an area below zero
+ */
 float
 area(vk_aabb b)
 {
-   vec3 d = max(b.max - b.min, vec3(0.0));
+   vec3 d = clamp(b.max - b.min, vec3(0.0), vec3(1e18));
    return d.x * d.y + d.y * d.z + d.z * d.x;
 }
 
@@ -705,8 +708,8 @@ finish()
    bounds.min = vec3(0.0);
    bounds.max = vec3(0.0);
    if (internal_count > 0 && DEREF(state).nodes > 0) {
-      bounds = ir_aabb(internal_offset() +
-                       (internal_count - 1) * SIZEOF(vk_ir_box_node));
+      bounds = kept_bounds(ir_aabb(
+         internal_offset() + (internal_count - 1) * SIZEOF(vk_ir_box_node)));
    }
 
    store_u64(HK_G15_B1_ID,

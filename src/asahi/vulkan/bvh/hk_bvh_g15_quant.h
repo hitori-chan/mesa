@@ -11,7 +11,9 @@
 #ifndef HK_BVH_G15_QUANT_H
 #define HK_BVH_G15_QUANT_H
 
-/* The float's top 16 bits, rounded toward -infinity */
+/* The float's top 16 bits, rounded toward -infinity, but finite: no code
+ * leads anywhere from an infinite origin
+ */
 float
 bf16_down(float x)
 {
@@ -19,16 +21,19 @@ bf16_down(float x)
    float lo = uintBitsToFloat(b);
    if (lo > x)
       lo = uintBitsToFloat(b + 0x10000u);
-   return lo;
+   return max(lo, uintBitsToFloat(0xff7f0000u));
 }
 
+/* 2^(e - 127), e from 1 to 254 */
 float
 scale(uint32_t e)
 {
-   return exp2(float(int(e) - 127));
+   return uintBitsToFloat(e << 23);
 }
 
-/* The smallest exponent whose grid spans origin to hi, 1 for a flat axis */
+/* The smallest exponent whose grid spans origin to hi, 1 for a flat axis;
+ * 249 for what is wider than the floats, its last codes infinite
+ */
 uint32_t
 exponent(float origin, float hi)
 {
@@ -36,8 +41,8 @@ exponent(float origin, float hi)
    if (!(span > 0.0))
       return 1;
 
-   int e = max(1, int(ceil(log2(span / 127.0))) + 127);
-   while (e < 254 && origin + 127.0 * scale(e) < hi)
+   int e = int(clamp(ceil(log2(span / 127.0)) + 127.0, 1.0, 249.0));
+   while (e < 249 && origin + 127.0 * scale(e) < hi)
       e++;
    while (e > 1 && origin + 127.0 * scale(e - 1) >= hi)
       e--;
@@ -47,7 +52,7 @@ exponent(float origin, float hi)
 uint32_t
 lo_code(float v, float origin, float sc)
 {
-   int c = clamp(int(floor((v - origin) / sc)), 0, 127);
+   int c = int(clamp(floor((v - origin) / sc), 0.0, 127.0));
    while (c > 0 && origin + float(c) * sc > v)
       c--;
    return c;
@@ -56,7 +61,7 @@ lo_code(float v, float origin, float sc)
 uint32_t
 hi_code(float v, float origin, float sc)
 {
-   int c = clamp(int(ceil((v - origin) / sc)), 0, 127);
+   int c = int(clamp(ceil((v - origin) / sc), 0.0, 127.0));
    while (c < 127 && origin + float(c) * sc < v)
       c++;
    return c;
@@ -74,6 +79,20 @@ box_word(vk_aabb b, vec3 origin, vec3 sc)
    w |= uint64_t(hi_code(b.max.y, origin.y, sc.y)) << 29;
    w |= uint64_t(hi_code(b.max.z, origin.z, sc.z)) << 22;
    return w;
+}
+
+/* A structure's bounds as its headers keep them, within 2^126 (8.5e37) of
+ * zero. A ray sums its distances to them on two axes (hk_nir_ray_axes, as
+ * Metal's query does): from wider ones, which an application may give,
+ * infinite too, the sum is infinite, and the ray finds nothing.
+ */
+vk_aabb
+kept_bounds(vk_aabb b)
+{
+   const float far = uintBitsToFloat(0x7e800000u);
+   b.min = clamp(b.min, -far, far);
+   b.max = clamp(b.max, -far, far);
+   return b;
 }
 
 /* A child that cannot be hit: low codes 127, high codes 0 */
