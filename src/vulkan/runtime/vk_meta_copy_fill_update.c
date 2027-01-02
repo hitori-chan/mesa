@@ -112,6 +112,7 @@ struct vk_meta_copy_buffer_info {
 struct vk_meta_copy_buffer_image_info {
    struct {
       uint64_t addr;
+      /* In blocks: a layer's bytes need not fit 32 bits */
       uint32_t row_stride;
       uint32_t image_stride;
    } buf;
@@ -628,10 +629,10 @@ copy_img_buf_addr(nir_builder *b, enum pipe_format pfmt, nir_def *coords)
 
    offset = nir_iadd(b, offset,
                      nir_imul(b, nir_channel(b, coords, 1), buf_row_stride));
-   offset = nir_iadd(b, offset,
-                     nir_imul_imm(b, nir_channel(b, coords, 0), blk_sz));
+   offset = nir_iadd(b, offset, nir_channel(b, coords, 0));
 
-   return nir_iadd(b, buf_addr, nir_u2u64(b, offset));
+   return nir_iadd(b, buf_addr,
+                   nir_imul_imm(b, nir_u2u64(b, offset), blk_sz));
 }
 
 static VkFormat
@@ -1299,16 +1300,11 @@ copy_buffer_image_prepare_gfx_push_const(
    struct vk_device *dev = cmd->base.device;
    const struct vk_device_dispatch_table *disp = &dev->dispatch_table;
 
-   /* vk_meta_copy_buffer_image_info::image_stride is 32-bit for now.
-    * We might want to make it a 64-bit integer (and patch the shader code
-    * accordingly) if that becomes a limiting factor for vk_meta_copy users.
-    */
-   assert(buf_layout->image_stride_B <= UINT32_MAX);
-
    struct vk_meta_copy_buffer_image_info info = {
       .buf = {
-         .row_stride = buf_layout->row_stride_B,
-         .image_stride = buf_layout->image_stride_B,
+         .row_stride = buf_layout->row_stride_B / buf_layout->element_size_B,
+         .image_stride =
+            buf_layout->image_stride_B / buf_layout->element_size_B,
          .addr = region->addressRange.address,
       },
       /* Equivalent to copy_image_prepare_gfx_push_const, but with a
@@ -1347,8 +1343,9 @@ copy_buffer_image_prepare_compute_push_const(
 
    struct vk_meta_copy_buffer_image_info info = {
       .buf = {
-         .row_stride = buf_layout->row_stride_B,
-         .image_stride = buf_layout->image_stride_B,
+         .row_stride = buf_layout->row_stride_B / buf_layout->element_size_B,
+         .image_stride =
+            buf_layout->image_stride_B / buf_layout->element_size_B,
          .addr = region->addressRange.address,
       },
       .img.offset = {

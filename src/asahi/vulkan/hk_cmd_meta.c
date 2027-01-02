@@ -347,8 +347,9 @@ enum copy_type {
 struct vk_meta_push_data {
    uint64_t buffer;
 
-   uint32_t row_extent;
-   uint32_t slice_or_layer_extent;
+   /* In blocks: in bytes a copy of 4 GiB has no 32-bit offset */
+   uint32_t row_extent_el;
+   uint32_t slice_or_layer_extent_el;
 
    int32_t src_offset_el[4];
    int32_t dst_offset_el[4];
@@ -364,7 +365,6 @@ struct vk_meta_image_copy_key {
    enum vk_meta_object_key_type key_type;
    enum copy_type type;
    enum pipe_format src_format, dst_format;
-   unsigned block_size;
    unsigned nr_samples;
    bool block_based;
 
@@ -377,7 +377,7 @@ struct vk_meta_image_copy_key {
     */
    uint8_t pad[2];
 };
-static_assert(sizeof(struct vk_meta_image_copy_key) == 7 * 4,
+static_assert(sizeof(struct vk_meta_image_copy_key) == 6 * 4,
               "vk_meta_image_copy_key has no implicit padding");
 
 static bool
@@ -407,18 +407,14 @@ linearize_coords(nir_builder *b, nir_def *coord,
 {
    assert(key->nr_samples == 1 && "buffer<-->image copies not multisampled");
 
-   nir_def *row_extent = get_push(b, row_extent);
-   nir_def *slice_or_layer_extent = get_push(b, slice_or_layer_extent);
+   nir_def *row_extent = get_push(b, row_extent_el);
+   nir_def *slice_or_layer_extent = get_push(b, slice_or_layer_extent_el);
    nir_def *x = nir_channel(b, coord, 0);
    nir_def *y = nir_channel(b, coord, 1);
    nir_def *z_or_layer = nir_channel(b, coord, 2);
 
-   nir_def *v = nir_imul_imm(b, x, key->block_size);
-
-   v = nir_iadd(b, v, nir_imul(b, y, row_extent));
-   v = nir_iadd(b, v, nir_imul(b, z_or_layer, slice_or_layer_extent));
-
-   return nir_udiv_imm(b, v, key->block_size);
+   nir_def *v = nir_iadd(b, x, nir_imul(b, y, row_extent));
+   return nir_iadd(b, v, nir_imul(b, z_or_layer, slice_or_layer_extent));
 }
 
 static bool
@@ -897,18 +893,16 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
 
          enum pipe_format p_format = hk_format_to_pipe_format(image->format);
 
-         unsigned row_extent = util_format_get_nblocksx(
-                                  p_format, MAX2(region->bufferRowLength,
-                                                 region->imageExtent.width)) *
-                               blocksize_B;
-         unsigned slice_extent =
+         unsigned row_extent_el = util_format_get_nblocksx(
+            p_format, MAX2(region->bufferRowLength, region->imageExtent.width));
+         unsigned slice_extent_el =
             util_format_get_nblocksy(
                p_format,
                MAX2(region->bufferImageHeight, region->imageExtent.height)) *
-            row_extent;
-         unsigned layer_extent =
+            row_extent_el;
+         unsigned layer_extent_el =
             util_format_get_nblocksz(p_format, region->imageExtent.depth) *
-            slice_extent;
+            slice_extent_el;
 
          bool is_3d = region->imageExtent.depth > 1;
 
@@ -916,7 +910,6 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
             .key_type = VK_META_OBJECT_KEY_COPY_IMAGE_TO_BUFFER,
             .g15 = hk_meta_g15(device),
             .type = IMG2BUF,
-            .block_size = blocksize_B,
             .nr_samples = image->samples,
             .src_format = hk_format_to_pipe_format(canonical),
             .dst_format = hk_format_to_pipe_format(canonical),
@@ -996,8 +989,9 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
 
          struct vk_meta_push_data push = {
             .buffer = hk_buffer_address_rw(buffer, region->bufferOffset),
-            .row_extent = row_extent,
-            .slice_or_layer_extent = is_3d ? slice_extent : layer_extent,
+            .row_extent_el = row_extent_el,
+            .slice_or_layer_extent_el =
+               is_3d ? slice_extent_el : layer_extent_el,
 
             .src_offset_el[0] =
                util_format_get_nblocksx(p_src_fmt, region->imageOffset.x),
@@ -1011,7 +1005,8 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
             .grid_el[2] = per_layer ? 1 : layers,
          };
 
-         push.buffer += push.slice_or_layer_extent * layer_offs;
+         push.buffer +=
+            (uint64_t)push.slice_or_layer_extent_el * blocksize_B * layer_offs;
 
          disp->CmdPushConstants(vk_command_buffer_to_handle(cmd),
                                 pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -1102,7 +1097,6 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
             .key_type = VK_META_OBJECT_KEY_COPY_IMAGE_TO_BUFFER,
             .g15 = hk_meta_g15(device),
             .type = BUF2IMG,
-            .block_size = blocksize_B,
             .nr_samples = image->samples,
             .src_format = hk_format_to_pipe_format(canonical),
             .dst_format = canonical_format_pipe(
@@ -1122,18 +1116,16 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
             return;
          }
 
-         unsigned row_extent = util_format_get_nblocksx(
-                                  p_format, MAX2(region->bufferRowLength,
-                                                 region->imageExtent.width)) *
-                               blocksize_B;
-         unsigned slice_extent =
+         unsigned row_extent_el = util_format_get_nblocksx(
+            p_format, MAX2(region->bufferRowLength, region->imageExtent.width));
+         unsigned slice_extent_el =
             util_format_get_nblocksy(
                p_format,
                MAX2(region->bufferImageHeight, region->imageExtent.height)) *
-            row_extent;
-         unsigned layer_extent =
+            row_extent_el;
+         unsigned layer_extent_el =
             util_format_get_nblocksz(p_format, region->imageExtent.depth) *
-            slice_extent;
+            slice_extent_el;
 
          VkImageView dst_view;
          const VkImageViewUsageCreateInfo dst_view_usage = {
@@ -1198,11 +1190,13 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
 
          struct vk_meta_push_data push = {
             .buffer = hk_buffer_address_ro(buffer, region->bufferOffset),
-            .row_extent = row_extent,
-            .slice_or_layer_extent = is_3d ? slice_extent : layer_extent,
+            .row_extent_el = row_extent_el,
+            .slice_or_layer_extent_el =
+               is_3d ? slice_extent_el : layer_extent_el,
          };
 
-         push.buffer += push.slice_or_layer_extent * layer_offs;
+         push.buffer +=
+            (uint64_t)push.slice_or_layer_extent_el * blocksize_B * layer_offs;
 
          hk_meta_dispatch_to_image(cmd, disp, pipeline_layout, &push,
                                    region->imageOffset, region->imageExtent,
@@ -1250,9 +1244,6 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
             VkFormat aspect_fmt = aspect_format(src_image->format, 1 << aspect);
             VkFormat canonical = canonical_format(
                aspect_fmt, hk_meta_bits(device, src_image, 1 << aspect));
-            uint32_t blocksize_B =
-               util_format_get_blocksize(hk_format_to_pipe_format(canonical));
-
             bool use_dst_aspect_mask =
                vk_format_get_ycbcr_info(dst_image->format) ||
                vk_format_get_ycbcr_info(src_image->format) ||
@@ -1267,7 +1258,6 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
                .key_type = VK_META_OBJECT_KEY_COPY_IMAGE_TO_BUFFER,
                .g15 = hk_meta_g15(device),
                .type = IMG2IMG,
-               .block_size = blocksize_B,
                .nr_samples = dst_image->samples,
                .src_format = hk_format_to_pipe_format(canonical),
                .dst_format =
