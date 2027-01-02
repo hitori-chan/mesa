@@ -2386,6 +2386,35 @@ lower_2d_as_array(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
+/*
+ * A store too: an array's layer is in the coordinate register where a plain
+ * store has its data's second component (a3_imgw_slot), so G15 takes the one
+ * for the other and drops the store, or puts it into another layer. Direct3D 12
+ * lets a shader write an array view of one layer as a plain texture (Godot's
+ * sky does) and the reverse: every plain view is stored to as an array of one
+ * (pack_pbe_g15). A multisampled store goes by the texel's address.
+ */
+static bool
+lower_2d_store_as_array(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_bindless_image_store ||
+       nir_intrinsic_image_array(intr))
+      return false;
+
+   enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   if (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *coord = intr->src[1].ssa;
+   nir_src_rewrite(
+      &intr->src[1],
+      nir_vector_insert_imm(b, coord, nir_imm_intN_t(b, 0, coord->bit_size),
+                            glsl_get_sampler_dim_coordinate_components(dim)));
+   nir_intrinsic_set_image_array(intr, true);
+   return true;
+}
+
 /* What sums of differences of bytes read of threadgroup memory is kept there
  * split, while the variables still say what reads it. The sums are made floats
  * here for that, rather than by the compiler. A core keeps its 1,024 threads. */
@@ -2534,6 +2563,13 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                instance->drirc.misc.disable_aniso_single_level,
             rob & HK_G15_ROB_VEC,
             rob & HK_G15_ROB_UBOW, !HK_PERF(dev, VARCLAMP));
+
+   /* The stores' handles are there now */
+   if (hk_device_physical(dev)->sampled_views_as_arrays) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_2d_store_as_array,
+               nir_metadata_control_flow, NULL);
+   }
+
    if (g15 && (agx_g15_cf() & AGX_G15_CF_LODFOLD))
       NIR_PASS(_, nir, hk_nir_fold_lod_g15);
 

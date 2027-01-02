@@ -572,6 +572,14 @@ pack_pbe_g15(struct hk_device *dev, struct hk_image_view *view,
    agx_pack(out, PBE_G15, cfg) {
       cfg.dimension =
          translate_image_view_type(view->vk.view_type, msaa, layers > 1, usage);
+
+      /* With Direct3D 12 a plain view is an array of one for stores too
+       * (lower_2d_store_as_array) */
+      if (usage == HK_DESC_USAGE_STORAGE &&
+          cfg.dimension == AGX_TEXTURE_DIMENSION_2D &&
+          hk_device_physical(dev)->sampled_views_as_arrays)
+         cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+
       cfg.layout = agx_translate_layout(layout->tiling);
       agx_pbe_g15_format(&cfg, p_format);
 
