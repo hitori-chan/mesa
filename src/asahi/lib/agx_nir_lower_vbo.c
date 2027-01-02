@@ -221,15 +221,18 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    unsigned stride_el = stride / interchange_align;
    unsigned shift = 0;
 
-   /* Try to use the small shift on the load itself when possible. This can save
-    * an instruction. Shifts are only available for regular interchange formats,
-    * i.e. the set of formats that support masking.
+   /* Take what we can of the stride as the small shift on the load itself. This
+    * can save an instruction, and the load shifts in 64 bits where the product
+    * below wraps past 32: bytes of a vertex with a stride of a multiple of 4,
+    * the colour in an interleaved one, are then reached to 16 GiB from the
+    * binding's start, not 4 GiB. Shifts are only available for regular
+    * interchange formats, i.e. the set of formats that support masking.
     */
-   if ((stride_el == 2 || stride_el == 4) &&
+   if (stride_el &&
        ail_isa_format_supports_mask((enum ail_isa_format)interchange_format)) {
 
-      shift = util_logbase2(stride_el);
-      stride_el = 1;
+      shift = MIN2(ffs(stride_el) - 1, 2);
+      stride_el >>= shift;
    }
 
    nir_def *stride_el_def = nir_imm_int(b, stride_el);
