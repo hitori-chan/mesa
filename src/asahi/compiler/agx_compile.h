@@ -303,6 +303,9 @@ struct agx_shader_info {
    /* G15: dot products of bytes made in floats (agx_nir_lower_dot8) */
    bool byte_dots;
 
+   /* G15: and sums of absolute differences of bytes (agx_nir_lower_sad) */
+   bool byte_sads;
+
    /* G15: a fragment program reads sr4 after its helper lanes' end
     * (agx3_end_helpers) */
    bool helpers_end_active;

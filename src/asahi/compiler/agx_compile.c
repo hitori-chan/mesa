@@ -264,6 +264,7 @@ static const struct debug_named_value agx_g15_unpack_options[] = {
    {"pkf", AGX_G15_UNPACK_PKF, "G15: a 10:10:10:2 normalized or 11:11:10 float word (a tile's, a vertex attribute's) unpacked and packed by one hardware instruction (unpack rgb10a2_unorm_to_float, rg11b10f_to_float; pack rgb10a2_unorm, rg11b10f), as Apple's, not a field's extract, conversion and scale each"},
    {"vtx", AGX_G15_UNPACK_VTX, "G15: a 16-bit normalized load (a vertex attribute's) as halves and one hardware unpack a pair (unpack rg16snorm, rg16unorm), as Apple's vertex code, not a conversion, multiply and clamp a channel; unpackSnorm2x16 and unpackUnorm2x16 the same"},
    {"dot8", AGX_G15_UNPACK_DOT8, "G15: a packed dot product of bytes (SPIR-V's OpSDot, D3D's dot4add) in floats, its bytes as half floats, not eight extracts and four integer multiplies (agx_nir_lower_dot8)"},
+   {"sad", AGX_G15_UNPACK_SAD, "G15: a sum of absolute differences of bytes (D3D's msad4, a motion search) in floats, its bytes as half floats of the words they came from, not an extract a byte and four integer operations a difference (agx_nir_lower_sad)"},
    DEBUG_NAMED_VALUE_END
 };
 
@@ -9014,6 +9015,9 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
 
    /* What NIR's own lowering left (hk_get_nir_options) */
    NIR_PASS(info->byte_dots, nir, agx_nir_lower_dot8);
+
+   if (key->dev.gpu_generation >= 15 && (agx_g15_unpack() & AGX_G15_UNPACK_SAD))
+      NIR_PASS(info->byte_sads, nir, agx_nir_lower_sad);
 
    if (key->dev.gpu_generation < 15 || !(agx_g15_unpack() & AGX_G15_UNPACK_F32))
       NIR_PASS(_, nir, nir_shader_alu_pass, lower_unpack_unorm_4x8,

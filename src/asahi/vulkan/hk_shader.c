@@ -4055,6 +4055,12 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                      _mesa_shader_stage_to_string(sw_stage));
    }
 
+   if (shader->b.info.byte_sads) {
+      perf_debug_dev(&dev->dev,
+                     "Differences of bytes in floats: a %s shader",
+                     _mesa_shader_stage_to_string(sw_stage));
+   }
+
    if (shader->b.info.bases_in_place) {
       perf_debug_dev(&dev->dev, "Bases in place: %u of a %s shader",
                      shader->b.info.bases_in_place,
