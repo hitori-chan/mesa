@@ -13,6 +13,7 @@
 #include "agx_abi.h"
 #include "agx_pack.h"
 #include "agx_ppp.h"
+#include "compression.h"
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
 
@@ -230,9 +231,9 @@ struct agx_copy_part {
    uint32_t row, rows;
 };
 
-/* The copy's part i, with no layers past the last. Its shaders count blocks from
- * a part's start in 32 bits, which all but copies of 4 GiB and more fit whole:
- * the others go by layers, and by rows where a layer alone does not fit.
+/* The copy's part i, with no layers past the last. Its shaders count blocks
+ * from a part's start in 32 bits, which all but copies of 4 GiB and more fit
+ * whole: the others go by layers, and by rows where a layer alone does not fit.
  */
 static inline struct agx_copy_part
 agx_copy_part(uint32_t width_el, uint32_t height_el, uint32_t layers,
@@ -263,33 +264,35 @@ agx_copy_part(uint32_t width_el, uint32_t height_el, uint32_t layers,
    };
 }
 
-/* The samples a linear 2D view counts, the layers past the first included */
-static inline uint64_t
-agx_ms_view_size(const struct ail_layout *layout, unsigned layer,
-                 unsigned blocksize_B)
-{
-   return (layout->size_B - layout->layer_stride_B * layer) / blocksize_B;
-}
-
-/* G15: an image store or atomic reaches a multisampled image through a linear
- * 2D view of its samples from the layer on, as on G13: G15 has no
- * multisampled image write. The view holds AGX_TEXTURE_BUFFER_MAX_SIZE samples
- * (8192 x 8192 at 4 samples), and a store past them is dropped: a copy to an
- * image of more is drawn (hk_copy_requires_gfx).
+/* G15: an image store reaches a multisampled image through a view of its
+ * samples, in the layers given: G15 has no multisampled image write. The view
+ * is an array of single-sampled 2D layers in tiles over the same memory, with
+ * as many layers as that takes, a page for a tile. agx_ms_view_coord finds a
+ * sample in it. It ends with the memory, to a row of tiles, so that the
+ * coordinate a store out of bounds gets (lower_robustness) is outside of it.
+ * (G13's is a linear 2D view, whose 16384 x 16384 samples an array or an image
+ * of more than 8192 x 8192 at 4 samples does not fit.)
  */
 static inline void
 agx_pbe_g15_ms_view(struct AGX_PBE_G15 *cfg, const struct ail_layout *layout,
-                    unsigned layer, unsigned level, enum pipe_format format)
+                    unsigned layers, unsigned level, enum pipe_format format)
 {
-   unsigned blocksize_B = util_format_get_blocksize(format);
-   unsigned size_px = MIN2(agx_ms_view_size(layout, layer, blocksize_B),
-                           AGX_TEXTURE_BUFFER_MAX_SIZE);
+   struct ail_tile tile =
+      ail_get_max_tile_size(util_format_get_blocksize(format));
+   const uint32_t side = 1u << AGX_MS_VIEW_SIZE_LOG2;
+   const uint32_t row_tiles = side / tile.width_el;
+   const uint32_t layer_rows = side / tile.height_el;
 
-   cfg->dimension = AGX_TEXTURE_DIMENSION_2D;
-   cfg->layout = AGX_LAYOUT_LINEAR;
-   cfg->width = AGX_TEXTURE_BUFFER_WIDTH;
-   cfg->height = DIV_ROUND_UP(size_px, cfg->width);
-   cfg->stride = ((cfg->width * blocksize_B) >> 4) - 1;
+   uint64_t tiles =
+      DIV_ROUND_UP(layout->layer_stride_B * layers, (uint64_t)AIL_PAGESIZE);
+   uint64_t rows = DIV_ROUND_UP(tiles, row_tiles);
+
+   cfg->dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+   cfg->layout = AGX_LAYOUT_GPU;
+   cfg->width = MIN2(tiles, row_tiles) * tile.width_el;
+   cfg->height = MIN2(rows, layer_rows) * tile.height_el;
+   cfg->layers = DIV_ROUND_UP(rows, layer_rows);
+   cfg->page_aligned_layers = true;
    cfg->buffer += layout->level_offsets_B[level];
    cfg->mipmapped = false;
 }
@@ -297,8 +300,8 @@ agx_pbe_g15_ms_view(struct AGX_PBE_G15 *cfg, const struct ail_layout *layout,
 /*
  * G15: what an image store's or atomic's texel address needs (PBE G15
  * software), in the fourth word of the PBE's 32 B slot. A multisampled image's
- * is its linear view's (agx_pbe_g15_ms_view); level_offset_B is the image
- * level's offset from the PBE's address.
+ * is for its view (agx_pbe_g15_ms_view); level_offset_B is the image level's
+ * offset from the PBE's address.
  *
  * The hardware reads that word too when the PBE is extended, with several mip
  * levels: with its bit 7, here one of the level's offset, a store to a
@@ -696,7 +699,6 @@ agx_fill_decompress_args_g15(struct ail_layout *layout, unsigned layer,
       .metadata_layer_stride_tl = a.metadata_layer_stride_tl,
       .metadata_width_tl = a.metadata_width_tl,
       .metadata_height_tl = a.metadata_height_tl,
-      .blocksize_B = util_format_get_blocksize(layout->format),
    };
 }
 

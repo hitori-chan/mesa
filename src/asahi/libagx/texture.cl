@@ -6,6 +6,7 @@
 #include "asahi/lib/agx_abi.h"
 #include "compiler/libcl/libcl.h"
 #include "compiler/shader_enums.h"
+#include "compression.h"
 #include "libagx_intrinsics.h"
 #include <agx_pack.h>
 
@@ -261,8 +262,8 @@ libagx_twiddle_coordinates(ushort2 coord, uint16_t tile_w_px,
 /* The fields the texel address crawls read. G15's PBE holds the image's VA
  * (the one its texture descriptor holds; a buffer's offset is in it) and the
  * level in the extended word; the software words sit in the slot's fourth
- * word (PBE G15 software). A multisampled image is bound as a linear 2D view
- * of its samples, as on G13, with its own software words (PBE G15 software
+ * word (PBE G15 software). A multisampled image is bound as a view of its
+ * samples (agx_pbe_g15_ms_view) with its own software words (PBE G15 software
  * MSAA). Word 4, which the hardware ignores in a buffer's PBE, holds the
  * elements Honeykrisp's view starts after its 16 B aligned address (Gallium's
  * is 0).
@@ -271,8 +272,9 @@ struct pbe_query {
    uint64_t buffer;
    uint width, level;
    uint tile_width, tile_height, aligned_width_msaa;
-   uint sample_count_log2, sample_size_log2;
-   uint layer_stride, level_offset, buffer_offset;
+   uint sample_count_log2;
+   uint level_offset, buffer_offset;
+   uint64_t layer_stride;
 };
 
 static struct pbe_query
@@ -292,7 +294,6 @@ unpack_pbe_query(constant const struct agx_pbe_packed *ptr, bool g15)
       q.tile_height = sw.tile_height;
       q.aligned_width_msaa = ms.aligned_width;
       q.sample_count_log2 = ms.sample_count_log2;
-      q.sample_size_log2 = ms.sample_size_log2;
       q.layer_stride = sw.layer_stride;
       q.level_offset = sw.level_offset;
       q.buffer_offset = ((constant uint32_t *)ptr)[4];
@@ -305,7 +306,6 @@ unpack_pbe_query(constant const struct agx_pbe_packed *ptr, bool g15)
       q.tile_height = d.tile_height_sw;
       q.aligned_width_msaa = d.aligned_width_msaa_sw;
       q.sample_count_log2 = d.sample_count_log2_sw;
-      q.sample_size_log2 = 0;
       q.layer_stride = d.layer_stride_sw;
       q.level_offset = d.level_offset_sw;
       q.buffer_offset = d.buffer_offset_sw;
@@ -353,13 +353,9 @@ libagx_texel_address(constant const struct agx_pbe_packed *ptr, uint4 coord,
 
    uint samples_log2 = dim == GLSL_SAMPLER_DIM_MS ? d.sample_count_log2 : 0;
 
-   /* G15: a formatless store passes a block size of 0 and steps a layer by
-    * the view's texel size from the software words */
    if (is_array || dim == GLSL_SAMPLER_DIM_CUBE || dim == GLSL_SAMPLER_DIM_3D) {
-      uint layer_sa = bytes_per_sample_B ? d.layer_stride / bytes_per_sample_B
-                                         : d.layer_stride >> d.sample_size_log2;
       total_px += coord[dim == GLSL_SAMPLER_DIM_1D ? 1 : 2] *
-                  (layer_sa >> samples_log2);
+                  (((uint)d.layer_stride / bytes_per_sample_B) >> samples_log2);
    }
 
    uint total_sa = (total_px << samples_log2) + sample_idx;
@@ -369,6 +365,31 @@ libagx_texel_address(constant const struct agx_pbe_packed *ptr, uint4 coord,
    else
       return (d.buffer + (dim == GLSL_SAMPLER_DIM_MS ? 0 : d.level_offset)) +
              (uint64_t)total_sa * bytes_per_sample_B;
+}
+
+/*
+ * G15: the coordinates in its view that a multisampled image's store writes a
+ * sample at (agx_pbe_g15_ms_view)
+ */
+uint4
+libagx_ms_store_coord_g15(constant const struct agx_pbe_packed *ptr,
+                          uint4 coord, uint sample_idx, bool is_array)
+{
+   constant uint8_t *sw_ptr = (constant uint8_t *)ptr + 24;
+   agx_unpack(NULL, sw_ptr, PBE_G15_SOFTWARE_MSAA, d);
+
+   uint px = libagx_twiddle_coordinates(convert_ushort2(coord.xy), d.tile_width,
+                                        d.tile_height, d.aligned_width);
+   uint64_t index_sa = ((uint64_t)px << d.sample_count_log2) + sample_idx;
+
+   /* No layer is smaller than 128 B, nor a sample larger than 16 B */
+   if (is_array)
+      index_sa += ((uint64_t)coord.z * (uint32_t)(d.layer_stride >> 7))
+                  << (7 - d.sample_size_log2);
+
+   struct agx_ms_view_coord c = agx_ms_view_coord(index_sa, d.sample_size_log2);
+
+   return (uint4)(c.x, c.y, c.layer, 0);
 }
 
 /* Buffer texture lowerings */

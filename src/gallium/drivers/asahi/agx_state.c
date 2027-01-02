@@ -1257,8 +1257,8 @@ agx_pack_pbe_g15(struct agx_pbe_packed *out, struct agx_resource *tex,
    bool ms = util_res_sample_count(&tex->base) > 1;
 
    /* A multisampled PBE is the end-of-tile block write's, never linear
-    * (texture.md); image stores reach a multisampled image through a linear
-    * 2D view of its samples, as on G13 */
+    * (texture.md); image stores reach a multisampled image through a view of
+    * its samples (agx_pbe_g15_ms_view) */
    bool ms_view = ms && !block_access;
    bool compressed = tex->layout.compressed && !emrt;
    if ((compressed && ms_view) ||
@@ -1293,7 +1293,7 @@ agx_pack_pbe_g15(struct agx_pbe_packed *out, struct agx_resource *tex,
       cfg.mipmapped = tex->mipmapped;
 
       if (ms_view) {
-         agx_pbe_g15_ms_view(&cfg, &tex->layout, layer, level, view->format);
+         agx_pbe_g15_ms_view(&cfg, &tex->layout, layers, level, view->format);
       } else if (tex->layout.tiling == AIL_TILING_LINEAR) {
          /* In 16-byte units, minus 1 (demo15's 0xF for a 256 B stride) */
          assert((ail_get_linear_stride_B(&tex->layout, level) & 15) == 0);

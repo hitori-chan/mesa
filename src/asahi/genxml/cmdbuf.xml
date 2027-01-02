@@ -345,7 +345,7 @@
     <field name="Level offset" size="27" start="0" type="uint" modifier="shr(7)"/>
     <field name="Tile width" size="4" start="27" type="uint" modifier="log2"/>
     <field name="Tile height" size="4" start="31" type="uint" modifier="log2"/>
-    <field name="Layer stride" size="27" start="35" type="uint" modifier="shr(7)"/>
+    <field name="Layer stride" size="28" start="35" type="address" modifier="shr(7)"/>
   </struct>
 
   <!--
@@ -357,10 +357,10 @@
   <struct name="PBE G15 software MSAA" size="8">
     <field name="Aligned width" size="16" start="0" type="uint"/>
     <field name="Sample size log2" size="3" start="16" type="uint"/>
+    <field name="Sample count log2" size="2" start="19" type="uint"/>
     <field name="Tile width" size="4" start="27" type="uint" modifier="log2"/>
     <field name="Tile height" size="4" start="31" type="uint" modifier="log2"/>
-    <field name="Layer stride" size="27" start="35" type="uint" modifier="shr(7)"/>
-    <field name="Sample count log2" size="2" start="62" type="uint"/>
+    <field name="Layer stride" size="28" start="35" type="address" modifier="shr(7)"/>
   </struct>
 
   <!--

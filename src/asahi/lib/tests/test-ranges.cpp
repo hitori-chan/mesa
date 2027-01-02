@@ -115,12 +115,22 @@ TEST(Ranges, VertexClamp)
    EXPECT_TRUE(zeros);
 }
 
-/* The descriptor's height is 14 bits: more rows spilt into its other fields */
+/* A linear 2D view had 2^28 samples: more rows spilt into its other fields */
 TEST(Ranges, MultisampledView)
 {
-   EXPECT_EQ(ms_view_rows(256, 256, 1, 4, 0), 16);
-   EXPECT_EQ(ms_view_rows(8192, 8192, 1, 4, 0), 16384);
-   EXPECT_EQ(ms_view_rows(8192, 8192, 2, 4, 0), 16384);
-   EXPECT_EQ(ms_view_rows(8192, 8192, 2, 4, 1), 16384);
-   EXPECT_EQ(ms_view_rows(16384, 16384, 16, 4, 0), 16384);
+   const enum pipe_format formats[] = {
+      PIPE_FORMAT_R8_UINT, PIPE_FORMAT_R16_UINT, PIPE_FORMAT_R32_UINT,
+      PIPE_FORMAT_R32G32_UINT, PIPE_FORMAT_R32G32B32A32_UINT};
+
+   for (enum pipe_format f : formats) {
+      EXPECT_TRUE(ms_view_reaches(f, 1, 1, 1, 2));
+      EXPECT_TRUE(ms_view_reaches(f, 1, 16384, 1, 2));
+      EXPECT_TRUE(ms_view_reaches(f, 100, 300, 5, 4));
+      EXPECT_TRUE(ms_view_reaches(f, 8192, 8192, 1, 4));
+      EXPECT_TRUE(ms_view_reaches(f, 8192, 8192, 3, 4));
+      EXPECT_TRUE(ms_view_reaches(f, 4096, 4096, 9, 2));
+      EXPECT_TRUE(ms_view_reaches(f, 16384, 16384, 1, 2));
+      EXPECT_TRUE(ms_view_reaches(f, 16384, 16384, 2, 4));
+      EXPECT_TRUE(ms_view_reaches(f, 16384, 16, 2048, 4));
+   }
 }

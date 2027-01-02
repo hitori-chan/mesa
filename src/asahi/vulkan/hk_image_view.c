@@ -515,7 +515,7 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
  * of the same memory a fetch does not see an image write in the same launch.
  *
  * A multisampled image is stored to (an image store, an atomic or a spilled
- * render target) through a linear 2D view of its samples, as on G13: G15 has
+ * render target) through a view of its samples (agx_pbe_g15_ms_view): G15 has
  * no multisampled image write. sw gets the software words libagx's texel
  * addressing reads (PBE G15 software); the hardware reads that word of
  * an extended PBE, so the end-of-tile PBEs keep it zero.
@@ -598,7 +598,7 @@ pack_pbe_g15(struct hk_device *dev, struct hk_image_view *view,
          cfg.samples = agx_translate_sample_count(view->vk.image->samples);
 
       if (msaa_view) {
-         agx_pbe_g15_ms_view(&cfg, layout, layer, level, p_format);
+         agx_pbe_g15_ms_view(&cfg, layout, layers, level, p_format);
       } else if (layout->tiling == AIL_TILING_LINEAR) {
          /* In 16-byte units, minus 1 (demo15's 0xF for a 256 B stride; the
           * rows' pitch is a multiple of 16 B) */
