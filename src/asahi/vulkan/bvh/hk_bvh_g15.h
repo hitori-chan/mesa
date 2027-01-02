@@ -173,13 +173,20 @@ struct hk_g15_unit {
 #define HK_G15_TAIL HK_G15_LEVELS
 #define HK_G15_LAST (HK_G15_LEVELS + 1)
 
+/* The blocks from HK_G15_FIRST_BLOCK that the inner nodes but the root and the
+ * leaf entries of n leaves take at most
+ */
+#define HK_G15_TREE_BLOCKS(n) (2 * (n))
+#define HK_G15_INST_BLOCKS(n) (3 * (n) + 1)
+
 /* An instance structure of n leaves keeps the object-to-world transforms
  * (48 bytes an instance, by columns) and the instance map (16 bytes an
  * instance) after the most blocks its tree can take (every leaf entry two
  * blocks), then Metal's header, then our own list of the instances' bottom
  * levels (hk_g15_bottom), past the end that block 1 gives, for serialization
  */
-#define HK_G15_INST_TRANSFORMS(n) ((3 * (n) + 4) * HK_G15_BLOCK)
+#define HK_G15_INST_TRANSFORMS(n)                                              \
+   ((HK_G15_FIRST_BLOCK + HK_G15_INST_BLOCKS(n)) * HK_G15_BLOCK)
 #define HK_G15_INST_MAP(n)        (HK_G15_INST_TRANSFORMS(n) + 48 * (n))
 #define HK_G15_INST_HEADER(n)                                                  \
    ((HK_G15_INST_MAP(n) + 16 * (n) + HK_G15_BLOCK - 1) / HK_G15_BLOCK *        \
@@ -239,15 +246,24 @@ struct hk_g15_bottom {
  * (level l's at l % HK_G15_LEVELS, cleared before the level above it runs)
  * and a large build's indirect dispatches, the tail's the last; the tasks and
  * the records follow (HK_G15_TASK_SCRATCH).
+ *
+ * A builder's tree fits in the structure's blocks, its leaves' records and a
+ * level's tasks. One that does not is none, so a scratch overwritten while the
+ * structure was built (a node under itself has no end): the node that would
+ * pass a bound writes nothing, sets cut and, in the next level's count,
+ * HK_G15_CUT, which ends the levels; the structure is then an empty one.
  */
 struct hk_g15_encode_state {
    uint32_t blocks;
    uint32_t nodes;
    uint32_t depth;
    uint32_t leaves;
+   uint32_t cut;
    uint32_t count[HK_G15_LEVELS];
    uint32_t dispatch[HK_G15_TAIL + 1][3];
 };
+
+#define HK_G15_CUT 0x80000000u
 
 /* An inner node to write: the block it goes to, its parent link
  * (hk_g15_refit_node) and its IR node's two children, which its parent read

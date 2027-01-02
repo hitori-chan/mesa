@@ -328,7 +328,8 @@ hk_as_size_g15(VkGeometryTypeKHR type, uint32_t leaf_count, bool updatable)
    if (type == VK_GEOMETRY_TYPE_INSTANCES_KHR)
       return HK_G15_PAD + HK_G15_INST_BOTTOMS(n) + n * sizeof(struct hk_g15_bottom);
 
-   uint64_t blocks = 2 * n + 3 + (updatable ? HK_G15_REFIT_BLOCKS(n) : 0);
+   uint64_t blocks = HK_G15_FIRST_BLOCK + HK_G15_TREE_BLOCKS(n) +
+                     (updatable ? HK_G15_REFIT_BLOCKS(n) : 0);
    return HK_G15_PAD + blocks * HK_G15_BLOCK + HK_G15_HEADER_ROOM;
 }
 

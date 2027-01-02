@@ -297,12 +297,22 @@ write_instance_leaf(uint32_t block, uint32_t offset, uint32_t k)
    return HK_G15_LEAF_INSTANCE;
 }
 
+/* The blocks the tree has, from HK_G15_FIRST_BLOCK (hk_as_size_g15) */
+uint32_t
+block_bound()
+{
+   uint32_t n = leaf_count_bound();
+   return (instances() ? HK_G15_INST_BLOCKS(n) : HK_G15_TREE_BLOCKS(n)) +
+          (args.updatable != 0 ? HK_G15_REFIT_BLOCKS(n) : 0);
+}
+
 /* An empty structure's root: one leaf child no ray hits */
 void
 write_empty_root()
 {
    REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
-   uint32_t b = HK_G15_FIRST_BLOCK + atomicAdd(DEREF(state).blocks, 1);
+   uint32_t b = HK_G15_FIRST_BLOCK +
+                min(atomicAdd(DEREF(state).blocks, 1), block_bound() - 1);
 
    uint64_t w[8];
    for (uint32_t i = 0; i < 8; i++)
@@ -578,10 +588,9 @@ encode_node(uint32_t block, uint32_t level, uint32_t parent, uvec2 rc)
    [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++)
       kword[j] = j < n ? DEREF(INDEX(uint64_t, dst, j)) : 0;
    uint32_t es = entry_size();
-   uint32_t base = HK_G15_FIRST_BLOCK +
-                   atomicAdd(DEREF(state).blocks,
-                             inner + (leaves * es + HK_G15_BLOCK - 1) /
-                                        HK_G15_BLOCK);
+   uint32_t take = inner + (leaves * es + HK_G15_BLOCK - 1) / HK_G15_BLOCK;
+   uint32_t taken = atomicAdd(DEREF(state).blocks, take);
+   uint32_t base = HK_G15_FIRST_BLOCK + taken;
    uint32_t index = atomicAdd(DEREF(state).nodes, 1);
    uint32_t first = 0;
    if (inner > 0)
@@ -601,6 +610,14 @@ encode_node(uint32_t block, uint32_t level, uint32_t parent, uvec2 rc)
                       .geometry_id_and_flags;
       if (tl && (g & VK_GEOMETRY_OPAQUE) != 0)
          opaque |= 1u << j;
+   }
+
+   /* No builder's tree (hk_g15_encode_state::cut) */
+   if (taken + take > block_bound() || lfirst + leaves > leaf_count_bound() ||
+       first + inner > HK_G15_TASK_NODES(leaf_count_bound())) {
+      atomicOr(DEREF(state).count[(level + 1) % HK_G15_LEVELS], HK_G15_CUT);
+      atomicMax(DEREF(state).cut, 1);
+      return;
    }
 
    /* An updatable structure's node table (the bound is never reached) */
@@ -697,6 +714,16 @@ finish()
    REF(hk_g15_encode_state) state = REF(hk_g15_encode_state)(args.state);
    uint32_t internal_count = DEREF(args.header).ir_internal_node_count;
    bool inst = instances();
+
+   if (DEREF(state).cut != 0) {
+      DEREF(state).blocks =
+         args.updatable != 0 ? HK_G15_REFIT_BLOCKS(leaf_count_bound()) : 0;
+      DEREF(state).nodes = 0;
+      DEREF(state).depth = 1;
+      DEREF(state).leaves = 0;
+      write_empty_root();
+   }
+
    uint32_t n = leaf_count_bound();
    uint32_t hdr = inst ? HK_G15_INST_HEADER(n)
                        : (HK_G15_FIRST_BLOCK + DEREF(state).blocks) *
@@ -862,7 +889,7 @@ main()
       } else {
          n = DEREF(state).count[level % HK_G15_LEVELS];
          t = load_task(level, lid);
-         if (n == 0)
+         if (n == 0 || n >= HK_G15_CUT)
             break;
       }
 
@@ -881,7 +908,7 @@ main()
     * headers
     */
    group_barrier();
-   uint32_t leaves = DEREF(state).leaves;
+   uint32_t leaves = DEREF(state).cut != 0 ? 0 : DEREF(state).leaves;
    for (uint32_t k = lid; k < leaves; k += HK_G15_GROUP_SIZE)
       write_record(k);
    if (lid == 0)
@@ -896,7 +923,7 @@ main()
 
    /* The last pass, an invocation a leaf */
    if (args.level == HK_G15_LAST) {
-      if (i < DEREF(state).leaves)
+      if (i < DEREF(state).leaves && DEREF(state).cut == 0)
          write_record(i);
       if (i == 0)
          finish();
@@ -910,6 +937,7 @@ main()
          n = 1;
    } else {
       n = DEREF(state).count[args.level];
+      n = n < HK_G15_CUT ? n : 0;
       t = load_task(args.level, i);
    }
    if (i < n) {
