@@ -912,8 +912,7 @@ agx_destroy_command_queue(struct agx_device *dev, uint32_t queue_id)
 uint32_t
 agx_command_queue_state(struct agx_device *dev, uint32_t queue_id)
 {
-   if (dev->is_virtio ||
-       !(dev->params.features & DRM_ASAHI_FEATURE_QUEUE_STATE))
+   if (!agx_tells_lost_work(dev))
       return 0;
 
    struct drm_asahi_queue_state state = {.queue_id = queue_id};

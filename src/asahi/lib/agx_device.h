@@ -254,6 +254,14 @@ agx_has_soft_fault(struct agx_device *dev)
           !(dev->debug & AGX_DBG_NOSOFT);
 }
 
+/* Whether the kernel tells what a queue has lost (agx_command_queue_state) */
+static inline bool
+agx_tells_lost_work(const struct agx_device *dev)
+{
+   return !dev->is_virtio &&
+          (dev->params.features & DRM_ASAHI_FEATURE_QUEUE_STATE);
+}
+
 /* G15: the 40-bit form the VDM reads its stream's pointers in (PPP updates,
  * stream links): VA - 64 GiB
  */
