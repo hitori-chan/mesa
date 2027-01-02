@@ -29,6 +29,11 @@ uint32_t index_range_el(struct range_draw d);
 /* The same of a whole buffer, as the statistics of many draws take it */
 uint32_t buffer_range_el(uint64_t range_B, unsigned index_size_B);
 
+/* The indices kept of a list of points, of lines or of a strip of triangles */
+uint32_t robust_points(uint32_t count, uint32_t valid);
+uint32_t robust_lines(uint32_t count, uint32_t valid);
+uint32_t robust_strip(uint32_t count, uint32_t valid);
+
 uint64_t query_first_report(uint32_t query, uint32_t reports_per_query);
 
 uint32_t vbo_clamp(uint64_t size_B, uint32_t elsize_B, uint32_t stride_B,

@@ -48,6 +48,24 @@ buffer_range_el(uint64_t range_B, unsigned index_size_B)
    return agx_index_range_el(range_B, agx_translate_index_size(index_size_B));
 }
 
+uint32_t
+robust_points(uint32_t count, uint32_t valid)
+{
+   return agx_robust_index_count(AGX_PRIMITIVE_POINTS, count, valid);
+}
+
+uint32_t
+robust_lines(uint32_t count, uint32_t valid)
+{
+   return agx_robust_index_count(AGX_PRIMITIVE_LINES, count, valid);
+}
+
+uint32_t
+robust_strip(uint32_t count, uint32_t valid)
+{
+   return agx_robust_index_count(AGX_PRIMITIVE_TRIANGLE_STRIP, count, valid);
+}
+
 uint64_t
 query_first_report(uint32_t query, uint32_t reports_per_query)
 {
