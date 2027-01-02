@@ -373,6 +373,18 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    return VK_SUCCESS;
 }
 
+/* Whether stream cs copies or resets the timestamp that stream last starts
+ * with. The firmware writes it once the stream's command is done, so cs must be
+ * a command of its own, which the queue holds back (hk_ts_owed). */
+static bool
+hk_reads_start(const struct hk_cs *last, const struct hk_cs *cs)
+{
+   uint64_t addr = last->timestamp.start.addr;
+
+   return last->timestamp.start.handle &&
+          hk_ts_ranges_overlap(&cs->cr.ts_touch, addr, addr + sizeof(uint64_t));
+}
+
 /*
  * Merge adjacent compute control streams. Except for reading timestamps, there
  * is no reason to submit two CDM streams back-to-back in the same command
@@ -389,7 +401,7 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
           !last->timestamp.end.handle && !cs->timestamp.start.handle &&
-          !last->marks_step && !cs->marks_step) {
+          !hk_reads_start(last, cs) && !last->marks_step && !cs->marks_step) {
 
          hk_cs_merge_cdm(last, cs);
          list_del(&cs->node);
