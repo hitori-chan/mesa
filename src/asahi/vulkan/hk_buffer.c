@@ -222,10 +222,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       buffer->unbound_unmapped =
          dev->dev.params.gpu_generation >= 15 &&
          agx_has_soft_fault(&dev->dev) &&
-         (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) &&
-         !(buffer->vk.usage & (VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT_KHR |
-                               VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT_KHR |
-                               VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT_KHR));
+         (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
 
       if (buffer->unbound_unmapped) {
          /* Every page starts unbound: only the read-only alias is mapped. A
