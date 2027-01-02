@@ -165,8 +165,7 @@ struct ray_query_vars {
     * (enum rq_unit_state), the next of the triangles handed back and their
     * count (two a leaf), the slot's epoch at the walk's start (the shader's
     * epoch counts every start in the invocation: another query's start takes
-    * the slot), the last hand-back's key (its first leaf and instance), the
-    * resumes
+    * the slot), the resumes
     */
    bool cand;
    nir_variable *epoch;
@@ -174,7 +173,6 @@ struct ray_query_vars {
    rq_variable *hb_next;
    rq_variable *hb_count;
    rq_variable *unit_epoch;
-   rq_variable *hb_last;
    rq_variable *resumes;
    /* Another query's walk may start between two of this one's proceeds
     * (rq_is_interleaved): no walk of it waits in the unit, each runs to its
@@ -320,8 +318,6 @@ init_ray_query_vars(nir_shader *shader, unsigned array_length,
                                          VAR_NAME("_hb_count"));
       dst->unit_epoch = rq_variable_create(dst, shader, array_length, u,
                                            VAR_NAME("_unit_epoch"));
-      dst->hb_last = rq_variable_create(dst, shader, array_length, u,
-                                        VAR_NAME("_hb_last"));
       dst->resumes = rq_variable_create(dst, shader, array_length, u,
                                         VAR_NAME("_resumes"));
       dst->buf_size = buf_size;
@@ -664,9 +660,8 @@ static void
 rq_unit_init_state(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 {
    nir_def *z = nir_imm_int(b, 0);
-   rq_variable *words[] = {vars->hb_next,   vars->hb_count, vars->unit_epoch,
-                           vars->hb_last,   vars->resumes,  vars->buf_count,
-                           vars->buf_next};
+   rq_variable *words[] = {vars->hb_next, vars->hb_count,  vars->unit_epoch,
+                           vars->resumes, vars->buf_count, vars->buf_next};
    for (unsigned i = 0; i < ARRAY_SIZE(words); ++i)
       rq_store_var(b, index, words[i], z, 0x1);
 
@@ -1398,10 +1393,10 @@ lower_rq_proceed_unit(nir_builder *b, nir_def *index,
  * One slot an invocation: a walk left in the unit (a proceed loop left early)
  * goes when another query starts, and is released only at the entry point's end
  * (Metal's abort does nothing either). A query that could go on after another's
- * start leaves none there (lower_rq_proceed_unit_near). A hand-back whose first
- * hit is the last one's (its leaf and instance leaf) would mean the unit
- * restarts a group after code 3: the query then ends (not verified that it does
- * not).
+ * start leaves none there (lower_rq_proceed_unit_near). After code 3 the unit
+ * goes on with the next group, never the same one again: no hit comes twice
+ * (tools/clients/vkrqlive.c, rays of up to 78 hits). A check for one took a
+ * leaf met in the next instance of its bottom level for it, and ended the query.
  */
 enum rq_unit_state {
    RQ_IDLE,
@@ -1416,6 +1411,9 @@ enum rq_unit_state {
    /* an interleaved query's walk over, its buffer full and hits past it */
    RQ_MORE,
 };
+
+/* No walk is waited for longer than this many hand-backs */
+#define RQ_MAX_RESUMES (1 << 16)
 
 /* The issuing thread's SCS addresses (rq_unit_query's) */
 struct rq_unit_at {
@@ -2123,7 +2121,10 @@ rq_unit_walk_near(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
       nir_local_variable_create(b->impl, glsl_uint_type(), "rq_answer");
    nir_variable *next =
       nir_local_variable_create(b->impl, glsl_uint_type(), "rq_next");
+   nir_variable *resumes =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "rq_resumes");
    nir_store_var(b, answer, rq_unit_start_counted(b, index, vars, &u), 1);
+   nir_store_var(b, resumes, nir_imm_int(b, 0), 1);
 
    nir_push_loop(b);
    {
@@ -2145,8 +2146,11 @@ rq_unit_walk_near(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
       }
       nir_pop_loop(b, NULL);
 
-      nir_break_if(b, nir_inot(b, nir_test_mask(b, nir_load_var(b, answer),
-                                                1u << 30)));
+      nir_def *r = nir_load_var(b, resumes);
+      nir_def *waits = nir_test_mask(b, nir_load_var(b, answer), 1u << 30);
+      nir_break_if(b, nir_ior(b, nir_inot(b, waits),
+                              nir_uge_imm(b, r, RQ_MAX_RESUMES)));
+      nir_store_var(b, resumes, nir_iadd_imm(b, r, 1), 1);
       nir_store_var(b, answer, rq_unit_continue(b, &u), 1);
    }
    nir_pop_loop(b, NULL);
@@ -2273,7 +2277,6 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_ISSUED), 0x1);
          rq_store_var(b, index, vars->hb_next, nir_imm_int(b, 0), 0x1);
          rq_store_var(b, index, vars->hb_count, nir_imm_int(b, 0), 0x1);
-         rq_store_var(b, index, vars->hb_last, nir_imm_int(b, ~0), 0x1);
          rq_store_var(b, index, vars->resumes, nir_imm_int(b, 0), 0x1);
       }
       nir_pop_if(b, NULL);
@@ -2297,24 +2300,10 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
             rq_store_var(b, index, vars->hb_next, nir_imm_int(b, 0), 0x1);
             nir_push_if(b, nir_test_mask(b, w, 1u << 30));
             {
-               /* handed back: the walk waits. The same first hit (its
-                * leaf and instance leaf) as the last hand-back's: the unit
-                * restarted the walk, which is lost
-                */
-               nir_def *h0 = rq_scs_load(b, u.rec8, HK_RAY_HITS + 2 * HK_RAY_HIT_ROW, 2);
-               nir_def *key = nir_ixor(b, nir_channel(b, h0, 1),
-                                       nir_ishl_imm(b, nir_channel(b, h0, 0), 16));
-               nir_def *last = rq_load_var(b, index, vars->hb_last);
-               nir_def *restart =
-                  nir_iand(b, nir_ine_imm(b, n, 0), nir_ieq(b, key, last));
-               rq_store_var(b, index, vars->hb_last,
-                            nir_bcsel(b, nir_ine_imm(b, n, 0), key, last), 0x1);
+               /* handed back: the walk waits */
                rq_store_var(b, index, vars->unit_state,
-                            nir_bcsel(b, restart, nir_imm_int(b, RQ_LOST),
-                                      nir_imm_int(b, RQ_SUSPENDED)),
-                            0x1);
-               rq_store_var(b, index, vars->hb_count,
-                            nir_bcsel(b, restart, nir_imm_int(b, 0), n), 0x1);
+                            nir_imm_int(b, RQ_SUSPENDED), 0x1);
+               rq_store_var(b, index, vars->hb_count, n, 0x1);
             }
             nir_push_else(b, NULL);
             {
@@ -2355,7 +2344,7 @@ lower_rq_proceed_unit_cand(nir_builder *b, nir_def *index,
          nir_push_if(b, waits);
          {
             nir_def *resumes = rq_load_var(b, index, vars->resumes);
-            nir_push_if(b, nir_uge_imm(b, resumes, 1 << 16));
+            nir_push_if(b, nir_uge_imm(b, resumes, RQ_MAX_RESUMES));
             {
                rq_store_var(b, index, vars->unit_state, nir_imm_int(b, RQ_LOST), 0x1);
             }
