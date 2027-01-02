@@ -1637,21 +1637,13 @@ hk_decompress_image(struct hk_cmd_buffer *cmd, struct hk_image *image)
 /* A compressed image is written by drawing: a multisampled one on every
  * generation, any on G15, whose compute copies write with imgwci, which cannot
  * write compressed memory. No multi-planar G15 copy destination is compressed
- * (hk_can_compress), so plane 0 tells. So is a multisampled one of more samples
- * than G15's image store reaches (agx_pbe_g15_ms_view).
+ * (hk_can_compress), so plane 0 tells.
  */
 static bool
 hk_copy_requires_gfx(struct hk_image *img)
 {
-   const struct ail_layout *layout = &img->planes[0].layout;
-   bool g15 = hk_meta_g15(img->vk.base.device);
-
-   if (g15 && img->vk.samples > 1 &&
-       agx_ms_view_size(layout, 0, util_format_get_blocksize(layout->format)) >
-          AGX_TEXTURE_BUFFER_MAX_SIZE)
-      return true;
-
-   return layout->compressed && (img->vk.samples > 1 || g15);
+   return img->planes[0].layout.compressed &&
+          (img->vk.samples > 1 || hk_meta_g15(img->vk.base.device));
 }
 
 static bool
@@ -1707,8 +1699,7 @@ hk_split_far_regions(const struct vk_image *image,
          }
 
          VkBufferImageCopy2 part = *region;
-         part.bufferOffset +=
-            p.offset_el * util_format_get_blocksize(format);
+         part.bufferOffset += p.offset_el * util_format_get_blocksize(format);
          part.bufferImageHeight = height;
          part.imageOffset.y += p.row * block_h;
          part.imageExtent.height =

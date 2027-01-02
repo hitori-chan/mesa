@@ -756,16 +756,12 @@ image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
       nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
 
    /* For atomics, we always infer the format. We only go down this path with
-    * formatless intrinsics when lowering multisampled image stores, whose
-    * return_index path needs the block size only to step a layer: G15 takes
-    * a formatless one's from its PBE (block size 0 here).
+    * formatless intrinsics when lowering G13's multisampled image stores.
     */
    enum pipe_format format = nir_intrinsic_format(intr);
    assert(return_index || format != PIPE_FORMAT_NONE);
 
-   nir_def *blocksize_B = nir_imm_int(
-      b, g15 && format == PIPE_FORMAT_NONE ? 0
-                                           : util_format_get_blocksize(format));
+   nir_def *blocksize_B = nir_imm_int(b, util_format_get_blocksize(format));
 
    return libagx_texel_address(b, desc_address, intr->src[1].ssa,
                                nir_u2u32(b, intr->src[2].ssa), blocksize_B,
@@ -1576,13 +1572,26 @@ lower_multisampled_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_MS)
       return false;
 
-   nir_def *index_px = nir_u2u32(b, image_texel_address(b, intr, true, *g15));
-   nir_def *coord2d = coords_for_buffer_texture(b, index_px);
+   nir_def *coord;
+   if (*g15) {
+      coord = libagx_ms_store_coord_g15(
+         b, nir_load_from_texture_handle_agx(b, intr->src[0].ssa),
+         intr->src[1].ssa, nir_u2u32(b, intr->src[2].ssa),
+         nir_imm_bool(b, nir_intrinsic_image_array(intr)));
+   } else {
+      nir_def *index_px =
+         nir_u2u32(b, image_texel_address(b, intr, true, false));
+      coord = nir_pad_vector(b, coords_for_buffer_texture(b, index_px), 4);
+   }
 
-   nir_src_rewrite(&intr->src[1], nir_pad_vector(b, coord2d, 4));
+   nir_src_rewrite(&intr->src[1], coord);
    nir_src_rewrite(&intr->src[2], nir_imm_int(b, 0));
    nir_intrinsic_set_image_dim(intr, GLSL_SAMPLER_DIM_2D);
-   nir_intrinsic_set_image_array(intr, false);
+
+   /* G15: an array in tiles, which drops a store past its layers itself */
+   nir_intrinsic_set_image_array(intr, *g15);
+   nir_intrinsic_set_access(
+      intr, nir_intrinsic_access(intr) | (*g15 ? ACCESS_IN_BOUNDS : 0));
    return true;
 }
 

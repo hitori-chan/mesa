@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "util/format/u_formats.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,18 +37,18 @@ uint32_t robust_strip(uint32_t count, uint32_t valid);
 
 uint64_t query_first_report(uint32_t query, uint32_t reports_per_query);
 
-/* Whether a copy's parts cover its rows once and each fits 32 bits, and how many
- * there are */
+/* Whether a copy's parts cover its rows once and each fits 32 bits, and how
+ * many there are */
 unsigned copy_parts(uint32_t width_el, uint32_t height_el, uint32_t layers,
                     uint32_t row_stride_el, uint64_t layer_stride_el);
 
 uint32_t vbo_clamp(uint64_t size_B, uint32_t elsize_B, uint32_t stride_B,
                    uint32_t offset_B, bool *zeros);
 
-/* The rows of the linear view that image stores to a multisampled image of
- * RGBA8 go through */
-unsigned ms_view_rows(unsigned width, unsigned height, unsigned layers,
-                      unsigned samples, unsigned layer);
+/* Whether the view a multisampled image is stored to through fits its
+ * descriptor and has each sample where the image has it */
+bool ms_view_reaches(enum pipe_format format, unsigned width, unsigned height,
+                     unsigned layers, unsigned samples);
 
 #ifdef __cplusplus
 }
