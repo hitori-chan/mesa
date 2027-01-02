@@ -518,3 +518,360 @@ TEST_F(HoistJoinReads, Random)
 
    EXPECT_GT(moved, 50u);
 }
+
+/* agx_nir_hoist_tested_reads: the same results, and no read but the moved ones
+ * that the program did not make */
+class HoistTestedReads : public HoistJoinReads {
+ protected:
+   HoistTestedReads()
+   {
+      start();
+   }
+
+   void start()
+   {
+      init();
+      size = nir_unit_test_uniform_input(b, 1, 32, .base = 0);
+      other = NULL;
+   }
+
+   /* A texel that may be read where nothing asks for it */
+   nir_def *texel(nir_def *x, nir_def *y, unsigned n = 1,
+                  nir_def *handle = NULL)
+   {
+      nir_def *v = read(x, 0, n, handle);
+
+      nir_foreach_instr_reverse(instr, nir_cursor_current_block(b->cursor)) {
+         if (instr->type == nir_instr_type_tex) {
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            tex->can_speculate = true;
+            b->cursor = nir_before_instr(instr);
+            nir_src_rewrite(&tex->src[0].src, nir_vec2(b, x, y));
+            b->cursor = nir_after_block(instr->block);
+            break;
+         }
+      }
+
+      return v;
+   }
+
+   nir_def *within(nir_def *x)
+   {
+      return nir_iand(b, nir_ige_imm(b, x, 2), nir_ilt(b, x, size));
+   }
+
+   /* if (c) sum += body() */
+   void where(nir_def *c, std::function<nir_def *()> body)
+   {
+      nir_def *before = sum;
+      nir_push_if(b, c);
+      nir_def *then = nir_iadd(b, sum, body());
+      nir_pop_if(b, NULL);
+      sum = nir_if_phi(b, then, before);
+   }
+
+   unsigned in_ifs()
+   {
+      unsigned n = 0;
+      nir_foreach_block(block, b->impl) {
+         nir_foreach_instr(instr, block) {
+            bool is = instr->type == nir_instr_type_tex ||
+                      (instr->type == nir_instr_type_intrinsic &&
+                       nir_instr_as_intrinsic(instr)->intrinsic ==
+                          nir_intrinsic_bindless_image_load);
+            n += is && instr != other &&
+                 block->cf_node.parent->type == nir_cf_node_if;
+         }
+      }
+      return n;
+   }
+
+   /* How many reads moved, beside a tap of no other interest unless alone */
+   unsigned tested(bool alone = false)
+   {
+      if (!alone) {
+         where(within(own), [&] {
+            nir_def *v = texel(own, nir_imm_int(b, 77));
+            other = nir_block_last_instr(nir_cursor_current_block(b->cursor));
+            while (other->type != nir_instr_type_tex)
+               other = nir_instr_prev(other);
+            return v;
+         });
+      }
+
+      nir_unit_test_output(b, sum);
+      nir_opt_copy_prop(b->shader);
+      nir_opt_dce(b->shader);
+      nir_validate_shader(b->shader, "before");
+
+      std::vector<NirRun::result> before = all();
+      unsigned was = in_ifs(), moved = 0;
+
+      nir_metadata_set_validation_flag(b->shader);
+      bool progress = agx_nir_hoist_tested_reads(b->shader, &moved);
+      if (progress)
+         nir_metadata_check_validation_flag(b->shader);
+      nir_validate_shader(b->shader, "hoisted");
+      std::vector<NirRun::result> after = all();
+
+      for (unsigned i = 0; i < before.size(); ++i) {
+         EXPECT_EQ(before[i].outputs, after[i].outputs) << i;
+         EXPECT_GE(after[i].reads, before[i].reads) << i;
+         EXPECT_LE(after[i].reads, before[i].reads + moved) << i;
+      }
+
+      EXPECT_EQ(progress, moved > 0);
+      EXPECT_LE(in_ifs(), was);
+      return moved -
+             (other && other->block->cf_node.parent->type != nir_cf_node_if);
+   }
+
+   std::vector<NirRun::result> all()
+   {
+      std::vector<NirRun::result> v;
+      for (uint32_t o = 0; o < 12; ++o) {
+         v.push_back(NirRun::run(b->impl, 6, o));
+         v.push_back(NirRun::run(b->impl, 9, o));
+      }
+      return v;
+   }
+
+   nir_def *size;
+   nir_instr *other;
+};
+
+/* One tap has nothing to run beside */
+TEST_F(HoistTestedReads, Alone)
+{
+   where(within(own), [&] { return texel(own, nir_imm_int(b, 1)); });
+   EXPECT_EQ(tested(true), 0);
+   EXPECT_EQ(in_ifs(), 1);
+}
+
+/* A bilinear filter's four texels, each in the picture or not */
+TEST_F(HoistTestedReads, Taps)
+{
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *x = nir_iadd_imm(b, own, i & 1);
+      nir_def *y = nir_iadd_imm(b, nir_ishr_imm(b, own, 1), i >> 1);
+
+      where(nir_iand(b, within(x), within(y)),
+            [&] { return nir_imul_imm(b, texel(x, y, 3), 3 + i); });
+   }
+
+   EXPECT_EQ(in_ifs(), 4);
+   EXPECT_EQ(tested(), 4);
+   EXPECT_EQ(in_ifs(), 0);
+}
+
+/* The test is on the float, the read at the integer; a select for the and */
+TEST_F(HoistTestedReads, Converted)
+{
+   nir_def *f = nir_ffloor(b, nir_fmul_imm(b, nir_u2f32(b, own), 0.75));
+   nir_def *c = nir_bcsel(b, nir_fge_imm(b, f, 2.0),
+                          nir_flt(b, f, nir_u2f32(b, size)), nir_imm_false(b));
+
+   where(c, [&] { return texel(nir_f2i32(b, f), nir_imm_int(b, 1)); });
+   EXPECT_EQ(tested(), 1);
+   EXPECT_EQ(in_ifs(), 0);
+}
+
+/* !(x < 2 || x >= size) */
+TEST_F(HoistTestedReads, Contrary)
+{
+   nir_def *out =
+      nir_ior(b, nir_ilt_imm(b, own, 2), nir_ige(b, own, size));
+   where(nir_inot(b, out), [&] { return texel(own, nir_imm_int(b, 1)); });
+   EXPECT_EQ(tested(), 1);
+}
+
+/* Inside or: a read for the few */
+TEST_F(HoistTestedReads, Either)
+{
+   nir_def *c = nir_ior(b, nir_ilt_imm(b, own, 2), nir_ige(b, own, size));
+   where(c, [&] { return texel(own, nir_imm_int(b, 1)); });
+   EXPECT_EQ(tested(), 0);
+}
+
+/* The if asks something else too, or only that */
+TEST_F(HoistTestedReads, OtherTest)
+{
+   nir_def *weight = nir_iand_imm(b, own, 5);
+   where(nir_iand(b, within(own), nir_ige_imm(b, weight, 2)),
+         [&] { return texel(own, nir_imm_int(b, 1)); });
+   where(nir_ige_imm(b, weight, 2),
+         [&] { return texel(own, nir_imm_int(b, 2)); });
+   EXPECT_EQ(tested(), 0);
+   EXPECT_EQ(in_ifs(), 2);
+}
+
+/* A bound of the lane's own, a list's end, is no picture's edge */
+TEST_F(HoistTestedReads, OwnBound)
+{
+   nir_def *x = nir_imul_imm(b, own, 3);
+   where(nir_ilt(b, x, nir_iadd_imm(b, own, 4)),
+         [&] { return texel(x, nir_imm_int(b, 1)); });
+   EXPECT_EQ(tested(), 0);
+}
+
+/* What may not run where it is not asked for */
+TEST_F(HoistTestedReads, NotUnasked)
+{
+   nir_def *one = nir_imm_int(b, 1);
+
+   where(within(own), [&] { return read(own, 1); });
+   where(within(own), [&] { return load(own, 1, PLAIN); });
+   where(within(own), [&] {
+      return load(own, 1,
+                  (enum gl_access_qualifier)(ACCESS_VOLATILE |
+                                             ACCESS_CAN_SPECULATE));
+   });
+   /* A derivative in the if is of the lanes in the if */
+   where(within(own),
+         [&] { return texel(own, nir_ddx_coarse(b, nir_iadd(b, own, one))); });
+   EXPECT_EQ(tested(), 0);
+   EXPECT_EQ(in_ifs(), 4);
+}
+
+TEST_F(HoistTestedReads, ImageLoad)
+{
+   where(within(own), [&] { return load(own, 1, ACCESS_CAN_SPECULATE); });
+   EXPECT_EQ(tested(), 1);
+   EXPECT_EQ(in_ifs(), 0);
+}
+
+/* An if around more than what weighs the read is for the lanes left out */
+TEST_F(HoistTestedReads, MoreInside)
+{
+   for (unsigned k = 0; k < 4; ++k) {
+      ralloc_free(b->shader);
+      start();
+
+      where(within(own), [&] {
+         if (k == 0)
+            store(own, own);
+         nir_def *v = texel(own, nir_imm_int(b, 1));
+         if (k == 1)
+            store(v, own);
+         if (k == 2) {
+            nir_push_if(b, nir_test_mask(b, v, 1));
+            nir_unit_test_output(b, work(v, 3));
+            nir_pop_if(b, NULL);
+         }
+         return v;
+      });
+      EXPECT_EQ(tested(), k == 3) << k;
+   }
+}
+
+/* The handle and the coordinate's ALU go too; a read of what was read stays */
+TEST_F(HoistTestedReads, Chain)
+{
+   where(within(own), [&] {
+      nir_def *h = nir_bindless_image_base_agx(b, nir_iadd_imm(b, size, 7),
+                                               nir_imm_int64(b, 64));
+      nir_def *v = texel(own, nir_ixor(b, own, nir_imm_int(b, 3)), 1, h);
+      return nir_iadd(b, v, texel(own, v));
+   });
+   EXPECT_EQ(tested(), 1);
+   EXPECT_EQ(in_ifs(), 1);
+}
+
+/* A texture of the lane's own choice may be none past the edge */
+TEST_F(HoistTestedReads, OwnHandle)
+{
+   where(within(own), [&] {
+      return texel(own, nir_imm_int(b, 1), 1,
+                   nir_bindless_image_base_agx(b, own, nir_imm_int64(b, 64)));
+   });
+   EXPECT_EQ(tested(), 0);
+}
+
+/* Two taps in an if for y: over their own ifs */
+TEST_F(HoistTestedReads, Nested)
+{
+   nir_def *y = nir_ishr_imm(b, own, 1);
+   where(within(y), [&] {
+      nir_def *s = sum;
+      for (unsigned i = 0; i < 2; ++i)
+         where(within(own), [&] { return texel(own, nir_iadd_imm(b, y, i)); });
+      nir_def *r = sum;
+      sum = s;
+      return r;
+   });
+   EXPECT_EQ(tested(), 2);
+   EXPECT_EQ(in_ifs(), 2);
+}
+
+/* 16 halves an if */
+TEST_F(HoistTestedReads, Registers)
+{
+   where(within(own), [&] {
+      nir_def *v = nir_imm_int(b, 0);
+      for (unsigned i = 0; i < 4; ++i)
+         v = nir_iadd(b, v, texel(own, nir_imm_int(b, i), 3));
+      return v;
+   });
+   EXPECT_EQ(tested(), 2);
+   EXPECT_EQ(in_ifs(), 2);
+}
+
+TEST_F(HoistTestedReads, Random)
+{
+   unsigned moved = 0;
+
+   for (unsigned seed = 0; seed < 400; ++seed) {
+      std::minstd_rand rng(seed + 1);
+      auto pick = [&](unsigned n) { return (unsigned)(rng() >> 4) % n; };
+
+      ralloc_free(b->shader);
+      start();
+      nir_def *last = own;
+
+      std::function<void(unsigned)> some = [&](unsigned depth) {
+         for (unsigned k = 0, n = 2 + pick(4); k < n; ++k) {
+            nir_def *at = pick(4) ? nir_iadd_imm(b, own, pick(5)) : last;
+
+            switch (pick(depth < 3 ? 6 : 3)) {
+            case 0:
+               store(sum, at);
+               break;
+            case 1:
+               last = pick(4) ? texel(at, nir_imm_int(b, pick(9)), 1 + pick(4))
+                              : load(at, pick(9),
+                                     pick(2) ? ACCESS_CAN_SPECULATE : PLAIN);
+               sum = nir_iadd(b, sum, last);
+               break;
+            case 2:
+               sum = nir_ixor(b, sum, work(at, pick(6)));
+               break;
+            default: {
+               nir_def *keep = last, *c = within(at);
+               if (!pick(3))
+                  c = nir_iand(b, c, within(pick(2) ? last : own));
+               if (!pick(5))
+                  c = nir_inot(b, c);
+               where(c, [&] {
+                  nir_def *s = sum;
+                  if (pick(3))
+                     sum = nir_ixor(b, sum, texel(at, own, 1 + pick(3)));
+                  some(depth + 1);
+                  nir_def *r = sum;
+                  sum = s;
+                  return r;
+               });
+               last = keep;
+               break;
+            }
+            }
+         }
+      };
+
+      some(0);
+      moved += tested();
+      if (HasFailure())
+         FAIL() << "seed " << seed;
+   }
+
+   EXPECT_GT(moved, 50u);
+}

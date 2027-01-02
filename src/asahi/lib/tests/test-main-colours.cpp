@@ -378,7 +378,7 @@ class MainColours : public testing::Test {
    static void optimize(nir_shader *s)
    {
       bool ahead = false, progress;
-      unsigned records = 0;
+      unsigned records = 0, tested = 0;
 
       NIR_PASS(_, s, agx_nir_lower_tile_raw, 1);
       do {
@@ -391,7 +391,7 @@ class MainColours : public testing::Test {
       NIR_PASS(_, s, nir_lower_alu_to_scalar, NULL, NULL);
       NIR_PASS(_, s, nir_lower_load_const_to_scalar);
       agx_optimize_nir(s, true, NULL, NULL, NULL, true, false, false, &ahead,
-                       &records, NULL);
+                       &records, NULL, &tested);
    }
 
    static bool near(float x, float y, float step)

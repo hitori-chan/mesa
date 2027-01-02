@@ -84,13 +84,15 @@ bool agx_nir_join_compares(struct nir_shader *s);
 bool agx_nir_lower_dot8(struct nir_shader *s);
 bool agx_nir_lower_sad(struct nir_shader *s);
 bool agx_nir_hoist_join_reads(struct nir_shader *s);
+bool agx_nir_hoist_tested_reads(struct nir_shader *s, unsigned *reads);
 bool agx_nir_scale_linear(struct nir_shader *s);
 bool agx_nir_lower_fminmax(struct nir_shader *s);
 bool agx_nir_lower_tile_raw(struct nir_shader *s, unsigned nr_samples);
 void agx_optimize_nir(struct nir_shader *nir, bool soft_fault,
                       uint16_t *preamble_size, uint8_t *ts_count,
                       uint8_t *ss_count, bool g15, bool agrees, bool rt_kernel,
-                      bool *ahead, unsigned *records, unsigned *mem_offsets);
+                      bool *ahead, unsigned *records, unsigned *mem_offsets,
+                      unsigned *tested);
 struct nir_def *agx_nir_unpack_isa_format(struct nir_builder *b,
                                           struct nir_def *raw,
                                           enum ail_isa_format format,

@@ -243,6 +243,7 @@ static const struct debug_named_value agx_g15_cf_options[] = {
    {"scalelin", AGX_G15_CF_SCALELIN, "G15: (x * v + c) * u, v and u the draw's constants and c a power of two, is x * (u * v) + u * c, one instruction, its factors the preamble's: a position rebuilt from a pixel's place and a depth (agx_nir_scale_linear)"},
    {"sqrtadd", AGX_G15_CF_SQRTADD, "G15: sqrt(x) + c is one ffma of x's reciprocal root, x and c, as Apple's, not a multiply and an add, in compute shaders"},
    {"diffs", AGX_G15_CF_DIFFS, "G15: t - (z + d) in a block that has t - z is that less d, one instruction, as the samples of a march's step against the ray's depth (agx_nir_share_differences)"},
+   {"tested", AGX_G15_CF_TESTED, "G15: with ahead, a texture read in an if that only asks whether the read's place is in a range, as a filter's taps at the picture's edge, issues before that if, which is then mostly a select (agx_nir_hoist_tested_reads)"},
    {"selhoist", AGX_G15_CF_SELHOIST, "G15: a min, max, and or or of two selects on one condition that pick the same value on one side is one select of the op, select(c, x, op(y, z)) for op(select(c, x, y), select(c, x, z)): a uniform condition's select of each gathered texel before their max is made once after it, as Apple's code has no select there (agx_nir_hoist_selects)"},
    DEBUG_NAMED_VALUE_END
 };
@@ -7108,7 +7109,7 @@ void
 agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
                  uint8_t *ts_count, uint8_t *ss_count, bool g15, bool agrees,
                  bool rt_kernel, bool *ahead, unsigned *records,
-                 unsigned *mem_offsets)
+                 unsigned *mem_offsets, unsigned *tested)
 {
    /* This runs only once up front since other optimizations don't affect it */
    NIR_PASS(_, nir, nir_opt_shrink_stores, true);
@@ -7162,6 +7163,10 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
       NIR_PASS(_, nir, nir_shader_instructions_pass, set_speculate,
                nir_metadata_control_flow, NULL);
    }
+
+   /* Dropped with the reads ahead of an if where the program spills for them */
+   if (*ahead && soft_fault && (agx_g15_cf() & AGX_G15_CF_TESTED))
+      NIR_PASS(_, nir, agx_nir_hoist_tested_reads, tested);
 
    /* Peephole select again after setting the speculate flag but before
     * vectorizing. This cleans up short-circuit loads in unrolled loops.
@@ -7461,7 +7466,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, uint16_t *preamble_size,
     * which leaves the coordinates beside their reads
     */
    if (*ahead) {
-      *ahead = false;
+      *ahead = *tested;
       NIR_PASS(*ahead, nir, agx_nir_hoist_join_reads);
    }
 
@@ -9111,12 +9116,14 @@ agx_compile_shader_nir_impl(nir_shader *nir, struct agx_shader_key *key,
    info->helpers_end_pop = false;
    bool preamble = !key->secondary && !no_preamble;
    unsigned mem_offsets = 0;
+   unsigned tested = 0;
    agx_optimize_nir(
       nir, key->dev.soft_fault, preamble ? &info->push_count : NULL,
       (!preamble || !key->promote_textures) ? NULL : &info->texture_state_count,
       (!preamble || !key->promote_textures) ? NULL : &info->sampler_state_count,
       key->dev.gpu_generation >= 15, agx_agrees_on_position(nir, key),
-      key->rt_kernel, ahead, records, &mem_offsets);
+      key->rt_kernel, ahead, records, &mem_offsets, &tested);
+   info->tested_reads = MIN2(tested, 255);
 
    info->mem_offsets = MIN2(mem_offsets, UINT8_MAX);
    if (*records)

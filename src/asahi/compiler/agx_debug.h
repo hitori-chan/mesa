@@ -323,7 +323,9 @@ uint32_t agx_g15_pre(void);
  * times what the whole draw knows as one linear function, its factors the
  * preamble's (agx_nir_scale_linear); sqrtadd, in compute shaders,
  * a square root plus a value as one ffma of its reciprocal root, as Apple's;
- * diffs, t - (z + d) beside t - z as that less d (agx_nir_share_differences)
+ * diffs, t - (z + d) beside t - z as that less d (agx_nir_share_differences);
+ * tested, with ahead, a texture read in an if that only asks whether the read's
+ * place is in a range before that if (agx_nir_hoist_tested_reads)
  */
 enum agx_g15_cf {
    AGX_G15_CF_JMP = BITFIELD_BIT(0),
@@ -357,6 +359,7 @@ enum agx_g15_cf {
    AGX_G15_CF_SCALELIN = BITFIELD_BIT(28),
    AGX_G15_CF_SQRTADD = BITFIELD_BIT(29),
    AGX_G15_CF_DIFFS = BITFIELD_BIT(30),
+   AGX_G15_CF_TESTED = BITFIELD_BIT(31),
 };
 
 #define AGX_G15_CF_DEFAULT                                                     \
@@ -369,7 +372,7 @@ enum agx_g15_cf {
     AGX_G15_CF_CMPJOIN | AGX_G15_CF_TAILIF | AGX_G15_CF_AHEAD |                \
     AGX_G15_CF_BRKCOPY | AGX_G15_CF_GROUPID | AGX_G15_CF_LODFOLD |             \
     AGX_G15_CF_LOOPSCALE | AGX_G15_CF_PHIMOD | AGX_G15_CF_SCALELIN |           \
-    AGX_G15_CF_SQRTADD | AGX_G15_CF_DIFFS)
+    AGX_G15_CF_SQRTADD | AGX_G15_CF_DIFFS | AGX_G15_CF_TESTED)
 
 uint32_t agx_g15_cf(void);
 

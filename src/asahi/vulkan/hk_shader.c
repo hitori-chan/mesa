@@ -4061,6 +4061,12 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                      _mesa_shader_stage_to_string(sw_stage));
    }
 
+   if (shader->b.info.tested_reads) {
+      perf_debug_dev(&dev->dev, "Reads before their edge test: %u of a %s shader",
+                     shader->b.info.tested_reads,
+                     _mesa_shader_stage_to_string(sw_stage));
+   }
+
    if (shader->b.info.bases_in_place) {
       perf_debug_dev(&dev->dev, "Bases in place: %u of a %s shader",
                      shader->b.info.bases_in_place,

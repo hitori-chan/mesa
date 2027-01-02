@@ -300,6 +300,9 @@ struct agx_shader_info {
     * (agx_nir_lower_address; 255 at most) */
    uint8_t mem_offsets;
 
+   /* Reads moved before the if that tests their place (AGX_G15_CF=tested) */
+   uint8_t tested_reads;
+
    /* G15: dot products of bytes made in floats (agx_nir_lower_dot8) */
    bool byte_dots;
 
