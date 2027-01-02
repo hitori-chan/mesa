@@ -588,7 +588,10 @@ encode_node(uint32_t block, uint32_t level, uint32_t parent, uvec2 rc)
    uint32_t opaque = 0;
    [[unroll]] for (uint32_t j = 0; j < HK_G15_FANOUT; j++) {
       bool tl = tris && j < n && slot_leaf(karea[j]);
-      uint32_t fo = tl ? kch[j].x : none;
+      /* read at the first leaf where there is no flag to know: the scratch
+       * may end with the inner node at `none`
+       */
+      uint32_t fo = tl ? kch[j].x : 0;
       uint32_t g = DEREF(REF(vk_ir_triangle_node)(
                       OFFSET(args.intermediate_bvh, fo)))
                       .geometry_id_and_flags;
