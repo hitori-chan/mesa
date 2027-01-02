@@ -81,6 +81,13 @@ struct vk_queue {
     */
    bool host_binds;
 
+   /** All that driver_submit does is done on the host
+    *
+    * As host_binds, for every batch: one without a bind hands its waits on to
+    * its signals, and may not before they are complete.
+    */
+   bool host_submits;
+
    struct {
       /** Current submit mode
        *

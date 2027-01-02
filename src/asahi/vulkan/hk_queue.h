@@ -23,9 +23,9 @@ struct hk_device;
 struct hk_queue {
    struct vk_queue vk;
 
-   /* The video decode queue: no GPU queue, its work run by its submit
-    * thread on the CPU (hk_video.c) */
-   bool video;
+   /* No GPU queue, its work done on the CPU: the video decode queue's, by its
+    * submit thread (hk_video.c), and the binds of the sparse family's */
+   bool host;
 
    struct {
       /* Asahi kernel queue ID */

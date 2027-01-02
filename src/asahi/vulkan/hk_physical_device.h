@@ -52,7 +52,7 @@ struct hk_physical_device {
    uint8_t mem_type_count;
    uint64_t sysmem;
 
-   struct hk_queue_family queue_families[3];
+   struct hk_queue_family queue_families[4];
    uint8_t queue_family_count;
 
    /* The video decoder (hk_video.c) */
