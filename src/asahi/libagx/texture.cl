@@ -356,19 +356,22 @@ libagx_texel_address(constant const struct agx_pbe_packed *ptr, uint4 coord,
    }
 
    uint samples_log2 = dim == GLSL_SAMPLER_DIM_MS ? d.sample_count_log2 : 0;
-
-   if (is_array || dim == GLSL_SAMPLER_DIM_CUBE || dim == GLSL_SAMPLER_DIM_3D) {
-      total_px += coord[dim == GLSL_SAMPLER_DIM_1D ? 1 : 2] *
-                  (((uint)d.layer_stride / bytes_per_sample_B) >> samples_log2);
-   }
-
    uint total_sa = (total_px << samples_log2) + sample_idx;
 
+   uint layer = 0;
+   if (is_array || dim == GLSL_SAMPLER_DIM_CUBE || dim == GLSL_SAMPLER_DIM_3D)
+      layer = coord[dim == GLSL_SAMPLER_DIM_1D ? 1 : 2];
+
+   /* G13's multisampled store, whose linear view counts in 32 bits */
    if (return_index)
-      return total_sa;
-   else
-      return (d.buffer + (dim == GLSL_SAMPLER_DIM_MS ? 0 : d.level_offset)) +
-             (uint64_t)total_sa * bytes_per_sample_B;
+      return total_sa + layer * ((uint)d.layer_stride / bytes_per_sample_B);
+
+   /* The layers hold 2^32 texels and more between them, and may be 4 GiB apart:
+    * the stride is taken in its units of 128 B, for a multiply of 32 bits */
+   uint64_t layer_B = ((uint64_t)layer * (uint)(d.layer_stride >> 7)) << 7;
+
+   return (d.buffer + (dim == GLSL_SAMPLER_DIM_MS ? 0 : d.level_offset)) +
+          layer_B + (uint64_t)total_sa * bytes_per_sample_B;
 }
 
 /*
