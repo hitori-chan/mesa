@@ -5816,7 +5816,13 @@ void
 hk_cmd_bind_vertex_buffer(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
                           struct hk_addr_range addr_range)
 {
-   cmd->state.gfx.vb[vb_idx] = addr_range;
+   struct hk_addr_range *vb = &cmd->state.gfx.vb[vb_idx];
+
+   /* Applications bind the same buffers again between draws */
+   if (vb->addr == addr_range.addr && vb->range == addr_range.range)
+      return;
+
+   *vb = addr_range;
    cmd->state.gfx.dirty |= HK_DIRTY_VB;
 }
 
