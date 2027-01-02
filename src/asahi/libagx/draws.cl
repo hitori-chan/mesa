@@ -329,7 +329,7 @@ libagx_zero_indices(global uchar *dst, enum agx_index_size size, uint count,
 static void
 libagx_robust_index_draw(global uint32_t *vdm, global struct poly_heap *heap,
                          constant VkDrawIndexedIndirectCommand *cmd,
-                         uint64_t in_buf_ptr, uint32_t in_buf_range_B,
+                         uint64_t in_buf_ptr, uint64_t in_buf_range_B,
                          ushort restart, enum agx_primitive topology,
                          enum agx_chip chip, enum agx_index_size index_size)
 {
@@ -409,7 +409,7 @@ libagx_robust_index_draw(global uint32_t *vdm, global struct poly_heap *heap,
 KERNEL(32)
 libagx_draw_robust_index(global uint32_t *vdm, global struct poly_heap *heap,
                          constant VkDrawIndexedIndirectCommand *cmd,
-                         uint64_t in_buf_ptr, uint32_t in_buf_range_B,
+                         uint64_t in_buf_ptr, uint64_t in_buf_range_B,
                          ushort restart, enum agx_primitive topology,
                          enum agx_chip chip, enum agx_index_size index_size__3)
 {
@@ -421,7 +421,7 @@ libagx_draw_robust_index(global uint32_t *vdm, global struct poly_heap *heap,
 KERNEL(32)
 libagx_draw_robust_index_multi(constant struct libagx_robust_index *draws,
                                global struct poly_heap *heap,
-                               uint64_t in_buf_ptr, uint32_t in_buf_range_B,
+                               uint64_t in_buf_ptr, uint64_t in_buf_range_B,
                                ushort restart, enum agx_primitive topology,
                                enum agx_chip chip,
                                enum agx_index_size index_size__3)

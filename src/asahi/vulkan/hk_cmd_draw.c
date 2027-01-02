@@ -5058,7 +5058,7 @@ hk_flush_dynamic_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 struct hk_robust_batch {
    struct util_dynarray draws; /* struct libagx_robust_index */
    uint64_t index_buffer;
-   uint32_t index_buffer_range_B;
+   uint64_t index_buffer_range_B;
    uint16_t restart;
    enum agx_primitive topology;
    enum agx_index_size index_size;
@@ -5198,6 +5198,10 @@ hk_needs_index_robustness(struct hk_cmd_buffer *cmd, struct agx_draw *draw)
       draw->start = 0;
       return false;
    }
+
+   /* Nor do the draw's words bound more than 4 GiB of an indirect draw's */
+   if (!agx_draw_index_range_fits(*draw))
+      return true;
 
    if (!hk_index_robust(dev))
       return false;
@@ -6075,8 +6079,9 @@ hk_ia_update_multi(struct hk_cmd_buffer *cmd, uint64_t draws, uint32_t stride_B,
          cmd, agx_1d(32 * groups), AGX_BARRIER_ALL | AGX_PREGFX, ia_vertices,
          ia_prims, vs_invocations, c_prims, c_inv, draws, stride_B / 4, count,
          cond, cmd->state.cond.inverted, n, groups, views, ib.addr,
-         ib.range >> gfx->index.size, dyn->ia.primitive_restart_index,
-         agx_index_size_to_B(gfx->index.size), prim, patch_size);
+         agx_index_range_el(ib.range, gfx->index.size),
+         dyn->ia.primitive_restart_index, agx_index_size_to_B(gfx->index.size),
+         prim, patch_size);
    } else {
       /* A thread a draw, up to 256 workgroups */
       uint32_t threads = n < 1024 * 256 ? ALIGN_POT(n, 1024) : 1024 * 256;

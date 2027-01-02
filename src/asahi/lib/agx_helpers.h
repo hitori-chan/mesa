@@ -581,7 +581,7 @@ agx_set_null_pbe(struct agx_pbe_packed *pbe, bool g15)
  *    i <= floor((size - src_offset - elsize_B) / stride)
  */
 static inline uint32_t
-agx_calculate_vbo_clamp(uint64_t vbuf, uint32_t elsize_B, uint32_t size_B,
+agx_calculate_vbo_clamp(uint64_t vbuf, uint32_t elsize_B, uint64_t size_B,
                         uint32_t stride_B, uint32_t offset_B,
                         uint64_t *vbuf_out)
 {
@@ -595,7 +595,7 @@ agx_calculate_vbo_clamp(uint64_t vbuf, uint32_t elsize_B, uint32_t size_B,
 
       /* If stride is zero, do not clamp, everything is valid. */
       if (stride_B)
-         return ((size_B - subtracted_B) / stride_B);
+         return MIN2((size_B - subtracted_B) / stride_B, UINT32_MAX);
       else
          return UINT32_MAX;
    } else {

@@ -1,0 +1,80 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#include <gtest/gtest.h>
+#include "ranges.h"
+
+#define GiB (1ull << 30)
+
+/* G15 buffers start at 128 GiB (agx_device.c) */
+static const uint64_t BUF = 0x2000000000;
+
+static struct range_draw
+direct(uint64_t range_B, unsigned index_size_B, uint32_t first)
+{
+   return {BUF, range_B, first, 3, index_size_B, false};
+}
+
+static struct range_draw
+indirect(uint64_t range_B, unsigned index_size_B, uint64_t buffer = BUF)
+{
+   return {buffer, range_B, 0, 0, index_size_B, true};
+}
+
+/* A range of 4 GiB was 0 in 32 bits: every index read as 0 */
+TEST(Ranges, IndexListSize)
+{
+   EXPECT_EQ(index_list_size(direct(12, 4, 0)), 8);
+   EXPECT_EQ(index_list_size(direct(4 * GiB - 4, 4, 0)), 0xfffffff8);
+   EXPECT_EQ(index_list_size(direct(4 * GiB, 4, 0)), 0xfffffffc);
+   EXPECT_EQ(index_list_size(direct(4 * GiB + 12, 4, 0)), 0xfffffffc);
+
+   /* From the first index on */
+   EXPECT_EQ(index_list_size(direct(4 * GiB + 12, 4, 1u << 30)), 8);
+   EXPECT_EQ(index_list_size(direct(16 * GiB, 4, 0xfffffffd)), 8);
+
+   /* Both ends inside a word */
+   EXPECT_EQ(index_list_size(direct(4 * GiB + 3, 1, 1)), 0xfffffffc);
+}
+
+TEST(Ranges, IndirectIndices)
+{
+   EXPECT_TRUE(index_range_fits(indirect(4 * GiB, 4)));
+   EXPECT_FALSE(index_range_fits(indirect(4 * GiB + 4, 4)));
+   EXPECT_TRUE(index_range_fits(indirect(4 * GiB - 2, 2, BUF + 2)));
+   EXPECT_FALSE(index_range_fits(indirect(4 * GiB, 2, BUF + 2)));
+   EXPECT_EQ(index_list_size(indirect(4 * GiB - 2, 2, BUF + 2)), 0xfffffffc);
+
+   /* A direct draw's count from its first index */
+   EXPECT_TRUE(index_range_fits(direct(16 * GiB, 4, 0)));
+}
+
+TEST(Ranges, IndexCount)
+{
+   EXPECT_EQ(index_range_el(direct(4 * GiB, 4, 0)), 1u << 30);
+   EXPECT_EQ(index_range_el(direct(4 * GiB + 12, 4, 1u << 30)), 3);
+   EXPECT_EQ(index_range_el(direct(4 * GiB, 1, 0)), UINT32_MAX);
+
+   EXPECT_EQ(buffer_range_el(4 * GiB, 1), UINT32_MAX);
+   EXPECT_EQ(buffer_range_el(8 * GiB, 2), UINT32_MAX);
+   EXPECT_EQ(buffer_range_el(4 * GiB, 2), 1u << 31);
+}
+
+TEST(Ranges, VertexClamp)
+{
+   bool zeros;
+
+   EXPECT_EQ(vbo_clamp(4 * GiB, 16, 16, 0, &zeros), (1u << 28) - 1);
+   EXPECT_FALSE(zeros);
+
+   EXPECT_EQ(vbo_clamp(4 * GiB + 32, 4, 32, 12, &zeros), 1u << 27);
+   EXPECT_FALSE(zeros);
+
+   /* More vertices than an index counts */
+   EXPECT_EQ(vbo_clamp(16 * GiB, 1, 1, 0, &zeros), UINT32_MAX);
+   EXPECT_FALSE(zeros);
+
+   EXPECT_EQ(vbo_clamp(8, 16, 16, 0, &zeros), 0);
+   EXPECT_TRUE(zeros);
+}

@@ -1,0 +1,60 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#include "ranges.h"
+#include "asahi/lib/agx_helpers.h"
+
+static struct agx_draw
+draw_of(struct range_draw d)
+{
+   enum agx_index_size size = agx_translate_index_size(d.index_size_B);
+
+   return d.indirect ? agx_draw_indexed_indirect(0x100000, d.buffer, d.range_B,
+                                                 size, false)
+                     : agx_draw_indexed(d.count, 1, d.first, 0, 0, d.buffer,
+                                        d.range_B, size, false);
+}
+
+uint64_t
+index_list_size(struct range_draw d)
+{
+   struct agx_draw draw = draw_of(d);
+   uint32_t words[32] = {0};
+   uint32_t *end =
+      agx_vdm_draw(words, AGX_CHIP_G15X, draw, AGX_PRIMITIVE_TRIANGLES);
+
+   /* The size's word, in units of 4 bytes, and after it the address's top */
+   static_assert(AGX_INDEX_LIST_BUFFER_TOP_LENGTH == 4);
+   return (uint64_t)end[-2] << 2;
+}
+
+bool
+index_range_fits(struct range_draw d)
+{
+   return agx_draw_index_range_fits(draw_of(d));
+}
+
+uint32_t
+index_range_el(struct range_draw d)
+{
+   return agx_draw_index_range_el(draw_of(d));
+}
+
+uint32_t
+buffer_range_el(uint64_t range_B, unsigned index_size_B)
+{
+   return agx_index_range_el(range_B, agx_translate_index_size(index_size_B));
+}
+
+uint32_t
+vbo_clamp(uint64_t size_B, uint32_t elsize_B, uint32_t stride_B,
+          uint32_t offset_B, bool *zeros)
+{
+   uint64_t base;
+   uint32_t clamp = agx_calculate_vbo_clamp(0x2000000000, elsize_B, size_B,
+                                            stride_B, offset_B, &base);
+
+   *zeros = base == AGX_ZERO_PAGE_ADDRESS;
+   return clamp;
+}

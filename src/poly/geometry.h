@@ -315,7 +315,7 @@ poly_index_buffer(uint64_t index_buffer, uint size_el, uint offset_el,
                   uint elsize_B, uint64_t ro_sink_address)
 {
    if (offset_el < size_el)
-      return index_buffer + (offset_el * elsize_B);
+      return index_buffer + ((uint64_t)offset_el * elsize_B);
    else
       return ro_sink_address;
 }

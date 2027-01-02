@@ -123,7 +123,7 @@ enum agx_barrier {
 struct agx_draw {
    struct agx_grid b;
    uint64_t index_buffer;
-   uint32_t index_buffer_range_B;
+   uint64_t index_buffer_range_B;
    uint32_t start;
    uint32_t index_bias;
    uint32_t start_instance;
@@ -147,7 +147,7 @@ agx_draw_indirect(uint64_t ptr)
 static inline struct agx_draw
 agx_draw_indexed(uint32_t index_count, uint32_t instance_count,
                  uint32_t first_index, uint32_t index_bias,
-                 uint32_t first_instance, uint64_t buf, uint32_t range_B,
+                 uint32_t first_instance, uint64_t buf, uint64_t range_B,
                  enum agx_index_size index_size, bool restart)
 {
    return (struct agx_draw){
@@ -164,7 +164,7 @@ agx_draw_indexed(uint32_t index_count, uint32_t instance_count,
 }
 
 static inline struct agx_draw
-agx_draw_indexed_indirect(uint64_t ptr, uint64_t buf, uint32_t range_B,
+agx_draw_indexed_indirect(uint64_t ptr, uint64_t buf, uint64_t range_B,
                           enum agx_index_size index_size, bool restart)
 {
    return (struct agx_draw){
@@ -177,7 +177,7 @@ agx_draw_indexed_indirect(uint64_t ptr, uint64_t buf, uint32_t range_B,
    };
 }
 
-static inline unsigned
+static inline uint64_t
 agx_draw_index_range_B(struct agx_draw d)
 {
    uint64_t start_B =
@@ -188,11 +188,18 @@ agx_draw_index_range_B(struct agx_draw d)
                                            : 0;
 }
 
-static inline unsigned
+/* At most what 32 bits count: an index's number is 32 bits */
+static inline uint32_t
+agx_index_range_el(uint64_t range_B, enum agx_index_size size)
+{
+   return MIN2(range_B >> size, UINT32_MAX);
+}
+
+static inline uint32_t
 agx_draw_index_range_el(struct agx_draw d)
 {
    assert(d.indexed);
-   return agx_draw_index_range_B(d) >> d.index_size;
+   return agx_index_range_el(agx_draw_index_range_B(d), d.index_size);
 }
 
 static inline uint64_t
@@ -205,6 +212,19 @@ agx_draw_index_buffer(struct agx_draw d)
       ib += agx_indices_to_B(d.start, d.index_size);
 
    return ib;
+}
+
+/* The most bytes of indices an index list's words bound (in OpenCL 1ull has 128
+ * bits) */
+#define AGX_INDEX_RANGE_MAX_B ((uint64_t)1 << 32)
+
+/* Whether the words can bound an indexed draw's buffer: an indirect draw's
+ * first index counts from the buffer's start, so they must reach its end */
+static inline bool
+agx_draw_index_range_fits(struct agx_draw d)
+{
+   return !agx_is_indirect(d.b) ||
+          d.index_buffer_range_B <= AGX_INDEX_RANGE_MAX_B - (d.index_buffer & 3);
 }
 
 static bool
@@ -379,15 +399,20 @@ agx_vdm_draw(GLOBAL uint32_t *out, enum agx_chip chip, struct agx_draw draw,
       /* G15: the index of the last word the fetch may read, counted from the
        * word holding the first index, as Apple's drawIndexedPrimitives writes
        * it. A count reads one word past the buffer, into the guard page when
-       * the buffer ends its BO.
+       * the buffer ends its BO. The words' bytes are 32 bits: 4 GiB from a
+       * direct draw's first index, or from the buffer's start, past which an
+       * indirect draw takes libagx_draw_robust_index
+       * (agx_draw_index_range_fits).
        */
+      uint64_t range_B =
+         MIN2(agx_draw_index_range_B(draw), AGX_INDEX_RANGE_MAX_B - (ib & 3));
+
       agx_push(out, INDEX_LIST_BUFFER_SIZE, cfg) {
          if (chip >= AGX_CHIP_G15G) {
-            uint32_t words =
-               DIV_ROUND_UP(agx_draw_index_range_B(draw) + (ib & 3), 4);
+            uint32_t words = DIV_ROUND_UP(range_B + (ib & 3), 4);
             cfg.size = words ? (words - 1) * 4 : 0;
          } else {
-            cfg.size = align(agx_draw_index_range_B(draw), 4);
+            cfg.size = MIN2(ALIGN_POT(range_B, 4), AGX_INDEX_RANGE_MAX_B - 4);
          }
       }
 
@@ -876,7 +901,7 @@ struct libagx_mdi {
    uint64_t stubs;
 
    uint64_t index_buffer;
-   uint32_t index_buffer_range_B;
+   uint64_t index_buffer_range_B;
 
    /* drawCount or maxDrawCount: the records' slots but the return's */
    uint32_t draw_count;
@@ -909,7 +934,7 @@ struct libagx_mdi {
    uint8_t field_vpos[LIBAGX_MDI_MAX_FIELDS];
    uint32_t stub[LIBAGX_MDI_STUB_B / 4];
 };
-static_assert(sizeof(struct libagx_mdi) == 256);
+static_assert(sizeof(struct libagx_mdi) == 264);
 
 /* The draws the records run: the count's, at most draw_count, none if the
  * conditional rendering predicate fails (libagx_predicate_indirect's) */
