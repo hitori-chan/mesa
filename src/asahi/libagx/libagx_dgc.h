@@ -907,7 +907,7 @@ struct libagx_mdi {
    uint8_t field_start[LIBAGX_MDI_MAX_FIELDS];
    uint8_t field_size[LIBAGX_MDI_MAX_FIELDS];
    uint8_t field_vpos[LIBAGX_MDI_MAX_FIELDS];
-   uint8_t stub[LIBAGX_MDI_STUB_B];
+   uint32_t stub[LIBAGX_MDI_STUB_B / 4];
 };
 static_assert(sizeof(struct libagx_mdi) == 256);
 
@@ -925,11 +925,9 @@ libagx_mdi_count(CONST struct libagx_mdi *p, CONST uint32_t *count,
    return n;
 }
 
-/* imm into the stub's mov_imm k, the template's zero immediate, as
- * agx3_emit_mov_imm deposits it */
-static inline void
-libagx_mdi_scatter(CONST struct libagx_mdi *p, GLOBAL uint8_t *stub, uint32_t k,
-                   uint32_t imm)
+/* imm as agx3_emit_mov_imm deposits it in a mov_imm's first 8 bytes */
+static inline uint64_t
+libagx_mdi_scatter(CONST struct libagx_mdi *p, uint32_t imm)
 {
    uint64_t word = 0;
 
@@ -939,32 +937,50 @@ libagx_mdi_scatter(CONST struct libagx_mdi *p, GLOBAL uint8_t *stub, uint32_t k,
          << p->field_start[f];
    }
 
-   GLOBAL uint8_t *code = stub + p->imm_offset[k];
-   for (uint32_t b = 0; b < 8; ++b)
-      code[b] |= (uint8_t)(word >> (8 * b));
+   return word;
 }
 
-/* Draw i's stub, its vertex state block: returns where the index list goes */
+/* Draw i's stub, its vertex state block: returns where the index list goes.
+ * Each word is stored once, whole: a command buffer pending on two queues has
+ * its records made again while the other queue's draws read them.
+ */
 static inline GLOBAL uint32_t *
 libagx_mdi_write_vs(CONST struct libagx_mdi *p, uint32_t i,
                     CONST uint32_t *args, GLOBAL uint32_t *record,
-                    GLOBAL uint8_t *stub)
+                    GLOBAL uint32_t *stub)
 {
-   for (uint32_t b = 0; b < p->stub_B; ++b)
-      stub[b] = p->stub[b];
+   /* The template's immediates are 0 */
+   uint64_t bits[LIBAGX_MDI_MAX_IMM];
 
-   for (uint32_t k = 0; k < p->nr_imm; ++k) {
+   for (uint32_t k = 0; k < LIBAGX_MDI_MAX_IMM; ++k) {
       /* first vertex or vertex offset, then first instance */
       uint32_t first = p->indexed ? 3 : 2;
       uint32_t imm = p->imm_value[k] == LIBAGX_MDI_DRAW_ID ? i
                      : p->imm_value[k] == LIBAGX_MDI_FIRST ? args[first]
                                                            : args[first + 1];
 
-      libagx_mdi_scatter(p, stub, k, imm);
+      bits[k] = k < p->nr_imm ? libagx_mdi_scatter(p, imm) : 0;
    }
 
-   for (uint32_t w = 0; w < p->vs_B / 4; ++w)
-      record[w] = p->vs_state[w];
+   for (uint32_t w = 0; w < DIV_ROUND_UP(p->stub_B, 4); ++w) {
+      uint32_t word = p->stub[w];
+
+      for (uint32_t k = 0; k < LIBAGX_MDI_MAX_IMM; ++k) {
+         /* This word's first bit in the immediate's */
+         int32_t at = (int32_t)(32 * w) - (int32_t)(8 * p->imm_offset[k]);
+
+         if (at > -32 && at < 64)
+            word |= (uint32_t)(at >= 0 ? bits[k] >> at : bits[k] << -at);
+      }
+
+      stub[w] = word;
+   }
+
+   for (uint32_t w = 0; w < p->vs_B / 4; ++w) {
+      if (w - p->vs_word1_B / 4 >=
+          AGX_VDM_STATE_VERTEX_SHADER_WORD_1_G15_LENGTH / 4)
+         record[w] = p->vs_state[w];
+   }
 
    uint64_t va = p->stubs + (uint64_t)i * LIBAGX_MDI_STUB_B;
    GLOBAL uint32_t *word1 = record + p->vs_word1_B / 4;
@@ -993,7 +1009,7 @@ libagx_mdi_pad(CONST struct libagx_mdi *p, GLOBAL uint32_t *record)
 static inline void
 libagx_mdi_write(CONST struct libagx_mdi *p, uint32_t i, CONST uint32_t *args,
                  uint64_t args_va, GLOBAL uint32_t *record,
-                 GLOBAL uint8_t *stub)
+                 GLOBAL uint32_t *stub)
 {
    GLOBAL uint32_t *out = record;
 

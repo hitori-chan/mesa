@@ -488,7 +488,7 @@ libagx_mdi_g15(constant struct libagx_mdi *p)
 
       libagx_mdi_write(
          p, i, (constant uint32_t *)args, args, record,
-         (global uint8_t *)(p->stubs + (uint64_t)i * LIBAGX_MDI_STUB_B));
+         (global uint32_t *)(p->stubs + (uint64_t)i * LIBAGX_MDI_STUB_B));
    } else if (i == n) {
       agx_vdm_return(record);
    }
@@ -516,7 +516,7 @@ libagx_mdi_g15_robust(constant struct libagx_mdi *p,
       if (first && p->vs_B) {
          list = libagx_mdi_write_vs(
             p, i, (constant uint32_t *)cmd, record,
-            (global uint8_t *)(p->stubs + (uint64_t)i * LIBAGX_MDI_STUB_B));
+            (global uint32_t *)(p->stubs + (uint64_t)i * LIBAGX_MDI_STUB_B));
       }
 
       libagx_robust_index_draw(
