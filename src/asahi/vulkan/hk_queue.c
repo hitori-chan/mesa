@@ -812,16 +812,21 @@ hk_flush_bind(struct hk_bind_builder *b)
    return VK_SUCCESS;
 }
 
-static int
+static VkResult
 hk_bind_builder_finish(struct hk_bind_builder *b)
 {
    hk_flush_bind(b);
 
    /* Submit everything to the kernel at once */
-   if (b->binds.size > 0) {
-      b->dev->dev.ops.bo_bind(
-         &b->dev->dev, b->binds.data,
-         util_dynarray_num_elements(&b->binds, struct drm_asahi_gem_bind_op));
+   if (b->binds.size > 0 &&
+       b->dev->dev.ops.bo_bind(
+          &b->dev->dev, b->binds.data,
+          util_dynarray_num_elements(&b->binds,
+                                     struct drm_asahi_gem_bind_op))) {
+      /* The kernel stops at the op that fails, and the residency maps are
+       * ahead of its tables: the queue is lost with this */
+      b->result = vk_errorf(b->dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                            "DRM_IOCTL_ASAHI_VM_BIND failed: %m");
    }
 
    util_dynarray_fini(&b->binds);
