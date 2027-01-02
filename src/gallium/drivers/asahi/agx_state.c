@@ -5673,8 +5673,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       if (IS_DIRTY(RS)) {
          struct pipe_rasterizer_state *rs = &ctx->rast->base;
 
+         /* GL_POINT_SIZE_MAX may be past the largest point */
          batch->uniforms.fixed_point_size =
-            rs->point_size_per_vertex ? 0.0 : rs->point_size;
+            rs->point_size_per_vertex ? 0.0 : MIN2(rs->point_size, 511.95f);
 
          /* TODO: tri fans */
          batch->uniforms.provoking_vertex = !rs->flatshade_first ? 2 : 0;

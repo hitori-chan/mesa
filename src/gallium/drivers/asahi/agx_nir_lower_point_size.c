@@ -24,8 +24,9 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        (nir_intrinsic_io_semantics(intr).location != VARYING_SLOT_PSIZ))
       return false;
 
-   /* The size we write must be clamped */
-   nir_def *size = nir_fmax(b, intr->src[0].ssa, nir_imm_float(b, 1.0f));
+   /* The size we write must be clamped, to what max_point_size says too */
+   nir_def *size = nir_fclamp(b, intr->src[0].ssa, nir_imm_float(b, 1.0f),
+                              nir_imm_float(b, 511.95f));
 
    /* Override it if the API requires */
    nir_def *fixed_size = nir_load_fixed_point_size_agx(b);
