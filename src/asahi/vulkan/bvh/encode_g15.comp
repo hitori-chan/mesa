@@ -786,9 +786,11 @@ finish()
    hk.bounds = bounds;
    hk.compacted_size = size;
    hk.instance_count = bottoms;
+   /* with the pad, which its bytes do not have: dEQP-VK creates a clone's
+    * destination of this size (copy_within_pipeline)
+    */
    hk.serialization_size = SIZEOF(vk_accel_struct_serialization_header) +
-                           hk.instance_count * 8 + SIZEOF(hk_bvh_header) +
-                           (size - HK_G15_PAD);
+                           hk.instance_count * 8 + size;
    hk.leaf_nodes_offset =
       uint32_t(args.output_bvh - uint64_t(args.output_header));
    hk.copy_dispatch_size[0] =
